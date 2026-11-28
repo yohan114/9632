@@ -55,6 +55,39 @@ function copyDirRecursive(src, dest) {
   }
 }
 
+function getOpenHydraulicDb() {
+  try {
+    const modPath = require.resolve('../hydraulic/db');
+    if (require.cache[modPath] && require.cache[modPath].exports && require.cache[modPath].exports._db) {
+      const h = require.cache[modPath].exports._db;
+      if (h && h.open) return h;
+    }
+  } catch (_) {}
+  return null;
+}
+
+async function backupHydraulicSnapshot(destPath) {
+  if (!config.hydraulicEnabled) return null;
+  const openDb = getOpenHydraulicDb();
+  if (openDb) {
+    await openDb.backup(destPath);
+    const tables = openDb.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").all().map((r) => r.name);
+    const bytes = fs.statSync(destPath).size;
+    return { bytes, sha256: sha256File(destPath), tables };
+  }
+  if (!config.hydraulicDbPath || !fs.existsSync(config.hydraulicDbPath)) return null;
+  const Database = require('better-sqlite3');
+  const tmp = new Database(config.hydraulicDbPath, { readonly: true, fileMustExist: true });
+  try {
+    await tmp.backup(destPath);
+    const tables = tmp.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").all().map((r) => r.name);
+    const bytes = fs.statSync(destPath).size;
+    return { bytes, sha256: sha256File(destPath), tables };
+  } finally {
+    try { tmp.close(); } catch (_) {}
+  }
+}
+
 async function snapshot() {
   fs.mkdirSync(config.backupDir, { recursive: true });
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
@@ -114,6 +147,23 @@ async function snapshot() {
         }
       }
 
+      const destHyd = path.join(bundleDir, 'hydraulic.db');
+      try {
+        const hydInfo = await backupHydraulicSnapshot(destHyd);
+        if (hydInfo) {
+          dbEntries.push({
+            name: 'hydraulic.db',
+            path: 'hydraulic.db',
+            kind: 'hydraulic',
+            bytes: hydInfo.bytes,
+            sha256: hydInfo.sha256,
+            tables: hydInfo.tables,
+          });
+        }
+      } catch (hydErr) {
+        console.warn('Hydraulic DB backup warning:', hydErr.message);
+      }
+
       const totalBytes = dbEntries.reduce((sum, d) => sum + (d.bytes || 0), 0);
       const attachmentCount = countFilesRecursive(config.uploadDir);
 
@@ -170,24 +220,49 @@ async function snapshot() {
       const sha256 = sha256File(dest);
       const attachmentCount = countFilesRecursive(config.uploadDir);
 
+      const databases = [
+        {
+          name: name,
+          path: name,
+          bytes,
+          sha256,
+          tables,
+          has_users: tables.includes('users')
+        }
+      ];
+
+      let totalBytes = bytes;
+      const hydName = `${PREFIX}${stamp}.hydraulic.db`;
+      const hydDest = path.join(config.backupDir, hydName);
+      let hydBackedUp = false;
+      try {
+        const hydInfo = await backupHydraulicSnapshot(hydDest);
+        if (hydInfo) {
+          hydBackedUp = true;
+          totalBytes += hydInfo.bytes;
+          databases.push({
+            name: hydName,
+            path: hydName,
+            kind: 'hydraulic',
+            bytes: hydInfo.bytes,
+            sha256: hydInfo.sha256,
+            tables: hydInfo.tables,
+          });
+        }
+      } catch (hydErr) {
+        console.warn('Hydraulic DB backup warning:', hydErr.message);
+      }
+
       const manifest = {
         timestamp: new Date().toISOString(),
         stamp,
         revision: process.env.RELEASE_ID || process.env.GIT_REV || '873c230e2129ec78c06d61066fece0b2ad5a1a8b',
         mode: 'single',
-        total_bytes: bytes,
-        databases: [
-          {
-            name: name,
-            path: name,
-            bytes,
-            sha256,
-            tables,
-            has_users: tables.includes('users')
-          }
-        ],
+        total_bytes: totalBytes,
+        databases,
         attachment_count: attachmentCount,
         has_users: tables.includes('users'),
+        has_hydraulic: hydBackedUp,
         verified: true
       };
 
@@ -201,6 +276,9 @@ async function snapshot() {
         try {
           fs.mkdirSync(config.backupMirrorDir, { recursive: true });
           fs.copyFileSync(dest, path.join(config.backupMirrorDir, name));
+          if (hydBackedUp && fs.existsSync(hydDest)) {
+            fs.copyFileSync(hydDest, path.join(config.backupMirrorDir, hydName));
+          }
           fs.copyFileSync(manifestPath, path.join(config.backupMirrorDir, `${PREFIX}${stamp}.manifest.json`));
           prune(config.backupMirrorDir);
           mirror = { ok: true };
@@ -214,8 +292,9 @@ async function snapshot() {
         ok: true,
         file: name,
         isMulti: false,
-        bytes,
+        bytes: totalBytes,
         hasUsers: manifest.has_users,
+        hasHydraulic: hydBackedUp,
         attachmentCount,
         mirror
       });
@@ -283,7 +362,9 @@ function listBackups(dir = config.backupDir) {
     } else if (entry.isFile()) {
       const st = fs.statSync(full);
       totalBytes += st.size;
-      if (entry.name.startsWith(PREFIX) && entry.name.endsWith('.db')) {
+      if (entry.name.startsWith(PREFIX) && entry.name.endsWith('.hydraulic.db')) {
+        // Paired hydraulic snapshot — included in totalBytes, managed with parent snapshot
+      } else if (entry.name.startsWith(PREFIX) && entry.name.endsWith('.db')) {
         autoCount++;
         items.push({
           name: entry.name,
@@ -350,7 +431,7 @@ function prune(dir = config.backupDir, maxKeepOverride = null) {
 
     // 2. Prune automatic `workshopone-*` snapshots beyond retention count (never delete manual backups)
     const snapshots = entries
-      .filter((e) => e.name.startsWith(PREFIX) && !e.name.endsWith('.manifest.json') && !e.name.endsWith('.tmp') && !e.name.endsWith('.db-shm') && !e.name.endsWith('.db-wal'))
+      .filter((e) => e.name.startsWith(PREFIX) && !e.name.endsWith('.hydraulic.db') && !e.name.endsWith('.manifest.json') && !e.name.endsWith('.tmp') && !e.name.endsWith('.db-shm') && !e.name.endsWith('.db-wal'))
       .map((e) => e.name)
       .sort();
 
@@ -370,6 +451,11 @@ function prune(dir = config.backupDir, maxKeepOverride = null) {
           freedBytes += stat.size;
           fs.unlinkSync(target);
           snapshotsDeleted++;
+          const hydTarget = path.join(dir, snapshots[i].replace(/\.db$/, '.hydraulic.db'));
+          if (fs.existsSync(hydTarget)) {
+            freedBytes += fs.statSync(hydTarget).size;
+            fs.unlinkSync(hydTarget);
+          }
           const manifestTarget = path.join(dir, snapshots[i].replace(/\.db$/, '.manifest.json'));
           if (fs.existsSync(manifestTarget)) {
             freedBytes += fs.statSync(manifestTarget).size;

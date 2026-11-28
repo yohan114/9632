@@ -245,6 +245,25 @@ const handleSingleVehicleReport = asyncHandler((req, res) => {
   const totalOtherExpenses = Math.round(driverCostLines.reduce((acc, c) => acc + (c.other_expenses || 0), 0) * 100) / 100;
   const totalDriverOtherCosts = Math.round(driverCostLines.reduce((acc, c) => acc + (c.amount || (c.driver_salary + c.bata_ot + c.other_expenses) || 0), 0) * 100) / 100;
 
+  // F. HYDRAULIC HOSE SHOP INTERNAL REPAIRS (Finance Reconciliation + Verified P&L Fold-In)
+  let hydraulicHose = {
+    count: 0, total: 0, our_cost_total: 0, outside_market_total: 0, market_savings: 0,
+    verified_count: 0, verified_total: 0, pending_count: 0, pending_total: 0,
+    excluded_count: 0, excluded_total: 0,
+    included_in_total_repair_cost: false, double_count_warning: false, potential_overlaps: [], invoices: [],
+  };
+  try {
+    const config = require('../config');
+    if (config.hydraulicEnabled) {
+      const hydBridge = require('../hydraulic/assetBridge');
+      hydraulicHose = hydBridge.getInternalCostsForAsset(assetId, { month });
+    }
+  } catch (_) {}
+
+  const workshopRepairCost = totalRepairCost;
+  const verifiedHydCost = Math.round((Number(hydraulicHose.verified_total) || 0) * 100) / 100;
+  const combinedRepairCost = Math.round((workshopRepairCost + verifiedHydCost) * 100) / 100;
+
   // E. FINAL NET VEHICLE COSTING, BREAKDOWN COST IMPACT & PROFITABILITY CALCULATION
   let bdMetrics = null;
   try {
@@ -255,12 +274,12 @@ const handleSingleVehicleReport = asyncHandler((req, res) => {
   const daysInMonth = bdBounds ? bdBounds.daysInMonth : 30;
   const breakdownDays = bdMetrics ? bdMetrics.breakdownDays : 0;
   const lostHireRevenue = bdMetrics ? Math.round(bdMetrics.lostHireRevenueCents) / 100 : 0;
-  const totalBreakdownImpact = Math.round((totalRepairCost + lostHireRevenue) * 100) / 100;
+  const totalBreakdownImpact = Math.round((combinedRepairCost + lostHireRevenue) * 100) / 100;
   const availabilityPercent = daysInMonth > 0
     ? Math.max(0, Math.round(((daysInMonth - breakdownDays) / daysInMonth) * 1000) / 10)
     : 100;
 
-  const totalExpenses = Math.round((totalRepairCost + totalDieselCost + totalDriverOtherCosts) * 100) / 100;
+  const totalExpenses = Math.round((combinedRepairCost + totalDieselCost + totalDriverOtherCosts) * 100) / 100;
   const netProfit = Math.round((totalHiringRevenue - totalExpenses) * 100) / 100;
   const profitMarginPct = totalHiringRevenue > 0
     ? Math.round((netProfit / totalHiringRevenue) * 1000) / 10
@@ -283,8 +302,17 @@ const handleSingleVehicleReport = asyncHandler((req, res) => {
     summary: {
       hiring_revenue: totalHiringRevenue,
       monthly_hiring_revenue: totalHiringRevenue,
-      repair_cost: totalRepairCost,
-      monthly_vehicle_repair_cost: totalRepairCost,
+      workshop_repair_cost: workshopRepairCost,
+      repair_cost: combinedRepairCost,
+      monthly_vehicle_repair_cost: combinedRepairCost,
+      hydraulic_hose_cost: hydraulicHose.total,
+      hydraulic_hose_verified_cost: verifiedHydCost,
+      hydraulic_hose_pending_cost: hydraulicHose.pending_total || 0,
+      hydraulic_hose_excluded_cost: hydraulicHose.excluded_total || 0,
+      hydraulic_hose_our_cost: hydraulicHose.our_cost_total,
+      hydraulic_hose_savings: hydraulicHose.market_savings,
+      hydraulic_hose_included_in_repair: Boolean(hydraulicHose.included_in_total_repair_cost),
+      hydraulic_hose_overlap_warning: hydraulicHose.double_count_warning,
       diesel_cost: totalDieselCost,
       monthly_diesel_cost: totalDieselCost,
       diesel_litres: totalDieselLitres,
@@ -319,6 +347,7 @@ const handleSingleVehicleReport = asyncHandler((req, res) => {
         service_oils: serviceOils,
         service_filters: serviceFilters
       },
+      hydraulic_hose: hydraulicHose,
       diesel_costs: {
         total_cost: totalDieselCost,
         total_litres: totalDieselLitres,
@@ -420,6 +449,14 @@ router.get('/fleet-summary', requireAuth, requireModule('costing'), asyncHandler
   const bdBounds = breakdowns.monthBounds(month);
   const daysInMonth = bdBounds ? bdBounds.daysInMonth : 30;
 
+  let hydFleetMap = new Map();
+  try {
+    const config = require('../config');
+    if (config.hydraulicEnabled) {
+      hydFleetMap = require('../hydraulic/assetBridge').getFleetHydraulicCostMap(month);
+    }
+  } catch (_) {}
+
   const summaryRows = [];
   let fleetRevenue = 0;
   let fleetRepair = 0;
@@ -427,6 +464,8 @@ router.get('/fleet-summary', requireAuth, requireModule('costing'), asyncHandler
   let fleetDriverOther = 0;
   let fleetBreakdownDays = 0;
   let fleetLostHireRevenue = 0;
+  let fleetHydraulicHose = 0;
+  let fleetHydraulicVerified = 0;
 
   for (const a of assets) {
     const rev1 = directRevMap.get(a.id) || 0;
@@ -436,13 +475,19 @@ router.get('/fleet-summary', requireAuth, requireModule('costing'), asyncHandler
     const issuesCost = issuesCostMap.get(a.id) || 0;
     const jobPartsCost = jobPartsCostMap.get(a.id) || 0;
     const jobLabourCost = jobLabourCostMap.get(a.id) || 0;
-    const repairCost = Math.round((issuesCost + jobPartsCost + jobLabourCost) * 100) / 100;
+    const workshopRepair = Math.round((issuesCost + jobPartsCost + jobLabourCost) * 100) / 100;
 
     const fuelRow = fuelCostMap.get(a.id) || { litres: 0, cost: 0 };
     const dieselLitres = Math.round((fuelRow.litres || 0) * 100) / 100;
     const dieselCost = Math.round((fuelRow.cost || 0) * 100) / 100;
 
     const driverOtherCost = Math.round((driverCostMap.get(a.id) || 0) * 100) / 100;
+
+    const hydEntry = hydFleetMap.get(a.id) || { count: 0, billed_total: 0, verified_total: 0, verified_count: 0, pending_total: 0 };
+    const hydVerified = Math.round((Number(hydEntry.verified_total) || 0) * 100) / 100;
+    fleetHydraulicHose += Number(hydEntry.billed_total || 0);
+    fleetHydraulicVerified += hydVerified;
+    const repairCost = Math.round((workshopRepair + hydVerified) * 100) / 100;
 
     const bdEntry = bdMetricsMap.get(a.id);
     const breakdownDays = bdEntry ? bdEntry.breakdownDays : 0;
@@ -476,6 +521,10 @@ router.get('/fleet-summary', requireAuth, requireModule('costing'), asyncHandler
       project_name: a.project_name,
       hiring_revenue: hiringRevenue,
       repair_cost: repairCost,
+      hydraulic_hose_cost: hydEntry.billed_total,
+      hydraulic_hose_verified_cost: hydVerified,
+      hydraulic_hose_pending_cost: hydEntry.pending_total || 0,
+      hydraulic_hose_count: hydEntry.count,
       diesel_cost: dieselCost,
       diesel_litres: dieselLitres,
       driver_other_cost: driverOtherCost,
@@ -509,6 +558,8 @@ router.get('/fleet-summary', requireAuth, requireModule('costing'), asyncHandler
     totals: {
       total_hiring_revenue: Math.round(fleetRevenue * 100) / 100,
       total_repair_cost: Math.round(fleetRepair * 100) / 100,
+      total_hydraulic_hose_cost: Math.round(fleetHydraulicHose * 100) / 100,
+      total_hydraulic_hose_verified_cost: Math.round(fleetHydraulicVerified * 100) / 100,
       total_diesel_cost: Math.round(fleetDiesel * 100) / 100,
       total_diesel_litres: fleetLitres,
       total_driver_other_cost: Math.round(fleetDriverOther * 100) / 100,

@@ -109,6 +109,12 @@ function resolveAuditTarget(entity, entityId, action) {
   if (e === 'attendance' || e === 'job_daily_work') {
     return { mod: 'dailywork', link: '#/dailywork', label: 'Daily Work / Attendance' };
   }
+  if (e === 'hydraulic_invoice') {
+    return { mod: 'hydraulic', link: '#/hydraulic-invoices', label: 'Hydraulic Invoice' };
+  }
+  if (e === 'hydraulic_labour_bill') {
+    return { mod: 'hydraulic', link: '#/hydraulic-labour-bills', label: 'Hydraulic Labour Bill' };
+  }
   return { mod: null, link: '#/dashboard', label: entity || 'System' };
 }
 
@@ -742,6 +748,155 @@ function getNotificationsForUser(user) {
     }
   } catch (e) {}
 
+  // =========================================================================
+  // 5. HYDRAULIC HOSE SHOP ACTIONABLE ALERTS (RBAC & SoD-Stage Scoped)
+  // =========================================================================
+  try {
+    const config = require('../config');
+    if (config.hydraulicEnabled) {
+      const hConn = require('../hydraulic/db');
+      const hdb = hConn && hConn._db;
+      const isAdm = Array.isArray(user.roles) && user.roles.includes('admin');
+      if (hdb) {
+        // 5a. Labour Bills awaiting this user's exact Segregation-of-Duties stage
+        const lbStages = [];
+        if (isAdm) {
+          lbStages.push('GENERATED', 'RETURNED', 'CERTIFIED', 'OM_APPROVED', 'HO_APPROVED');
+        } else {
+          if (may('hydraulic.labourbill.certify')) lbStages.push('GENERATED', 'RETURNED');
+          if (may('hydraulic.labourbill.approve_om')) lbStages.push('CERTIFIED');
+          if (may('hydraulic.labourbill.approve_ho')) lbStages.push('OM_APPROVED');
+          if (may('hydraulic.labourbill.pay')) lbStages.push('HO_APPROVED');
+        }
+        if (lbStages.length) {
+          const marks = lbStages.map(() => '?').join(',');
+          const lbRows = hdb.prepare(`
+            SELECT BillID, BillNo, Status, JobCount, TotalAmount, CreatedAt, UpdatedAt, CreatedBy
+              FROM LabourBills
+             WHERE Status IN (${marks})
+             ORDER BY BillID DESC
+             LIMIT 15
+          `).all(...lbStages);
+          const stageMeta = {
+            GENERATED: { cat: 'certifications', badge: 'HYD CERTIFY', color: 'blue', action: 'Certify Bill', cap: 'hydraulic.labourbill.certify' },
+            RETURNED: { cat: 'certifications', badge: 'HYD RETURNED', color: 'red', action: 'Review & Re-Certify', cap: 'hydraulic.labourbill.certify' },
+            CERTIFIED: { cat: 'approvals', badge: 'HYD OM APPROVE', color: 'amber', action: 'OM Approve', cap: 'hydraulic.labourbill.approve_om' },
+            OM_APPROVED: { cat: 'approvals', badge: 'HYD HO APPROVE', color: 'amber', action: 'HO Approve', cap: 'hydraulic.labourbill.approve_ho' },
+            HO_APPROVED: { cat: 'approvals', badge: 'HYD PAYOUT', color: 'green', action: 'Pay & Seal', cap: 'hydraulic.labourbill.pay' },
+          };
+          for (const b of lbRows) {
+            const sm = stageMeta[b.Status] || stageMeta.GENERATED;
+            pushItem({
+              key: `hyd:lb:${b.BillID}:${b.Status}`,
+              category: sm.cat,
+              kind: 'hydraulic_labour_bill',
+              badge: sm.badge,
+              badge_color: sm.color,
+              priority: 'high',
+              ref: b.BillNo || `LB-${b.BillID}`,
+              title: `Hydraulic Labour Bill ${b.BillNo} (${b.Status})`,
+              subtitle: `${b.JobCount || 0} job(s) · Rs. ${Number(b.TotalAmount || 0).toLocaleString('en-LK', { minimumFractionDigits: 2 })}`,
+              meta: `Hydraulic Hose Shop · Created by ${b.CreatedBy || 'System'}`,
+              timestamp: b.UpdatedAt || b.CreatedAt || '',
+              link: '#/hydraulic-labour-bills?tab=my_actions',
+              action_label: sm.action,
+              capability: sm.cap,
+            });
+          }
+        }
+
+        // 5b. Pending Invoice Reclassifications (Internal -> External)
+        if (isAdm || may('hydraulic.invoice.reclassify')) {
+          const reclassRows = hdb.prepare(`
+            SELECT i.InvoiceID, i.InvoiceNo, i.BilledToName, i.GrandTotal, i.InvoiceDate, i.CreatedAt,
+                   a.RequestedBy, a.RequestedAt
+              FROM Invoices i
+              LEFT JOIN Approvals a ON a.TargetEntity = 'Invoices' AND a.TargetID = CAST(i.InvoiceID AS TEXT) AND a.Status = 'pending'
+             WHERE i.Status = 'Pending Approval'
+             ORDER BY i.InvoiceID DESC
+             LIMIT 10
+          `).all();
+          for (const r of reclassRows) {
+            pushItem({
+              key: `hyd:reclass:${r.InvoiceID}`,
+              category: 'approvals',
+              kind: 'hydraulic_reclassify',
+              badge: 'HYD RECLASSIFY',
+              badge_color: 'amber',
+              priority: 'high',
+              ref: r.InvoiceNo || `INV-${r.InvoiceID}`,
+              title: `Authorize Reclassification ${r.InvoiceNo}`,
+              subtitle: `${r.BilledToName || 'Customer'} · Rs. ${Number(r.GrandTotal || 0).toLocaleString('en-LK', { minimumFractionDigits: 2 })}`,
+              meta: `Requested by ${r.RequestedBy || 'Cashier'} · ${r.InvoiceDate || ''}`,
+              timestamp: r.RequestedAt || r.CreatedAt || '',
+              link: '#/hydraulic-invoices',
+              action_label: 'Review',
+              capability: 'hydraulic.invoice.reclassify',
+            });
+          }
+        }
+
+        // 5c. Hydraulic Low Stock Reorder Alert (single concise summary)
+        if (isAdm || may('hydraulic.inventory.read')) {
+          const lowRows = hdb.prepare(`
+            SELECT ProductName, Qty, ReorderLevel, Unit
+              FROM Inventory
+             WHERE COALESCE(Qty, 0) <= COALESCE(ReorderLevel, 5)
+             ORDER BY Qty ASC
+             LIMIT 50
+          `).all();
+          if (lowRows.length > 0) {
+            const sample = lowRows.slice(0, 3).map((x) => `${x.ProductName} (${x.Qty}/${x.ReorderLevel ?? 5})`).join(', ');
+            pushItem({
+              key: `hyd:low_stock:${lowRows.length}`,
+              category: 'transfers_ops',
+              kind: 'hydraulic_low_stock',
+              badge: 'HYD LOW STOCK',
+              badge_color: 'amber',
+              priority: 'medium',
+              ref: `${lowRows.length} SKU${lowRows.length === 1 ? '' : 's'}`,
+              title: `${lowRows.length} Hydraulic Hose/Fitting SKU${lowRows.length === 1 ? '' : 's'} at Reorder Level`,
+              subtitle: sample + (lowRows.length > 3 ? ` + ${lowRows.length - 3} more` : ''),
+              meta: 'Hydraulic Stock & Rate Card',
+              timestamp: new Date().toISOString(),
+              link: '#/hydraulic-inventory',
+              action_label: 'Restock',
+              capability: 'hydraulic.inventory.read',
+            });
+          }
+        }
+
+        // 5d. Hydraulic P&L Double-Count Reconciliation Queue
+        if (isAdm || may('costing.manage') || may('hydraulic.report.reconcile')) {
+          const hydBridge = require('../hydraulic/assetBridge');
+          const recon = hydBridge.getW1VehicleCostReconciliation({ status: 'PENDING_REVIEW' });
+          const sum = (recon && recon.summary) || {};
+          if (Number(sum.pendingReview || 0) > 0) {
+            const hasOv = Number(sum.overlapPendingCount || 0) > 0;
+            pushItem({
+              key: `hyd:pnl_recon:${sum.pendingReview}:${sum.overlapPendingCount || 0}`,
+              category: 'approvals',
+              kind: 'hydraulic_pnl_recon',
+              badge: hasOv ? 'HYD P&L OVERLAP' : 'HYD P&L RECON',
+              badge_color: hasOv ? 'red' : 'amber',
+              priority: hasOv ? 'high' : 'medium',
+              ref: `${sum.pendingReview} bill${sum.pendingReview === 1 ? '' : 's'}`,
+              title: `${sum.pendingReview} Internal Hydraulic Bill${sum.pendingReview === 1 ? '' : 's'} Pending Vehicle P&L Review`,
+              subtitle: hasOv
+                ? `${sum.overlapPendingCount} potential double-count overlap(s) · ${sum.cleanPendingCount || 0} clean bill(s) ready for bulk approval`
+                : `${sum.cleanPendingCount || 0} clean bill(s) ready to fold into Vehicle Costing & Fleet P&L`,
+              meta: '3-System Finance Reconciliation Queue',
+              timestamp: new Date().toISOString(),
+              link: '#/vehicle-costing?tab=hydraulic-recon',
+              action_label: 'Reconcile',
+              capability: 'hydraulic.report.reconcile',
+            });
+          }
+        }
+      }
+    }
+  } catch (e) {}
+
   // Compute category counts
   const counts = {
     all: items.length,
@@ -774,6 +929,11 @@ function getNotificationsForUser(user) {
     may('stores.disposal.approve') ? 'Disposal Approver' : null,
     may('attendance.signoff') ? 'Workday Sign-off' : null,
     may('jobs.close') ? 'Job Closer' : null,
+    may('hydraulic.labourbill.certify') ? 'Hyd LB Certifier' : null,
+    may('hydraulic.labourbill.approve_om') ? 'Hyd OM Approver' : null,
+    may('hydraulic.labourbill.approve_ho') ? 'Hyd HO Approver' : null,
+    may('hydraulic.labourbill.pay') ? 'Hyd LB Payer' : null,
+    may('hydraulic.report.reconcile') ? 'Hyd P&L Reconciler' : null,
   ].filter(Boolean);
 
   return {
@@ -886,6 +1046,18 @@ function getNavBadgesForUser(user) {
     } catch (_) {}
     badges.attention = { count, tone: 'amber' };
   }
+
+  // 4. Hydraulic Hose Shop (pending Labour Bills awaiting user's stage + low hydraulic stock)
+  try {
+    const config = require('../config');
+    if (config.hydraulicEnabled && (isAdminUser || permissions.reaches(user, ['hydraulic'], 'view') || hasCap(user, 'hydraulic.view'))) {
+      const hydBridge = require('../hydraulic/assetBridge');
+      const hydBadges = hydBridge.getNavBadgeCounts(user);
+      for (const [k, v] of Object.entries(hydBadges)) {
+        badges[k] = v;
+      }
+    }
+  } catch (_) {}
 
   return { badges };
 }

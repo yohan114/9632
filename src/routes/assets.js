@@ -258,12 +258,108 @@ router.get('/:id', requireCap('assets.view'), asyncHandler((req, res) => {
     timeline.push({ date: (j.d || '').slice(0, 10), kind: 'job', ref: j.job_no,
       description: mine ? `${j.description || ''} [${j.status}]` : `[${j.status}] at ${j.workshop_name || 'another workshop'}` });
   }
+  let fuel_summary = null;
+  try {
+    const hasFuel = !!get("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'fuel_issues'");
+    if (hasFuel) {
+      const hasBulkTanks = !!get("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bulk_tanks'");
+      const tankNameExpr = hasBulkTanks
+        ? "COALESCE(ft.name, bt.name, fi.station_name, 'Bowser')"
+        : "COALESCE(ft.name, fi.station_name, 'Bowser')";
+      const bulkJoin = hasBulkTanks
+        ? 'LEFT JOIN bulk_tanks bt ON CAST(bt.id AS TEXT) = CAST(fi.bulk_tank_id AS TEXT)'
+        : '';
+      const costExpr = `CASE
+        WHEN COALESCE(fi.total_cost_cents, 0) > 0 THEN ROUND(fi.total_cost_cents / 100.0, 2)
+        WHEN COALESCE(fi.cost_cents, 0) > 0 THEN ROUND(fi.cost_cents / 100.0, 2)
+        WHEN COALESCE(fi.total_price, 0) > 0 THEN fi.total_price
+        ELSE ROUND(COALESCE(fi.litres, 0) * COALESCE(NULLIF(fi.fuel_price_cents, 0), NULLIF(fi.price_per_litre_cents, 0), 0) / 100.0, 2)
+      END`;
+      const unitExpr = `CASE
+        WHEN COALESCE(fi.fuel_price_cents, 0) > 0 THEN ROUND(fi.fuel_price_cents / 100.0, 2)
+        WHEN COALESCE(fi.price_per_litre_cents, 0) > 0 THEN ROUND(fi.price_per_litre_cents / 100.0, 2)
+        ELSE COALESCE(fi.unit_price, 0)
+      END`;
+      const curMonth = new Date().toISOString().slice(0, 7);
+      const life = get(
+        `SELECT COUNT(*) AS cnt,
+                ROUND(COALESCE(SUM(COALESCE(fi.litres, 0)), 0), 2) AS litres,
+                ROUND(COALESCE(SUM(${costExpr}), 0), 2) AS cost
+           FROM fuel_issues fi
+          WHERE fi.asset_id = ? AND COALESCE(fi.is_voided, fi.voided, 0) = 0`,
+        id
+      ) || { cnt: 0, litres: 0, cost: 0 };
+      const mon = get(
+        `SELECT COUNT(*) AS cnt,
+                ROUND(COALESCE(SUM(COALESCE(fi.litres, 0)), 0), 2) AS litres,
+                ROUND(COALESCE(SUM(${costExpr}), 0), 2) AS cost
+           FROM fuel_issues fi
+          WHERE fi.asset_id = ? AND COALESCE(fi.is_voided, fi.voided, 0) = 0
+            AND substr(fi.issue_date, 1, 7) = ?`,
+        id, curMonth
+      ) || { cnt: 0, litres: 0, cost: 0 };
+      const recent = all(
+        `SELECT fi.id, fi.issue_no, substr(fi.issue_date, 1, 10) AS issue_date,
+                COALESCE(fi.fuel_type, fi.fuel_kind, 'AUTO_DIESEL') AS fuel_kind,
+                ROUND(COALESCE(fi.litres, 0), 2) AS litres,
+                ${unitExpr} AS unit_price,
+                ${costExpr} AS total_price,
+                fi.meter_reading,
+                COALESCE(fi.driver_name, fi.recipient_name, '') AS recipient_name,
+                ${tankNameExpr} AS tank_name
+           FROM fuel_issues fi
+           LEFT JOIN fuel_tanks ft ON CAST(ft.id AS TEXT) = CAST(COALESCE(fi.source_tank_id, fi.bulk_tank_id) AS TEXT)
+           ${bulkJoin}
+          WHERE fi.asset_id = ? AND COALESCE(fi.is_voided, fi.voided, 0) = 0
+          ORDER BY fi.issue_date DESC, fi.id DESC
+          LIMIT 10`,
+        id
+      );
+      fuel_summary = {
+        lifetime_count: Number(life.cnt || 0),
+        lifetime_litres: Number(life.litres || 0),
+        lifetime_cost: Number(life.cost || 0),
+        month_key: curMonth,
+        month_count: Number(mon.cnt || 0),
+        month_litres: Number(mon.litres || 0),
+        month_cost: Number(mon.cost || 0),
+        recent_issues: recent,
+      };
+      for (const f of recent) {
+        timeline.push({
+          date: f.issue_date,
+          kind: 'fuel',
+          ref: f.issue_no || `Fuel #${f.id}`,
+          description: `${f.litres} L ${f.fuel_kind} from ${f.tank_name} — Rs. ${Number(f.total_price || 0).toLocaleString('en-LK', { minimumFractionDigits: 2 })}`,
+        });
+      }
+    }
+  } catch (_) {}
+
+  let hydraulic_hose_history = null;
+  try {
+    const config = require('../config');
+    const { hasCap } = require('../lib/auth');
+    const isAdm = req.user && Array.isArray(req.user.roles) && req.user.roles.includes('admin');
+    if (config.hydraulicEnabled && (isAdm || hasCap(req.user, 'hydraulic.invoice.read') || hasCap(req.user, 'hydraulic.view'))) {
+      const hydBridge = require('../hydraulic/assetBridge');
+      hydraulic_hose_history = hydBridge.getInternalCostsForAsset(id);
+      for (const inv of (hydraulic_hose_history.invoices || []).slice(0, 50)) {
+        timeline.push({
+          date: inv.InvoiceDate,
+          kind: 'hydraulic',
+          ref: inv.InvoiceNo,
+          description: `Hydraulic Hose Repair (${inv.LineCount} line${inv.LineCount === 1 ? '' : 's'}) — Rs. ${Number(inv.GrandTotal || 0).toLocaleString('en-LK', { minimumFractionDigits: 2 })}`,
+        });
+      }
+    }
+  } catch (_) {}
   timeline.sort((a, b) => String(b.date).localeCompare(String(a.date)));
 
   // Stage 7: where the machine stands (a site of its project, if one is set) and every move.
   const ops = require('../lib/operations');
   const place = { key: ops.keyOf(asset.current_project_id, asset.current_site_id), label: ops.labelOf(ops.keyOf(asset.current_project_id, asset.current_site_id)) };
-  res.json({ asset, current_project, current_battery, open_jobs, partly_closed_jobs, lifetime_cost: lc, service_due, timeline: timeline.slice(0, 100),
+  res.json({ asset, current_project, current_battery, open_jobs, partly_closed_jobs, lifetime_cost: lc, fuel_summary, service_due, hydraulic_hose_history, timeline: timeline.slice(0, 100),
     place, moves: ops.history(id) });
 }));
 
@@ -297,6 +393,12 @@ router.post('/', requireCap('assets.create'), asyncHandler((req, res) => {
   }
 
   audit.record({ userId: req.user.id, entity: 'asset', entityId: newAssetId, action: 'create', after: { code: b.code, in_register: inRegister } });
+  try {
+    const config = require('../config');
+    if (config.hydraulicEnabled) {
+      require('../hydraulic/assetBridge').autoSyncMachineLinks({ actor: (req.user && req.user.username) || 'asset-create' });
+    }
+  } catch (_) {}
   res.status(201).json(get('SELECT * FROM assets WHERE id = ?', newAssetId));
 }));
 

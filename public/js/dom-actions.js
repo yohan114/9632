@@ -9,6 +9,7 @@
 //
 //   data-nav="#/stores?tab=x"   go to that screen
 //   data-print                  open the print dialog
+//   data-close-window           close a print/popup window
 //   data-back                   browser Back
 //   data-close-modal            close the dialog this element sits in (the link still navigates)
 //   data-scroll-to="id"         scroll to that element if it is on the page, else follow the link
@@ -28,7 +29,7 @@
 
   document.addEventListener('click', function (e) {
     if (!e.target || !e.target.closest) return;
-    const el = e.target.closest('[data-nav],[data-print],[data-back],[data-close-modal],[data-scroll-to],[data-click-target]');
+    const el = e.target.closest('[data-nav],[data-print],[data-close-window],[data-back],[data-close-modal],[data-scroll-to],[data-click-target]');
     if (!el) return;
 
     if (el.hasAttribute('data-close-modal')) {
@@ -49,6 +50,10 @@
     }
     if (el.hasAttribute('data-print')) {
       window.print();
+      return;
+    }
+    if (el.hasAttribute('data-close-window')) {
+      window.close();
       return;
     }
     if (el.hasAttribute('data-back')) {

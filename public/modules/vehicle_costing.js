@@ -45,6 +45,7 @@
         <button class="tab" id="tab_single_vehicle" style="padding:8px 16px;font-weight:600;border:none;background:none;cursor:pointer;color:var(--muted)">🚗 Single Vehicle Report</button>
         <button class="tab" id="tab_revenue" style="padding:8px 16px;font-weight:600;border:none;background:none;cursor:pointer;color:var(--muted)">💵 Hiring Revenue</button>
         <button class="tab" id="tab_driver_costs" style="padding:8px 16px;font-weight:600;border:none;background:none;cursor:pointer;color:var(--muted)">👨‍✈️ Driver &amp; Other Costs</button>
+        <button class="tab" id="tab_hydraulic_recon" style="padding:8px 16px;font-weight:600;border:none;background:none;cursor:pointer;color:var(--muted)">⚖️ Hydraulic Reconciliation</button>
       </div>
 
       <!-- Tab Content Container -->
@@ -53,10 +54,10 @@
 
     function setActiveTab(tabId) {
       currentTab = tabId;
-      ['fleet_summary', 'single_vehicle', 'revenue', 'driver_costs'].forEach(t => {
+      ['fleet_summary', 'single_vehicle', 'revenue', 'driver_costs', 'hydraulic_recon'].forEach(t => {
         const btn = qs('#tab_' + t);
         if (btn) {
-          if (t === tabId.replace('-', '_')) {
+          if (t === tabId.replace(/-/g, '_')) {
             btn.style.borderBottom = '2px solid var(--primary,#0066ff)';
             btn.style.color = 'var(--text)';
             btn.classList.add('active');
@@ -74,6 +75,7 @@
     qs('#tab_single_vehicle').onclick = () => setActiveTab('single-vehicle');
     qs('#tab_revenue').onclick = () => setActiveTab('revenue');
     qs('#tab_driver_costs').onclick = () => setActiveTab('driver-costs');
+    qs('#tab_hydraulic_recon').onclick = () => setActiveTab('hydraulic-recon');
 
     qs('#costing_filter_month').onchange = (e) => {
       selectedMonth = e.target.value;
@@ -106,6 +108,8 @@
           await renderRevenueTab(container);
         } else if (currentTab === 'driver-costs') {
           await renderDriverCostsTab(container);
+        } else if (currentTab === 'hydraulic-recon') {
+          await renderHydraulicReconTab(container);
         }
       } catch (err) {
         container.innerHTML = `<div class="card" style="padding:20px;border-left:4px solid var(--red,#ef4444)">Error loading costing tab: ${esc(err.message)}</div>`;
@@ -325,6 +329,30 @@
                 <td style="text-align:right;font-weight:800;color:#b91c1c">${moneyC(financial.total_breakdown_impact || 0)}</td>
               </tr>
               ` : ''}
+              ${(rep.breakdown && rep.breakdown.hydraulic_hose && rep.breakdown.hydraulic_hose.count > 0) ? (() => {
+                const hh = rep.breakdown.hydraulic_hose;
+                const verCnt = Number(hh.verified_count || 0);
+                const verTot = Number(hh.verified_total || 0);
+                const penCnt = Number(hh.pending_count || 0);
+                const penTot = Number(hh.pending_total || 0);
+                const excCnt = Number(hh.excluded_count || 0);
+                const excTot = Number(hh.excluded_total || 0);
+                let titleTxt = '🔩 Hydraulic Hose Shop (Pending Finance Reconciliation)';
+                if (verCnt > 0 && penCnt === 0) titleTxt = '🔩 Hydraulic Hose Shop (Verified — Folded into Repair Cost)';
+                else if (verCnt > 0 && penCnt > 0) titleTxt = '🔩 Hydraulic Hose Shop (Partially Reconciled)';
+                else if (verCnt === 0 && penCnt === 0 && excCnt > 0) titleTxt = '🔩 Hydraulic Hose Shop (Excluded Duplicate / Overhead)';
+                const parts = [];
+                if (verCnt > 0) parts.push(`<b style="color:#047857">Verified &amp; Folded: ${moneyC(verTot)} (${verCnt})</b>`);
+                if (penCnt > 0) parts.push(`<b style="color:#b45309">Pending Review: ${moneyC(penTot)} (${penCnt})</b>`);
+                if (excCnt > 0) parts.push(`Excluded: ${moneyC(excTot)} (${excCnt})`);
+                parts.push(`Market savings: ${moneyC(hh.market_savings || 0)}`);
+                return `
+              <tr style="background:rgba(79,70,229,0.05)">
+                <td><b style="color:#4338ca">${titleTxt}</b></td>
+                <td class="muted">${num(hh.count)} finalized internal bill(s) · ${parts.join(' · ')}${hh.double_count_warning ? ' · <b style="color:#b45309">⚠ Potential overlap with WorkshopOne hose/hydraulic job or issue</b>' : ''} <button type="button" class="btn sm" id="btn_goto_hyd_recon" style="margin-left:6px;padding:2px 8px;font-size:11px">⚖️ Reconcile →</button></td>
+                <td style="text-align:right;font-weight:800;color:#4338ca">${moneyC(verCnt > 0 ? verTot : (hh.total || 0))}</td>
+              </tr>`;
+              })() : ''}
             </tbody>
           </table>
 
@@ -393,6 +421,56 @@
               </tbody>
             </table>
           </div>
+
+          ${(rep.breakdown && rep.breakdown.hydraulic_hose && rep.breakdown.hydraulic_hose.count > 0) ? `
+          <!-- 4. Hydraulic Hose Shop Internal Bills (Double-Count Guarded & Reconciled) -->
+          <div style="display:flex;justify-content:space-between;align-items:center;margin:24px 0 8px 0;gap:8px;flex-wrap:wrap">
+            <h3 style="margin:0;font-size:15px;font-weight:700;color:var(--text);text-transform:none;letter-spacing:0">4. Hydraulic Hose Shop Internal Bills (Verified P&amp;L: ${moneyC(rep.breakdown.hydraulic_hose.verified_total || 0)} · Pending: ${moneyC(rep.breakdown.hydraulic_hose.pending_total || 0)})</h3>
+            <button type="button" class="btn sm" id="btn_goto_hyd_recon_2">⚖️ Open Hydraulic Reconciliation Queue →</button>
+          </div>
+          ${rep.breakdown.hydraulic_hose.double_count_warning ? `
+            <div style="background:#fffbeb;border:1px solid #fde68a;border-left:4px solid #f59e0b;color:#92400e;padding:10px 14px;border-radius:6px;margin-bottom:10px;font-size:12px">
+              <b>⚠ Double-Count Guard:</b> This vehicle also has ${(rep.breakdown.hydraulic_hose.potential_overlaps || []).length} WorkshopOne job card / store issue mentioning "hydraulic" or "hose" in this period
+              (${(rep.breakdown.hydraulic_hose.potential_overlaps || []).slice(0, 3).map(o => `${esc(o.ref)}: ${esc(o.description || '')}`).join(' · ')}).
+              Review in the Hydraulic Reconciliation tab to approve or exclude duplicates.
+            </div>
+          ` : ''}
+          <div style="overflow-x:auto;border:1px solid var(--border);border-radius:6px">
+            <table class="table" style="width:100%;font-size:12px;margin:0">
+              <thead>
+                <tr>
+                  <th>Date</th>
+                  <th>Hydraulic Invoice #</th>
+                  <th>Machine Label</th>
+                  <th>P&amp;L Reconciliation</th>
+                  <th style="text-align:right">Our Cost (LKR)</th>
+                  <th style="text-align:right">Internal Bill (LKR)</th>
+                  <th style="text-align:right">Outside Benchmark (LKR)</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${(rep.breakdown.hydraulic_hose.invoices || []).map(hi => {
+                  const st = hi.W1CostStatus || 'PENDING_REVIEW';
+                  const stBadge = (st === 'INCLUDE_OUR_COST' || st === 'INCLUDE_BILLED')
+                    ? `<span class="badge ok">Verified (${st === 'INCLUDE_OUR_COST' ? 'Shop Cost' : 'Billed'})</span>`
+                    : (st === 'EXCLUDE_DUPLICATE' || st === 'SHOP_OVERHEAD')
+                      ? '<span class="badge">Excluded</span>'
+                      : '<span class="badge warn">Pending Review</span>';
+                  return `
+                  <tr>
+                    <td>${esc(hi.InvoiceDate || '-')}</td>
+                    <td><a href="/api/hydraulic/invoices/${hi.InvoiceID}/html" target="_blank" rel="noreferrer"><b>${esc(hi.InvoiceNo || '-')}</b></a></td>
+                    <td class="muted">${esc(hi.MachineName || hi.MachineCode || '-')}</td>
+                    <td>${stBadge}</td>
+                    <td style="text-align:right">${money(hi.OurCostTotal || 0)}</td>
+                    <td style="text-align:right;font-weight:700;color:#4338ca">${money(hi.GrandTotal || 0)}</td>
+                    <td style="text-align:right" class="muted">${money(hi.OutsideMarketTotal || 0)}</td>
+                  </tr>`;
+                }).join('')}
+              </tbody>
+            </table>
+          </div>
+          ` : ''}
         </div>
       `;
 
@@ -401,6 +479,8 @@
         selectedVehicleId = e.target.value;
         renderSingleVehicleTab(container);
       };
+      if (qs('#btn_goto_hyd_recon')) qs('#btn_goto_hyd_recon').onclick = () => setActiveTab('hydraulic-recon');
+      if (qs('#btn_goto_hyd_recon_2')) qs('#btn_goto_hyd_recon_2').onclick = () => setActiveTab('hydraulic-recon');
 
       // Wire Print Button
       qs('#btn_print_costing_sheet').onclick = () => {
@@ -695,8 +775,198 @@
       };
     }
 
-    // Initial load
-    renderCurrentTab();
+    // --- Tab 5: Hydraulic Hose Shop Double-Count Reconciliation & P&L Fold-In ---
+    let reconStatusFilter = 'ALL';
+    let reconMonthScope = 'ALL';
+
+    async function renderHydraulicReconTab(container) {
+      const params = new URLSearchParams();
+      if (reconMonthScope === 'MONTH' && selectedMonth) params.set('month', selectedMonth);
+      if (reconStatusFilter && reconStatusFilter !== 'ALL') params.set('status', reconStatusFilter);
+      const data = await api(`/hydraulic/reconciliation/w1-vehicle-costs?${params.toString()}`);
+      const s = data.summary || {};
+      const items = data.items || [];
+      const canReconcile = (typeof isAdmin === 'function' && isAdmin()) ||
+        (typeof canDo === 'function' && (canDo('costing.manage') || canDo('hydraulic.report.reconcile')));
+
+      const badgeFor = (st) => {
+        if (st === 'INCLUDE_OUR_COST') return '<span class="badge ok">Included (Shop Cost)</span>';
+        if (st === 'INCLUDE_BILLED') return '<span class="badge ok">Included (Billed)</span>';
+        if (st === 'EXCLUDE_DUPLICATE') return '<span class="badge">Excluded (Duplicate)</span>';
+        if (st === 'SHOP_OVERHEAD') return '<span class="badge">Shop Overhead</span>';
+        return '<span class="badge warn">Pending Review</span>';
+      };
+
+      container.innerHTML = `
+        <div class="card" style="padding:14px;margin-bottom:14px;border-left:4px solid #4f46e5">
+          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px">
+            <div>
+              <h3 style="margin:0;font-size:15px;font-weight:800">⚖️ Hydraulic Hose Shop → Vehicle P&amp;L Reconciliation Queue</h3>
+              <div class="muted" style="font-size:12px">Review internal hose bills against WorkshopOne Job Cards &amp; Store Issues before folding into authoritative Vehicle Final Costing, Fleet Profitability, and Cost Teardown.</div>
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+              <select id="hyd_recon_scope" class="input sm">
+                <option value="ALL" ${reconMonthScope === 'ALL' ? 'selected' : ''}>All Months</option>
+                <option value="MONTH" ${reconMonthScope === 'MONTH' ? 'selected' : ''}>Only ${esc(selectedMonth)}</option>
+              </select>
+              <select id="hyd_recon_status" class="input sm">
+                <option value="ALL" ${reconStatusFilter === 'ALL' ? 'selected' : ''}>All (${s.total || 0})</option>
+                <option value="PENDING_REVIEW" ${reconStatusFilter === 'PENDING_REVIEW' ? 'selected' : ''}>Pending Review (${s.pendingReview || 0})</option>
+                <option value="OVERLAPS" ${reconStatusFilter === 'OVERLAPS' ? 'selected' : ''}>⚠ Overlaps Only (${s.overlapPendingCount || 0})</option>
+                <option value="INCLUDED" ${reconStatusFilter === 'INCLUDED' ? 'selected' : ''}>Verified Included (${s.includedCount || 0})</option>
+                <option value="EXCLUDE_DUPLICATE" ${reconStatusFilter === 'EXCLUDE_DUPLICATE' ? 'selected' : ''}>Excluded Duplicates (${s.excludedCount || 0})</option>
+                <option value="SHOP_OVERHEAD" ${reconStatusFilter === 'SHOP_OVERHEAD' ? 'selected' : ''}>Shop Overhead (${s.shopOverheadCount || 0})</option>
+              </select>
+              ${canReconcile && (s.cleanPendingCount || 0) > 0 ? `<button type="button" class="btn primary sm" id="btn_hyd_bulk_approve">✅ Approve ${s.cleanPendingCount} Clean Bill(s) at Shop Cost</button>` : ''}
+            </div>
+          </div>
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:10px;margin-top:12px">
+            <div class="card" style="padding:10px 12px;background:rgba(245,158,11,0.06)">
+              <div class="muted" style="font-size:11px;font-weight:600">PENDING REVIEW</div>
+              <div style="font-size:17px;font-weight:800;color:#b45309">${s.pendingReview || 0} bill(s)</div>
+              <div class="muted" style="font-size:11px">${s.cleanPendingCount || 0} clean · ${s.overlapPendingCount || 0} with W1 overlap</div>
+            </div>
+            <div class="card" style="padding:10px 12px;background:rgba(16,185,129,0.06)">
+              <div class="muted" style="font-size:11px;font-weight:600">VERIFIED IN VEHICLE P&amp;L</div>
+              <div style="font-size:17px;font-weight:800;color:#059669">${moneyC(s.includedAmount || 0)}</div>
+              <div class="muted" style="font-size:11px">${s.includedCount || 0} bill(s) included</div>
+            </div>
+            <div class="card" style="padding:10px 12px;background:rgba(100,116,139,0.06)">
+              <div class="muted" style="font-size:11px;font-weight:600">EXCLUDED DUPLICATES</div>
+              <div style="font-size:17px;font-weight:800;color:#475569">${s.excludedCount || 0} bill(s)</div>
+              <div class="muted" style="font-size:11px">${moneyC(s.excludedAmount || 0)} prevented from double-count</div>
+            </div>
+            <div class="card" style="padding:10px 12px;background:rgba(79,70,229,0.05)">
+              <div class="muted" style="font-size:11px;font-weight:600">SHOP OVERHEAD</div>
+              <div style="font-size:17px;font-weight:800;color:#4f46e5">${s.shopOverheadCount || 0} bill(s)</div>
+              <div class="muted" style="font-size:11px">${moneyC(s.shopOverheadAmount || 0)} non-vehicle hoses</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card" style="padding:0;overflow:hidden">
+          <div style="overflow-x:auto">
+            <table class="table" style="width:100%;margin:0;font-size:12.5px">
+              <thead>
+                <tr>
+                  <th style="padding:9px 12px">Hydraulic Bill</th>
+                  <th style="padding:9px 12px">Vehicle / W1 Job</th>
+                  <th style="padding:9px 12px;text-align:right">Shop Cost</th>
+                  <th style="padding:9px 12px;text-align:right">Billed Value</th>
+                  <th style="padding:9px 12px">WorkshopOne Same-Month Evidence</th>
+                  <th style="padding:9px 12px">Status</th>
+                  ${canReconcile ? '<th style="padding:9px 12px;text-align:right">Decision</th>' : ''}
+                </tr>
+              </thead>
+              <tbody>
+                ${items.length ? items.map((it) => {
+                  const ovHtml = it.overlaps && it.overlaps.length
+                    ? it.overlaps.map((o) => `
+                        <div style="font-size:11.5px;padding:3px 6px;margin-bottom:3px;border-radius:5px;background:rgba(245,158,11,0.1);border:1px solid rgba(245,158,11,0.3)">
+                          <b>${o.source === 'job_card' ? `<a href="#/jobs/${o.id}">Job ${esc(o.ref)}</a>` : `Issue ${esc(o.ref)}`}</b>
+                          (${esc(o.date || '')}) · ${moneyC(o.amount)} — <span class="muted">${esc((o.description || '').slice(0, 60))}</span>
+                        </div>
+                      `).join('')
+                    : '<span class="badge ok" style="font-size:11px">No W1 overlap</span>';
+                  return `
+                    <tr>
+                      <td style="padding:9px 12px;white-space:nowrap">
+                        <a href="/api/hydraulic/invoices/${it.InvoiceID}/html" target="_blank" rel="noreferrer"><b>${esc(it.InvoiceNo)}</b></a>
+                        <div class="muted" style="font-size:11px">${esc(it.InvoiceDate || '')} · ${it.LineCount || 0} lines</div>
+                      </td>
+                      <td style="padding:9px 12px">
+                        ${it.w1Asset
+                          ? `<a href="#/assets/${it.w1Asset.id}"><b>${esc(it.w1Asset.code)}</b></a> <span class="muted" style="font-size:11px">${esc(it.w1Asset.type || '')}</span>`
+                          : `<span class="muted">${esc(it.MachineName || it.BilledToName || 'Unlinked')}</span>`}
+                        ${it.w1JobCard ? `<div style="font-size:11px"><a href="#/jobs/${it.w1JobCard.id}" class="badge">W1 ${esc(it.w1JobCard.job_no)}</a></div>` : ''}
+                      </td>
+                      <td style="padding:9px 12px;text-align:right;white-space:nowrap"><b>${moneyC(it.OurCostEffective)}</b></td>
+                      <td style="padding:9px 12px;text-align:right;white-space:nowrap">
+                        ${moneyC(it.GrandTotal)}
+                        ${it.MarketSavings > 0 ? `<div style="font-size:10.5px;color:#059669">Saved ${moneyC(it.MarketSavings)}</div>` : ''}
+                      </td>
+                      <td style="padding:9px 12px;max-width:320px">${ovHtml}</td>
+                      <td style="padding:9px 12px;white-space:nowrap">
+                        ${badgeFor(it.W1CostStatus)}
+                        ${it.W1CostBasisAmount != null && (it.W1CostStatus === 'INCLUDE_OUR_COST' || it.W1CostStatus === 'INCLUDE_BILLED') ? `<div style="font-size:11px;font-weight:700;margin-top:2px">P&amp;L: ${moneyC(it.W1CostBasisAmount)}</div>` : ''}
+                        ${it.W1CostReviewNote ? `<div class="muted" style="font-size:10.5px;max-width:160px;white-space:normal">${esc(it.W1CostReviewNote)}</div>` : ''}
+                      </td>
+                      ${canReconcile ? `<td style="padding:9px 12px;text-align:right;white-space:nowrap">
+                        ${it.w1Asset ? `
+                          <button type="button" class="btn sm primary" data-rec-act="INCLUDE_OUR_COST" data-rec-id="${it.InvoiceID}" title="Fold actual shop cost into Vehicle P&L">✓ Shop Cost</button>
+                          <button type="button" class="btn sm" data-rec-act="INCLUDE_BILLED" data-rec-id="${it.InvoiceID}" title="Fold internal billed amount into Vehicle P&L">Billed</button>
+                          <button type="button" class="btn sm" data-rec-act="EXCLUDE_DUPLICATE" data-rec-id="${it.InvoiceID}" title="Exclude because already captured in WorkshopOne">✕ Dup</button>
+                        ` : '<span class="muted" style="font-size:11px">Overhead</span>'}
+                      </td>` : ''}
+                    </tr>
+                  `;
+                }).join('') : '<tr><td colspan="7" style="padding:24px;text-align:center" class="muted">No internal Hydraulic bills match this filter.</td></tr>'}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      `;
+
+      qs('#hyd_recon_scope', container).onchange = (e) => { reconMonthScope = e.target.value; renderCurrentTab(); };
+      qs('#hyd_recon_status', container).onchange = (e) => { reconStatusFilter = e.target.value; renderCurrentTab(); };
+
+      const bulkBtn = qs('#btn_hyd_bulk_approve', container);
+      if (bulkBtn) {
+        bulkBtn.onclick = async () => {
+          bulkBtn.disabled = true;
+          try {
+            const r = await api('/hydraulic/reconciliation/w1-vehicle-costs/bulk-approve-clean', {
+              method: 'POST',
+              body: {
+                basis: 'INCLUDE_OUR_COST',
+                month: reconMonthScope === 'MONTH' ? selectedMonth : null,
+              },
+            });
+            notify(`Approved ${r.approvedCount} clean bill(s) (${moneyC(r.approvedTotal)}) into Vehicle P&L!`, 'ok');
+            renderCurrentTab();
+          } catch (err) {
+            notify(err.message || 'Bulk approval failed', 'err');
+            bulkBtn.disabled = false;
+          }
+        };
+      }
+
+      container.querySelectorAll('[data-rec-act]').forEach((btn) => {
+        btn.onclick = async () => {
+          const act = btn.dataset.recAct;
+          const invId = btn.dataset.recId;
+          let note = '';
+          if (act === 'EXCLUDE_DUPLICATE') {
+            const reason = window.prompt('Reason for excluding as duplicate (e.g. "Already billed in W1 Job 2026/7/R/397"):');
+            if (!reason || !reason.trim()) return;
+            note = reason.trim();
+          }
+          btn.disabled = true;
+          try {
+            await api(`/hydraulic/reconciliation/w1-vehicle-costs/${invId}`, {
+              method: 'POST',
+              body: { status: act, note },
+            });
+            notify('Reconciliation updated — Vehicle P&L refreshed.', 'ok');
+            renderCurrentTab();
+          } catch (err) {
+            notify(err.message || 'Update failed', 'err');
+            btn.disabled = false;
+          }
+        };
+      });
+    }
+
+    // Initial load (respect optional ?tab= query in hash, e.g. #/vehicle-costing?tab=hydraulic-recon)
+    const hashQuery = String(location.hash || '').split('?')[1] || '';
+    const spInit = new URLSearchParams(hashQuery);
+    const reqTab = spInit.get('tab');
+    const validTabs = ['fleet-summary', 'single-vehicle', 'revenue', 'driver-costs', 'hydraulic-recon'];
+    if (reqTab && validTabs.includes(reqTab)) {
+      setActiveTab(reqTab);
+    } else {
+      renderCurrentTab();
+    }
   }
 
   // Register route

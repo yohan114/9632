@@ -120,6 +120,8 @@ function sessionEnded(message, { logout = false } = {}) {
   _sessionEnding = true;
   const w = document.getElementById('idle-warn'); if (w) w.remove();
   const done = () => {
+    if (typeof window.unmountHydraulicView === 'function') window.unmountHydraulicView();
+    try { window.dispatchEvent(new CustomEvent('wo:logout')); } catch (_) {}
     live('disconnect'); ME = null; location.hash = ''; _sessionEnding = false;
     if (window.WONav && typeof window.WONav.resetShell === 'function') window.WONav.resetShell();
     renderLogin(message);
@@ -1008,10 +1010,12 @@ function wireAssetPicker(root, onPick) {
 function toast(msg, kind = 'ok') {
   const t = document.createElement('div');
   t.textContent = msg;
-  t.style.cssText = `position:fixed;bottom:20px;left:50%;transform:translateX(-50%);z-index:99;padding:10px 18px;border-radius:8px;box-shadow:var(--shadow);font-weight:600;color:#fff;background:${kind === 'err' ? 'var(--red)' : 'var(--green)'}`;
+  const bg = kind === 'err' ? 'var(--red)' : kind === 'warn' ? '#d97706' : kind === 'info' ? '#2563eb' : 'var(--green)';
+  t.style.cssText = `position:fixed;bottom:20px;left:50%;transform:translateX(-50%);z-index:9999;padding:10px 18px;border-radius:8px;box-shadow:var(--shadow);font-weight:600;color:#fff;max-width:92vw;text-align:center;background:${bg}`;
   document.body.appendChild(t);
-  setTimeout(() => t.remove(), 3000);
+  setTimeout(() => t.remove(), kind === 'err' ? 4200 : 3200);
 }
+window.toast = toast;
 
 function modal(title, bodyHtml, onMount, opts = {}) {
   const bg = document.createElement('div');
@@ -1113,6 +1117,14 @@ const NAV = [
   ['reports', '📈', 'Reports'],
   ['fuel-reports', '📋', 'Fuel Efficiency & Norms'],
   ['fuel-alerts', '🚨', 'Fuel Discrepancy Alerts'],
+  ['hydraulic-dashboard', '🔩', 'Hydraulic Overview'],
+  ['hydraulic-invoices', '🧾', 'Hydraulic Invoices'],
+  ['hydraulic-jobs', '🛠️', 'Hydraulic Bench Jobs'],
+  ['hydraulic-inventory', '📦', 'Hydraulic Stock & Rates'],
+  ['hydraulic-profit', '📈', 'Hydraulic Job Profit'],
+  ['hydraulic-labour-bills', '📋', 'Hydraulic Labour Bills'],
+  ['hydraulic-procurement', '🛒', 'Hydraulic Procurement'],
+  ['hydraulic-ledger', '📒', 'Hydraulic Ledger'],
   ['fleet-profitability', '📊', 'Fleet Profitability'],
   ['access', '🔐', 'Access Control', 'admin'],
 ];
@@ -1120,6 +1132,7 @@ const NAV = [
 const NAV_MODULE = {
   'master-dashboard': 'master_dashboard',
   'transport-fuel': 'fuel_transport', fuel: 'fuel', 'fuel-tanks': 'fuel_tanks', 'fuel-readings': 'fuel_readings', 'fuel-prices': 'fuel_prices', 'fuel-reports': 'fuel_reports', 'fuel-alerts': 'fuel_alerts',
+  'hydraulic-dashboard': 'hydraulic', 'hydraulic-invoices': 'hydraulic_billing', 'hydraulic-jobs': 'hydraulic_jobs', 'hydraulic-inventory': 'hydraulic_inventory', 'hydraulic-profit': 'hydraulic_jobs', 'hydraulic-labour-bills': 'hydraulic_labour_bills', 'hydraulic-procurement': 'hydraulic_procurement', 'hydraulic-ledger': 'hydraulic_ledger',
   'vehicle-costing': 'costing', 'hire-billing': 'hire', 'fleet-profitability': 'finance',
   assets: 'assets', vehicledocuments: 'vehicle_docs', jobs: 'jobs', jobrequests: 'jobrequests', field: 'field', operations: 'operations', dailywork: 'dailywork', 'mechanics-kpi': 'dailywork', services: 'filters', lubecapacities: 'lubricants',
   labour: 'labour', stores: 'stores', tools: 'tools', stocktake: 'stores', stockcockpit: 'stores', generalstock: 'stores', oil: 'oil', batteries: 'batteries', filters: 'filters', filterstock: 'filters',
@@ -1143,6 +1156,14 @@ function navVisible(n) {
   if (n[0] === 'fuel-prices') return isAdmin() || (canView('fuel_prices') && canDo('fuel.prices.view', 'fuel.prices.manage'));
   if (n[0] === 'fuel-reports') return isAdmin() || (canView('fuel_reports') && canDo('fuel.reports.view'));
   if (n[0] === 'fuel-alerts') return isAdmin() || (canView('fuel_alerts') && canDo('fuel.alerts.view'));
+  if (n[0] === 'hydraulic-dashboard') return isAdmin() || (canView('hydraulic') && canDo('hydraulic.view', 'hydraulic.report.operational'));
+  if (n[0] === 'hydraulic-invoices') return isAdmin() || (canView('hydraulic') && canDo('hydraulic.invoice.read'));
+  if (n[0] === 'hydraulic-jobs') return isAdmin() || (canView('hydraulic') && canDo('hydraulic.job.manage'));
+  if (n[0] === 'hydraulic-inventory') return isAdmin() || (canView('hydraulic') && canDo('hydraulic.inventory.read'));
+  if (n[0] === 'hydraulic-profit') return isAdmin() || (canView('hydraulic') && canDo('hydraulic.report.operational'));
+  if (n[0] === 'hydraulic-labour-bills') return isAdmin() || (canView('hydraulic') && canDo('hydraulic.labourbill.view'));
+  if (n[0] === 'hydraulic-procurement') return isAdmin() || (canView('hydraulic') && canDo('hydraulic.procurement.manage'));
+  if (n[0] === 'hydraulic-ledger') return isAdmin() || (canView('hydraulic') && canDo('hydraulic.journal.read', 'hydraulic.report.financial'));
   if (n[0] === 'hire-billing') return isAdmin() || canView('hire') || canDo('hire.billing.view');
   if (n[0] === 'fleet-profitability') return isAdmin() || canView('finance') || canView('costing') || canDo('fleet.profitability.view');
   if (n[0] === 'mechanics-kpi') return canView('dailywork') || canView('labour') || canView('reports');
@@ -1169,6 +1190,7 @@ const NAV_GROUP_ORDER = [
   'Overview',
   'Workshop & Maintenance',
   'Fuel Management',
+  'Hydraulic Hose Shop',
   'Stores & Procurement',
   'Fleet & Master Data',
   'Finance & Costing',
@@ -1179,6 +1201,7 @@ const NAV_GROUP = {
   'master-dashboard': 'Overview', dashboard: 'Overview', attention: 'Overview', progress: 'Overview',
   jobs: 'Workshop & Maintenance', jobrequests: 'Workshop & Maintenance', field: 'Workshop & Maintenance', operations: 'Workshop & Maintenance', dailywork: 'Workshop & Maintenance', 'mechanics-kpi': 'Workshop & Maintenance', mechanicskpi: 'Workshop & Maintenance', jobreview: 'Workshop & Maintenance', serviceplan: 'Workshop & Maintenance', services: 'Workshop & Maintenance', lubecapacities: 'Workshop & Maintenance',
   fuel: 'Fuel Management', 'transport-fuel': 'Fuel Management', 'fuel-readings': 'Fuel Management', 'fuel-tanks': 'Fuel Management', 'fuel-prices': 'Fuel Management', 'fuel-reports': 'Fuel Management', 'fuel-alerts': 'Fuel Management',
+  'hydraulic-dashboard': 'Hydraulic Hose Shop', 'hydraulic-invoices': 'Hydraulic Hose Shop', 'hydraulic-jobs': 'Hydraulic Hose Shop', 'hydraulic-inventory': 'Hydraulic Hose Shop', 'hydraulic-profit': 'Hydraulic Hose Shop', 'hydraulic-labour-bills': 'Hydraulic Hose Shop', 'hydraulic-procurement': 'Hydraulic Hose Shop', 'hydraulic-ledger': 'Hydraulic Hose Shop', hydraulic: 'Hydraulic Hose Shop',
   stores: 'Stores & Procurement', tools: 'Stores & Procurement', stocktake: 'Stores & Procurement', stockcockpit: 'Stores & Procurement', generalstock: 'Stores & Procurement', oil: 'Stores & Procurement', batteries: 'Stores & Procurement', filters: 'Stores & Procurement', filterstock: 'Stores & Procurement', stockissues: 'Stores & Procurement', matreq: 'Stores & Procurement', purchasing: 'Stores & Procurement', tbrequests: 'Stores & Procurement', tyrebattery: 'Stores & Procurement',
   assets: 'Fleet & Master Data', vehicledocuments: 'Fleet & Master Data', projects: 'Fleet & Master Data', labour: 'Fleet & Master Data',
   'fleet-profitability': 'Finance & Costing', 'vehicle-costing': 'Finance & Costing', 'hire-billing': 'Finance & Costing', hire: 'Finance & Costing', teardown: 'Finance & Costing',
@@ -1971,7 +1994,7 @@ function setupLiveNotifications() {
   };
 
   if (window.LiveERP && typeof window.LiveERP.on === 'function') {
-    ['data_changed', 'request_updated', 'stock_updated', 'job_updated', 'dashboard_refresh', 'notification_push'].forEach((ev) => {
+    ['data_changed', 'request_updated', 'stock_updated', 'job_updated', 'hydraulic_updated', 'hydraulic_labour_bill_updated', 'dashboard_refresh', 'notification_push'].forEach((ev) => {
       window.LiveERP.on(ev, scheduleLiveRefresh);
     });
   }
@@ -2030,6 +2053,9 @@ async function render() {
   const rawHash = location.hash;
   const parts = rawHash.replace('#/', '').split('?')[0].split('/');
   const page = parts[0] || 'dashboard';
+  if (!page.startsWith('hydraulic') && typeof window.unmountHydraulicView === 'function') {
+    window.unmountHydraulicView();
+  }
   renderShell(page, rawHash, parts.slice(1));
   const content = qs('#content');
 
@@ -2665,6 +2691,9 @@ async function dashMain(c) {
       </div></div>`);
   }
   if (opStats.length) S.push(`<div class="grid section">${opStats.join('')}</div>`);
+  if (d.hydraulic_summary && window.renderHydraulicDashboardStatusHtml) {
+    S.push(window.renderHydraulicDashboardStatusHtml(d.hydraulic_summary));
+  }
   if (canView('reports')) S.push(`
     <div class="card section" style="border-left:4px solid ${naTotal ? 'var(--amber)' : 'var(--green)'}">
       <div class="toolbar" style="margin:0"><h3 style="margin:0">⚠ Needs Attention</h3><div class="spacer"></div><span class="badge ${naTotal ? 'amber' : 'green'}">${naTotal} flag${naTotal === 1 ? '' : 's'}</span> <a class="btn sm" href="#/attention">See all →</a></div>
@@ -2675,6 +2704,9 @@ async function dashMain(c) {
         <a class="badge ${na.grn_price_spikes ? 'red' : ''}" href="#/attention" style="text-decoration:none">GRN price spikes: ${na.grn_price_spikes || 0}</a>
         <a class="badge ${na.integrity_issues ? 'red' : ''}" href="#/attention" style="text-decoration:none">Integrity issues: ${na.integrity_issues || 0}</a>
         <a class="badge ${na.vehicle_conflicts ? 'amber' : ''}" href="#/attention" style="text-decoration:none">Vehicles with 2+ open jobs: ${na.vehicle_conflicts || 0}</a>
+        ${na.hydraulic_labour_bills != null ? `<a class="badge ${na.hydraulic_labour_bills ? 'red' : ''}" href="#/hydraulic-labour-bills?tab=my_actions" style="text-decoration:none">Hydraulic labour bills: ${na.hydraulic_labour_bills || 0}</a>` : ''}
+        ${na.hydraulic_low_stock != null ? `<a class="badge ${na.hydraulic_low_stock ? 'amber' : ''}" href="#/hydraulic-inventory" style="text-decoration:none">Hydraulic low stock: ${na.hydraulic_low_stock || 0}</a>` : ''}
+        ${na.hydraulic_recon_overlaps != null ? `<a class="badge ${na.hydraulic_recon_overlaps ? 'amber' : ''}" href="#/vehicle-costing?tab=hydraulic-recon" style="text-decoration:none">Hydraulic P&amp;L overlaps: ${na.hydraulic_recon_overlaps || 0}</a>` : ''}
       </div>
     </div>`);
   const G = [];
@@ -2906,6 +2938,15 @@ async function assetDetail(c, id) {
       )}
     </div>` : '';
 
+  const fs = a.fuel_summary || null;
+  const hh = a.hydraulic_hose_history || null;
+  const canHydJob = isAdmin() || (canView('hydraulic') && canDo('hydraulic.job.manage'));
+  const canHydBill = isAdmin() || (canView('hydraulic') && canDo('hydraulic.invoice.create'));
+  const canFuelView = isAdmin() || canView('fuel');
+  const fuelLifeCost = Number(fs && fs.lifetime_cost || 0);
+  const hydVerifiedCost = Number(hh && hh.verified_total || 0);
+  const combined3SysTotal = Number(lc.total || 0) + fuelLifeCost + hydVerifiedCost;
+
   const assetHero = `
     <div class="equipment-hero">
       <div class="equipment-hero-photo" style="display:flex;align-items:center;justify-content:center;font-size:36px">
@@ -2924,22 +2965,30 @@ async function assetDetail(c, id) {
           <span><b>Hours:</b> ${num(a.asset.running_hours || 0)} hrs</span>
         </div>
       </div>
-      <div style="display:flex;gap:6px">
+      <div style="display:flex;gap:6px;flex-wrap:wrap">
+        ${canHydJob ? '<button class="sm primary" id="asset_new_hyd_job">🔧 New Hydraulic Job</button>' : ''}
+        ${canFuelView ? '<a class="btn sm" href="#/fuel">⛽ Fuel Log</a>' : ''}
         ${canDo('assets.move') ? '<button class="sm" id="moveasset">🚚 Move machine…</button>' : ''}
         ${canDo('assets.edit') ? '<button class="sm" id="editasset">✎ Edit</button>' : ''}
       </div>
     </div>`;
 
+  const threeSysPanels = window.renderAsset3SystemPanelsHtml
+    ? window.renderAsset3SystemPanelsHtml(a, { canHydJob, canHydBill, canFuelView })
+    : '';
+
   c.innerHTML = `${pageHeader(idLabel(a.asset), '<a href="#/assets">← Assets</a>')}
     ${assetHero}
     <div class="grid section">
-      <div class="card"><h3>Lifetime Cost</h3>
-        <div class="cost-line"><span>Labour</span><span>${money(lc.labour)}</span></div>
-        <div class="cost-line"><span>Material</span><span>${money(lc.material)}</span></div>
-        <div class="cost-line"><span>Oil</span><span>${money(lc.oil)}</span></div>
-        <div class="cost-line"><span>General</span><span>${money(lc.general)}</span></div>
-        <div class="cost-line"><span>External</span><span>${money(lc.external)}</span></div>
-        <div class="cost-line total"><span>Total</span><span>${money(lc.total)}</span></div>
+      <div class="card"><h3>3-System Lifetime Cost</h3>
+        <div class="cost-line"><span>Workshop — Labour</span><span>${money(lc.labour)}</span></div>
+        <div class="cost-line"><span>Workshop — Material</span><span>${money(lc.material)}</span></div>
+        <div class="cost-line"><span>Workshop — Oil</span><span>${money(lc.oil)}</span></div>
+        <div class="cost-line"><span>Workshop — General &amp; External</span><span>${money(Number(lc.general || 0) + Number(lc.external || 0))}</span></div>
+        <div class="cost-line" style="border-top:1px dashed var(--border);padding-top:4px;margin-top:4px"><span><b>Workshop Subtotal</b></span><span><b>${money(lc.total)}</b></span></div>
+        ${fs ? `<div class="cost-line"><span>⛽ Fuel (Diesel · ${num(fs.lifetime_litres || 0)} L)</span><span>${money(fuelLifeCost)}</span></div>` : ''}
+        ${hh ? `<div class="cost-line"><span>🔩 Hydraulic Hose (Verified P&amp;L)</span><span>${money(hydVerifiedCost)}</span></div>` : ''}
+        <div class="cost-line total"><span>Combined 3-System Total</span><span>${money(combined3SysTotal)}</span></div>
       </div>
       <div class="card"><h3>Current Battery</h3>
         ${a.current_battery ? `<p><b>${esc(a.current_battery.serial_no)}</b><br>${esc(a.current_battery.brand || '')} ${a.current_battery.capacity_ah || ''}Ah<br><span class="muted">Warranty: ${esc(a.current_battery.warranty_date || '—')}</span></p>` : '<span class="muted">No battery installed</span>'}
@@ -2953,6 +3002,7 @@ async function assetDetail(c, id) {
         ${(a.partly_closed_jobs || []).length ? `<div class="muted" style="font-size:12px;margin:8px 0 2px">Partly closed — prices still to come</div>${a.partly_closed_jobs.map(assetJobLine).join('')}` : ''}
       </div>
     </div>
+    ${threeSysPanels}
     <div id="asset-gallery-container"></div>
     ${docsCard}
     <div class="card section"><h3>Moves</h3>
@@ -2960,10 +3010,11 @@ async function assetDetail(c, id) {
     : '<span class="muted">No moves recorded yet.</span>'}
     </div>
     <div class="card"><h3>Unified Timeline</h3>
-      <ul class="timeline">${a.timeline.map((t) => `<li><span class="date">${esc(t.date || '')}</span><span class="badge ${t.kind === 'job' ? 'blue' : ''}">${esc(t.kind)}</span><span>${esc(t.ref ? t.ref + ' · ' : '')}${esc(t.description || '')}</span></li>`).join('') || '<li class="muted">No activity</li>'}</ul>
+      <ul class="timeline">${a.timeline.map((t) => `<li><span class="date">${esc(t.date || '')}</span><span class="badge ${t.kind === 'job' ? 'blue' : (t.kind === 'hydraulic' ? 'amber' : (t.kind === 'fuel' ? 'green' : ''))}">${esc(t.kind)}</span><span>${esc(t.ref ? t.ref + ' · ' : '')}${esc(t.description || '')}</span></li>`).join('') || '<li class="muted">No activity</li>'}</ul>
     </div>`;
 
   renderAssetGallery(qs('#asset-gallery-container', c), id, a.asset.code);
+  if (window.wireAsset3SystemPanels) window.wireAsset3SystemPanels(c, a.asset);
 
   if (qs('#editasset', c)) qs('#editasset', c).onclick = () => editAssetModal(a.asset);
   if (qs('#moveasset', c)) qs('#moveasset', c).onclick = () => moveMachineModal(a.asset, a.place, () => assetDetail(c, id));
@@ -7145,6 +7196,7 @@ async function jobDetail(c, id) {
         }), { scroll: true })}</div>` : ''}
     ${j.oilIssues.length ? `<div class="card section"><h3>Oil / Lubricant Issued</h3>${tableWrap([{ label: 'Product' }, { label: 'Qty', num: true }, { label: 'Unit Price', num: true }].concat(isAdmin() ? [{ label: '' }] : []), j.oilIssues.map((o) => `<tr><td>${esc(o.product_name)}</td><td class="num">${num(Math.abs(o.qty))} ${esc(o.unit)}</td><td class="num">${money(o.unit_price)}</td>${isAdmin() ? `<td class="num"><button class="sm" data-admin-move-oil="${o.id}" title="System Admin: move oil issue to another job card">⇄ Job</button></td>` : ''}</tr>`))}</div>` : ''}
     ${renderOutsourcingJobSectionHtml(job, j.outsourcingRequests || [])}
+    ${window.renderHydraulicJobSectionHtml ? window.renderHydraulicJobSectionHtml(job, j.hydraulicWork) : ''}
     ${j.generalIssues && j.generalIssues.length ? `<div class="card section"><h3>General Items Issued <span class="muted">(${j.generalIssues.length})</span></h3>
       ${tableWrap([{ label: 'Date' }, { label: 'Item' }, { label: 'Qty', num: true }, { label: 'Unit Price', num: true }, { label: 'Amount', num: true }, { label: 'Ref / MR' }].concat(isAdmin() ? [{ label: '' }] : []),
           j.generalIssues.map((g) => `<tr><td>${esc((g.txn_date || '').slice(0, 10))}</td><td>${esc(g.item_name || '')}</td><td class="num">${num(Math.abs(g.qty))}</td><td class="num">${g.unit_price != null ? money(g.unit_price) : '—'}</td><td class="num">${g.unit_price != null ? money(Math.abs(g.qty) * g.unit_price) : '—'}</td><td>${esc(g.ref || '')}</td>${isAdmin() ? `<td class="num"><button class="sm" data-admin-move-gen="${g.id}" title="System Admin: move general item issue to another job card">⇄ Job</button></td>` : ''}</tr>`), { scroll: true })}</div>` : ''}`;
@@ -7169,6 +7221,7 @@ async function jobDetail(c, id) {
     catch (e) { toast(e.message, 'err'); }
   };
   wireOutsourcingSection(c, { repairJobId: job.id, asset: job, jobNo: job.job_no, site: job.project_name, onRefresh: () => jobDetail(c, id) });
+  if (window.wireHydraulicJobSection) window.wireHydraulicJobSection(c, job, j.hydraulicWork, () => jobDetail(c, id));
   if (qs('#editjob')) qs('#editjob').onclick = () => editJobModal(job, render);
   qsa('[data-jc-prio]', c).forEach((b) => {
     b.onclick = () => adjustPriorityModal(b.dataset.jcPrio, b.dataset.prioVal, b.dataset.prioNote, render);
@@ -20978,8 +21031,9 @@ routes.attention = async (c) => {
       ${anom.duplicate_mrn.likely_double_entries.map((d) => `<div class="cost-line"><span>${esc(d.asset_code || '?')} · ${esc(d.description)} × ${num(d.qty)} on ${esc(d.req_date)} (${esc(d.mrn_nos)})</span><span class="badge amber">×${d.c}</span></div>`).join('')}
       ${anom.duplicate_mrn.duplicate_numbers.length + anom.duplicate_mrn.likely_double_entries.length === 0 ? '<span class="muted">No duplicates.</span>' : ''}</div>
 
-    <div class="card"><h3>Integrity check (${integ.count})</h3>
-      ${integ.count ? integ.issues.map((i) => `<div class="cost-line"><span>${esc(i.detail)}</span><span class="badge red">${esc(i.type)}</span></div>`).join('') : '<span class="ok">✓ No integrity problems found.</span>'}</div>`;
+    <div class="card section"><h3>Integrity check (${integ.count})</h3>
+      ${integ.count ? integ.issues.map((i) => `<div class="cost-line"><span>${esc(i.detail)}</span><span class="badge red">${esc(i.type)}</span></div>`).join('') : '<span class="ok">✓ No integrity problems found.</span>'}</div>
+    ${anom.hydraulic && window.renderHydraulicAttentionHtml ? window.renderHydraulicAttentionHtml(anom.hydraulic) : ''}`;
 };
 
 // ---- Users (admin)

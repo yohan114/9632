@@ -17,6 +17,7 @@
     "admin": "node scripts/admin.js",
     "acceptance": "node scripts/acceptance.js",
     "test": "node --test",
+    "build:hydraulic": "npm --prefix hydraulic-frontend run build",
     "cap:init": "cap init WorkshopOne com.edwardchristie.workshopone",
     "cap:sync": "cap sync",
     "build:android": "cap sync android"
@@ -41,8 +42,10 @@
     "cookie-parser": "^1.4.7",
     "exceljs": "^4.4.0",
     "express": "^4.22.2",
+    "multer": "^2.5.0",
     "nodemailer": "^10.3.1",
-    "socket.io": "^4.7.0"
+    "socket.io": "^4.7.0",
+    "xlsx": "^0.18.5"
   },
   "devDependencies": {
     "@capacitor/android": "^8.4.2",

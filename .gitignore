@@ -55,6 +55,10 @@ sources/stores/tracker_backup.json
 # The key that unlocks the two-factor secrets (src/lib/secretbox.js). Never in git — the whole point
 # is that a copy of the repository or the database alone cannot produce anyone's codes.
 mfa.key
+hydraulic_labour_bill.key
+.labour-bill-key
+.auth-secret
+hydraulic-frontend/node_modules/
 
 # env backups carry the same secrets as .env
 .env.bak-*

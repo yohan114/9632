@@ -89,7 +89,7 @@ function computeVehicleProfitability({ year, month, assetCode, projectId } = {})
   const maintMap = new Map();
   const ensureMaint = (id) => {
     if (!maintMap.has(id)) {
-      maintMap.set(id, { labour_cents: 0, parts_cents: 0, oil_cents: 0, outsource_cents: 0, tb_cents: 0, driver_cents: 0 });
+      maintMap.set(id, { labour_cents: 0, parts_cents: 0, oil_cents: 0, outsource_cents: 0, tb_cents: 0, hydraulic_cents: 0, driver_cents: 0 });
     }
     return maintMap.get(id);
   };
@@ -183,10 +183,24 @@ function computeVehicleProfitability({ year, month, assetCode, projectId } = {})
     }
   } catch (_) {}
 
+  // Finance-verified Hydraulic Hose Shop internal costs (only INCLUDE_OUR_COST / INCLUDE_BILLED)
+  try {
+    const config = require('../config');
+    if (config.hydraulicEnabled) {
+      const hydBridge = require('../hydraulic/assetBridge');
+      const hydMap = hydBridge.getFleetHydraulicCostMap(periodKey);
+      for (const [aid, entry] of hydMap.entries()) {
+        if (entry && entry.verified_total > 0) {
+          ensureMaint(aid).hydraulic_cents += Math.round(Number(entry.verified_total) * 100);
+        }
+      }
+    }
+  } catch (_) {}
+
   const report = assets.map((a) => {
     const b = billMap.get(a.id) || (a.ec_code && billMap.get(a.ec_code)) || (a.code && billMap.get(a.code)) || { rental_revenue_cents: 0, fuel_recharge_revenue_cents: 0, total_billable_units: 0 };
     const f = fuelMap.get(a.id) || (a.ec_code && fuelMap.get(a.ec_code)) || (a.code && fuelMap.get(a.code)) || { fuel_litres: 0, fuel_cost_cents: 0 };
-    const mt = maintMap.get(a.id) || { labour_cents: 0, parts_cents: 0, oil_cents: 0, outsource_cents: 0, tb_cents: 0, driver_cents: 0 };
+    const mt = maintMap.get(a.id) || { labour_cents: 0, parts_cents: 0, oil_cents: 0, outsource_cents: 0, tb_cents: 0, hydraulic_cents: 0, driver_cents: 0 };
 
     const rentalRev = Number(b.rental_revenue_cents) || 0;
     const fuelRev = Number(b.fuel_recharge_revenue_cents) || 0;
@@ -198,8 +212,9 @@ function computeVehicleProfitability({ year, month, assetCode, projectId } = {})
     const oilCost = Number(mt.oil_cents) || 0;
     const ccomCost = Number(mt.outsource_cents) || 0;
     const tbCost = Number(mt.tb_cents) || 0;
+    const hydraulicCost = Number(mt.hydraulic_cents) || 0;
     const driverCost = Number(mt.driver_cents) || 0;
-    const totalMaintCost = labourCost + partsCost + oilCost + ccomCost + tbCost;
+    const totalMaintCost = labourCost + partsCost + oilCost + ccomCost + tbCost + hydraulicCost;
 
     const totalDirectCost = fuelCost + totalMaintCost + driverCost;
     const operatingContribution = grossRev - totalDirectCost;
@@ -225,6 +240,7 @@ function computeVehicleProfitability({ year, month, assetCode, projectId } = {})
       maintenanceOilCents: oilCost,
       ccomOutsourceCents: ccomCost,
       tyreBatteryCostCents: tbCost,
+      hydraulicHoseCostCents: hydraulicCost,
       driverOtherCostCents: driverCost,
       totalMaintenanceCents: totalMaintCost,
       totalDirectCostCents: totalDirectCost,
@@ -252,6 +268,7 @@ function computeVehicleProfitability({ year, month, assetCode, projectId } = {})
     totalMaintenanceCents: report.reduce((sum, r) => sum + r.totalMaintenanceCents, 0),
     totalTyreBatteryCents: report.reduce((sum, r) => sum + r.tyreBatteryCostCents, 0),
     totalCcomOutsourceCents: report.reduce((sum, r) => sum + r.ccomOutsourceCents, 0),
+    totalHydraulicHoseCents: report.reduce((sum, r) => sum + (r.hydraulicHoseCostCents || 0), 0),
     totalDriverOtherCents: report.reduce((sum, r) => sum + r.driverOtherCostCents, 0),
     totalOperatingContributionCents: report.reduce((sum, r) => sum + r.operatingContributionCents, 0),
     totalDieselLitres: report.reduce((sum, r) => sum + r.fuelLitres, 0),
@@ -294,6 +311,7 @@ router.get('/vehicle-profitability.xlsx', requireAuth, requireCap('fleet.profita
     { header: 'Oil (LKR)', key: 'oil_cost', width: 14 },
     { header: 'Tyre & Battery (LKR)', key: 'tb_cost', width: 18 },
     { header: 'C.COM Outsourcing (LKR)', key: 'ccom_cost', width: 20 },
+    { header: 'Hydraulic Hose Shop (LKR)', key: 'hydraulic_cost', width: 22 },
     { header: 'Driver / Other (LKR)', key: 'driver_cost', width: 18 },
     { header: 'Total Direct Costs (LKR)', key: 'total_direct_cost', width: 22 },
     { header: 'Operating Contribution (LKR)', key: 'operating_contribution', width: 24 },
@@ -317,6 +335,7 @@ router.get('/vehicle-profitability.xlsx', requireAuth, requireCap('fleet.profita
     oil_cost: toRs(r.maintenanceOilCents),
     tb_cost: toRs(r.tyreBatteryCostCents),
     ccom_cost: toRs(r.ccomOutsourceCents),
+    hydraulic_cost: toRs(r.hydraulicHoseCostCents),
     driver_cost: toRs(r.driverOtherCostCents),
     total_direct_cost: toRs(r.totalDirectCostCents),
     operating_contribution: toRs(r.operatingContributionCents),
@@ -336,6 +355,7 @@ router.get('/vehicle-profitability.xlsx', requireAuth, requireCap('fleet.profita
     { metric: 'Diesel Litres Issued', value: Number(s.totalDieselLitres || 0) },
     { metric: 'Diesel Cost (LKR)', value: toRs(s.totalFuelCostCents) },
     { metric: 'Workshop Maintenance Total (LKR)', value: toRs(s.totalMaintenanceCents) },
+    { metric: 'Hydraulic Hose Shop Verified (LKR)', value: toRs(s.totalHydraulicHoseCents) },
     { metric: 'Tyre & Battery (LKR)', value: toRs(s.totalTyreBatteryCents) },
     { metric: 'Driver / Other (LKR)', value: toRs(s.totalDriverOtherCents) },
     { metric: 'Operating Contribution (LKR)', value: toRs(s.totalOperatingContributionCents) },
@@ -423,3 +443,4 @@ router.post('/seal-period', requireAuth, requireCap('finance.period.close'), asy
 }));
 
 module.exports = router;
+module.exports.computeVehicleProfitability = computeVehicleProfitability;

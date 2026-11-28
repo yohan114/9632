@@ -1,0 +1,397 @@
+'use strict';
+
+const express = require('express');
+const connection = require('../db');
+const money = require('../lib/money');
+const labourBills = require('../services/labourBills');
+const jobProfit = require('../services/jobProfit');
+const { buildExportModel } = require('../services/jobProfitExport');
+const pdf = require('../services/pdf');
+const { buildLabourBillHtml } = require('../services/labourBillPdf');
+const { wantsBrowserHtml, injectPrintToolbar } = require('../lib/printToolbar');
+const router = express.Router();
+
+function getActor(req) {
+  return (req.user && (req.user.username || req.user.sub)) || 'system';
+}
+
+function getRole(req) {
+  return (req.user && req.user.role) || 'viewer';
+}
+
+/**
+ * Verify workflow stage authorization:
+ * - When running unified inside WorkshopOne (:1949), trusts WorkshopOne's
+ *   capability engine (role templates + multi-role accounts like `ops` +
+ *   per-person Access Control overrides + stand-in delegations).
+ * - In standalone Hydraulic mode, preserves strict Hydraulic role checks.
+ */
+function hasStageAccess(req, allowedRoles, w1Caps) {
+  if (req.user && req.user._w1Bridged && typeof req.user._w1HasCap === 'function') {
+    const caps = Array.isArray(w1Caps) ? w1Caps : [w1Caps];
+    return caps.some((c) => req.user._w1HasCap(c));
+  }
+  return allowedRoles.includes(getRole(req));
+}
+
+function stageActorRole(req, canonicalRole) {
+  const r = getRole(req);
+  if (r === 'admin') return 'admin';
+  if (req.user && req.user._w1Bridged) return canonicalRole;
+  return r;
+}
+
+// 1. List bills
+router.get('/api/labour-bills', async (req, res) => {
+  try {
+    const data = labourBills.listBills(req.query);
+    res.json(data);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 1b. Unbilled pool
+router.get('/api/labour-bills/unbilled', async (req, res) => {
+  try {
+    const settings = labourBills.getSettings();
+    const allData = labourBills.fetchUnbilledLabour(connection._db, { startDate: null });
+    const activeData = labourBills.fetchUnbilledLabour(connection._db, { startDate: settings?.EffectiveDate || null });
+    res.json({
+      items: allData.items,
+      totals: allData.totals,
+      allTotals: allData.totals,
+      allItems: allData.items,
+      activeTotals: activeData.totals,
+      activeItems: activeData.items,
+      effectiveDate: settings?.EffectiveDate || null,
+      filteredByEffectiveDate: Boolean(settings?.EffectiveDate),
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 2. Settings endpoints
+router.get('/api/labour-bills/settings', async (req, res) => {
+  try {
+    res.json(labourBills.getSettings());
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+router.put('/api/labour-bills/settings', async (req, res) => {
+  try {
+    const updated = labourBills.updateSettings(req.body, getActor(req));
+    res.json({ success: true, settings: updated });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 3. Trigger check / manual generate
+router.post('/api/labour-bills/check-now', async (req, res) => {
+  try {
+    const force = Boolean(req.body && req.body.force);
+    const reason = req.body && req.body.reason;
+    const result = await labourBills.evaluateTriggers({
+      actor: getActor(req),
+      force,
+      reason,
+    });
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 3b. Create Labour Bill from explicitly selected invoices
+router.post('/api/labour-bills/create-selected', async (req, res) => {
+  try {
+    const invoiceIds = req.body && req.body.invoiceIds;
+    const reason = req.body && req.body.reason;
+    const result = await labourBills.createBillFromInvoices(invoiceIds, {
+      actor: getActor(req),
+      role: getRole(req),
+      reason,
+    });
+    res.json({ success: true, ...result });
+  } catch (err) {
+    res.status(err.httpStatus || 500).json({ error: err.message, code: err.code });
+  }
+});
+
+// 4. Bill details
+router.get('/api/labour-bills/:id', async (req, res) => {
+  try {
+    const id = parseInt(req.params.id, 10);
+    const details = labourBills.getBillDetails(id);
+    if (!details) return res.status(404).json({ error: 'Labour bill not found' });
+
+    let profitSummary = null;
+    if (details.items && details.items.length > 0) {
+      const invoiceNumbers = details.items.map((i) => i.InvoiceNo);
+      try {
+        const profitData = await jobProfit.jobProfitData({ invoices: invoiceNumbers });
+        const exportModel = buildExportModel(profitData);
+        const totalGain = money.round2(exportModel.totals.outsideTotal - exportModel.totals.ourCost);
+        profitSummary = {
+          ourCost: exportModel.totals.ourCost,
+          materialCost: exportModel.totals.materialCost,
+          sundry: exportModel.totals.sundry,
+          outsideTotal: exportModel.totals.outsideTotal,
+          profit: totalGain,
+          marginPct: exportModel.totals.outsideTotal > 0
+            ? Math.round((totalGain / exportModel.totals.outsideTotal) * 1000) / 10
+            : 0,
+          itemProfits: Object.fromEntries(
+            exportModel.blocks.map((b) => [
+              b.invoiceNo,
+              {
+                ourCost: b.ourCost,
+                outsideTotal: b.outsideTotal,
+                profit: money.round2(b.outsideTotal - b.ourCost),
+                marginPct: b.outsideTotal > 0 ? Math.round(((b.outsideTotal - b.ourCost) / b.outsideTotal) * 1000) / 10 : 0,
+                hoseSize: b.hoseSize,
+              },
+            ])
+          ),
+        };
+      } catch (e) {
+        console.warn('Could not compute profit summary for bill details:', e.message);
+      }
+    }
+
+    res.json({ ...details, profitSummary });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+async function renderLabourBillHtmlForRequest(req, res) {
+  const id = parseInt(req.params.id, 10);
+  const details = labourBills.getBillDetails(id);
+  if (!details) return { notFound: true };
+
+  const sectionsParam = req.query.sections ? String(req.query.sections).split(',') : null;
+  const sections = {
+    voucher: sectionsParam ? sectionsParam.includes('voucher') : req.query.voucher !== 'false',
+    labourItems: sectionsParam ? sectionsParam.includes('labourItems') : req.query.labourItems !== 'false',
+    jobProfit: sectionsParam ? sectionsParam.includes('jobProfit') : req.query.jobProfit !== 'false',
+    approvals: sectionsParam ? sectionsParam.includes('approvals') : req.query.approvals !== 'false',
+    integrity: sectionsParam ? sectionsParam.includes('integrity') : req.query.integrity !== 'false',
+  };
+
+  let profitModel = null;
+  if ((sections.jobProfit || sections.voucher) && details.items && details.items.length > 0) {
+    const invoiceNumbers = details.items.map((i) => i.InvoiceNo);
+    try {
+      const profitData = await jobProfit.jobProfitData({ invoices: invoiceNumbers });
+      profitModel = buildExportModel(profitData);
+    } catch (e) {
+      console.warn('Could not generate job profit model for labour bill PDF:', e.message);
+    }
+  }
+
+  const html = buildLabourBillHtml(details, profitModel, { sections });
+  return { details, html };
+}
+
+// 4a. Print-ready HTML (browser Print -> Save as PDF, zero puppeteer required)
+router.get('/api/labour-bills/:id/html', async (req, res) => {
+  try {
+    const out = await renderLabourBillHtmlForRequest(req, res);
+    if (out.notFound) return res.status(404).json({ error: 'Labour bill not found' });
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.send(injectPrintToolbar(out.html, `Labour Bill ${out.details.bill.BillNo}`));
+  } catch (err) {
+    res.status(500).json({ error: 'Could not render Labour Bill print view. ' + err.message });
+  }
+});
+
+// 4b. Download Comprehensive PDF (Labour Bill + Job Profit Analysis + Selected Sections)
+router.get('/api/labour-bills/:id/pdf', async (req, res) => {
+  try {
+    if (!pdf.isAvailable()) {
+      if (wantsBrowserHtml(req)) {
+        const out = await renderLabourBillHtmlForRequest(req, res);
+        if (out.notFound) return res.status(404).json({ error: 'Labour bill not found' });
+        res.setHeader('Content-Type', 'text/html; charset=utf-8');
+        return res.send(injectPrintToolbar(out.html, `Labour Bill ${out.details.bill.BillNo}`));
+      }
+      return res.status(501).json({
+        error: 'PDF export is not available on the server (puppeteer is not installed).',
+        code: 'PDF_UNAVAILABLE',
+      });
+    }
+
+    const out = await renderLabourBillHtmlForRequest(req, res);
+    if (out.notFound) return res.status(404).json({ error: 'Labour bill not found' });
+
+    const buffer = await pdf.htmlToPdf(out.html);
+
+    const safeBillNo = String(out.details.bill.BillNo).replace(/[^a-zA-Z0-9_-]/g, '_');
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename="Labour_Bill_${safeBillNo}.pdf"`);
+    res.send(buffer);
+  } catch (err) {
+    console.error('Labour bill PDF generation failed:', err.message);
+    res.status(500).json({ error: 'Could not generate Labour Bill PDF. ' + err.message });
+  }
+});
+
+// 5. Decrypt and inspect sealed archive
+router.get('/api/labour-bills/:id/sealed', async (req, res) => {
+  try {
+    const id = parseInt(req.params.id, 10);
+    const ip = req.ip || (req.socket && req.socket.remoteAddress) || '127.0.0.1';
+    const result = labourBills.openSealedBill(id, {
+      actor: getActor(req),
+      role: getRole(req),
+      ip,
+    });
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+// 5b. Remove job from draft bill (defers job back to unbilled pool for next bill)
+router.delete('/api/labour-bills/:id/items/:itemId', async (req, res) => {
+  try {
+    const id = parseInt(req.params.id, 10);
+    const itemId = parseInt(req.params.itemId, 10);
+    if (!hasStageAccess(req, ['workshop_supervisor', 'admin'], 'hydraulic.labourbill.certify')) {
+      return res.status(403).json({ error: 'Only Workshop Supervisor or Admin can modify jobs in a labour bill.' });
+    }
+    const reason = (req.body && req.body.reason) || req.query.reason || '';
+    const result = await labourBills.removeJobFromBill(id, itemId, {
+      actor: getActor(req),
+      role: stageActorRole(req, 'workshop_supervisor'),
+      reason,
+    });
+    res.json(result);
+  } catch (err) {
+    res.status(err.httpStatus || 400).json({ error: err.message, code: err.code });
+  }
+});
+
+// 5c. Add unbilled job to draft bill
+router.post('/api/labour-bills/:id/items', async (req, res) => {
+  try {
+    const id = parseInt(req.params.id, 10);
+    if (!hasStageAccess(req, ['workshop_supervisor', 'admin'], 'hydraulic.labourbill.certify')) {
+      return res.status(403).json({ error: 'Only Workshop Supervisor or Admin can modify jobs in a labour bill.' });
+    }
+    const invoiceId = parseInt(req.body && req.body.invoiceId, 10);
+    if (!invoiceId) return res.status(400).json({ error: 'invoiceId is required' });
+    const reason = req.body && req.body.reason;
+    const result = await labourBills.addJobToBill(id, invoiceId, {
+      actor: getActor(req),
+      role: stageActorRole(req, 'workshop_supervisor'),
+      reason,
+    });
+    res.json(result);
+  } catch (err) {
+    res.status(err.httpStatus || 400).json({ error: err.message, code: err.code });
+  }
+});
+
+// 6. Workflow Action: Workshop Certify
+router.post('/api/labour-bills/:id/certify', async (req, res) => {
+  try {
+    const id = parseInt(req.params.id, 10);
+    if (!hasStageAccess(req, ['workshop_supervisor', 'admin'], 'hydraulic.labourbill.certify')) {
+      return res.status(403).json({ error: 'Only Workshop Supervisor or Admin can certify labour bills.' });
+    }
+    const updated = await labourBills.certifyBill(id, {
+      actor: getActor(req),
+      role: stageActorRole(req, 'workshop_supervisor'),
+      note: req.body && req.body.note,
+    });
+    res.json({ success: true, bill: updated.bill, integrity: updated.integrity });
+  } catch (err) {
+    res.status(err.httpStatus || 400).json({ error: err.message, code: err.code });
+  }
+});
+
+// 7. Workflow Action: Operations Manager Approve
+router.post('/api/labour-bills/:id/approve-om', async (req, res) => {
+  try {
+    const id = parseInt(req.params.id, 10);
+    if (!hasStageAccess(req, ['operations_manager', 'admin'], 'hydraulic.labourbill.approve_om')) {
+      return res.status(403).json({ error: 'Only Operations Manager or Admin can grant OM approval.' });
+    }
+    const updated = await labourBills.approveOmBill(id, {
+      actor: getActor(req),
+      role: stageActorRole(req, 'operations_manager'),
+      note: req.body && req.body.note,
+    });
+    res.json({ success: true, bill: updated.bill, integrity: updated.integrity });
+  } catch (err) {
+    res.status(err.httpStatus || 400).json({ error: err.message, code: err.code });
+  }
+});
+
+// 8. Workflow Action: Head Office Accounts Approve
+router.post('/api/labour-bills/:id/approve-ho', async (req, res) => {
+  try {
+    const id = parseInt(req.params.id, 10);
+    if (!hasStageAccess(req, ['ho_accounts', 'admin'], 'hydraulic.labourbill.approve_ho')) {
+      return res.status(403).json({ error: 'Only Head Office Accounts or Admin can grant final approval.' });
+    }
+    const updated = await labourBills.approveHoBill(id, {
+      actor: getActor(req),
+      role: stageActorRole(req, 'ho_accounts'),
+      note: req.body && req.body.note,
+    });
+    res.json({ success: true, bill: updated.bill, integrity: updated.integrity });
+  } catch (err) {
+    res.status(err.httpStatus || 400).json({ error: err.message, code: err.code });
+  }
+});
+
+// 9. Workflow Action: Reject / Return to Workshop
+router.post('/api/labour-bills/:id/reject', async (req, res) => {
+  try {
+    const id = parseInt(req.params.id, 10);
+    if (!hasStageAccess(req, ['operations_manager', 'ho_accounts', 'admin'], ['hydraulic.labourbill.approve_om', 'hydraulic.labourbill.approve_ho'])) {
+      return res.status(403).json({ error: 'You do not have permission to return or reject this bill.' });
+    }
+    const reason = req.body && req.body.reason;
+    const updated = await labourBills.rejectBill(id, {
+      actor: getActor(req),
+      role: getRole(req),
+      reason,
+    });
+    res.json({ success: true, bill: updated.bill, integrity: updated.integrity });
+  } catch (err) {
+    res.status(err.httpStatus || 400).json({ error: err.message, code: err.code });
+  }
+});
+
+// 10. Workflow Action: Workshop Accounts Pay & Close
+router.post('/api/labour-bills/:id/pay', async (req, res) => {
+  try {
+    const id = parseInt(req.params.id, 10);
+    if (!hasStageAccess(req, ['workshop_accounts', 'admin'], 'hydraulic.labourbill.pay')) {
+      return res.status(403).json({ error: 'Only Workshop Accounts or Admin can record settlement and close the bill.' });
+    }
+    const b = req.body || {};
+    const updated = await labourBills.payAndCloseBill(id, {
+      actor: getActor(req),
+      role: stageActorRole(req, 'workshop_accounts'),
+      paymentDate: b.paymentDate,
+      method: b.method,
+      paymentRef: b.paymentRef,
+      paidTo: b.paidTo,
+      notes: b.notes,
+    });
+    res.json({ success: true, bill: updated.bill, integrity: updated.integrity });
+  } catch (err) {
+    res.status(err.httpStatus || 400).json({ error: err.message, code: err.code });
+  }
+});
+
+module.exports = router;

@@ -135,6 +135,13 @@ router.get('/dashboard', asyncHandler((req, res) => {
   // cost by project, the stock and warranty warnings and the whole attention summary.
   const sees = (section) => permissions.meets(permissions.effectiveLevel(req.user, section), 'view');
   const seesJobs = sees('jobs');
+  const isAdm = req.user && Array.isArray(req.user.roles) && req.user.roles.includes('admin');
+  let hydraulic_summary = null;
+  if (config.hydraulicEnabled && (isAdm || (sees('hydraulic') && (hasCap(req.user, 'hydraulic.view') || hasCap(req.user, 'hydraulic.report.operational'))))) {
+    try {
+      hydraulic_summary = require('../hydraulic/assetBridge').getExecutiveSummary();
+    } catch (_) {}
+  }
   res.json({
     jobs_by_status: seesJobs ? jobs_by_status : [],
     awaiting_price: seesJobs ? awaiting : [],
@@ -147,6 +154,7 @@ router.get('/dashboard', asyncHandler((req, res) => {
     ready_to_close,
     attendance_today,
     field_down,
+    hydraulic_summary,
     // Step 2b: your own workshops' counts, like the job figures above.
     needs_attention: sees('attention') ? intelligence.needsAttentionSummary({ ws: require('../lib/scope').reach(req.user) }) : {},
   });
@@ -162,16 +170,24 @@ router.get('/service-due', requireModule('service_plan'), asyncHandler((_req, re
 
 // Step 2b: the anomalies and checks are each workshop's own (head office: all, or the one picked).
 // The service plan above stays the fleet's — the vehicles move between workshops.
-router.get('/anomalies', requireModule('attention'), asyncHandler((req, res) => res.json({
-  unusual_consumption: intelligence.unusualConsumption(undefined, { ws: reportWs(req) }),
-  duplicate_mrn: intelligence.duplicateMrn({ ws: reportWs(req) }),
-  grn_price_spikes: intelligence.grnPriceSpikes(undefined, { ws: reportWs(req) }),
-  thresholds: {
-    consumption_factor: config.anomalyConsumptionFactor,
-    price_spike_factor: config.anomalyPriceSpikeFactor,
-    note: 'Thresholds are business calls — set ANOMALY_CONSUMPTION_FACTOR / ANOMALY_PRICE_SPIKE_FACTOR in .env',
-  },
-})));
+router.get('/anomalies', requireModule('attention'), asyncHandler((req, res) => {
+  const isAdm = req.user && Array.isArray(req.user.roles) && req.user.roles.includes('admin');
+  const permissions = require('../lib/permissions');
+  const seesHyd = isAdm
+    || permissions.meets(permissions.effectiveLevel(req.user, 'hydraulic'), 'view')
+    || hasCap(req.user, 'hydraulic.view');
+  res.json({
+    unusual_consumption: intelligence.unusualConsumption(undefined, { ws: reportWs(req) }),
+    duplicate_mrn: intelligence.duplicateMrn({ ws: reportWs(req) }),
+    grn_price_spikes: intelligence.grnPriceSpikes(undefined, { ws: reportWs(req) }),
+    hydraulic: (config.hydraulicEnabled && seesHyd) ? intelligence.hydraulicAttentionDetails() : null,
+    thresholds: {
+      consumption_factor: config.anomalyConsumptionFactor,
+      price_spike_factor: config.anomalyPriceSpikeFactor,
+      note: 'Thresholds are business calls — set ANOMALY_CONSUMPTION_FACTOR / ANOMALY_PRICE_SPIKE_FACTOR in .env',
+    },
+  });
+}));
 
 router.get('/integrity', requireModule('attention'), asyncHandler((req, res) => res.json(intelligence.integrityCheck({ ws: reportWs(req) }))));
 
@@ -1417,7 +1433,21 @@ function assetTeardown(id, ws = null) {
        FROM job_labour jl JOIN job_cards j ON j.id = jl.job_id
       WHERE j.asset_id = ? AND jl.mechanic IS NOT NULL${inWs}
       GROUP BY jl.mechanic ORDER BY amount DESC LIMIT 10`, id);
-  return { asset, buckets, jobs, parts, mechanics, workshop_id: ws };
+
+  // Add Finance-verified lifetime Hydraulic Hose Shop cost bucket (when not filtered to another workshop)
+  let hydraulicHose = { verified_total: 0, verified_count: 0, pending_total: 0, pending_count: 0, total: 0, count: 0 };
+  try {
+    if (config.hydraulicEnabled) {
+      const hydBridge = require('../hydraulic/assetBridge');
+      hydraulicHose = hydBridge.getInternalCostsForAsset(id);
+    }
+  } catch (_) {}
+  const hydVerified = Math.round((Number(hydraulicHose.verified_total) || 0) * 100) / 100;
+  buckets.hydraulic_hose = hydVerified;
+  buckets.hydraulic_hose_pending = Math.round((Number(hydraulicHose.pending_total) || 0) * 100) / 100;
+  buckets.total = Math.round(((Number(buckets.total) || 0) + hydVerified) * 100) / 100;
+
+  return { asset, buckets, jobs, parts, mechanics, hydraulicHose, workshop_id: ws };
 }
 
 router.get('/teardown/asset/:id', requireModule('cost_teardown'), asyncHandler((req, res) => {
@@ -1447,7 +1477,7 @@ router.get('/teardown/asset/:id/print.html', requireModule('cost_teardown'), asy
 <h1>Edward &amp; Christie (Pvt) Ltd — Cost Teardown${esc(wsTitle(t.workshop_id))}</h1>
 <div class="sub">Vehicle: <b>${esc(veh)}</b> · ${esc([t.asset.brand, t.asset.type].filter(Boolean).join(' '))} · ${b.jobs} job(s) · lifetime <b>${m(b.total)}</b></div>
 <table><thead><tr><th>Cost bucket</th><th class="num">Amount</th><th class="num">Share</th></tr></thead><tbody>
-  ${bucketRow('Labour', b.labour)}${bucketRow('Material', b.material)}${bucketRow('Oil &amp; Lube', b.oil)}${bucketRow('General', b.general)}${bucketRow('External repair', b.external)}${bucketRow('Other', b.other)}
+  ${bucketRow('Labour', b.labour)}${bucketRow('Material', b.material)}${bucketRow('Oil &amp; Lube', b.oil)}${bucketRow('General', b.general)}${bucketRow('External repair', b.external)}${b.hydraulic_hose ? bucketRow('Hydraulic Hose Shop (Verified)', b.hydraulic_hose) : ''}${bucketRow('Other', b.other)}
   <tr><td><b>Total</b></td><td class="num"><b>${m(b.total)}</b></td><td class="num">100%</td></tr></tbody></table>
 ${t.jobs.length ? `<h3>Jobs by cost</h3><table><thead><tr><th>Job No</th><th>Type</th><th class="num">Labour</th><th class="num">Material</th><th class="num">Oil</th><th class="num">External</th><th class="num">Total</th></tr></thead><tbody>${t.jobs.map((j) => `<tr><td>${esc(j.job_no)}</td><td>${esc(j.type)}</td><td class="num">${m(j.labour_cost)}</td><td class="num">${m(j.material_cost)}</td><td class="num">${m(j.oil_cost)}</td><td class="num">${m(j.external_cost)}</td><td class="num"><b>${m(j.total_cost)}</b></td></tr>`).join('')}</tbody></table>` : ''}
 ${t.parts.length ? `<h3>Top parts by value</h3><table><thead><tr><th>Part</th><th class="num">Lines</th><th class="num">Value</th></tr></thead><tbody>${t.parts.map((p) => `<tr><td>${esc(p.description)}</td><td class="num">${p.lines}</td><td class="num">${m(p.value)}</td></tr>`).join('')}</tbody></table>` : ''}

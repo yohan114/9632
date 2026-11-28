@@ -58,6 +58,7 @@ const SECTIONS = [
   { id: 26, key: 'hire', label: 'Machine Hire & Billing', icon: '📑', group: 'Fleet', enforce: true },
   { id: 27, key: 'costing', label: 'Final Vehicle Costing P&L', icon: '💰', group: 'Fleet', enforce: true },
   { id: 28, key: 'finance', label: 'Fleet Profitability', icon: '📊', group: 'Analysis', enforce: true },
+  { id: 29, key: 'hydraulic', label: 'Hydraulic Hose Shop', icon: '🔩', group: 'Operations', enforce: true, parts: [{ key: 'hydraulic_billing', label: 'Hydraulic Invoices & Receipts' }, { key: 'hydraulic_inventory', label: 'Hydraulic Stock & Rate Card' }, { key: 'hydraulic_jobs', label: 'Hydraulic Jobs & Profit' }, { key: 'hydraulic_labour_bills', label: 'Hydraulic Labour Bills' }, { key: 'hydraulic_procurement', label: 'Hydraulic Procurement & POs' }, { key: 'hydraulic_ledger', label: 'Hydraulic General Ledger' }] },
 ];
 
 const SECTION_KEYS = SECTIONS.map((s) => s.key);
@@ -84,6 +85,12 @@ const PART_MODULES = [
   { key: 'fuel_prices', label: 'Fuel Prices & Tariffs', enforce: true, parent: 'fuel' },
   { key: 'fuel_reports', label: 'Fuel Efficiency & Norms', enforce: true, parent: 'fuel' },
   { key: 'fuel_alerts', label: 'Fuel Discrepancy Alerts', enforce: true, parent: 'fuel' },
+  { key: 'hydraulic_billing', label: 'Hydraulic Invoices & Receipts', enforce: true, parent: 'hydraulic' },
+  { key: 'hydraulic_inventory', label: 'Hydraulic Stock & Rate Card', enforce: true, parent: 'hydraulic' },
+  { key: 'hydraulic_jobs', label: 'Hydraulic Jobs & Profit', enforce: true, parent: 'hydraulic' },
+  { key: 'hydraulic_labour_bills', label: 'Hydraulic Labour Bills', enforce: true, parent: 'hydraulic' },
+  { key: 'hydraulic_procurement', label: 'Hydraulic Procurement & POs', enforce: true, parent: 'hydraulic' },
+  { key: 'hydraulic_ledger', label: 'Hydraulic General Ledger', enforce: true, parent: 'hydraulic' },
 ];
 
 const MODULES = [
@@ -190,7 +197,8 @@ const DEFAULT_MATRIX = {
     tb_reports: 'full', reports: 'full', workshops: 'edit', access: 'none', users: 'none',
     fabrication: 'full', fabrication_costing: 'full', outsourcing: 'full',
     fuel: 'full', fuel_transport: 'full', fuel_tanks: 'full', fuel_readings: 'full', fuel_prices: 'full', fuel_reports: 'full', fuel_alerts: 'full',
-    hire: 'full', costing: 'full', finance: 'full'
+    hire: 'full', costing: 'full', finance: 'full',
+    hydraulic: 'edit', hydraulic_billing: 'view', hydraulic_inventory: 'edit', hydraulic_jobs: 'edit', hydraulic_labour_bills: 'edit', hydraulic_procurement: 'edit', hydraulic_ledger: 'view'
   },
   manager: {
     dashboard: 'view', master_dashboard: 'full', jobs: 'edit', jobrequests: 'edit', field: 'edit', operations: 'edit',
@@ -201,7 +209,8 @@ const DEFAULT_MATRIX = {
     tb_reports: 'full', reports: 'full', workshops: 'edit', access: 'none', users: 'none',
     fabrication: 'full', fabrication_costing: 'full', outsourcing: 'full',
     fuel: 'full', fuel_transport: 'full', fuel_tanks: 'full', fuel_readings: 'full', fuel_prices: 'full', fuel_reports: 'full', fuel_alerts: 'full',
-    hire: 'full', costing: 'full', finance: 'full'
+    hire: 'full', costing: 'full', finance: 'full',
+    hydraulic: 'full', hydraulic_billing: 'full', hydraulic_inventory: 'full', hydraulic_jobs: 'full', hydraulic_labour_bills: 'edit', hydraulic_procurement: 'full', hydraulic_ledger: 'full'
   },
   workshop: {
     dashboard: 'view', master_dashboard: 'none', jobs: 'edit', jobrequests: 'view', field: 'edit', operations: 'view',
@@ -212,7 +221,8 @@ const DEFAULT_MATRIX = {
     tb_reports: 'view', reports: 'view', workshops: 'none', access: 'none', users: 'none',
     fabrication: 'none', fabrication_costing: 'none', outsourcing: 'edit',
     fuel: 'edit', fuel_transport: 'edit', fuel_tanks: 'edit', fuel_readings: 'edit', fuel_prices: 'view', fuel_reports: 'view', fuel_alerts: 'view',
-    hire: 'none', costing: 'none', finance: 'none'
+    hire: 'none', costing: 'none', finance: 'none',
+    hydraulic: 'edit', hydraulic_billing: 'view', hydraulic_inventory: 'view', hydraulic_jobs: 'edit', hydraulic_labour_bills: 'edit', hydraulic_procurement: 'none', hydraulic_ledger: 'none'
   },
   fuel_officer: {
     dashboard: 'view', master_dashboard: 'none', assets: 'view', projects: 'view',
@@ -245,7 +255,24 @@ const DEFAULT_MATRIX = {
     dashboard: 'view', master_dashboard: 'view', jobs: 'view', assets: 'view', projects: 'view', stores: 'view',
     reports: 'full', cost_teardown: 'full', purchasing: 'view', outsourcing: 'view',
     fuel: 'view', fuel_transport: 'view', fuel_tanks: 'view', fuel_readings: 'view', fuel_prices: 'edit', fuel_reports: 'full', fuel_alerts: 'view',
-    hire: 'full', costing: 'full', finance: 'full'
+    hire: 'full', costing: 'full', finance: 'full',
+    hydraulic: 'edit', hydraulic_billing: 'edit', hydraulic_inventory: 'view', hydraulic_jobs: 'view', hydraulic_labour_bills: 'view', hydraulic_procurement: 'view', hydraulic_ledger: 'full'
+  },
+  hydraulic_cashier: {
+    dashboard: 'none', master_dashboard: 'none', assets: 'view',
+    hydraulic: 'edit', hydraulic_billing: 'edit', hydraulic_inventory: 'edit', hydraulic_jobs: 'edit', hydraulic_labour_bills: 'view', hydraulic_procurement: 'none', hydraulic_ledger: 'view'
+  },
+  hydraulic_ho_accounts: {
+    dashboard: 'view', master_dashboard: 'view', assets: 'view',
+    hydraulic: 'edit', hydraulic_billing: 'edit', hydraulic_inventory: 'view', hydraulic_jobs: 'view', hydraulic_labour_bills: 'edit', hydraulic_procurement: 'view', hydraulic_ledger: 'full'
+  },
+  hydraulic_ws_accounts: {
+    dashboard: 'view', master_dashboard: 'none', assets: 'view',
+    hydraulic: 'edit', hydraulic_billing: 'edit', hydraulic_inventory: 'view', hydraulic_jobs: 'edit', hydraulic_labour_bills: 'edit', hydraulic_procurement: 'none', hydraulic_ledger: 'edit'
+  },
+  hydraulic_executive: {
+    dashboard: 'view', master_dashboard: 'view', assets: 'view',
+    hydraulic: 'view', hydraulic_billing: 'view', hydraulic_inventory: 'view', hydraulic_jobs: 'view', hydraulic_labour_bills: 'view', hydraulic_procurement: 'view', hydraulic_ledger: 'view'
   },
   purchase_head_office: {
     dashboard: 'none', jobs: 'none', jobrequests: 'none', field: 'none', operations: 'none',
@@ -301,6 +328,10 @@ function seedDefaults() {
     run("INSERT OR IGNORE INTO roles (name, label, description, is_system, active) VALUES ('pump_operator', 'Site Pump Operator', 'Site-locked pump operator: issue fuel against approved requests, add received fuel to assigned tank, view own issue & tank add history, request issue changes from Admin', 1, 1)");
     run("INSERT OR IGNORE INTO roles (name, label, description, is_system, active) VALUES ('fuel_requester', 'Site Fuel Requester', 'Site-scoped requester: raise transport fuel & running chart requests and track request status', 1, 1)");
     run("INSERT OR IGNORE INTO roles (name, label, description, is_system, active) VALUES ('accountant', 'Cost Accountant / Finance', 'Financial costing, hire billing, fuel prices, and profitability reports', 0, 1)");
+    run("INSERT OR IGNORE INTO roles (name, label, description, is_system, active) VALUES ('hydraulic_cashier', 'Hydraulic Shop Cashier', 'Hydraulic hose invoicing, receipts, inventory adjustments, and bench jobs (wholesale costs masked)', 0, 1)");
+    run("INSERT OR IGNORE INTO roles (name, label, description, is_system, active) VALUES ('hydraulic_ho_accounts', 'Hydraulic HO Accounts', 'Head Office Accounts approval for hydraulic labour bills, general ledger, and financial reconciliation', 0, 1)");
+    run("INSERT OR IGNORE INTO roles (name, label, description, is_system, active) VALUES ('hydraulic_ws_accounts', 'Hydraulic Workshop Accounts', 'Workshop Accounts settlement/payment of approved hydraulic labour bills and receipts', 0, 1)");
+    run("INSERT OR IGNORE INTO roles (name, label, description, is_system, active) VALUES ('hydraulic_executive', 'Hydraulic Executive (DGM / Chairman)', 'Read-only executive oversight across Hydraulic billing, job profit, labour bills, and ledger', 0, 1)");
   } catch (_) {}
   let seeded = 0;
   for (const role of Object.keys(DEFAULT_MATRIX)) {

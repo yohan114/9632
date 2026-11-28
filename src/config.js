@@ -103,6 +103,11 @@ const config = {
   servicePlannerToken: process.env.SERVICE_PLANNER_TOKEN || '',
   ceypetcoSyncEnabled: !['0', 'false', 'no', 'off'].includes(String(process.env.CEYPETCO_SYNC_ENABLED || 'true').trim().toLowerCase()),
   ceypetcoSyncIntervalMinutes: int('CEYPETCO_SYNC_INTERVAL_MINUTES', 30),
+
+  // Integrated Hydraulic Hose Repair & Smart Billing subsystem (dedicated SQLite file)
+  hydraulicEnabled: !['0', 'false', 'no', 'off'].includes(String(process.env.HYDRAULIC_ENABLED || '1').trim().toLowerCase()),
+  hydraulicDbPath: path.resolve(ROOT, process.env.HYDRAULIC_DB || process.env.HYDRAULIC_DB_PATH || './data/hydraulic.db'),
+  hydraulicLabourBillKeyPath: path.resolve(ROOT, process.env.HYDRAULIC_LABOUR_BILL_KEY_PATH || './data/hydraulic_labour_bill.key'),
 };
 
 function num(name, def) {

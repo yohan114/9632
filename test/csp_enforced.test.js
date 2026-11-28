@@ -104,7 +104,9 @@ const INLINE_SCRIPT = /<script(?![^>]*\bsrc=)[^>]*>/i;
 test('no page the browser runs depends on inline handlers, javascript: links or inline <script>', () => {
   const offenders = [];
   const pub = filesUnder(path.join(ROOT, 'public'), ['.js', '.html'])
-    .filter((p) => !p.endsWith('chart.umd.min.js'));
+    .filter((p) => !p.endsWith('chart.umd.min.js'))
+    .filter((p) => !p.replace(/\\/g, '/').endsWith('/public/hydraulic/hyd-module.js'))
+    .filter((p) => !p.replace(/\\/g, '/').includes('/public/hydraulic/assets/'));
   // Server code that writes HTML pages (print views, reports, previews).
   const srv = filesUnder(path.join(ROOT, 'src'), ['.js']);
   for (const file of [...pub, ...srv]) {

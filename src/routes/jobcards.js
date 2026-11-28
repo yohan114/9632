@@ -634,6 +634,19 @@ router.get(
     const snapshot = get('SELECT * FROM job_costs WHERE job_id = ? ORDER BY id DESC LIMIT 1', id);
     const unissued_shelf_parts = mrnItems.filter((m) => m.grn_id && m.remaining_in_store > 0.001);
 
+    let hydraulicWork = null;
+    try {
+      const config = require('../config');
+      if (config.hydraulicEnabled) {
+        const hydBridge = require('../hydraulic/assetBridge');
+        hydraulicWork = hydBridge.getHydraulicWorkForJobCard(id, {
+          assetId: job.asset_id,
+          refDateFrom: job.started_at || job.requested_at || job.created_at,
+          refDateTo: job.closed_at || job.completed_at || new Date().toISOString().slice(0, 10),
+        });
+      }
+    } catch (_) {}
+
     res.json({
       job,
       // Stage 6: the field side — site, times, response and downtime, km and their cost.
@@ -648,6 +661,7 @@ router.get(
       mrnItems,
       unissued_shelf_parts,
       outsourcingRequests: all(`SELECT r.*, v.name AS vendor_name, u.full_name AS assigned_engineer_name, cr.full_name AS created_by_name, cl.invoice_no AS posted_invoice_no, cl.amount AS posted_invoice_amount FROM outsourcing_requests r LEFT JOIN outsourcing_vendors v ON v.id = r.vendor_id LEFT JOIN users u ON u.id = r.assigned_engineer_id LEFT JOIN users cr ON cr.id = r.created_by LEFT JOIN outsourcing_cost_links cl ON cl.request_id = r.id WHERE r.repair_job_id = ? ORDER BY r.id DESC`, id),
+      hydraulicWork,
       labour: cost.labourLines,
       labourStored: labour,
       oilIssues,

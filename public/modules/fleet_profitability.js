@@ -65,9 +65,9 @@
           <div class="muted" style="font-size:11px" id="pl_summary_litres">... Litres issued</div>
         </div>
         <div class="card" style="padding:14px">
-          <div class="muted" style="font-size:12px;font-weight:600">WORKSHOP, T&amp;B &amp; C.COM</div>
+          <div class="muted" style="font-size:12px;font-weight:600">WORKSHOP, T&amp;B, HYDRAULIC &amp; C.COM</div>
           <div style="font-size:22px;font-weight:800;margin-top:4px;color:#ef4444" id="pl_summary_maint">Rs ...</div>
-          <div class="muted" style="font-size:11px" id="pl_summary_maint_sub">Labour, Parts, Oil, T&amp;B &amp; Driver</div>
+          <div class="muted" style="font-size:11px" id="pl_summary_maint_sub">Labour, Parts, Oil, Hydraulic, T&amp;B &amp; Driver</div>
         </div>
         <div class="card" style="padding:14px">
           <div class="muted" style="font-size:12px;font-weight:600">NET CONTRIBUTION</div>
@@ -88,6 +88,7 @@
                 <th style="padding:10px 14px;text-align:right">Gross Revenue</th>
                 <th style="padding:10px 14px;text-align:right">Diesel Cost</th>
                 <th style="padding:10px 14px;text-align:right">Workshop &amp; C.COM</th>
+                <th style="padding:10px 14px;text-align:right">Hydraulic Hose</th>
                 <th style="padding:10px 14px;text-align:right">Tyre &amp; Battery</th>
                 <th style="padding:10px 14px;text-align:right">Driver / Other</th>
                 <th style="padding:10px 14px;text-align:right">Total Direct Costs</th>
@@ -96,7 +97,7 @@
               </tr>
             </thead>
             <tbody id="pl_tbody">
-              <tr><td colspan="11" style="padding:24px;text-align:center" class="muted">Loading vehicle profitability report...</td></tr>
+              <tr><td colspan="12" style="padding:24px;text-align:center" class="muted">Loading vehicle profitability report...</td></tr>
             </tbody>
           </table>
         </div>
@@ -118,7 +119,7 @@
         : allRows;
 
       if (!filtered.length) {
-        tbody.innerHTML = '<tr><td colspan="11" style="padding:24px;text-align:center" class="muted">No matching vehicle records found.</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="12" style="padding:24px;text-align:center" class="muted">No matching vehicle records found.</td></tr>';
         if (pager) pager.innerHTML = `<span class="muted">0 of ${allRows.length.toLocaleString()} vehicle(s)</span>`;
         return;
       }
@@ -148,6 +149,7 @@
             <td style="padding:10px 14px;text-align:right;font-weight:700">Rs ${(r.grossRevenueCents / 100).toLocaleString(undefined, { minimumFractionDigits: 2 })}</td>
             <td style="padding:10px 14px;text-align:right">Rs ${(r.fuelCostCents / 100).toLocaleString(undefined, { minimumFractionDigits: 2 })}</td>
             <td style="padding:10px 14px;text-align:right" title="Workshop + C.COM Outsourcing">Rs ${(coreMaintCents / 100).toLocaleString(undefined, { minimumFractionDigits: 2 })}</td>
+            <td style="padding:10px 14px;text-align:right;color:${Number(r.hydraulicHoseCostCents || 0) > 0 ? '#4f46e5' : 'inherit'};font-weight:${Number(r.hydraulicHoseCostCents || 0) > 0 ? '600' : '400'}" title="Finance-verified Hydraulic Hose Shop cost">Rs ${(Number(r.hydraulicHoseCostCents || 0) / 100).toLocaleString(undefined, { minimumFractionDigits: 2 })}</td>
             <td style="padding:10px 14px;text-align:right">Rs ${(Number(r.tyreBatteryCostCents || 0) / 100).toLocaleString(undefined, { minimumFractionDigits: 2 })}</td>
             <td style="padding:10px 14px;text-align:right">Rs ${(Number(r.driverOtherCostCents || 0) / 100).toLocaleString(undefined, { minimumFractionDigits: 2 })}</td>
             <td style="padding:10px 14px;text-align:right;font-weight:600">Rs ${(r.totalDirectCostCents / 100).toLocaleString(undefined, { minimumFractionDigits: 2 })}</td>

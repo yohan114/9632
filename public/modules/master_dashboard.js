@@ -148,6 +148,7 @@
           <a class="btn" href="#/access">🔐 Role &amp; User Permissions</a>
           <a class="btn primary" href="#/fuel">⛽ Fuel Operations</a>
           <a class="btn primary" href="#/hire-billing">📑 Machine Billing</a>
+          <a class="btn" href="#/hydraulic-dashboard">🔩 Hydraulic Shop</a>
           <a class="btn" href="#/fleet-profitability">📊 Fleet P&amp;L</a>
         </div>
       </div>
@@ -219,6 +220,9 @@
           </div>
         </div>
       </div>
+
+      <!-- Integrated Hydraulic Hose Shop Panel (populated when user has hydraulic clearance) -->
+      <div id="md_hydraulic_panel" style="display:none;margin-top:16px"></div>
 
       <!-- Data Completeness & Hygiene Health Panel -->
       <div class="card" style="padding:18px;margin-top:16px">
@@ -292,6 +296,59 @@
         }).join('');
       } else {
         tanksEl.innerHTML = '<div class="muted">No storage tanks configured.</div>';
+      }
+
+      // Render Hydraulic Hose Shop executive panel (only when server returned hydraulic KPIs)
+      const hydEl = qs('#md_hydraulic_panel');
+      if (hydEl && data.hydraulic) {
+        const hy = data.hydraulic;
+        const fmtRs = (v) => `Rs ${Number(v || 0).toLocaleString('en-LK', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+        const ml = hy.machineLinks || {};
+        hydEl.style.display = 'block';
+        hydEl.innerHTML = `
+          <div class="card" style="padding:18px;border-left:4px solid #4f46e5">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;flex-wrap:wrap;gap:8px">
+              <div>
+                <h3 style="margin:0;font-size:16px;font-weight:800">🔩 Hydraulic Hose Shop — Integrated Live Summary</h3>
+                <div class="muted" style="font-size:12px">Smart Billing, Double-Entry Ledger &amp; Automated Labour Bills · ${Number(ml.linked || 0)} fleet machines linked (${Number(ml.shop_overhead || 0)} shop overhead)</div>
+              </div>
+              <div style="display:flex;gap:8px;flex-wrap:wrap">
+                <a href="/api/master-dashboard/export-3system.xlsx" class="btn sm" style="background:#059669;color:#fff;border-color:#059669" title="Download consolidated WorkshopOne + Fuel + Hydraulic Board Pack">📥 3-System Board Excel</a>
+                <a href="#/vehicle-costing" class="btn sm" title="Review pending Hydraulic P&L reconciliation">⚖️ P&amp;L Recon (${Number((hy.reconciliation && hy.reconciliation.pending) || 0)} pending)</a>
+                <a href="#/hydraulic-dashboard" class="btn sm primary">Open Hydraulic Shop</a>
+                <a href="#/hydraulic-labour-bills" class="btn sm">Labour Bills (${Number(hy.pendingLabourBillsCount || 0)})</a>
+                <a href="#/hydraulic-ledger" class="btn sm">General Ledger</a>
+              </div>
+            </div>
+            <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(195px, 1fr));gap:10px">
+              <a href="#/hydraulic-invoices" class="card" style="padding:12px 14px;text-decoration:none;color:inherit;background:rgba(79,70,229,0.04);border:1px solid rgba(79,70,229,0.2)">
+                <div class="muted" style="font-size:11px;font-weight:600">EXTERNAL REVENUE (ALL / MO)</div>
+                <div style="font-size:18px;font-weight:800;margin:4px 0;color:#4f46e5">${fmtRs(hy.allTimeExternalRevenue)}</div>
+                <div class="muted" style="font-size:11px">This month: ${fmtRs(hy.monthExternalRevenue)} (${Number(hy.monthExternalInvoices || 0)} bills)</div>
+              </a>
+              <a href="#/hydraulic-profit" class="card" style="padding:12px 14px;text-decoration:none;color:inherit;background:rgba(16,185,129,0.04);border:1px solid rgba(16,185,129,0.2)">
+                <div class="muted" style="font-size:11px;font-weight:600">OWN-FLEET HOSE WORK</div>
+                <div style="font-size:18px;font-weight:800;margin:4px 0;color:#059669">${fmtRs(hy.allTimeInternalWorkValue)}</div>
+                <div class="muted" style="font-size:11px">This month: ${fmtRs(hy.monthInternalWorkValue)} (${Number(hy.monthInternalInvoices || 0)} jobs)</div>
+              </a>
+              <a href="#/hydraulic-ledger" class="card" style="padding:12px 14px;text-decoration:none;color:inherit;background:rgba(14,165,233,0.04);border:1px solid rgba(14,165,233,0.2)">
+                <div class="muted" style="font-size:11px;font-weight:600">CASH IN HAND / RECEIVABLES</div>
+                <div style="font-size:18px;font-weight:800;margin:4px 0;color:#0284c7">${fmtRs(hy.cashOnHand)}</div>
+                <div class="muted" style="font-size:11px">Receivables (1200): ${fmtRs(hy.receivables)}</div>
+              </a>
+              <a href="#/hydraulic-labour-bills" class="card" style="padding:12px 14px;text-decoration:none;color:inherit;background:${Number(hy.pendingLabourBillsCount || 0) > 0 ? 'rgba(239,68,68,0.05)' : 'rgba(16,185,129,0.04)'};border:1px solid ${Number(hy.pendingLabourBillsCount || 0) > 0 ? '#fecaca' : '#bbf7d0'}">
+                <div class="muted" style="font-size:11px;font-weight:600">PENDING LABOUR BILLS</div>
+                <div style="font-size:18px;font-weight:800;margin:4px 0;color:${Number(hy.pendingLabourBillsCount || 0) > 0 ? '#dc2626' : '#059669'}">${Number(hy.pendingLabourBillsCount || 0)} · ${fmtRs(hy.pendingLabourBillsAmount)}</div>
+                <div class="muted" style="font-size:11px">4-stage SoD certification &amp; payout</div>
+              </a>
+              <a href="#/hydraulic-inventory" class="card" style="padding:12px 14px;text-decoration:none;color:inherit;background:${Number(hy.lowStockCount || 0) > 0 ? 'rgba(245,158,11,0.05)' : 'rgba(16,185,129,0.04)'};border:1px solid ${Number(hy.lowStockCount || 0) > 0 ? '#fde68a' : '#bbf7d0'}">
+                <div class="muted" style="font-size:11px;font-weight:600">HYDRAULIC STOCK (${Number(hy.inventorySkuCount || 0)} SKUs)</div>
+                <div style="font-size:18px;font-weight:800;margin:4px 0;color:#b45309">${fmtRs(hy.inventoryShelfValue)}</div>
+                <div class="muted" style="font-size:11px">${Number(hy.lowStockCount || 0)} item(s) at or below reorder level</div>
+              </a>
+            </div>
+          </div>
+        `;
       }
 
       // Render Data Completeness & Hygiene indicators

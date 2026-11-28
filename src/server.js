@@ -19,6 +19,7 @@ const dailyReports = require('./lib/daily_reports');
 const emitter = require('./lib/emitter');
 const vehicleDocuments = require('./lib/vehicle_documents');
 const ceypetcoSync = require('./lib/fuel/ceypetco_sync');
+const hydraulic = config.hydraulicEnabled ? require('./hydraulic') : null;
 
 // Apply schema on boot (idempotent).
 migrate();
@@ -68,7 +69,9 @@ const isUploadRoute = (req) => {
     p.includes('/evidence') ||
     p.includes('/vehicle-documents') ||
     p.includes('/fleet/documents') ||
-    p.includes('/signature')
+    p.includes('/signature') ||
+    p.startsWith('/api/hydraulic/inventory/import') ||
+    p.startsWith('/api/hydraulic/pricing/import')
   );
 };
 
@@ -434,14 +437,55 @@ app.use('/api/fuel/readings', require('./routes/meters'));
 app.use('/api/tanks', require('./routes/fuel_tanks'));
 app.use('/api/billing', require('./routes/hire_billing'));
 
+// Integrated Hydraulic Hose Repair & Smart Billing Subsystem
+if (hydraulic) {
+  app.use('/api/hydraulic', hydraulic.router);
+}
+
 // Static frontend (SPA). index.html is served with a per-boot cache-bust token on
 // app.js / styles.css so a normal reload always picks up the latest build.
 const publicDir = path.join(__dirname, '..', 'public');
+const hydraulicPublicDir = path.join(publicDir, 'hydraulic');
+const HYDRAULIC_SECTION_REDIRECTS = {
+  '': 'hydraulic-dashboard',
+  dashboard: 'hydraulic-dashboard',
+  invoices: 'hydraulic-invoices',
+  jobs: 'hydraulic-jobs',
+  inventory: 'hydraulic-inventory',
+  'job-profit': 'hydraulic-profit',
+  'labour-bills': 'hydraulic-labour-bills',
+  procurement: 'hydraulic-procurement',
+  ledger: 'hydraulic-ledger',
+  users: 'access',
+};
+const redirectHydraulicToUnifiedShell = (req, res) => {
+  const sub = String(req.params[0] || '').replace(/^\/+|\/+$/g, '').split('/')[0].toLowerCase();
+  const targetRoute = HYDRAULIC_SECTION_REDIRECTS[sub] || 'hydraulic-dashboard';
+  const sp = new URLSearchParams();
+  for (const [k, v] of Object.entries(req.query || {})) {
+    if (k === 'embed' || k === 'section') continue;
+    if (Array.isArray(v)) v.forEach((item) => sp.append(k, String(item)));
+    else if (v != null) sp.set(k, String(v));
+  }
+  const qs = sp.toString();
+  res.redirect(302, `/#/${targetRoute}${qs ? `?${qs}` : ''}`);
+};
+if (hydraulic) {
+  app.get('/hydraulic', redirectHydraulicToUnifiedShell);
+  app.get('/hydraulic/', redirectHydraulicToUnifiedShell);
+  app.use('/hydraulic', express.static(hydraulicPublicDir, { index: false, redirect: false }));
+  app.get('/hydraulic/*', redirectHydraulicToUnifiedShell);
+}
 const BUILD = Date.now();
 const getBuildToken = () => {
   try {
     let latest = BUILD;
-    const roots = [path.join(publicDir, 'app.js'), path.join(publicDir, 'styles.css')];
+    const roots = [
+      path.join(publicDir, 'app.js'),
+      path.join(publicDir, 'styles.css'),
+      path.join(hydraulicPublicDir, 'hyd-module.js'),
+      path.join(hydraulicPublicDir, 'hyd-module.css'),
+    ];
     for (const sub of ['modules', 'js']) {
       const dir = path.join(publicDir, sub);
       if (fs.existsSync(dir)) {
@@ -574,7 +618,7 @@ function sweepSockets() {
 emitter.on('sessions_changed', () => setImmediate(sweepSockets));
 setInterval(sweepSockets, 60 * 1000).unref();
 
-const LIVE_EVENTS = ['stock_updated', 'oil_updated', 'filter_updated', 'job_updated', 'request_updated', 'fuel_request_updated', 'fuel_issue_updated', 'fuel_tank_transfer_updated', 'dashboard_refresh', 'data_changed', 'maintenance_alert'];
+const LIVE_EVENTS = ['stock_updated', 'oil_updated', 'filter_updated', 'job_updated', 'request_updated', 'fuel_request_updated', 'fuel_issue_updated', 'fuel_tank_transfer_updated', 'hydraulic_updated', 'hydraulic_labour_bill_updated', 'dashboard_refresh', 'data_changed', 'maintenance_alert'];
 for (const event of LIVE_EVENTS) {
   emitter.on(event, (data) => io.emit(event, data));
 }
@@ -607,6 +651,7 @@ if (require.main === module) {
     file: config.crashLog,
     onStop: () => {
       try { ceypetcoSync.stopScheduler(); } catch (_) {}
+      try { if (hydraulic) hydraulic.shutdown(); } catch (_) {}
       try { httpServer.close(); } catch (_) {}
       try { require('./db').db.pragma('wal_checkpoint(TRUNCATE)'); } catch (_) {}
       require('./db').db.close();
@@ -635,6 +680,12 @@ if (require.main === module) {
   vehicleDocuments.startScheduler();
   // Automatic daily/periodic Ceypetco fuel price sync.
   ceypetcoSync.startScheduler();
+  // Initialize Hydraulic Hose Shop migrations & automated labour bill scheduler.
+  if (hydraulic) {
+    hydraulic.init().catch((err) => {
+      console.error('[hydraulic] Initialization error:', err.message);
+    });
+  }
   const pruneExpiredSessions = () => {
     try {
       const { run } = require('./db');
@@ -672,3 +723,4 @@ if (require.main === module) {
 module.exports = app;
 module.exports.httpServer = httpServer;
 module.exports.io = io;
+module.exports.hydraulic = hydraulic;

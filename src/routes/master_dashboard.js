@@ -121,6 +121,21 @@ router.get('/summary', requireAuth, requireCap('master_dashboard.view'), asyncHa
   const fuelCost = Number(monthFuel.cost_cents) || 0;
   const contribution = grossRev - fuelCost;
 
+  // 8. Integrated Hydraulic Hose Shop executive KPIs (server-side RBAC gated)
+  let hydraulicSummary = null;
+  try {
+    if (config.hydraulicEnabled) {
+      const { hasCap } = require('../lib/auth');
+      const permissions = require('../lib/permissions');
+      const isAdm = req.user && Array.isArray(req.user.roles) && req.user.roles.includes('admin');
+      const canHyd = isAdm || permissions.reaches(req.user, 'hydraulic', 'view') || hasCap(req.user, 'hydraulic.view') || hasCap(req.user, 'hydraulic.report.operational');
+      if (canHyd) {
+        const hydBridge = require('../hydraulic/assetBridge');
+        hydraulicSummary = hydBridge.getExecutiveSummary({ month: `${y}-${String(m).padStart(2, '0')}` });
+      }
+    }
+  } catch (e) { console.warn('[master_dashboard] hydraulic summary skipped:', e.message); }
+
   res.json({
     date: today,
     monthKey: `${y}-${String(m).padStart(2, '0')}`,
@@ -146,6 +161,7 @@ router.get('/summary', requireAuth, requireCap('master_dashboard.view'), asyncHa
       grandTotalCents: monthBilling.grand_total_cents,
       operatingContributionCents: contribution,
     },
+    hydraulic: hydraulicSummary,
     dataHealth,
   });
 }));
@@ -312,6 +328,146 @@ router.get('/data-hygiene.xlsx', requireAuth, requireCap('master_dashboard.view'
         { header: 'Missing Statutory Documents', key: 'missing_types', width: 48 },
       ],
       rows: missingDocs,
+    },
+  ]);
+}));
+
+router.get('/export-3system.xlsx', requireAuth, requireCap('master_dashboard.view'), asyncHandler(async (req, res) => {
+  const now = new Date();
+  const y = Number(req.query.year) || now.getFullYear();
+  const m = Number(req.query.month) || (now.getMonth() + 1);
+  const periodKey = `${y}-${String(m).padStart(2, '0')}`;
+  const monthStart = `${periodKey}-01`;
+  const monthEnd = `${periodKey}-${String(new Date(y, m, 0).getDate()).padStart(2, '0')}`;
+  const toRs = (cents) => Math.round(Number(cents || 0)) / 100;
+
+  // 1. Fleet P&L (Workshop + Fuel + Hire + Verified Hydraulic Hose)
+  const fleetFinance = require('./fleet_finance');
+  const pl = fleetFinance.computeVehicleProfitability({ year: y, month: m });
+  const s = pl.summary || {};
+
+  // 2. Hydraulic Shop Executive Summary & Reconciliation Audit Trail
+  let hy = null;
+  let recon = { summary: {}, items: [] };
+  try {
+    if (config.hydraulicEnabled) {
+      const hydBridge = require('../hydraulic/assetBridge');
+      hy = hydBridge.getExecutiveSummary({ month: periodKey });
+      recon = hydBridge.getW1VehicleCostReconciliation({});
+    }
+  } catch (_) {}
+
+  const openJobsRow = get(`SELECT COUNT(*) AS c FROM job_cards WHERE ${jobstate.openSql()}`) || { c: 0 };
+  const assetRow = get('SELECT COUNT(*) AS total, SUM(CASE WHEN in_register = 1 THEN 1 ELSE 0 END) AS reg FROM assets') || { total: 0, reg: 0 };
+  const fuelMonth = get(
+    'SELECT COUNT(*) AS cnt, COALESCE(SUM(litres),0) AS litres, COALESCE(SUM(total_cost_cents),0) AS cents FROM fuel_issues WHERE COALESCE(is_voided,0) = 0 AND issue_date >= ? AND issue_date <= ?',
+    monthStart, monthEnd + ' 23:59:59'
+  ) || { cnt: 0, litres: 0, cents: 0 };
+
+  const execRows = [
+    { domain: 'Period', metric: 'Accounting Period', value: periodKey },
+    { domain: 'WorkshopOne Fleet', metric: 'Total / Registered Assets', value: `${assetRow.total} / ${assetRow.reg}` },
+    { domain: 'WorkshopOne Fleet', metric: 'Currently Open Job Cards', value: Number(openJobsRow.c || 0) },
+    { domain: 'Fuel & Hire', metric: 'Monthly Gross Hire & Fuel Recharge Revenue (LKR)', value: toRs(s.totalGrossRevenueCents) },
+    { domain: 'Fuel & Hire', metric: 'Monthly Diesel Litres Issued', value: Math.round((Number(fuelMonth.litres) || 0) * 100) / 100 },
+    { domain: 'Fuel & Hire', metric: 'Monthly Direct Diesel Cost (LKR)', value: toRs(s.totalFuelCostCents) },
+    { domain: 'Workshop Maintenance', metric: 'Total Fleet Maintenance incl. Verified Hydraulic (LKR)', value: toRs(s.totalMaintenanceCents) },
+    { domain: 'Hydraulic Hose Shop', metric: 'Verified Hydraulic Folded into Vehicle P&L (LKR)', value: toRs(s.totalHydraulicHoseCents) },
+    { domain: 'Fuel & Hire', metric: 'Driver & Other Costs (LKR)', value: toRs(s.totalDriverOtherCents) },
+    { domain: 'Consolidated P&L', metric: 'Fleet Net Operating Contribution (LKR)', value: toRs(s.totalOperatingContributionCents) },
+    ...(hy ? [
+      { domain: 'Hydraulic Hose Shop', metric: 'External Commercial Revenue — Period (LKR)', value: Number(hy.monthExternalRevenue || 0) },
+      { domain: 'Hydraulic Hose Shop', metric: 'External Commercial Revenue — All-Time (LKR)', value: Number(hy.allTimeExternalRevenue || 0) },
+      { domain: 'Hydraulic Hose Shop', metric: 'Own-Fleet Internal Hose Work — Period (LKR)', value: Number(hy.monthInternalWorkValue || 0) },
+      { domain: 'Hydraulic Hose Shop', metric: 'Own-Fleet Internal Hose Work — All-Time (LKR)', value: Number(hy.allTimeInternalWorkValue || 0) },
+      { domain: 'Hydraulic Hose Shop', metric: 'Cash on Hand GL 1110 (LKR)', value: Number(hy.cashOnHand || 0) },
+      { domain: 'Hydraulic Hose Shop', metric: 'Trade Receivables GL 1200 (LKR)', value: Number(hy.receivables || 0) },
+      { domain: 'Hydraulic Hose Shop', metric: 'Hydraulic Inventory Value / Low Stock SKUs', value: `Rs. ${Number(hy.inventoryShelfValue || 0).toLocaleString()} (${hy.lowStockCount || 0} low)` },
+      { domain: 'Hydraulic Hose Shop', metric: 'Pending Labour Bills (Count / Amount)', value: `${hy.pendingLabourBillsCount || 0} / Rs. ${Number(hy.pendingLabourBillsAmount || 0).toLocaleString()}` },
+    ] : []),
+  ];
+
+  const vehicleRows = (pl.report || [])
+    .filter((r) => r.grossRevenueCents > 0 || r.totalDirectCostCents > 0)
+    .map((r) => ({
+      asset_code: r.assetCode || '',
+      registration: r.registration || '',
+      asset_type: r.assetType || '',
+      project_name: r.projectName || '',
+      gross_revenue: toRs(r.grossRevenueCents),
+      diesel_litres: Number(r.fuelLitres || 0),
+      diesel_cost: toRs(r.fuelCostCents),
+      workshop_maint: toRs((r.maintenanceLabourCents || 0) + (r.maintenancePartsCents || 0) + (r.maintenanceOilCents || 0) + (r.ccomOutsourceCents || 0)),
+      hydraulic_hose: toRs(r.hydraulicHoseCostCents || 0),
+      tb_cost: toRs(r.tyreBatteryCostCents || 0),
+      driver_cost: toRs(r.driverOtherCostCents || 0),
+      total_direct: toRs(r.totalDirectCostCents || 0),
+      net_contrib: toRs(r.operatingContributionCents || 0),
+      margin_pct: r.marginPct,
+    }));
+
+  const reconRows = (recon.items || []).map((it) => ({
+    invoice_no: it.InvoiceNo || '',
+    invoice_date: it.InvoiceDate || '',
+    vehicle: it.w1Asset ? it.w1Asset.code : (it.MachineName || it.BilledToName || ''),
+    w1_job: it.w1JobCard ? it.w1JobCard.job_no : '',
+    shop_cost: Number(it.OurCostEffective || 0),
+    billed_total: Number(it.GrandTotal || 0),
+    market_savings: Number(it.MarketSavings || 0),
+    status: it.W1CostStatus || 'PENDING_REVIEW',
+    folded_amount: it.W1CostBasisAmount != null ? Number(it.W1CostBasisAmount) : 0,
+    overlaps: (it.overlaps || []).map((o) => `${o.ref} (${o.date})`).join('; '),
+    reviewed_by: it.W1CostReviewedBy || '',
+    review_note: it.W1CostReviewNote || '',
+  }));
+
+  await sendXlsx(res, `workshopone-3system-board-pack-${periodKey}.xlsx`, [
+    {
+      name: 'Executive Summary',
+      columns: [
+        { header: 'System / Domain', key: 'domain', width: 24 },
+        { header: 'Metric', key: 'metric', width: 48 },
+        { header: 'Value', key: 'value', width: 26 },
+      ],
+      rows: execRows,
+    },
+    {
+      name: 'Vehicle 3-System P&L',
+      columns: [
+        { header: 'Vehicle Code', key: 'asset_code', width: 16 },
+        { header: 'Registration', key: 'registration', width: 16 },
+        { header: 'Type', key: 'asset_type', width: 18 },
+        { header: 'Site', key: 'project_name', width: 22 },
+        { header: 'Gross Revenue (LKR)', key: 'gross_revenue', width: 20 },
+        { header: 'Diesel Litres', key: 'diesel_litres', width: 14 },
+        { header: 'Diesel Cost (LKR)', key: 'diesel_cost', width: 18 },
+        { header: 'Workshop & C.COM (LKR)', key: 'workshop_maint', width: 22 },
+        { header: 'Hydraulic Verified (LKR)', key: 'hydraulic_hose', width: 22 },
+        { header: 'Tyre & Battery (LKR)', key: 'tb_cost', width: 18 },
+        { header: 'Driver / Other (LKR)', key: 'driver_cost', width: 18 },
+        { header: 'Total Direct (LKR)', key: 'total_direct', width: 20 },
+        { header: 'Operating Contrib (LKR)', key: 'net_contrib', width: 22 },
+        { header: 'Margin %', key: 'margin_pct', width: 12 },
+      ],
+      rows: vehicleRows,
+    },
+    {
+      name: 'Hydraulic Reconciliation',
+      columns: [
+        { header: 'Invoice No', key: 'invoice_no', width: 18 },
+        { header: 'Date', key: 'invoice_date', width: 12 },
+        { header: 'Vehicle / Machine', key: 'vehicle', width: 18 },
+        { header: 'Linked W1 Job', key: 'w1_job', width: 16 },
+        { header: 'Shop Cost (LKR)', key: 'shop_cost', width: 16 },
+        { header: 'Billed Value (LKR)', key: 'billed_total', width: 18 },
+        { header: 'Market Savings (LKR)', key: 'market_savings', width: 18 },
+        { header: 'P&L Status', key: 'status', width: 20 },
+        { header: 'Folded P&L Amt (LKR)', key: 'folded_amount', width: 20 },
+        { header: 'W1 Same-Month Overlaps', key: 'overlaps', width: 34 },
+        { header: 'Reviewed By', key: 'reviewed_by', width: 16 },
+        { header: 'Review Note', key: 'review_note', width: 32 },
+      ],
+      rows: reconRows,
     },
   ]);
 }));

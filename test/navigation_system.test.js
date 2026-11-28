@@ -122,7 +122,7 @@ test('1. GET /api/notifications/nav-badges enforces auth and strict RBAC scoping
   assert.deepEqual(restrRes.body.badges, {}, 'Restricted user must not receive operational badges they cannot access');
 });
 
-test('2. Every NAV entry in public/app.js maps cleanly to the 8 domain groups', () => {
+test('2. Every NAV entry in public/app.js maps cleanly to the 9 domain groups', () => {
   const appJs = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf8');
   const navStart = appJs.indexOf('const NAV = [');
   const navEnd = appJs.indexOf('if (typeof window !== \'undefined\') {', navStart);
@@ -147,13 +147,14 @@ test('2. Every NAV entry in public/app.js maps cleanly to the 8 domain groups', 
     'Overview',
     'Workshop & Maintenance',
     'Fuel Management',
+    'Hydraulic Hose Shop',
     'Stores & Procurement',
     'Fleet & Master Data',
     'Finance & Costing',
     'Reports & Hygiene',
     'Administration',
   ]);
-  assert.equal(NAV.length, 35, 'Expected all 35 primary routes registered in NAV');
+  assert.equal(NAV.length, 43, 'Expected all 43 primary routes registered in NAV');
 
   for (const entry of NAV) {
     const route = entry[0];
@@ -163,6 +164,9 @@ test('2. Every NAV entry in public/app.js maps cleanly to the 8 domain groups', 
 
   for (const r of ['fuel', 'transport-fuel', 'fuel-readings', 'fuel-tanks', 'fuel-prices', 'fuel-reports', 'fuel-alerts']) {
     assert.equal(NAV_GROUP[r], 'Fuel Management', `${r} must be grouped under Fuel Management`);
+  }
+  for (const r of ['hydraulic-dashboard', 'hydraulic-invoices', 'hydraulic-jobs', 'hydraulic-inventory', 'hydraulic-profit', 'hydraulic-labour-bills', 'hydraulic-procurement', 'hydraulic-ledger']) {
+    assert.equal(NAV_GROUP[r], 'Hydraulic Hose Shop', `${r} must be grouped under Hydraulic Hose Shop`);
   }
   for (const r of ['fleet-profitability', 'vehicle-costing', 'hire-billing', 'teardown']) {
     assert.equal(NAV_GROUP[r], 'Finance & Costing', `${r} must be grouped under Finance & Costing`);

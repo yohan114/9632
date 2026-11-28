@@ -16,6 +16,7 @@
     'Overview': { icon: '🧭', defaultOpen: true },
     'Workshop & Maintenance': { icon: '🔧', defaultOpen: true },
     'Fuel Management': { icon: '⛽', defaultOpen: true },
+    'Hydraulic Hose Shop': { icon: '🔩', defaultOpen: false },
     'Stores & Procurement': { icon: '📦', defaultOpen: false },
     'Fleet & Master Data': { icon: '🚜', defaultOpen: false },
     'Finance & Costing': { icon: '💰', defaultOpen: false },
@@ -77,6 +78,14 @@
     'lubecapacities': 'oil specs capacities lubricant',
     'serviceplan': 'pm preventive maintenance filter schedule',
     'teardown': 'cost teardown analytics',
+    'hydraulic-dashboard': 'hydraulic hose shop crimping overview summary',
+    'hydraulic-invoices': 'hydraulic invoice billing receipt payment credit refund',
+    'hydraulic-jobs': 'hydraulic bench job card quotation technician',
+    'hydraulic-inventory': 'hydraulic hose ferrule fitting adapter ratecard stock take',
+    'hydraulic-profit': 'hydraulic job profit margin outside benchmark savings',
+    'hydraulic-labour-bills': 'hydraulic labour bill certify approve seal workflow crimping welding',
+    'hydraulic-procurement': 'hydraulic purchase order grn landed cost supplier payable',
+    'hydraulic-ledger': 'hydraulic general ledger trial balance balance sheet pnl journal',
   };
 
   const TAB_LABELS = {
@@ -734,6 +743,20 @@
             .catch(() => [])
         );
       }
+      if (admin || canViewSec('hydraulic')) {
+        tasks.push(
+          callApi(`/hydraulic/search?limit=6&q=${encodeURIComponent(trimmed)}`)
+            .then((res) => (res && Array.isArray(res.results) ? res.results : []).map((hr) => ({
+              kind: hr.kind || 'hydraulic',
+              category: hr.badge || 'Hydraulic Hose Shop',
+              icon: '🔩',
+              label: hr.title || 'Hydraulic Record',
+              sub: hr.subtitle || '',
+              hash: hr.hash || '#/hydraulic-dashboard',
+            })))
+            .catch(() => [])
+        );
+      }
 
       if (!tasks.length) return;
       const chunks = await Promise.all(tasks);
@@ -767,7 +790,7 @@
       <div class="cmd-palette" role="dialog" aria-modal="true" aria-label="Quick navigation and search">
         <div class="cmd-input-row">
           <span class="cmd-search-ico">🔍</span>
-          <input type="search" id="cmd_palette_input" class="cmd-input" placeholder="Jump to page, sub-tab, asset code, job card, or store part…" autocomplete="off" value="${esc(initialQuery)}">
+          <input type="search" id="cmd_palette_input" class="cmd-input" placeholder="Jump to page, vehicle, job card, store part, or Hydraulic bill/SKU…" autocomplete="off" value="${esc(initialQuery)}">
           <button type="button" class="cmd-esc-btn" id="cmd_palette_close">ESC</button>
         </div>
         <div class="cmd-list" id="cmd_palette_list"></div>
