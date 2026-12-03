@@ -200,6 +200,28 @@ export const JobProfitPage: React.FC = () => {
         </div>
       </div>
 
+      {/* Warranty Cost Absorption Banner (visible whenever warranty repairs exist in range) */}
+      {data?.totals?.warranty && Number(data.totals.warranty.count || 0) > 0 && (
+        <div className="bg-amber-50/90 border border-amber-300 rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-950">
+          <div className="flex items-center gap-2 font-bold">
+            <span className="px-2 py-0.5 rounded-full bg-amber-600 text-white text-[10px] uppercase tracking-wider">
+              Warranty Repairs ({data.totals.warranty.count})
+            </span>
+            <span>
+              Material Faults: <strong>{data.totals.warranty.materialFaultCount || 0}</strong> · Workmanship / Crimping Faults: <strong>{data.totals.warranty.workmanshipFaultCount || 0}</strong>
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-4 font-mono">
+            <span>
+              Absorbed Stock Cost: <strong className="text-rose-700">{formatLKR(data.totals.warranty.materialCost || 0)}</strong>
+            </span>
+            <span>
+              Payable Warranty Labour: <strong className="text-amber-900">{formatLKR(data.totals.warranty.payableLabour || 0)}</strong>
+            </span>
+          </div>
+        </div>
+      )}
+
       {/* Date & Filter Toolbar */}
       <div className="bg-white rounded-2xl border border-slate-200/80 p-4 shadow-sm flex flex-col md:flex-row items-center justify-between gap-4">
         <div className="flex flex-wrap items-center gap-2.5 w-full md:w-auto">
@@ -351,15 +373,25 @@ export const JobProfitPage: React.FC = () => {
                     customer.startsWith('HEX-') ||
                     customer.startsWith('SL -');
 
-                  const isHealthy = margin >= 40;
-                  const isLow = margin < 25;
+                  const isWarranty = Boolean(row.isWarranty ?? row.IsWarranty);
+                  const warrantyFault = String(row.warrantyFaultType ?? row.WarrantyFaultType ?? '');
+                  const isHealthy = !isWarranty && margin >= 40;
+                  const isLow = isWarranty || margin < 25;
                   const isExpanded = expandedInvoiceId === invId;
 
                   return (
                     <React.Fragment key={invId || invNo}>
-                      <tr className={`hover:bg-slate-50/60 transition ${isExpanded ? 'bg-slate-50/80' : ''}`}>
+                      <tr className={`hover:bg-slate-50/60 transition ${isWarranty ? 'bg-amber-50/35' : ''} ${isExpanded ? 'bg-slate-50/80' : ''}`}>
                         <td className="py-3.5 px-4 font-bold text-slate-900 whitespace-nowrap">
                           {invNo}
+                          {isWarranty && (
+                            <span
+                              className="ml-1.5 text-[9px] font-extrabold px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-300"
+                              title={row.originalInvoiceNo ? `Warranty (${warrantyFault}) — Ref: ${row.originalInvoiceNo}` : `Warranty (${warrantyFault})`}
+                            >
+                              WARRANTY{warrantyFault ? ` · ${warrantyFault.replace(/_/g, ' ')}` : ''}
+                            </span>
+                          )}
                           {isInternal && (
                             <span className="ml-1.5 text-[9px] font-bold px-1.5 py-0.5 rounded bg-blue-50 text-blue-600 border border-blue-200">
                               INT

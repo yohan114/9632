@@ -13,6 +13,8 @@
  */
 
 (function () {
+  let _fuelOpsRenderSeq = 0;
+
   function notify(msg, kind = 'err') {
     if (typeof toast === 'function') toast(msg, kind);
     else console[kind === 'err' ? 'error' : 'log'](msg);
@@ -39,6 +41,40 @@
     if (typeof slToday === 'function') return slToday();
     return new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 10);
   }
+
+  function fmtReqDateTimeCell(requestedAt, approvedAt) {
+    if (!requestedAt) return '<span class="muted">—</span>';
+    const fullReq = typeof slDateTime === 'function'
+      ? slDateTime(requestedAt)
+      : String(requestedAt).slice(0, 16).replace('T', ' ');
+    const datePart = typeof slDate === 'function' ? slDate(requestedAt) : String(requestedAt).slice(0, 10);
+    const timePart = typeof slTime === 'function' ? slTime(requestedAt) : String(requestedAt).slice(11, 16);
+    const agePart = typeof timeAgo === 'function' ? timeAgo(requestedAt) : '';
+    const appFull = approvedAt
+      ? (typeof slDateTime === 'function' ? slDateTime(approvedAt) : String(approvedAt).slice(0, 16).replace('T', ' '))
+      : '';
+    const appTime = approvedAt
+      ? (typeof slTime === 'function' ? slTime(approvedAt) : String(approvedAt).slice(11, 16))
+      : '';
+    const tip = `Requested: ${fullReq} (SLST)${appFull ? ` · Approved: ${appFull} (SLST)` : ''}`;
+    const subParts = [];
+    if (agePart && agePart !== datePart) subParts.push(esc(agePart));
+    if (appTime && appTime !== '—') subParts.push(`App ${esc(appTime)}`);
+    return `
+      <div title="${esc(tip)}" style="white-space:nowrap">
+        <div style="font-weight:700;color:var(--text,#0f172a)">${esc(datePart)} <span style="font-weight:600;color:#0369a1">${esc(timePart)}</span></div>
+        ${subParts.length ? `<div class="muted" style="font-size:10.5px">${subParts.join(' · ')}</div>` : ''}
+      </div>
+    `;
+  }
+
+  const SITE_CONSOLE_SECTIONS = [
+    { key: 'issue-queue', icon: '⛽', num: '1', shortLabel: '1. Fuel Issue — Approved Queue', title: '⛽ 1. Fuel Issue Section — Approved Queue' },
+    { key: 'fuel-add', icon: '🚛', num: '2', shortLabel: '2. Fuel Add — Receive to Tank', title: '🚛 2. Fuel Add Section — Receive Fuel into Tank' },
+    { key: 'issue-history', icon: '📋', num: '3', shortLabel: '3. Fuel Issue History', title: '📋 3. Fuel Issue History' },
+    { key: 'add-history', icon: '📜', num: '4', shortLabel: '4. Fuel Add History — Tank Deliveries', title: '📜 4. Fuel Add History — Tank Deliveries' },
+  ];
+  const VALID_CONSOLE_SECTIONS = new Set(SITE_CONSOLE_SECTIONS.map((s) => s.key));
 
   function effectiveFuelRateCents(row) {
     if (!row) return 0;
@@ -685,6 +721,7 @@
 
   // Main Fuel Operations Workspace
   async function renderFuelOperations(content) {
+    const myRenderSeq = ++_fuelOpsRenderSeq;
     const hashParts = (location.hash || '').split('?');
     const queryParams = new URLSearchParams(hashParts[1] || '');
     const fuelScope = (typeof ME === 'object' && ME && ME.fuelScope) ? ME.fuelScope : {};
@@ -722,7 +759,10 @@
 
     let activeTab = queryParams.get('tab') || (isPumpOnly ? 'site-console' : (allowedTabs[0] || 'site-console'));
     if (!allowedTabs.includes(activeTab)) activeTab = allowedTabs[0] || 'site-console';
+    let activeConsoleSection = queryParams.get('section') || 'issue-queue';
+    if (!VALID_CONSOLE_SECTIONS.has(activeConsoleSection)) activeConsoleSection = 'issue-queue';
     let selectedVehicleCode = queryParams.get('vehicle') || '';
+    let activeConsoleRefreshFn = null;
 
     if (isPumpOnly) {
       content.innerHTML = `
@@ -730,7 +770,7 @@
           <div>
             <h1 style="margin:0;font-size:22px;font-weight:800">⛽ Site Pump Operator Console</h1>
             <p class="muted" style="margin:4px 0 0 0;font-size:12.5px">
-              <b>4 Authorized Sections:</b> 1) Fuel Issue (Approved Queue) · 2) Fuel Issue History &amp; Admin Change Requests · 3) Fuel Add to Tank · 4) Fuel Add History
+              <b>4 Authorized Sections:</b> 1) Fuel Issue (Approved Queue) · 2) Fuel Add to Tank · 3) Fuel Issue History · 4) Fuel Add History
             </p>
           </div>
           <span class="badge blue" style="font-size:12px;padding:5px 10px">🔒 Site-Locked Pump Operator</span>
@@ -1320,14 +1360,477 @@
     }
 
     // =========================================================================
-    // TAB 3: SITE FUEL OPERATORS CONSOLE (4 Dedicated Sections for Pump Operator)
+    // TAB 3: SITE FUEL OPERATORS CONSOLE (4 Navigable Sections for Pump Operator)
     // =========================================================================
     async function renderSiteConsoleTab(box) {
-      box.innerHTML = `<div class="card" style="padding:24px;text-align:center" class="muted">Loading Site Fuel Operator Console...</div>`;
+      box.innerHTML = `<div class="card muted" style="padding:24px;text-align:center">Loading Site Fuel Operator Console...</div>`;
       let selectedTankId = '';
       let selectedProjectId = '';
+      let latestConsoleState = null;
 
-      async function loadConsole() {
+      function syncConsoleUrl(secKey) {
+        const nextHash = `#/fuel?tab=site-console&section=${encodeURIComponent(secKey)}`;
+        try {
+          if (location.hash !== nextHash && typeof history !== 'undefined' && typeof history.replaceState === 'function') {
+            history.replaceState(null, '', nextHash);
+          }
+        } catch (_) {}
+        if (window.WONav && typeof window.WONav.syncShell === 'function') {
+          window.WONav.syncShell('fuel', nextHash, []);
+        }
+      }
+
+      function isRefuelFormDirty() {
+        if (activeConsoleSection !== 'fuel-add') return false;
+        const form = qs('#sc_form_refuel', box);
+        if (!form) return false;
+        const focusedInside = document.activeElement && form.contains(document.activeElement);
+        const litresVal = (qs('#sc_del_litres', form) && qs('#sc_del_litres', form).value || '').trim();
+        const invVal = (qs('#sc_del_inv', form) && qs('#sc_del_inv', form).value || '').trim();
+        const noteVal = (qs('#sc_del_note', form) && qs('#sc_del_note', form).value || '').trim();
+        return Boolean(focusedInside || litresVal || invVal || noteVal);
+      }
+
+      function buildTransfersBannerHtml(activeTank, allOpenTransfers, canRevTt) {
+        if (!allOpenTransfers.length) return '';
+        return `
+          <div class="card" style="padding:14px;margin-bottom:14px;border:1px solid rgba(124,58,237,0.3);background:rgba(124,58,237,0.03)">
+            <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px">
+              <div>
+                <h3 style="margin:0;font-size:15px">🔄 Bulk Tank-to-Tank Transfers (${allOpenTransfers.length} open)</h3>
+                <div class="muted" style="font-size:11px">Incoming bulk loads to offload into <b>${esc(activeTank ? activeTank.name : 'this tank')}</b> &amp; outgoing loads to dispatch</div>
+              </div>
+              <a href="#/transport-fuel?tab=transfers" class="btn sm">Open Full Transfer Console →</a>
+            </div>
+            <div style="overflow-x:auto">
+              <table class="table" style="width:100%;font-size:12px">
+                <thead>
+                  <tr><th>Transfer #</th><th>Direction</th><th>From → To Tank</th><th>Bowser / Seal</th><th style="text-align:right">Qty (L)</th><th>Status</th><th></th></tr>
+                </thead>
+                <tbody>
+                  ${allOpenTransfers.map((tr) => {
+                    const isIncoming = activeTank && String(tr.dest_tank_id) === String(activeTank.id);
+                    const qty = tr.dispatched_litres || tr.approved_litres || tr.requested_litres || 0;
+                    const stMap = {
+                      PENDING: '<span class="badge warn">AWAITING TRANSPORT</span>',
+                      APPROVED: '<span class="badge blue">READY TO DISPATCH</span>',
+                      IN_TRANSIT: '<span class="badge" style="background:#7c3aed;color:#fff">🚚 IN TRANSIT</span>',
+                    };
+                    return `
+                      <tr>
+                        <td><div style="font-family:monospace;font-weight:700">${esc(tr.transfer_no)}</div></td>
+                        <td>${isIncoming ? '<span class="badge ok">📥 INCOMING</span>' : '<span class="badge warn">🚚 OUTGOING</span>'}</td>
+                        <td><b>${esc(tr.source_tank_name)}</b> → <b>${esc(tr.dest_tank_name)}</b></td>
+                        <td>${(tr.bowser_code || tr.bowser_display) ? vehBadge({ code: tr.bowser_code, ec_code: tr.bowser_ec_code, registration: tr.bowser_registration, asset_display: tr.bowser_display }) : '<span class="muted">Pending Transport</span>'}${tr.seal_no ? `<div class="muted" style="font-size:10.5px">Seal: ${esc(tr.seal_no)}</div>` : ''}</td>
+                        <td style="text-align:right;font-weight:700">${fmtNum(qty, 1)} L</td>
+                        <td>${stMap[tr.status] || `<span class="badge">${esc(tr.status)}</span>`}</td>
+                        <td style="white-space:nowrap;text-align:right">
+                          ${tr.status === 'PENDING' && canRevTt ? `<button class="btn sm primary sc-tt-review" data-id="${esc(tr.id)}">🛡️ Review</button>` : ''}
+                          ${!isIncoming && tr.status === 'APPROVED' && (canIssueFuel || canRefillTank || isAdm) ? `<button class="btn sm primary sc-tt-dispatch" data-id="${esc(tr.id)}">🚚 Dispatch</button>` : ''}
+                          ${isIncoming && tr.status === 'IN_TRANSIT' && (canRefillTank || canIssueFuel || isAdm) ? `<button class="btn sm sc-tt-receive" data-id="${esc(tr.id)}" style="background:#059669;color:#fff;border-color:#059669">📥 Confirm Receipt</button>` : ''}
+                          ${(tr.status === 'PENDING' || tr.status === 'APPROVED' || (tr.status === 'IN_TRANSIT' && isAdm)) ? `<button class="btn sm sc-tt-cancel" data-id="${esc(tr.id)}">Cancel</button>` : ''}
+                        </td>
+                      </tr>
+                    `;
+                  }).join('')}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        `;
+      }
+
+      function buildSectionPanelHtml(st) {
+        const { data, activeTank, defaultRateRs, todayStr, myCorrs, deliveries, allOpenTransfers, canRevTt } = st;
+        const pendingReqs = data.pendingPumpRequests || [];
+        const recentIssues = data.recentIssues || [];
+
+        if (activeConsoleSection === 'fuel-add') {
+          return `
+            ${buildTransfersBannerHtml(activeTank, allOpenTransfers, canRevTt)}
+            <!-- SECTION 2: Fuel Add Section (Receive Bulk Fuel into Tank) -->
+            <div class="card" style="padding:18px">
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;gap:8px;flex-wrap:wrap">
+                <div>
+                  <h3 style="margin:0 0 2px 0;font-size:15.5px">🚛 2. Fuel Add Section — Receive Fuel into Tank</h3>
+                  <div class="muted" style="font-size:11.5px">Add received bulk fuel deliveries into <b>${esc(activeTank ? activeTank.name : 'assigned tank')}</b></div>
+                </div>
+                ${(canRefillTank || canRaiseReq || isAdm) ? '<button type="button" class="btn sm" id="sc_btn_req_transfer">🔄 Request Bulk Fuel from Tank</button>' : ''}
+              </div>
+              ${canRefillTank ? `
+              <form id="sc_form_refuel" style="display:flex;flex-direction:column;gap:12px;max-width:860px">
+                <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(220px, 1fr));gap:10px">
+                  <div>
+                    <label style="font-size:11.5px;font-weight:600">Litres Received *</label>
+                    <input type="number" step="1" min="1" id="sc_del_litres" required class="input sm" placeholder="e.g. 6600" style="width:100%">
+                  </div>
+                  <div>
+                    <label style="font-size:11.5px;font-weight:600">Rate / L (Rs)</label>
+                    <input type="number" step="0.01" min="1" id="sc_del_price" class="input sm" value="${defaultRateRs}" style="width:100%">
+                  </div>
+                </div>
+                <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(200px, 1fr));gap:10px">
+                  <div>
+                    <label style="font-size:11.5px;font-weight:600">Supplier / Ceypetco</label>
+                    <input type="text" id="sc_del_sup" class="input sm" value="Ceypetco Bulk" style="width:100%">
+                  </div>
+                  <div>
+                    <label style="font-size:11.5px;font-weight:600">Invoice / Bowser No</label>
+                    <input type="text" id="sc_del_inv" class="input sm" placeholder="INV-..." style="width:100%">
+                  </div>
+                  <div>
+                    <label style="font-size:11.5px;font-weight:600">Delivery Date</label>
+                    <input type="date" id="sc_del_date" class="input sm" value="${todayStr}" style="width:100%">
+                  </div>
+                </div>
+                <div>
+                  <label style="font-size:11.5px;font-weight:600">Remarks / Bowser Seal Note (optional)</label>
+                  <input type="text" id="sc_del_note" class="input sm" placeholder="e.g. Verified seal & dip before offload" style="width:100%">
+                </div>
+                <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+                  <button type="submit" class="btn sm" style="background:#059669;color:#fff;border-color:#059669">📥 Add Received Fuel to Tank</button>
+                  <button type="button" class="btn sm sc-jump-section" data-section="add-history">📜 View Tank Deliveries (${deliveries.length}) →</button>
+                </div>
+              </form>` : `<div class="muted" style="padding:16px">Your account does not have permission to add bulk fuel deliveries.</div>`}
+            </div>
+          `;
+        }
+
+        if (activeConsoleSection === 'issue-history') {
+          return `
+            <!-- SECTION 3: Fuel Issue History -->
+            <div class="card" style="padding:16px;margin-bottom:14px">
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;flex-wrap:wrap;gap:6px">
+                <div>
+                  <h3 style="margin:0;font-size:15.5px">📋 3. Fuel Issue History (${recentIssues.length})</h3>
+                  <div class="muted" style="font-size:11.5px">Need to change or cancel a past issue? Click <b>Req Change</b> to notify Admin.</div>
+                </div>
+              </div>
+              <div style="max-height:540px;overflow:auto">
+                <table class="table" style="width:100%;font-size:12px">
+                  <thead>
+                    <tr><th>Date</th><th>Slip / Req</th><th>Vehicle</th><th style="text-align:right">Litres</th><th style="text-align:right">Cost</th><th>Meter</th><th>Driver</th><th></th></tr>
+                  </thead>
+                  <tbody>
+                    ${recentIssues.length ? recentIssues.map((r, idx) => {
+                      const isVoid = r.is_voided === 1;
+                      const corrTag = r.correction_status === 'PENDING'
+                        ? '<span class="badge warn" style="font-size:9.5px;margin-left:3px">⏳ Admin Review</span>'
+                        : (r.correction_status === 'APPROVED' ? '<span class="badge ok" style="font-size:9.5px;margin-left:3px">✓ Changed</span>' : '');
+                      const vehHtml = (!isPumpOnly && canViewReports)
+                        ? `<a href="#" data-nolink class="sc-veh-360" data-code="${esc(r.asset_code)}" style="font-weight:700">${vehBadge(r, { stacked: true })}</a>`
+                        : vehBadge(r, { stacked: true });
+                      return `
+                        <tr style="${isVoid ? 'opacity:0.55;background:rgba(239,68,68,0.05)' : ''}">
+                          <td style="white-space:nowrap">${esc(String(r.issue_date || '').slice(0, 10))}</td>
+                          <td style="font-family:monospace;font-size:11px">
+                            <div>${esc(r.issue_no || r.id.slice(0, 8))}</div>
+                            ${r.request_no ? `<div class="muted" style="font-size:10px">${esc(r.request_no)}</div>` : ''}
+                          </td>
+                          <td>${vehHtml}${isVoid ? ' <span class="badge danger" style="font-size:9.5px">VOID</span>' : ''}${corrTag}</td>
+                          <td style="text-align:right;font-weight:700;white-space:nowrap">${fmtNum(r.litres, 1)} L</td>
+                          <td style="text-align:right;white-space:nowrap">${fmtLkr(Number(r.total_cost_cents || r.cost_cents || 0) / 100)}</td>
+                          <td>${r.meter_faulty ? `<span class="badge warn" title="${esc(r.meter_fault_reason || 'Meter Faulty')}">⚠️ FAULTY</span>` : (r.meter_reading ? fmtNum(r.meter_reading, 1) : '—')}</td>
+                          <td>${esc(r.driver_name || '—')}</td>
+                          <td style="white-space:nowrap">
+                            ${!isVoid && canReqCorr && r.correction_status !== 'PENDING'
+                              ? `<button class="btn sm sc-adj-btn" data-idx="${idx}" style="padding:2px 7px;font-size:11px">✏️ ${isAdm ? 'Adjust' : 'Req Change'}</button>`
+                              : (r.correction_status === 'PENDING' ? '<span class="muted" style="font-size:10.5px">Pending</span>' : '')}
+                          </td>
+                        </tr>
+                      `;
+                    }).join('') : '<tr><td colspan="8" class="muted" style="text-align:center;padding:24px">No fuel issues recorded on this tank yet</td></tr>'}
+                  </tbody>
+                </table>
+              </div>
+
+              ${myCorrs.length ? `
+                <div style="margin-top:14px;padding-top:12px;border-top:1px dashed var(--border)">
+                  <div style="font-size:12.5px;font-weight:700;margin-bottom:8px">📩 Issue Change Requests Sent to Admin (${myCorrs.length})</div>
+                  <div style="max-height:240px;overflow:auto">
+                    <table class="table" style="width:100%;font-size:11.5px">
+                      <thead>
+                        <tr><th>Date</th><th>Vehicle / Slip</th><th>Change</th><th>Reason / Admin Note</th><th>Status</th></tr>
+                      </thead>
+                      <tbody>
+                        ${myCorrs.map((mc) => {
+                          const stBadge = mc.status === 'APPROVED'
+                            ? '<span class="badge ok">APPROVED</span>'
+                            : (mc.status === 'REJECTED' ? '<span class="badge danger">REJECTED</span>' : '<span class="badge warn">PENDING ADMIN</span>');
+                          return `
+                            <tr>
+                              <td style="white-space:nowrap">${esc(String(mc.requested_at || '').slice(0, 10))}</td>
+                              <td>${vehBadge(mc, { stacked: true })}<div class="muted" style="font-size:10px">${esc(mc.issue_no || '')}</div></td>
+                              <td><span class="badge" style="font-size:10px">${esc(mc.correction_type || 'EDIT')}</span> ${fmtNum(mc.before_litres, 1)}→<b>${fmtNum(mc.after_litres, 1)}L</b></td>
+                              <td><div>${esc(mc.reason || '—')}</div>${mc.review_note ? `<div class="muted" style="font-size:10px">Admin: ${esc(mc.review_note)}</div>` : ''}</td>
+                              <td>${stBadge}</td>
+                            </tr>
+                          `;
+                        }).join('')}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              ` : ''}
+            </div>
+          `;
+        }
+
+        if (activeConsoleSection === 'add-history') {
+          return `
+            <!-- SECTION 4: Fuel Add History (Tank Deliveries) -->
+            <div class="card" style="padding:16px">
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:8px;flex-wrap:wrap">
+                <div>
+                  <h3 style="margin:0;font-size:15.5px">📜 4. Fuel Add History — Tank Deliveries (${deliveries.length})</h3>
+                  <div class="muted" style="font-size:11.5px">Received bulk fuel stock added into <b>${esc(activeTank ? activeTank.name : 'this tank')}</b></div>
+                </div>
+                ${canRefillTank ? '<button type="button" class="btn sm primary sc-jump-section" data-section="fuel-add">+ Receive Fuel into Tank</button>' : ''}
+              </div>
+              <div style="max-height:540px;overflow:auto">
+                <table class="table" style="width:100%;font-size:12px">
+                  <thead>
+                    <tr><th>Date</th><th style="text-align:right">Litres Added</th><th>Fuel</th><th>Supplier / Invoice</th><th style="text-align:right">Total Cost</th><th>Received By</th></tr>
+                  </thead>
+                  <tbody>
+                    ${deliveries.length ? deliveries.map((d) => `
+                      <tr>
+                        <td style="white-space:nowrap">${esc(String(d.delivery_date || '').slice(0, 10))}</td>
+                        <td style="text-align:right;font-weight:800;color:#059669;white-space:nowrap">+${fmtNum(d.litres, 1)} L</td>
+                        <td>${esc(FUEL_LABELS[d.fuel_type] || d.fuel_type || 'Auto Diesel')}</td>
+                        <td>
+                          <div style="font-weight:600">${esc(d.supplier || 'Bulk Delivery')}</div>
+                          ${d.invoice_number ? `<div class="muted" style="font-size:10.5px;font-family:monospace">${esc(d.invoice_number)}</div>` : ''}
+                          ${d.notes ? `<div class="muted" style="font-size:10.5px">${esc(d.notes)}</div>` : ''}
+                        </td>
+                        <td style="text-align:right;white-space:nowrap">${d.cost_cents ? fmtLkr(Number(d.cost_cents) / 100) : '—'}</td>
+                        <td>${esc(d.receiver_name || 'Operator')}</td>
+                      </tr>
+                    `).join('') : '<tr><td colspan="6" class="muted" style="text-align:center;padding:24px">No bulk fuel deliveries logged for this tank yet</td></tr>'}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          `;
+        }
+
+        // DEFAULT SECTION 1: Fuel Issue Section — Approved Queue (with Request Date & Time in SLST)
+        return `
+          ${buildTransfersBannerHtml(activeTank, allOpenTransfers, canRevTt)}
+          <!-- SECTION 1: Fuel Issue (Approved Requests Queue — No Request, No Issue) -->
+          <div class="card" style="padding:16px;margin-bottom:14px">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:8px;flex-wrap:wrap">
+              <div>
+                <h3 style="margin:0;font-size:15.5px">⛽ 1. Fuel Issue Section — Approved Queue (${pendingReqs.length})</h3>
+                <div class="muted" style="font-size:11.5px">No Request, No Issue · Dispense fuel only against approved requests for this tank (times shown in SLST)</div>
+              </div>
+              ${canRaiseReq ? '<a href="#/transport-fuel" class="btn sm primary">+ Raise Fuel Request</a>' : ''}
+            </div>
+            <div style="max-height:520px;overflow:auto">
+              ${pendingReqs.length ? `
+                <table class="table" style="width:100%;font-size:12px">
+                  <thead>
+                    <tr>
+                      <th>Req #</th>
+                      <th>Request Date &amp; Time</th>
+                      <th>Vehicle / Chart</th>
+                      <th style="text-align:right">Rec / Req</th>
+                      <th></th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    ${pendingReqs.map((reqItem) => `
+                      <tr>
+                        <td>
+                          <div style="font-family:monospace;font-weight:700">${esc(reqItem.request_no)}</div>
+                          <div class="muted" style="font-size:10.5px">${esc(reqItem.driver_name || '—')}</div>
+                        </td>
+                        <td>
+                          ${fmtReqDateTimeCell(reqItem.requested_at, reqItem.approved_at)}
+                        </td>
+                        <td>
+                          ${vehBadge(reqItem, { stacked: true })}
+                          <div class="muted" style="font-size:10.5px;margin-top:2px">RC:${esc(reqItem.running_chart_no || 'Site Log')} · ${reqItem.meter_faulty ? `<span class="badge warn" title="${esc(reqItem.meter_fault_reason || '')}">⚠️ FAULTY</span>` : (reqItem.meter_reading ? fmtNum(reqItem.meter_reading, 1) : '—')}</div>
+                        </td>
+                        <td style="text-align:right">
+                          <div style="color:#0369a1;font-weight:700">${reqItem.recommended_litres != null ? fmtNum(reqItem.recommended_litres, 1) + 'L rec' : 'No norm'}</div>
+                          <div>${reqItem.is_full_tank ? '<span class="badge" style="background:#7c3aed;color:#fff;font-size:10px">FULL TANK</span>' : `<b>${fmtNum(reqItem.approved_litres || reqItem.requested_litres, 1)} L app</b>`}</div>
+                        </td>
+                        <td style="text-align:right;white-space:nowrap">
+                          ${canIssueFuel ? `<button class="btn sm primary sc-pump-dispense" data-req-id="${esc(reqItem.id)}">⛽ ${reqItem.is_full_tank ? 'Full Tank Qty' : 'Dispense'}</button>` : ''}
+                        </td>
+                      </tr>
+                    `).join('')}
+                  </tbody>
+                </table>
+              ` : `
+                <div class="muted" style="padding:28px;text-align:center;border:1px dashed var(--border);border-radius:8px">
+                  No approved Fuel Requests awaiting pump dispatch for <b>${esc(activeTank ? activeTank.name : 'this pump')}</b>.<br>
+                  ${canRaiseReq
+                    ? '<a href="#/transport-fuel" style="font-weight:600">Create a Transport Fuel &amp; Running Chart Request →</a>'
+                    : '<span style="font-size:11.5px">Ask your Site Fuel Requester to raise a fuel request first.</span>'}
+                </div>
+              `}
+            </div>
+          </div>
+
+          ${!isPumpOnly ? `
+          <!-- Vehicles Assigned to Site (for Fuel Officers / Managers / Admins) -->
+          <div class="card" style="padding:14px">
+            <h3 style="margin:0 0 8px 0;font-size:14px">🚜 Vehicles Assigned to Site (${(data.siteVehicles || []).length})</h3>
+            <div style="max-height:260px;overflow-y:auto">
+              <table class="table" style="width:100%;font-size:12px">
+                <thead>
+                  <tr><th>E&amp;C No</th><th>Vehicle Reg No</th><th>Category</th><th>Hours/KM</th><th></th></tr>
+                </thead>
+                <tbody>
+                  ${(data.siteVehicles || []).length ? data.siteVehicles.map((v) => {
+                    const vid = typeof window.resolveVehicleIdentity === 'function' ? window.resolveVehicleIdentity(v) : { ec_code: v.code, registration: v.registration };
+                    return `
+                    <tr>
+                      <td><a href="#" data-nolink class="sc-veh-360" data-code="${esc(v.code)}" style="font-weight:700">${esc(vid.ec_code || v.code)}</a></td>
+                      <td>${esc(vid.registration || v.registration || '—')}</td>
+                      <td>${esc(v.category || '—')}</td>
+                      <td>${v.current_hours ? fmtNum(v.current_hours, 0) : '—'}</td>
+                      <td>${canRaiseReq ? `<button class="btn sm sc-quick-pick" data-code="${esc(v.code)}" style="padding:2px 6px;font-size:11px">Request Fuel</button>` : ''}</td>
+                    </tr>
+                  `; }).join('') : '<tr><td colspan="5" class="muted" style="text-align:center;padding:16px">No vehicles currently allocated to this site</td></tr>'}
+                </tbody>
+              </table>
+            </div>
+          </div>` : ''}
+        `;
+      }
+
+      function bindPanelHandlers(st) {
+        const panel = qs('#sc_section_panel', box);
+        if (!panel) return;
+        const { data, activeTank, defaultRateRs, allOpenTransfers } = st;
+
+        qsa('.sc-jump-section', panel).forEach((btn) => {
+          btn.onclick = () => switchConsoleSection(btn.getAttribute('data-section'));
+        });
+        qsa('.sc-quick-pick', panel).forEach((b) => {
+          b.onclick = () => {
+            const code = b.getAttribute('data-code') || '';
+            location.hash = `#/transport-fuel?tab=request${code ? '&vehicle=' + encodeURIComponent(code) : ''}`;
+          };
+        });
+        qsa('.sc-pump-dispense', panel).forEach((b) => {
+          b.onclick = () => {
+            const reqObj = (data.pendingPumpRequests || []).find((x) => x.id === b.getAttribute('data-req-id'));
+            if (reqObj) {
+              window.openPumpDispatchModal(reqObj, () => {
+                loadConsole();
+                refreshKpis();
+              });
+            }
+          };
+        });
+        const reqTtBtn = qs('#sc_btn_req_transfer', panel);
+        if (reqTtBtn) {
+          reqTtBtn.onclick = () => {
+            if (typeof window.openTankTransferRequestModal === 'function') {
+              window.openTankTransferRequestModal({ destTankId: activeTank ? activeTank.id : undefined }, () => {
+                loadConsole();
+                refreshKpis();
+              });
+            }
+          };
+        }
+        qsa('.sc-tt-review', panel).forEach((b) => {
+          b.onclick = () => {
+            const tr = allOpenTransfers.find((x) => x.id === b.getAttribute('data-id'));
+            if (tr && typeof window.openTankTransferReviewModal === 'function') {
+              window.openTankTransferReviewModal(tr, null, () => { loadConsole(); refreshKpis(); });
+            }
+          };
+        });
+        qsa('.sc-tt-dispatch', panel).forEach((b) => {
+          b.onclick = () => {
+            const tr = allOpenTransfers.find((x) => x.id === b.getAttribute('data-id'));
+            if (tr && typeof window.openTankTransferDispatchModal === 'function') {
+              window.openTankTransferDispatchModal(tr, null, () => { loadConsole(); refreshKpis(); });
+            }
+          };
+        });
+        qsa('.sc-tt-receive', panel).forEach((b) => {
+          b.onclick = () => {
+            const tr = allOpenTransfers.find((x) => x.id === b.getAttribute('data-id'));
+            if (tr && typeof window.openTankTransferReceiveModal === 'function') {
+              window.openTankTransferReceiveModal(tr, () => { loadConsole(); refreshKpis(); });
+            }
+          };
+        });
+        qsa('.sc-tt-cancel', panel).forEach((b) => {
+          b.onclick = () => {
+            const tr = allOpenTransfers.find((x) => x.id === b.getAttribute('data-id'));
+            if (tr && typeof window.openTankTransferCancelModal === 'function') {
+              window.openTankTransferCancelModal(tr, () => { loadConsole(); refreshKpis(); });
+            }
+          };
+        });
+        qsa('.sc-veh-360', panel).forEach((a) => {
+          a.onclick = () => switchTab('vehicle-360', a.getAttribute('data-code'));
+        });
+        qsa('.sc-adj-btn', panel).forEach((b) => {
+          b.onclick = () => {
+            const row = (data.recentIssues || [])[Number(b.getAttribute('data-idx'))];
+            if (row) window.openFuelCorrectionModal(row, () => loadConsole());
+          };
+        });
+
+        const refuelForm = qs('#sc_form_refuel', panel);
+        if (refuelForm) {
+          refuelForm.onsubmit = async (e) => {
+            e.preventDefault();
+            if (!activeTank) return notify('Select a tank first');
+            try {
+              await api('/fuel/site-console/refuel', {
+                method: 'POST',
+                body: {
+                  tankId: activeTank.id,
+                  litresDelivered: Number(qs('#sc_del_litres', panel).value),
+                  pricePerLitreCents: Math.round(Number(qs('#sc_del_price', panel).value || defaultRateRs) * 100),
+                  supplierName: qs('#sc_del_sup', panel).value.trim(),
+                  invoiceNo: qs('#sc_del_inv', panel).value.trim(),
+                  deliveryDate: qs('#sc_del_date', panel).value,
+                  note: (qs('#sc_del_note', panel) && qs('#sc_del_note', panel).value.trim()) || undefined,
+                },
+              });
+              toast('Received fuel added to tank & logged in Fuel Add History!');
+              loadConsole();
+              refreshKpis();
+            } catch (err) {
+              notify('Delivery error: ' + err.message);
+            }
+          };
+        }
+      }
+
+      function updateSectionTabsDom() {
+        qsa('#sc_section_tabs button[data-section]', box).forEach((b) => {
+          const isAct = b.getAttribute('data-section') === activeConsoleSection;
+          b.classList.toggle('primary', isAct);
+          b.setAttribute('aria-selected', isAct ? 'true' : 'false');
+        });
+      }
+
+      function switchConsoleSection(secKey) {
+        if (!VALID_CONSOLE_SECTIONS.has(secKey)) secKey = 'issue-queue';
+        activeConsoleSection = secKey;
+        syncConsoleUrl(secKey);
+        updateSectionTabsDom();
+        if (latestConsoleState) {
+          const panel = qs('#sc_section_panel', box);
+          if (panel) {
+            panel.innerHTML = buildSectionPanelHtml(latestConsoleState);
+            bindPanelHandlers(latestConsoleState);
+          }
+        }
+      }
+
+      async function loadConsole({ fromLive = false } = {}) {
         try {
           const q = new URLSearchParams();
           if (selectedTankId) q.set('tankId', selectedTankId);
@@ -1370,9 +1873,54 @@
           const allOpenTransfers = [...incomingTransfers, ...outgoingTransfers];
           const canRevTt = isAdm || (typeof canDo === 'function' && canDo('fuel.approve_request', 'fuel.approve', 'fuel.transfer', 'fuel.tanks.manage'));
 
+          const queueCount = (data.pendingPumpRequests || []).length;
+          const issueCount = (data.recentIssues || []).length;
+          const deliveryCount = deliveries.length;
+
+          latestConsoleState = {
+            data, activeTank, activeProj, hideStock, scScope,
+            defaultRateRs, todayStr, stockPct, lockTankPicker,
+            myCorrs, deliveries, allOpenTransfers, canRevTt,
+          };
+
+          if (window.WONav && typeof window.WONav.setPumpSectionCounts === 'function') {
+            window.WONav.setPumpSectionCounts({
+              'issue-queue': queueCount,
+              'fuel-add': 0,
+              'issue-history': issueCount,
+              'add-history': deliveryCount,
+            });
+          }
+
+          // Preserve unsaved operator inputs in Section 2 when a background live Socket.IO event arrives
+          if (fromLive && isRefuelFormDirty() && qs('#sc_section_tabs', box)) {
+            const stockEl = qs('#sc_tank_stock_val', box);
+            const capEl = qs('#sc_tank_cap_val', box);
+            if (stockEl && !hideStock && activeTank && activeTank.current_litres != null) {
+              stockEl.textContent = `${fmtNum(activeTank.current_litres, 1)} L`;
+            }
+            if (capEl && !hideStock && activeTank) {
+              capEl.textContent = ` / ${fmtNum(activeTank.capacity_litres, 0)} L (${stockPct}%)`;
+            }
+            const qBadge = qs('[data-sc-badge="issue-queue"]', box);
+            if (qBadge) qBadge.textContent = String(queueCount);
+            const iBadge = qs('[data-sc-badge="issue-history"]', box);
+            if (iBadge) iBadge.textContent = String(issueCount);
+            const aBadge = qs('[data-sc-badge="add-history"]', box);
+            if (aBadge) aBadge.textContent = String(deliveryCount);
+            return;
+          }
+
+          const countForSection = (key) => {
+            if (key === 'issue-queue') return queueCount;
+            if (key === 'issue-history') return issueCount;
+            if (key === 'add-history') return deliveryCount;
+            return null;
+          };
+
           box.innerHTML = `
-            <!-- Site & Bowser Header Bar -->
-            <div class="card" style="padding:14px;margin-bottom:14px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;background:linear-gradient(90deg, rgba(16,185,129,0.08), rgba(37,99,235,0.05))">
+            <!-- Site & Bowser Header Bar (always pinned across all 4 sections) -->
+            <div class="card" style="padding:14px;margin-bottom:12px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;background:linear-gradient(90deg, rgba(16,185,129,0.08), rgba(37,99,235,0.05))">
               <div>
                 <div style="font-size:11px;font-weight:700;color:#047857;text-transform:uppercase">🏗️ Active Site Tank / Pump</div>
                 <div style="font-size:18px;font-weight:800;margin-top:2px">
@@ -1391,290 +1939,34 @@
                 ${!hideStock && activeTank && activeTank.current_litres != null ? `
                   <div class="card" style="padding:6px 12px;margin:0;background:#fff;border:1px solid #10b981">
                     <span class="muted" style="font-size:11px">Current Tank Stock:</span>
-                    <b style="font-size:15px;color:#047857;margin-left:6px">${fmtNum(activeTank.current_litres, 1)} L</b>
-                    <span class="muted" style="font-size:11px"> / ${fmtNum(activeTank.capacity_litres, 0)} L (${stockPct}%)</span>
+                    <b id="sc_tank_stock_val" style="font-size:15px;color:#047857;margin-left:6px">${fmtNum(activeTank.current_litres, 1)} L</b>
+                    <span id="sc_tank_cap_val" class="muted" style="font-size:11px"> / ${fmtNum(activeTank.capacity_litres, 0)} L (${stockPct}%)</span>
                   </div>
                 ` : (hideStock ? `<span class="badge warn">🔒 Tank Stock Hidden by Admin Policy</span>` : '')}
               </div>
             </div>
 
-            ${allOpenTransfers.length ? `
-              <div class="card" style="padding:14px;margin-bottom:14px;border:1px solid rgba(124,58,237,0.3);background:rgba(124,58,237,0.03)">
-                <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px">
-                  <div>
-                    <h3 style="margin:0;font-size:15px">🔄 Bulk Tank-to-Tank Transfers (${allOpenTransfers.length} open)</h3>
-                    <div class="muted" style="font-size:11px">Incoming bulk loads to offload into <b>${esc(activeTank ? activeTank.name : 'this tank')}</b> &amp; outgoing loads to dispatch</div>
-                  </div>
-                  <a href="#/transport-fuel?tab=transfers" class="btn sm">Open Full Transfer Console →</a>
-                </div>
-                <div style="overflow-x:auto">
-                  <table class="table" style="width:100%;font-size:12px">
-                    <thead>
-                      <tr><th>Transfer #</th><th>Direction</th><th>From → To Tank</th><th>Bowser / Seal</th><th style="text-align:right">Qty (L)</th><th>Status</th><th></th></tr>
-                    </thead>
-                    <tbody>
-                      ${allOpenTransfers.map((tr) => {
-                        const isIncoming = activeTank && String(tr.dest_tank_id) === String(activeTank.id);
-                        const qty = tr.dispatched_litres || tr.approved_litres || tr.requested_litres || 0;
-                        const stMap = {
-                          PENDING: '<span class="badge warn">AWAITING TRANSPORT</span>',
-                          APPROVED: '<span class="badge blue">READY TO DISPATCH</span>',
-                          IN_TRANSIT: '<span class="badge" style="background:#7c3aed;color:#fff">🚚 IN TRANSIT</span>',
-                        };
-                        return `
-                          <tr>
-                            <td><div style="font-family:monospace;font-weight:700">${esc(tr.transfer_no)}</div></td>
-                            <td>${isIncoming ? '<span class="badge ok">📥 INCOMING</span>' : '<span class="badge warn">🚚 OUTGOING</span>'}</td>
-                            <td><b>${esc(tr.source_tank_name)}</b> → <b>${esc(tr.dest_tank_name)}</b></td>
-                            <td>${(tr.bowser_code || tr.bowser_display) ? vehBadge({ code: tr.bowser_code, ec_code: tr.bowser_ec_code, registration: tr.bowser_registration, asset_display: tr.bowser_display }) : '<span class="muted">Pending Transport</span>'}${tr.seal_no ? `<div class="muted" style="font-size:10.5px">Seal: ${esc(tr.seal_no)}</div>` : ''}</td>
-                            <td style="text-align:right;font-weight:700">${fmtNum(qty, 1)} L</td>
-                            <td>${stMap[tr.status] || `<span class="badge">${esc(tr.status)}</span>`}</td>
-                            <td style="white-space:nowrap;text-align:right">
-                              ${tr.status === 'PENDING' && canRevTt ? `<button class="btn sm primary sc-tt-review" data-id="${esc(tr.id)}">🛡️ Review</button>` : ''}
-                              ${!isIncoming && tr.status === 'APPROVED' && (canIssueFuel || canRefillTank || isAdm) ? `<button class="btn sm primary sc-tt-dispatch" data-id="${esc(tr.id)}">🚚 Dispatch</button>` : ''}
-                              ${isIncoming && tr.status === 'IN_TRANSIT' && (canRefillTank || canIssueFuel || isAdm) ? `<button class="btn sm sc-tt-receive" data-id="${esc(tr.id)}" style="background:#059669;color:#fff;border-color:#059669">📥 Confirm Receipt</button>` : ''}
-                              ${(tr.status === 'PENDING' || tr.status === 'APPROVED' || (tr.status === 'IN_TRANSIT' && isAdm)) ? `<button class="btn sm sc-tt-cancel" data-id="${esc(tr.id)}">Cancel</button>` : ''}
-                            </td>
-                          </tr>
-                        `;
-                      }).join('')}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-            ` : ''}
-
-            <!-- TOP ROW: Section 1 (Fuel Issue) & Section 2 (Fuel Add to Tank) -->
-            <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(380px, 1fr));gap:14px;margin-bottom:16px">
-              <!-- SECTION 1: Fuel Issue (Approved Requests Queue — No Request, No Issue) -->
-              <div class="card" style="padding:16px">
-                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:8px;flex-wrap:wrap">
-                  <div>
-                    <h3 style="margin:0;font-size:15px">⛽ 1. Fuel Issue Section — Approved Queue (${(data.pendingPumpRequests || []).length})</h3>
-                    <div class="muted" style="font-size:11px">No Request, No Issue · Dispense fuel only against approved requests for this tank</div>
-                  </div>
-                  ${canRaiseReq ? '<a href="#/transport-fuel" class="btn sm primary">+ Raise Fuel Request</a>' : ''}
-                </div>
-                <div style="max-height:300px;overflow-y:auto">
-                  ${(data.pendingPumpRequests || []).length ? `
-                    <table class="table" style="width:100%;font-size:12px">
-                      <thead>
-                        <tr><th>Req #</th><th>Vehicle / Chart</th><th style="text-align:right">Rec / Req</th><th></th></tr>
-                      </thead>
-                      <tbody>
-                        ${(data.pendingPumpRequests || []).map((reqItem) => `
-                          <tr>
-                            <td>
-                              <div style="font-family:monospace;font-weight:700">${esc(reqItem.request_no)}</div>
-                              <div class="muted" style="font-size:10.5px">${esc(reqItem.driver_name || '—')}</div>
-                            </td>
-                            <td>
-                              ${vehBadge(reqItem, { stacked: true })}
-                              <div class="muted" style="font-size:10.5px;margin-top:2px">RC:${esc(reqItem.running_chart_no || 'Site Log')} · ${reqItem.meter_faulty ? `<span class="badge warn" title="${esc(reqItem.meter_fault_reason || '')}">⚠️ FAULTY</span>` : (reqItem.meter_reading ? fmtNum(reqItem.meter_reading, 1) : '—')}</div>
-                            </td>
-                            <td style="text-align:right">
-                              <div style="color:#0369a1;font-weight:700">${reqItem.recommended_litres != null ? fmtNum(reqItem.recommended_litres, 1) + 'L rec' : 'No norm'}</div>
-                              <div>${reqItem.is_full_tank ? '<span class="badge" style="background:#7c3aed;color:#fff;font-size:10px">FULL TANK</span>' : `<b>${fmtNum(reqItem.approved_litres || reqItem.requested_litres, 1)} L app</b>`}</div>
-                            </td>
-                            <td style="text-align:right">
-                              ${canIssueFuel ? `<button class="btn sm primary sc-pump-dispense" data-req-id="${esc(reqItem.id)}">⛽ ${reqItem.is_full_tank ? 'Full Tank Qty' : 'Dispense'}</button>` : ''}
-                            </td>
-                          </tr>
-                        `).join('')}
-                      </tbody>
-                    </table>
-                  ` : `
-                    <div class="muted" style="padding:20px;text-align:center;border:1px dashed var(--border);border-radius:8px">
-                      No approved Fuel Requests awaiting pump dispatch for <b>${esc(activeTank ? activeTank.name : 'this pump')}</b>.<br>
-                      ${canRaiseReq
-                        ? '<a href="#/transport-fuel" style="font-weight:600">Create a Transport Fuel &amp; Running Chart Request →</a>'
-                        : '<span style="font-size:11.5px">Ask your Site Fuel Requester to raise a fuel request first.</span>'}
-                    </div>
-                  `}
-                </div>
-              </div>
-
-              <!-- SECTION 2: Fuel Add Section (Receive Bulk Fuel into Tank) -->
-              <div class="card" style="padding:16px">
-                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;gap:8px;flex-wrap:wrap">
-                  <div>
-                    <h3 style="margin:0 0 2px 0;font-size:15px">🚛 2. Fuel Add Section — Receive Fuel into Tank</h3>
-                    <div class="muted" style="font-size:11px">Add received bulk fuel deliveries into <b>${esc(activeTank ? activeTank.name : 'assigned tank')}</b></div>
-                  </div>
-                  ${(canRefillTank || canRaiseReq || isAdm) ? '<button type="button" class="btn sm" id="sc_btn_req_transfer">🔄 Request Bulk Fuel from Tank</button>' : ''}
-                </div>
-                ${canRefillTank ? `
-                <form id="sc_form_refuel" style="display:flex;flex-direction:column;gap:10px">
-                  <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
-                    <div>
-                      <label style="font-size:11px;font-weight:600">Litres Received *</label>
-                      <input type="number" step="1" min="1" id="sc_del_litres" required class="input sm" placeholder="e.g. 6600" style="width:100%">
-                    </div>
-                    <div>
-                      <label style="font-size:11px;font-weight:600">Rate / L (Rs)</label>
-                      <input type="number" step="0.01" min="1" id="sc_del_price" class="input sm" value="${defaultRateRs}" style="width:100%">
-                    </div>
-                  </div>
-                  <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px">
-                    <div>
-                      <label style="font-size:11px;font-weight:600">Supplier / Ceypetco</label>
-                      <input type="text" id="sc_del_sup" class="input sm" value="Ceypetco Bulk" style="width:100%">
-                    </div>
-                    <div>
-                      <label style="font-size:11px;font-weight:600">Invoice / Bowser No</label>
-                      <input type="text" id="sc_del_inv" class="input sm" placeholder="INV-..." style="width:100%">
-                    </div>
-                    <div>
-                      <label style="font-size:11px;font-weight:600">Delivery Date</label>
-                      <input type="date" id="sc_del_date" class="input sm" value="${todayStr}" style="width:100%">
-                    </div>
-                  </div>
-                  <div>
-                    <label style="font-size:11px;font-weight:600">Remarks / Bowser Seal Note (optional)</label>
-                    <input type="text" id="sc_del_note" class="input sm" placeholder="e.g. Verified seal & dip before offload" style="width:100%">
-                  </div>
-                  <button type="submit" class="btn sm" style="align-self:flex-start;background:#059669;color:#fff;border-color:#059669">📥 Add Received Fuel to Tank</button>
-                </form>` : `<div class="muted" style="padding:16px">Your account does not have permission to add bulk fuel deliveries.</div>`}
-              </div>
+            <!-- 4-Section Console Navigation Bar -->
+            <div class="tabs" id="sc_section_tabs" role="tablist" aria-label="Site Pump Console Sections" style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px;padding:8px 10px;background:var(--surface,#fff);border:1px solid var(--border);border-radius:10px">
+              ${SITE_CONSOLE_SECTIONS.map((sec) => {
+                const isAct = activeConsoleSection === sec.key;
+                const cnt = countForSection(sec.key);
+                const badgeBg = sec.key === 'issue-queue' && cnt > 0
+                  ? (isAct ? 'background:rgba(255,255,255,0.22);color:#fff' : 'background:#f59e0b;color:#fff')
+                  : (isAct ? 'background:rgba(255,255,255,0.22);color:#fff' : 'background:rgba(15,23,42,0.08);color:var(--text,#0f172a)');
+                return `
+                  <button type="button" role="tab" aria-selected="${isAct ? 'true' : 'false'}" class="btn sm ${isAct ? 'primary' : ''}" data-section="${esc(sec.key)}" style="display:inline-flex;align-items:center;gap:6px;padding:7px 12px;font-weight:600">
+                    <span>${sec.icon} ${esc(sec.shortLabel)}</span>
+                    ${cnt !== null ? `<span class="badge" data-sc-badge="${esc(sec.key)}" style="font-size:11px;padding:1px 7px;border-radius:999px;${badgeBg}">${cnt}</span>` : ''}
+                  </button>
+                `;
+              }).join('')}
             </div>
 
-            <!-- BOTTOM ROW: Section 3 (Fuel Issue History + Admin Change Requests) & Section 4 (Fuel Add History) -->
-            <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(420px, 1fr));gap:14px;margin-bottom:16px">
-              <!-- SECTION 3: Fuel Issue History -->
-              <div class="card" style="padding:14px">
-                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;flex-wrap:wrap;gap:6px">
-                  <div>
-                    <h3 style="margin:0;font-size:14.5px">📋 3. Fuel Issue History (${(data.recentIssues || []).length})</h3>
-                    <div class="muted" style="font-size:11px">Need to change or cancel a past issue? Click <b>Request Change</b> to notify Admin.</div>
-                  </div>
-                </div>
-                <div style="max-height:360px;overflow-y:auto">
-                  <table class="table" style="width:100%;font-size:12px">
-                    <thead>
-                      <tr><th>Date</th><th>Slip / Req</th><th>Vehicle</th><th style="text-align:right">Litres</th><th style="text-align:right">Cost</th><th>Meter</th><th>Driver</th><th></th></tr>
-                    </thead>
-                    <tbody>
-                      ${(data.recentIssues || []).length ? data.recentIssues.map((r, idx) => {
-                        const isVoid = r.is_voided === 1;
-                        const corrTag = r.correction_status === 'PENDING'
-                          ? '<span class="badge warn" style="font-size:9.5px;margin-left:3px">⏳ Admin Review</span>'
-                          : (r.correction_status === 'APPROVED' ? '<span class="badge ok" style="font-size:9.5px;margin-left:3px">✓ Changed</span>' : '');
-                        const vehHtml = (!isPumpOnly && canViewReports)
-                          ? `<a href="#" data-nolink class="sc-veh-360" data-code="${esc(r.asset_code)}" style="font-weight:700">${vehBadge(r, { stacked: true })}</a>`
-                          : vehBadge(r, { stacked: true });
-                        return `
-                          <tr style="${isVoid ? 'opacity:0.55;background:rgba(239,68,68,0.05)' : ''}">
-                            <td style="white-space:nowrap">${esc(String(r.issue_date || '').slice(0, 10))}</td>
-                            <td style="font-family:monospace;font-size:11px">
-                              <div>${esc(r.issue_no || r.id.slice(0, 8))}</div>
-                              ${r.request_no ? `<div class="muted" style="font-size:10px">${esc(r.request_no)}</div>` : ''}
-                            </td>
-                            <td>${vehHtml}${isVoid ? ' <span class="badge danger" style="font-size:9.5px">VOID</span>' : ''}${corrTag}</td>
-                            <td style="text-align:right;font-weight:700;white-space:nowrap">${fmtNum(r.litres, 1)} L</td>
-                            <td style="text-align:right;white-space:nowrap">${fmtLkr(Number(r.total_cost_cents || r.cost_cents || 0) / 100)}</td>
-                            <td>${r.meter_faulty ? `<span class="badge warn" title="${esc(r.meter_fault_reason || 'Meter Faulty')}">⚠️ FAULTY</span>` : (r.meter_reading ? fmtNum(r.meter_reading, 1) : '—')}</td>
-                            <td>${esc(r.driver_name || '—')}</td>
-                            <td style="white-space:nowrap">
-                              ${!isVoid && canReqCorr && r.correction_status !== 'PENDING'
-                                ? `<button class="btn sm sc-adj-btn" data-idx="${idx}" style="padding:2px 7px;font-size:11px">✏️ ${isAdm ? 'Adjust' : 'Req Change'}</button>`
-                                : (r.correction_status === 'PENDING' ? '<span class="muted" style="font-size:10.5px">Pending</span>' : '')}
-                            </td>
-                          </tr>
-                        `;
-                      }).join('') : '<tr><td colspan="8" class="muted" style="text-align:center;padding:18px">No fuel issues recorded on this tank yet</td></tr>'}
-                    </tbody>
-                  </table>
-                </div>
-
-                ${myCorrs.length ? `
-                  <div style="margin-top:12px;padding-top:10px;border-top:1px dashed var(--border)">
-                    <div style="font-size:12px;font-weight:700;margin-bottom:6px">📩 Issue Change Requests Sent to Admin (${myCorrs.length})</div>
-                    <div style="max-height:190px;overflow-y:auto">
-                      <table class="table" style="width:100%;font-size:11.5px">
-                        <thead>
-                          <tr><th>Date</th><th>Vehicle / Slip</th><th>Change</th><th>Reason / Admin Note</th><th>Status</th></tr>
-                        </thead>
-                        <tbody>
-                          ${myCorrs.map((mc) => {
-                            const st = mc.status === 'APPROVED'
-                              ? '<span class="badge ok">APPROVED</span>'
-                              : (mc.status === 'REJECTED' ? '<span class="badge danger">REJECTED</span>' : '<span class="badge warn">PENDING ADMIN</span>');
-                            return `
-                              <tr>
-                                <td style="white-space:nowrap">${esc(String(mc.requested_at || '').slice(0, 10))}</td>
-                                <td>${vehBadge(mc, { stacked: true })}<div class="muted" style="font-size:10px">${esc(mc.issue_no || '')}</div></td>
-                                <td><span class="badge" style="font-size:10px">${esc(mc.correction_type || 'EDIT')}</span> ${fmtNum(mc.before_litres, 1)}→<b>${fmtNum(mc.after_litres, 1)}L</b></td>
-                                <td><div>${esc(mc.reason || '—')}</div>${mc.review_note ? `<div class="muted" style="font-size:10px">Admin: ${esc(mc.review_note)}</div>` : ''}</td>
-                                <td>${st}</td>
-                              </tr>
-                            `;
-                          }).join('')}
-                        </tbody>
-                      </table>
-                    </div>
-                  </div>
-                ` : ''}
-              </div>
-
-              <!-- SECTION 4: Fuel Add History (Tank Deliveries) -->
-              <div class="card" style="padding:14px">
-                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
-                  <div>
-                    <h3 style="margin:0;font-size:14.5px">📜 4. Fuel Add History — Tank Deliveries (${deliveries.length})</h3>
-                    <div class="muted" style="font-size:11px">Received bulk fuel stock added into <b>${esc(activeTank ? activeTank.name : 'this tank')}</b></div>
-                  </div>
-                </div>
-                <div style="max-height:360px;overflow-y:auto">
-                  <table class="table" style="width:100%;font-size:12px">
-                    <thead>
-                      <tr><th>Date</th><th style="text-align:right">Litres Added</th><th>Fuel</th><th>Supplier / Invoice</th><th style="text-align:right">Total Cost</th><th>Received By</th></tr>
-                    </thead>
-                    <tbody>
-                      ${deliveries.length ? deliveries.map((d) => `
-                        <tr>
-                          <td style="white-space:nowrap">${esc(String(d.delivery_date || '').slice(0, 10))}</td>
-                          <td style="text-align:right;font-weight:800;color:#059669;white-space:nowrap">+${fmtNum(d.litres, 1)} L</td>
-                          <td>${esc(FUEL_LABELS[d.fuel_type] || d.fuel_type || 'Auto Diesel')}</td>
-                          <td>
-                            <div style="font-weight:600">${esc(d.supplier || 'Bulk Delivery')}</div>
-                            ${d.invoice_number ? `<div class="muted" style="font-size:10.5px;font-family:monospace">${esc(d.invoice_number)}</div>` : ''}
-                            ${d.notes ? `<div class="muted" style="font-size:10.5px">${esc(d.notes)}</div>` : ''}
-                          </td>
-                          <td style="text-align:right;white-space:nowrap">${d.cost_cents ? fmtLkr(Number(d.cost_cents) / 100) : '—'}</td>
-                          <td>${esc(d.receiver_name || 'Operator')}</td>
-                        </tr>
-                      `).join('') : '<tr><td colspan="6" class="muted" style="text-align:center;padding:18px">No bulk fuel deliveries logged for this tank yet</td></tr>'}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
+            <!-- Active Section Panel (Full-Width View) -->
+            <div id="sc_section_panel" role="tabpanel">
+              ${buildSectionPanelHtml(latestConsoleState)}
             </div>
-
-            ${!isPumpOnly ? `
-            <!-- Vehicles Assigned to Site (for Fuel Officers / Managers / Admins) -->
-            <div class="card" style="padding:14px">
-              <h3 style="margin:0 0 8px 0;font-size:14px">🚜 Vehicles Assigned to Site (${(data.siteVehicles || []).length})</h3>
-              <div style="max-height:260px;overflow-y:auto">
-                <table class="table" style="width:100%;font-size:12px">
-                  <thead>
-                    <tr><th>E&amp;C No</th><th>Vehicle Reg No</th><th>Category</th><th>Hours/KM</th><th></th></tr>
-                  </thead>
-                  <tbody>
-                    ${(data.siteVehicles || []).length ? data.siteVehicles.map((v) => {
-                      const vid = typeof window.resolveVehicleIdentity === 'function' ? window.resolveVehicleIdentity(v) : { ec_code: v.code, registration: v.registration };
-                      return `
-                      <tr>
-                        <td><a href="#" data-nolink class="sc-veh-360" data-code="${esc(v.code)}" style="font-weight:700">${esc(vid.ec_code || v.code)}</a></td>
-                        <td>${esc(vid.registration || v.registration || '—')}</td>
-                        <td>${esc(v.category || '—')}</td>
-                        <td>${v.current_hours ? fmtNum(v.current_hours, 0) : '—'}</td>
-                        <td>${canRaiseReq ? `<button class="btn sm sc-quick-pick" data-code="${esc(v.code)}" style="padding:2px 6px;font-size:11px">Request Fuel</button>` : ''}</td>
-                      </tr>
-                    `; }).join('') : '<tr><td colspan="5" class="muted" style="text-align:center;padding:16px">No vehicles currently allocated to this site</td></tr>'}
-                  </tbody>
-                </table>
-              </div>
-            </div>` : ''}
           `;
 
           const tankSelectEl = qs('#sc_tank_select', box);
@@ -1685,107 +1977,17 @@
             };
           }
 
-          qsa('.sc-quick-pick', box).forEach((b) => {
-            b.onclick = () => {
-              const code = b.getAttribute('data-code') || '';
-              location.hash = `#/transport-fuel?tab=request${code ? '&vehicle=' + encodeURIComponent(code) : ''}`;
-            };
-          });
-          qsa('.sc-pump-dispense', box).forEach((b) => {
-            b.onclick = () => {
-              const reqObj = (data.pendingPumpRequests || []).find((x) => x.id === b.getAttribute('data-req-id'));
-              if (reqObj) {
-                window.openPumpDispatchModal(reqObj, () => {
-                  loadConsole();
-                  refreshKpis();
-                });
-              }
-            };
-          });
-          const reqTtBtn = qs('#sc_btn_req_transfer', box);
-          if (reqTtBtn) {
-            reqTtBtn.onclick = () => {
-              if (typeof window.openTankTransferRequestModal === 'function') {
-                window.openTankTransferRequestModal({ destTankId: activeTank ? activeTank.id : undefined }, () => {
-                  loadConsole();
-                  refreshKpis();
-                });
-              }
-            };
-          }
-          qsa('.sc-tt-review', box).forEach((b) => {
-            b.onclick = () => {
-              const tr = allOpenTransfers.find((x) => x.id === b.getAttribute('data-id'));
-              if (tr && typeof window.openTankTransferReviewModal === 'function') {
-                window.openTankTransferReviewModal(tr, null, () => { loadConsole(); refreshKpis(); });
-              }
-            };
-          });
-          qsa('.sc-tt-dispatch', box).forEach((b) => {
-            b.onclick = () => {
-              const tr = allOpenTransfers.find((x) => x.id === b.getAttribute('data-id'));
-              if (tr && typeof window.openTankTransferDispatchModal === 'function') {
-                window.openTankTransferDispatchModal(tr, null, () => { loadConsole(); refreshKpis(); });
-              }
-            };
-          });
-          qsa('.sc-tt-receive', box).forEach((b) => {
-            b.onclick = () => {
-              const tr = allOpenTransfers.find((x) => x.id === b.getAttribute('data-id'));
-              if (tr && typeof window.openTankTransferReceiveModal === 'function') {
-                window.openTankTransferReceiveModal(tr, () => { loadConsole(); refreshKpis(); });
-              }
-            };
-          });
-          qsa('.sc-tt-cancel', box).forEach((b) => {
-            b.onclick = () => {
-              const tr = allOpenTransfers.find((x) => x.id === b.getAttribute('data-id'));
-              if (tr && typeof window.openTankTransferCancelModal === 'function') {
-                window.openTankTransferCancelModal(tr, () => { loadConsole(); refreshKpis(); });
-              }
-            };
-          });
-          qsa('.sc-veh-360', box).forEach((a) => {
-            a.onclick = () => switchTab('vehicle-360', a.getAttribute('data-code'));
-          });
-          qsa('.sc-adj-btn', box).forEach((b) => {
-            b.onclick = () => {
-              const row = (data.recentIssues || [])[Number(b.getAttribute('data-idx'))];
-              if (row) window.openFuelCorrectionModal(row, () => loadConsole());
-            };
+          qsa('#sc_section_tabs button[data-section]', box).forEach((btn) => {
+            btn.onclick = () => switchConsoleSection(btn.getAttribute('data-section'));
           });
 
-          const refuelForm = qs('#sc_form_refuel', box);
-          if (refuelForm) {
-            refuelForm.onsubmit = async (e) => {
-              e.preventDefault();
-              if (!activeTank) return notify('Select a tank first');
-              try {
-                await api('/fuel/site-console/refuel', {
-                  method: 'POST',
-                  body: {
-                    tankId: activeTank.id,
-                    litresDelivered: Number(qs('#sc_del_litres', box).value),
-                    pricePerLitreCents: Math.round(Number(qs('#sc_del_price', box).value || defaultRateRs) * 100),
-                    supplierName: qs('#sc_del_sup', box).value.trim(),
-                    invoiceNo: qs('#sc_del_inv', box).value.trim(),
-                    deliveryDate: qs('#sc_del_date', box).value,
-                    note: (qs('#sc_del_note', box) && qs('#sc_del_note', box).value.trim()) || undefined,
-                  },
-                });
-                toast('Received fuel added to tank & logged in Fuel Add History!');
-                loadConsole();
-                refreshKpis();
-              } catch (err) {
-                notify('Delivery error: ' + err.message);
-              }
-            };
-          }
+          bindPanelHandlers(latestConsoleState);
         } catch (err) {
           box.innerHTML = `<div class="card err" style="padding:24px">${esc(err.message)}</div>`;
         }
       }
 
+      activeConsoleRefreshFn = () => loadConsole({ fromLive: true });
       loadConsole();
     }
 
@@ -2645,12 +2847,14 @@
     if (window.LiveERP && typeof window.LiveERP.on === 'function') {
       let rtFuelTimer = null;
       const onLiveFuelOp = () => {
-        if (!document.body.contains(content)) return;
+        if (myRenderSeq !== _fuelOpsRenderSeq || !document.body.contains(content)) return;
         clearTimeout(rtFuelTimer);
         rtFuelTimer = setTimeout(() => {
-          if (!document.body.contains(content)) return;
+          if (myRenderSeq !== _fuelOpsRenderSeq || !document.body.contains(content)) return;
           refreshKpis();
-          if (['site-console', 'requests', 'issues', 'corrections'].includes(activeTab)) {
+          if (activeTab === 'site-console' && typeof activeConsoleRefreshFn === 'function') {
+            activeConsoleRefreshFn();
+          } else if (['site-console', 'requests', 'issues', 'corrections'].includes(activeTab)) {
             switchTab(activeTab, selectedVehicleCode);
           }
         }, 380);

@@ -350,6 +350,10 @@
             <div><span class="muted">Recommended Norm:</span><br><b style="color:#0369a1">${recLitres != null ? fmtNum(recLitres, 1) + ' L' : 'No Norm'}</b></div>
             <div><span class="muted">Approved / Requested:</span><br>${isFullTank ? '<span class="badge" style="background:#7c3aed;color:#fff">FULL TANK (Enter After Fill)</span>' : (reqRow.approved_litres != null && Number(reqRow.approved_litres) !== Number(reqRow.requested_litres) ? `<b style="color:#15803d">${fmtNum(reqRow.approved_litres, 1)} L</b> <span class="muted">(Req: ${fmtNum(reqRow.requested_litres, 1)}L)</span>` : `<b>${fmtNum(reqRow.requested_litres, 1)} L</b>`)}</div>
           </div>
+          ${reqRow.requested_at ? `<div style="margin-top:6px;padding-top:6px;border-top:1px dashed rgba(37,99,235,0.2);display:flex;flex-wrap:wrap;gap:12px">
+            <span><b>Requested:</b> ${esc(typeof slDateTime === 'function' ? slDateTime(reqRow.requested_at) : String(reqRow.requested_at).slice(0, 16).replace('T', ' '))} <span class="muted">(SLST${typeof timeAgo === 'function' ? ' · ' + esc(timeAgo(reqRow.requested_at)) : ''})</span></span>
+            ${reqRow.approved_at ? `<span><b>Approved:</b> ${esc(typeof slDateTime === 'function' ? slDateTime(reqRow.approved_at) : String(reqRow.approved_at).slice(0, 16).replace('T', ' '))}</span>` : ''}
+          </div>` : ''}
           ${reqRow.driver_name || reqRow.trip_purpose ? `<div style="margin-top:6px;padding-top:6px;border-top:1px dashed rgba(37,99,235,0.2)"><b>Driver:</b> ${esc(reqRow.driver_name || '—')} &nbsp;·&nbsp; <b>Trip:</b> ${esc(reqRow.trip_purpose || '—')}</div>` : ''}
         </div>
         <div id="pd_compliance_banner" style="display:none;justify-content:space-between;align-items:center;gap:8px;padding:8px 10px;border-radius:6px;margin-bottom:10px;font-size:12px"></div>
@@ -1395,9 +1399,25 @@
           if (activeTab === 'queue' || activeTab === 'request' || activeTab === 'transfers') renderActiveTab();
         }, 350);
       };
+      const onAssetChanged = async (p) => {
+        if (!p || p.entity !== 'asset' || !document.body.contains(content)) return;
+        try {
+          const fresh = await api('/fuel/requests/bootstrap');
+          if (!document.body.contains(content)) return;
+          if (fresh && Array.isArray(fresh.vehicles)) {
+            bootstrap.vehicles = fresh.vehicles;
+            const dl = qs('#tfr_veh_list', content);
+            const inp = qs('#tfr_asset', content);
+            if (dl && document.activeElement !== inp) {
+              dl.innerHTML = bootstrap.vehicles.map((v) => `<option value="${esc(v.display || vehText(v))}">${esc(v.code || '')} · ${esc(v.registration || 'No Reg')} · ${esc(v.category || '')} · ${esc(v.current_site || '')}</option>`).join('');
+            }
+          }
+        } catch (_) {}
+      };
       window.LiveERP.on('fuel_request_updated', onLiveFuel);
       window.LiveERP.on('fuel_issue_updated', onLiveFuel);
       window.LiveERP.on('fuel_tank_transfer_updated', onLiveFuel);
+      window.LiveERP.on('data_changed', onAssetChanged);
     }
   }
 

@@ -205,15 +205,10 @@ function renderOneSiteSection(summary, generatedAt, isLast) {
             ` : ''}
             <div class="tot-row"><span class="tot-lbl">${summary.breakdownDeductCents > 0 ? 'Net machine rental' : 'Machine rental'}</span><span class="tot-val">${fmtRs(summary.rentalCents)}</span></div>
             <div class="tot-row"><span class="tot-lbl">Fuel issued at this site (${fmtN1(summary.fuelLitres)} L${esc(fuelRateNote)})</span><span class="tot-val">${fmtRs(summary.fuelCostCents)}</span></div>
-            <div class="tot-row"><span class="tot-lbl">Subtotal</span><span class="tot-val">${fmtRs(summary.subtotalCents)}</span></div>
-            <div class="tot-row"><span class="tot-lbl">SSCL (${fmtPct(summary.ssclRate)}%)</span><span class="tot-val">${fmtRs(summary.ssclCents)}</span></div>
-            <div class="tot-row"><span class="tot-lbl">Value liable to VAT</span><span class="tot-val">${fmtRs(summary.vatLiableCents)}</span></div>
-            <div class="tot-row"><span class="tot-lbl">VAT (${fmtPct(summary.vatRate)}%)</span><span class="tot-val">${fmtRs(summary.vatCents)}</span></div>
             <div class="grand-row">
               <span class="grand-lbl">SITE TOTAL (FINAL BILL)</span>
               <span class="grand-val">${fmtRs(summary.grandTotalCents)}</span>
             </div>
-            <div class="vat-reg">${esc(COMPANY.vatReg)}</div>
           </div>
         </div>
 

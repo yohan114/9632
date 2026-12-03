@@ -41,6 +41,7 @@ const connection = require('../db');
 const money = require('../lib/money');
 const ledgerSvc = require('./ledger');
 const auditLog = require('../lib/auditLog');
+const warrantyLib = require('../lib/warranty');
 
 const ACC = {
   CASH: '1110',
@@ -57,6 +58,7 @@ const ACC = {
   WAGES: '6100',
   SUNDRY: '6200',
   OTHER_EXPENSE: '6300',
+  WARRANTY_EXPENSE: '6500',
   INTERNAL_WORK: '6900',
   CUSTOMER_CREDIT: '2400',
 };
@@ -108,7 +110,17 @@ function postInvoice(invoiceId, opts = {}) {
   const date = String(inv.InvoiceDate || '').slice(0, 10);
   const lines = [];
 
-  if (inv.IsInternal) {
+  if (inv.IsWarranty) {
+    // Warranty repair: zero revenue and zero receivable. Replacement stock consumed
+    // is absorbed as Warranty & Rework Expense (GL 6500).
+    if (cost <= 0) return null;
+    const fLabel = warrantyLib.faultLabel(inv.WarrantyFaultType);
+    const origRef = inv.OriginalInvoiceNo ? ` [Ref: ${inv.OriginalInvoiceNo}]` : '';
+    lines.push(
+      { accountCode: ACC.WARRANTY_EXPENSE, debit: cost, memo: `Warranty repair (${fLabel}) ${inv.InvoiceNo}${origRef}`, customerId: inv.CustomerID || null },
+      { accountCode: ACC.STOCK, credit: cost, memo: `Replacement parts used on warranty ${inv.InvoiceNo}` }
+    );
+  } else if (inv.IsInternal) {
     // Own plant: stock becomes a workshop cost. Nothing else moves.
     if (cost <= 0) return null;
     lines.push(
@@ -165,9 +177,12 @@ function postInvoice(invoiceId, opts = {}) {
   }
 
   if (!lines.length) return null;
+  const entryMemo = inv.IsWarranty
+    ? `Warranty repair (${warrantyLib.faultLabel(inv.WarrantyFaultType)}) ${inv.InvoiceNo}`
+    : (inv.IsInternal ? `Internal job ${inv.InvoiceNo}` : `Invoice ${inv.InvoiceNo}`);
   return ledgerSvc.postEntry({
     date,
-    memo: inv.IsInternal ? `Internal job ${inv.InvoiceNo}` : `Invoice ${inv.InvoiceNo}`,
+    memo: entryMemo,
     sourceType: 'invoice',
     sourceID: invoiceId,
     postedBy: opts.postedBy,
@@ -177,17 +192,17 @@ function postInvoice(invoiceId, opts = {}) {
 }
 
 /**
- * Post a customer payment. Payments against internal jobs are not cash and are
+ * Post a customer payment. Payments against internal or warranty jobs are not cash and are
  * skipped — see the module comment.
  */
 function postPayment(paymentId, opts = {}) {
   const db = connection._db;
   const p = db.prepare(`
-    SELECT p.*, i.InvoiceNo, i.IsInternal, i.CustomerID
+    SELECT p.*, i.InvoiceNo, i.IsInternal, COALESCE(i.IsWarranty, 0) AS IsWarranty, i.CustomerID
     FROM Payments p JOIN Invoices i ON i.InvoiceID = p.InvoiceID
     WHERE p.PaymentID = ?`).get(paymentId);
   if (!p) throw new ledgerSvc.LedgerError(`Payment ${paymentId} not found`, 404);
-  if (p.IsInternal) return null;
+  if (p.IsInternal || p.IsWarranty) return null;
 
   const amount = money.round2(p.Amount);
   if (amount <= 0) return null;

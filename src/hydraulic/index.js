@@ -99,6 +99,7 @@ router.use((req, res, next) => {
       req.path === '/api/invoices/bulk-html' ||
       req.path === '/api/job-profit/html' ||
       req.path === '/api/job-profit/pdf' ||
+      /^\/api\/labour-bills\/summary\/(html|pdf)$/.test(req.path) ||
       /^\/api\/labour-bills\/\d+\/(html|pdf)$/.test(req.path)
     )
   ) {

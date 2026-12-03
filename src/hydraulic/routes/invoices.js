@@ -21,6 +21,7 @@ const pricingEngine = require('../services/pricingEngine');
 const { sanitizeFormula } = require('../lib/sanitize');
 const auditLog = require('../lib/auditLog');
 const { checkIdempotency, recordIdempotency } = require('../lib/idempotency');
+const warrantyLib = require('../lib/warranty');
 const router = express.Router();
 
 function getScopedSiteFilter(req) {
@@ -66,12 +67,13 @@ async function resolveInvoiceIdByNo(invoiceNo) {
 function enrichInvoices(rows) {
     return rows.map((inv) => {
         const isInternal = Boolean(inv.IsInternal);
+        const isWarranty = Boolean(inv.IsWarranty);
         const pay = billing.paymentStatus(inv.GrandTotal, inv.AmountPaid);
         return {
             ...inv,
-            Balance: inv.Status === 'Finalized' && !isInternal ? pay.balance : 0,
+            Balance: inv.Status === 'Finalized' && !isInternal && !isWarranty ? pay.balance : 0,
             PaymentStatus: inv.Status === 'Finalized'
-                ? (isInternal ? 'Internal' : pay.status)
+                ? (isWarranty ? 'Warranty' : (isInternal ? 'Internal' : pay.status))
                 : inv.Status,
         };
     });
@@ -82,19 +84,26 @@ function enrichInvoices(rows) {
 //     export-stats, prefetch all rely on this shape).
 //   - `page` present   -> server-side paginated envelope
 //     { invoices, total, page, pageSize, totalPages }, with optional `search`
-//     (invoice no / customer) and `status` filters. Keeps history fast on
+//     (invoice no / customer) and `status` / `type` filters. Keeps history fast on
 //     thousands of invoices instead of shipping them all to the browser.
 router.get('/api/invoices', async (req, res) => {
     try {
-        const { page, pageSize, search, status } = req.query;
+        const { page, pageSize, search, status, type } = req.query;
 
         const conds = [];
         if (search && String(search).trim()) {
             const s = sql.esc(String(search).trim());
-            conds.push(`(InvoiceNo LIKE '%${s}%' OR BilledToName LIKE '%${s}%')`);
+            conds.push(`(InvoiceNo LIKE '%${s}%' OR BilledToName LIKE '%${s}%' OR COALESCE(OriginalInvoiceNo, '') LIKE '%${s}%')`);
+        }
+        if (type && String(type).trim().toLowerCase() === 'warranty') {
+            conds.push('COALESCE(IsWarranty, 0) = 1');
         }
         if (status && String(status).trim() && String(status) !== 'All') {
-            conds.push(`Status = ${sql.q(status)}`);
+            if (String(status).trim() === 'Warranty') {
+                conds.push('COALESCE(IsWarranty, 0) = 1');
+            } else {
+                conds.push(`Status = ${sql.q(status)}`);
+            }
         }
         const allowedSites = getScopedSiteFilter(req);
         if (allowedSites && allowedSites.length > 0) {
@@ -277,13 +286,14 @@ router.get('/api/invoices/:id', async (req, res) => {
         `);
 
         const isInternal = Boolean(invoice[0].IsInternal);
+        const isWarranty = Boolean(invoice[0].IsWarranty);
         const pay = billing.paymentStatus(invoice[0].GrandTotal, invoice[0].AmountPaid);
         res.json({
             ...invoice[0],
             items,
-            Balance: invoice[0].Status === 'Finalized' && !isInternal ? pay.balance : 0,
+            Balance: invoice[0].Status === 'Finalized' && !isInternal && !isWarranty ? pay.balance : 0,
             PaymentStatusDerived: invoice[0].Status === 'Finalized'
-                ? (isInternal ? 'Internal' : pay.status)
+                ? (isWarranty ? 'Warranty' : (isInternal ? 'Internal' : pay.status))
                 : invoice[0].Status,
         });
     } catch (err) {
@@ -303,6 +313,8 @@ function normaliseItems(rawItems) {
         length: money.num(it.length),
         qty: money.num(it.qty),
         rate: money.num(it.rate),
+        // Optional explicit workshop labour payout unit rate (used on Warranty jobs where customer rate is 0)
+        labourPayRate: it.labourPayRate != null && it.labourPayRate !== '' ? money.num(it.labourPayRate) : null,
         // Manual lines (crimping / technical) carry their own cost + market so the
         // billing-time snapshot is still accurate for them; ignored for stock items,
         // which snapshot from Inventory. Never affects the billed amount.
@@ -310,6 +322,43 @@ function normaliseItems(rawItems) {
         marketMid: money.num(it.marketMid),
         pricingSource: it.pricingSource ? String(it.pricingSource) : null,
     }));
+}
+
+/**
+ * For Warranty Repair invoices (IsWarranty = 1), authoritatively zero every
+ * customer-facing line rate while capturing standard workshop labour payout
+ * (`labourPayRate`, `labourPayAmount`) on labour lines when PayTechnicianLabour = 1.
+ */
+function prepareWarrantyItems(items, warranty) {
+    if (!warranty || !warranty.isWarranty) {
+        return items.map((it) => ({ ...it, labourPayRate: null, labourPayAmount: null }));
+    }
+    const payLab = Boolean(warranty.payTechnicianLabour);
+    return items.map((it) => {
+        const isLabour = it.inventoryId == null && warrantyLib.isWorkshopLabourLine(it.description);
+        const rawRate = it.labourPayRate != null ? money.num(it.labourPayRate) : money.num(it.rate);
+        const labourPayRate = isLabour ? money.round2(Math.max(0, rawRate)) : 0;
+        const labourPayAmount = isLabour && payLab ? money.round2(money.num(it.qty) * labourPayRate) : 0;
+        return {
+            ...it,
+            rate: 0, // Customer always pays Rs. 0.00 on Warranty Repair
+            labourPayRate,
+            labourPayAmount,
+        };
+    });
+}
+
+async function resolveWarrantyOriginalRef(warranty) {
+    if (!warranty || !warranty.isWarranty) return warranty;
+    const out = { ...warranty };
+    if (out.originalInvoiceId && !out.originalInvoiceNo) {
+        const rows = await connection.query(`SELECT InvoiceNo FROM Invoices WHERE InvoiceID = ${sql.n(out.originalInvoiceId)}`);
+        if (rows.length > 0) out.originalInvoiceNo = rows[0].InvoiceNo;
+    } else if (out.originalInvoiceNo && !out.originalInvoiceId) {
+        const rows = await connection.query(`SELECT InvoiceID FROM Invoices WHERE InvoiceNo = ${sql.q(out.originalInvoiceNo)}`);
+        if (rows.length > 0) out.originalInvoiceId = rows[0].InvoiceID;
+    }
+    return out;
 }
 
 // Look up current stock for the inventory ids referenced by the items.
@@ -330,7 +379,8 @@ async function loadStock(items) {
 
 // Insert the line items for an invoice using engine-computed amounts.
 
-async function insertItems(invoiceId, items, lineAmounts, carriedBasis) {
+async function insertItems(invoiceId, items, lineAmounts, carriedBasis, opts = {}) {
+    const isWarranty = Boolean(opts && opts.isWarranty);
     // Snapshot cost + market benchmark for each line AT BILLING TIME so a bill's
     // profitability is frozen (cost/market prices drift later). Purely additive —
     // does not affect the billed amounts or the stock logic.
@@ -378,11 +428,14 @@ async function insertItems(invoiceId, items, lineAmounts, carriedBasis) {
         // Ferrules get the stronger cost×1.25 floor — detect from the stock spec code.
         const ferrule = !isManual && pricingEngine.isFerrule(cm.specCode);
         const s = priceAnalysis.lineSnapshot({ unitCost, ourRate: item.rate, marketRate, qty: item.qty, source, ferrule });
+        const priceFlag = isWarranty ? 'warranty' : s.priceFlag;
+        const labourPayRateSql = item.labourPayRate != null ? sql.n(item.labourPayRate, 0) : 'NULL';
+        const labourPayAmtSql = item.labourPayAmount != null ? sql.n(item.labourPayAmount, 0) : 'NULL';
         await connection.execute(
             `INSERT INTO InvoiceItems (InvoiceID, InventoryID, ItemDescription, Unit, [Length], Qty, Rate, Amount,
-                UnitCostAtBilling, OurBillRate, MarketBillRate, SuggestedBillRate, PricingSource, PricingRuleApplied, ProfitAmount, MarginPercent, MarketGap, PriceFlag)
+                UnitCostAtBilling, OurBillRate, MarketBillRate, SuggestedBillRate, PricingSource, PricingRuleApplied, ProfitAmount, MarginPercent, MarketGap, PriceFlag, LabourPayRate, LabourPayAmount)
              VALUES (${invoiceId}, ${invIdVal}, ${sql.q(item.description)}, ${sql.q(item.unit)}, ${sql.n(item.length, 0)}, ${sql.n(item.qty, 0)}, ${sql.n(item.rate, 0)}, ${lineAmounts[i]},
-                ${s.unitCostAtBilling}, ${s.ourBillRate}, ${s.marketBillRate}, ${s.suggestedBillRate}, ${sql.q(s.pricingSource)}, ${sql.q(s.pricingRuleApplied)}, ${s.profitAmount}, ${s.marginPercent}, ${s.marketGap}, ${sql.q(s.priceFlag)})`
+                ${s.unitCostAtBilling}, ${s.ourBillRate}, ${s.marketBillRate}, ${s.suggestedBillRate}, ${sql.q(s.pricingSource)}, ${sql.q(s.pricingRuleApplied)}, ${s.profitAmount}, ${s.marginPercent}, ${s.marketGap}, ${sql.q(priceFlag)}, ${labourPayRateSql}, ${labourPayAmtSql})`
         );
     }
 }
@@ -457,16 +510,38 @@ function setInvoiceW1JobCard(invoiceId, w1JobCardId) {
 // Column list + value tuple shared by draft insert and finalize.
 
 function invoiceHeaderColumns() {
-    return `InvoiceNo, InvoiceDate, PONo, PODate, DeliveryDate, BilledToName, BilledToAddress, DeliveredToName, DeliveredToAddress, SubTotal, SSCLRate, SSCLAmount, VATRate, VATAmount, Discount, RoundOff, GrandTotal, CustomerID, MachineID, IsInternal, SiteID`;
+    return `InvoiceNo, InvoiceDate, PONo, PODate, DeliveryDate, BilledToName, BilledToAddress, DeliveredToName, DeliveredToAddress, SubTotal, SSCLRate, SSCLAmount, VATRate, VATAmount, Discount, RoundOff, GrandTotal, CustomerID, MachineID, IsInternal, SiteID, IsWarranty, WarrantyFaultType, PayTechnicianLabour, OriginalInvoiceID, OriginalInvoiceNo, WarrantyNotes`;
 }
 
-function invoiceHeaderValues(body, totals, invoiceNo, ownership = {}) {
+function invoiceHeaderValues(body, totals, invoiceNo, ownership = {}, warranty = {}) {
     const invDate = effectiveInvoiceDate(body.invoiceDate);
     const custId = ownership.customerId != null ? ownership.customerId : (body.customerId ? sql.n(body.customerId) : 'NULL');
     const machId = ownership.machineId != null ? ownership.machineId : (body.machineId ? sql.n(body.machineId) : 'NULL');
     const internal = ownership.isInternal != null ? (ownership.isInternal ? 1 : 0) : (body.isInternal ? 1 : 0);
     const siteId = body.siteId ? sql.q(body.siteId) : "'main'";
-    return `${sql.q(invoiceNo)}, ${sql.dbDate(invDate)}, ${sql.q(body.poNo)}, ${sql.dbDate(body.poDate)}, ${sql.dbDate(body.deliveryDate)}, ${sql.q(body.billedToName)}, ${sql.q(body.billedToAddress)}, ${sql.q(body.deliveredToName)}, ${sql.q(body.deliveredToAddress)}, ${totals.subTotal}, ${totals.ssclRate}, ${totals.ssclAmount}, ${totals.vatRate}, ${totals.vatAmount}, ${totals.discount}, ${totals.roundOff}, ${totals.grandTotal}, ${custId}, ${machId}, ${internal}, ${siteId}`;
+    const isW = warranty && warranty.isWarranty ? 1 : 0;
+    const wFault = isW && warranty.faultType ? sql.q(warranty.faultType) : 'NULL';
+    const wPayLab = isW ? (warranty.payTechnicianLabour ? 1 : 0) : 1;
+    const wOrigId = isW && warranty.originalInvoiceId ? sql.n(warranty.originalInvoiceId) : 'NULL';
+    const wOrigNo = isW && warranty.originalInvoiceNo ? sql.q(warranty.originalInvoiceNo) : 'NULL';
+    const wNotes = isW && warranty.warrantyNotes ? sql.q(warranty.warrantyNotes) : 'NULL';
+    return `${sql.q(invoiceNo)}, ${sql.dbDate(invDate)}, ${sql.q(body.poNo)}, ${sql.dbDate(body.poDate)}, ${sql.dbDate(body.deliveryDate)}, ${sql.q(body.billedToName)}, ${sql.q(body.billedToAddress)}, ${sql.q(body.deliveredToName)}, ${sql.q(body.deliveredToAddress)}, ${totals.subTotal}, ${totals.ssclRate}, ${totals.ssclAmount}, ${totals.vatRate}, ${totals.vatAmount}, ${totals.discount}, ${totals.roundOff}, ${totals.grandTotal}, ${custId}, ${machId}, ${internal}, ${siteId}, ${isW}, ${wFault}, ${wPayLab}, ${wOrigId}, ${wOrigNo}, ${wNotes}`;
+}
+
+function markWarrantyOverheadStatus(invoiceId, warranty) {
+    if (!warranty || !warranty.isWarranty) return;
+    try {
+        const cols = connection._db.prepare('PRAGMA table_info(Invoices)').all();
+        if (cols.some((c) => c.name === 'W1CostStatus')) {
+            const note = `Warranty repair (${warrantyLib.faultLabel(warranty.faultType)}) absorbed by Hydraulic Workshop — not re-charged to vehicle`;
+            connection._db.prepare(`
+                UPDATE Invoices
+                   SET W1CostStatus = 'SHOP_OVERHEAD',
+                       W1CostReviewNote = ?
+                 WHERE InvoiceID = ?
+            `).run(note, invoiceId);
+        }
+    } catch (_) {}
 }
 
 // Create or update a DRAFT invoice. Recomputes all money server-side.
@@ -474,7 +549,12 @@ function invoiceHeaderValues(body, totals, invoiceNo, ownership = {}) {
 router.post('/api/invoices/draft', async (req, res) => {
     try {
         const body = req.body || {};
-        const items = normaliseItems(body.items);
+        const parsedWarranty = warrantyLib.parseWarrantyInput(body);
+        if (!parsedWarranty.ok) return res.status(400).json({ error: parsedWarranty.error });
+        const warranty = await resolveWarrantyOriginalRef(parsedWarranty.warranty);
+
+        const rawItems = normaliseItems(body.items);
+        const items = prepareWarrantyItems(rawItems, warranty);
         const check = billing.validateInvoice({ ...body, items }, { requireCustomer: false });
         if (!check.ok) return res.status(400).json({ error: check.errors.join(' ') });
 
@@ -484,8 +564,8 @@ router.post('/api/invoices/draft', async (req, res) => {
             // (the billing engine is unchanged; 0% simply yields no tax).
             ssclRate: 0,
             vatRate: 0,
-            discount: body.discount,
-            roundToRupee: body.roundToRupee,
+            discount: warranty.isWarranty ? 0 : body.discount,
+            roundToRupee: warranty.isWarranty ? false : body.roundToRupee,
         });
 
         const ownership = await resolveOwnership(body);
@@ -507,10 +587,10 @@ router.post('/api/invoices/draft', async (req, res) => {
                 }
                 const invoiceNo = existing[0].InvoiceNo;
                 await connection.execute(
-                    `UPDATE Invoices SET InvoiceDate = ${sql.dbDate(invDate)}, PONo = ${sql.q(body.poNo)}, PODate = ${sql.dbDate(body.poDate)}, DeliveryDate = ${sql.dbDate(body.deliveryDate)}, BilledToName = ${sql.q(body.billedToName)}, BilledToAddress = ${sql.q(body.billedToAddress)}, DeliveredToName = ${sql.q(body.deliveredToName)}, DeliveredToAddress = ${sql.q(body.deliveredToAddress)}, SubTotal = ${totals.subTotal}, SSCLRate = ${totals.ssclRate}, SSCLAmount = ${totals.ssclAmount}, VATRate = ${totals.vatRate}, VATAmount = ${totals.vatAmount}, Discount = ${totals.discount}, RoundOff = ${totals.roundOff}, GrandTotal = ${totals.grandTotal}, CustomerID = ${ownership.customerId != null ? ownership.customerId : 'NULL'}, MachineID = ${ownership.machineId != null ? ownership.machineId : 'NULL'}, IsInternal = ${ownership.isInternal ? 1 : 0} WHERE InvoiceID = ${invId}`
+                    `UPDATE Invoices SET InvoiceDate = ${sql.dbDate(invDate)}, PONo = ${sql.q(body.poNo)}, PODate = ${sql.dbDate(body.poDate)}, DeliveryDate = ${sql.dbDate(body.deliveryDate)}, BilledToName = ${sql.q(body.billedToName)}, BilledToAddress = ${sql.q(body.billedToAddress)}, DeliveredToName = ${sql.q(body.deliveredToName)}, DeliveredToAddress = ${sql.q(body.deliveredToAddress)}, SubTotal = ${totals.subTotal}, SSCLRate = ${totals.ssclRate}, SSCLAmount = ${totals.ssclAmount}, VATRate = ${totals.vatRate}, VATAmount = ${totals.vatAmount}, Discount = ${totals.discount}, RoundOff = ${totals.roundOff}, GrandTotal = ${totals.grandTotal}, CustomerID = ${ownership.customerId != null ? ownership.customerId : 'NULL'}, MachineID = ${ownership.machineId != null ? ownership.machineId : 'NULL'}, IsInternal = ${ownership.isInternal ? 1 : 0}, IsWarranty = ${warranty.isWarranty}, WarrantyFaultType = ${warranty.isWarranty && warranty.faultType ? sql.q(warranty.faultType) : 'NULL'}, PayTechnicianLabour = ${warranty.isWarranty ? warranty.payTechnicianLabour : 1}, OriginalInvoiceID = ${warranty.isWarranty && warranty.originalInvoiceId ? sql.n(warranty.originalInvoiceId) : 'NULL'}, OriginalInvoiceNo = ${warranty.isWarranty && warranty.originalInvoiceNo ? sql.q(warranty.originalInvoiceNo) : 'NULL'}, WarrantyNotes = ${warranty.isWarranty && warranty.warrantyNotes ? sql.q(warranty.warrantyNotes) : 'NULL'} WHERE InvoiceID = ${invId}`
                 );
                 await connection.execute(`DELETE FROM InvoiceItems WHERE InvoiceID = ${invId}`);
-                await insertItems(invId, items, totals.lineAmounts);
+                await insertItems(invId, items, totals.lineAmounts, null, { isWarranty: warranty.isWarranty === 1 });
                 if (body.w1JobCardId !== undefined) {
                     const w1Jid = parseW1JobCardId(body);
                     try {
@@ -527,15 +607,15 @@ router.post('/api/invoices/draft', async (req, res) => {
             const invoiceNo = await getNextInvoiceNo(invDate);
             await connection.execute(
                 `INSERT INTO Invoices (${invoiceHeaderColumns()}, Status, AmountPaid, PaymentStatus, CreatedAt)
-                 VALUES (${invoiceHeaderValues(body, totals, invoiceNo, ownership)}, 'Draft', 0, 'Unpaid', Now())`
+                 VALUES (${invoiceHeaderValues(body, totals, invoiceNo, ownership, warranty)}, 'Draft', 0, '${warranty.isWarranty ? 'Warranty (No Charge)' : 'Unpaid'}', Now())`
             );
             const invoiceId = await resolveInvoiceIdByNo(invoiceNo);
-            await insertItems(invoiceId, items, totals.lineAmounts);
+            await insertItems(invoiceId, items, totals.lineAmounts, null, { isWarranty: warranty.isWarranty === 1 });
             setInvoiceW1JobCard(invoiceId, parseW1JobCardId(body));
             return { invoiceId, invoiceNo };
         });
 
-        res.json({ success: true, invoiceId: result.invoiceId, invoiceNo: result.invoiceNo, totals });
+        res.json({ success: true, invoiceId: result.invoiceId, invoiceNo: result.invoiceNo, totals, warranty });
     } catch (err) {
         res.status(err.httpStatus || 500).json({ error: err.message });
     }
@@ -557,7 +637,12 @@ router.post('/api/invoices/finalize', async (req, res) => {
         }
     }
 
-    const items = normaliseItems(body.items);
+    const parsedWarranty = warrantyLib.parseWarrantyInput(body);
+    if (!parsedWarranty.ok) return res.status(400).json({ error: parsedWarranty.error });
+    const warranty = await resolveWarrantyOriginalRef(parsedWarranty.warranty);
+
+    const rawItems = normaliseItems(body.items);
+    const items = prepareWarrantyItems(rawItems, warranty);
 
     // Validate structure + customer before touching the database.
     const structural = billing.validateInvoice({ ...body, items }, { requireCustomer: true });
@@ -568,8 +653,8 @@ router.post('/api/invoices/finalize', async (req, res) => {
         // No tax on new invoices — force both rates to 0 (engine unchanged).
         ssclRate: 0,
         vatRate: 0,
-        discount: body.discount,
-        roundToRupee: body.roundToRupee,
+        discount: warranty.isWarranty ? 0 : body.discount,
+        roundToRupee: warranty.isWarranty ? false : body.roundToRupee,
     });
 
     const ownership = await resolveOwnership(body);
@@ -592,6 +677,11 @@ router.post('/api/invoices/finalize', async (req, res) => {
             let invoiceId;
             let invoiceNo;
             let usedExistingDraft = false;
+            const finalPaymentStatus = warranty.isWarranty
+                ? 'Warranty (No Charge)'
+                : (ownership.isInternal ? 'Not Applicable' : 'Unpaid');
+            // Unpaid workmanship warranty rework never enters technician payout queue
+            const initialTechChargePaid = (warranty.isWarranty && !warranty.payTechnicianLabour) ? 1 : 0;
 
             if (body.invoiceId) {
                 const invId = sql.n(body.invoiceId);
@@ -607,10 +697,9 @@ router.post('/api/invoices/finalize', async (req, res) => {
                 usedExistingDraft = true;
             } else {
                 invoiceNo = await getNextInvoiceNo(invDate);
-                const paymentStatus = ownership.isInternal ? 'Not Applicable' : 'Unpaid';
                 await connection.execute(
-                    `INSERT INTO Invoices (${invoiceHeaderColumns()}, Status, AmountPaid, PaymentStatus, CreatedAt, FinalizedAt)
-                     VALUES (${invoiceHeaderValues(body, totals, invoiceNo, ownership)}, 'Finalized', 0, '${paymentStatus}', Now(), Now())`
+                    `INSERT INTO Invoices (${invoiceHeaderColumns()}, Status, AmountPaid, PaymentStatus, TechChargePaid, CreatedAt, FinalizedAt)
+                     VALUES (${invoiceHeaderValues(body, totals, invoiceNo, ownership, warranty)}, 'Finalized', 0, '${finalPaymentStatus}', ${initialTechChargePaid}, Now(), Now())`
                 );
                 try {
                     invoiceId = await resolveInvoiceIdByNo(invoiceNo);
@@ -624,38 +713,42 @@ router.post('/api/invoices/finalize', async (req, res) => {
             let posting = null;
             try {
                 if (usedExistingDraft) await connection.execute(`DELETE FROM InvoiceItems WHERE InvoiceID = ${invoiceId}`);
-                await insertItems(invoiceId, items, totals.lineAmounts);
+                await insertItems(invoiceId, items, totals.lineAmounts, null, { isWarranty: warranty.isWarranty === 1 });
+
+                const stockNote = warranty.isWarranty
+                    ? `Warranty Repair (${warrantyLib.faultLabel(warranty.faultType)}) ${invoiceNo}${warranty.originalInvoiceNo ? ` [Ref: ${warranty.originalInvoiceNo}]` : ''}`
+                    : `Invoice Finalized ${invoiceNo}`;
 
                 for (const item of items) {
                     if (item.inventoryId == null) continue;
                     const qty = money.num(item.qty);
                     await ledger.recordMovement({
                         inventoryId: item.inventoryId, invoiceId, type: 'OUT', qtyChange: -qty,
-                        notes: `Invoice Finalized ${invoiceNo}`,
+                        notes: stockNote,
                     });
                     applied.push({ inventoryId: item.inventoryId, qty });
                 }
 
                 if (usedExistingDraft) {
-                    const paymentStatus = ownership.isInternal ? 'Not Applicable' : 'Unpaid';
                     await connection.execute(
-                        `UPDATE Invoices SET InvoiceDate = ${sql.dbDate(invDate)}, PONo = ${sql.q(body.poNo)}, PODate = ${sql.dbDate(body.poDate)}, DeliveryDate = ${sql.dbDate(body.deliveryDate)}, BilledToName = ${sql.q(body.billedToName)}, BilledToAddress = ${sql.q(body.billedToAddress)}, DeliveredToName = ${sql.q(body.deliveredToName)}, DeliveredToAddress = ${sql.q(body.deliveredToAddress)}, SubTotal = ${totals.subTotal}, SSCLRate = ${totals.ssclRate}, SSCLAmount = ${totals.ssclAmount}, VATRate = ${totals.vatRate}, VATAmount = ${totals.vatAmount}, Discount = ${totals.discount}, RoundOff = ${totals.roundOff}, GrandTotal = ${totals.grandTotal}, Status = 'Finalized', PaymentStatus = '${paymentStatus}', FinalizedAt = Now(), CustomerID = ${ownership.customerId != null ? ownership.customerId : 'NULL'}, MachineID = ${ownership.machineId != null ? ownership.machineId : 'NULL'}, IsInternal = ${ownership.isInternal ? 1 : 0}, SiteID = ${body.siteId ? sql.q(body.siteId) : "'main'"} WHERE InvoiceID = ${invoiceId}`
+                        `UPDATE Invoices SET InvoiceDate = ${sql.dbDate(invDate)}, PONo = ${sql.q(body.poNo)}, PODate = ${sql.dbDate(body.poDate)}, DeliveryDate = ${sql.dbDate(body.deliveryDate)}, BilledToName = ${sql.q(body.billedToName)}, BilledToAddress = ${sql.q(body.billedToAddress)}, DeliveredToName = ${sql.q(body.deliveredToName)}, DeliveredToAddress = ${sql.q(body.deliveredToAddress)}, SubTotal = ${totals.subTotal}, SSCLRate = ${totals.ssclRate}, SSCLAmount = ${totals.ssclAmount}, VATRate = ${totals.vatRate}, VATAmount = ${totals.vatAmount}, Discount = ${totals.discount}, RoundOff = ${totals.roundOff}, GrandTotal = ${totals.grandTotal}, Status = 'Finalized', PaymentStatus = '${finalPaymentStatus}', TechChargePaid = ${initialTechChargePaid}, FinalizedAt = Now(), CustomerID = ${ownership.customerId != null ? ownership.customerId : 'NULL'}, MachineID = ${ownership.machineId != null ? ownership.machineId : 'NULL'}, IsInternal = ${ownership.isInternal ? 1 : 0}, SiteID = ${body.siteId ? sql.q(body.siteId) : "'main'"}, IsWarranty = ${warranty.isWarranty}, WarrantyFaultType = ${warranty.isWarranty && warranty.faultType ? sql.q(warranty.faultType) : 'NULL'}, PayTechnicianLabour = ${warranty.isWarranty ? warranty.payTechnicianLabour : 1}, OriginalInvoiceID = ${warranty.isWarranty && warranty.originalInvoiceId ? sql.n(warranty.originalInvoiceId) : 'NULL'}, OriginalInvoiceNo = ${warranty.isWarranty && warranty.originalInvoiceNo ? sql.q(warranty.originalInvoiceNo) : 'NULL'}, WarrantyNotes = ${warranty.isWarranty && warranty.warrantyNotes ? sql.q(warranty.warrantyNotes) : 'NULL'} WHERE InvoiceID = ${invoiceId}`
                     );
                 }
                 setInvoiceW1JobCard(invoiceId, parseW1JobCardId(body));
+                markWarrantyOverheadStatus(invoiceId, warranty);
 
-                // Post the sale to the ledger. If ledger posting fails, it throws and unwinds!
+                // Post the sale / warranty expense to the ledger. If ledger posting fails, it throws and unwinds!
                 posting = glPosting.postInvoice(invoiceId, { postedBy: req.user && req.user.username });
 
                 // Transactional Business Audit (AUD-01, T26)
                 auditLog.recordBusinessAudit(connection._db, {
                     actorId: actor,
                     actorRole: req.user && req.user.role,
-                    action: 'finalize_invoice',
+                    action: warranty.isWarranty ? 'finalize_warranty_repair' : 'finalize_invoice',
                     entityType: 'Invoices',
                     entityId: String(invoiceId),
-                    payloadAfter: { invoiceId, invoiceNo, totals, isInternal: ownership.isInternal },
-                    reason: 'Invoice finalization',
+                    payloadAfter: { invoiceId, invoiceNo, totals, isInternal: ownership.isInternal, warranty },
+                    reason: warranty.isWarranty ? `Warranty repair finalization (${warranty.faultType})` : 'Invoice finalization',
                 });
             } catch (workErr) {
                 try {
@@ -731,9 +824,12 @@ router.post('/api/invoices/:id/reclassify', async (req, res) => {
     }
 
     try {
-        const invRows = await connection.query(`SELECT InvoiceID, InvoiceNo, Status, IsInternal, AmountPaid, GrandTotal, InvoiceDate FROM Invoices WHERE InvoiceID = ${id}`);
+        const invRows = await connection.query(`SELECT InvoiceID, InvoiceNo, Status, IsInternal, IsWarranty, AmountPaid, GrandTotal, InvoiceDate FROM Invoices WHERE InvoiceID = ${id}`);
         if (!invRows.length) return res.status(404).json({ error: 'Invoice not found' });
         const inv = invRows[0];
+        if (inv.IsWarranty === 1) {
+            return res.status(400).json({ error: 'Warranty Repair invoices cannot be reclassified between Internal and Commercial. Cancel and recreate if needed.' });
+        }
         const currentIsInternal = Boolean(inv.IsInternal);
         const targetIsInternal = body.isInternal !== undefined ? Boolean(body.isInternal) : !currentIsInternal;
 

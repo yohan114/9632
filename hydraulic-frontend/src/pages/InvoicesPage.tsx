@@ -3,7 +3,7 @@ import { apiRequest } from '../api/client';
 import { useAuth } from '../context/AuthContext';
 import { useHost } from '../context/HostContext';
 import { notify } from '../utils/notify';
-import { Invoice, InvoiceLineItem, Customer, Machine, InventoryItem } from '../types/models';
+import { Invoice, InvoiceLineItem, Customer, Machine, InventoryItem, WarrantyFaultType } from '../types/models';
 import { formatLKR, formatDate, round2 } from '../utils/format';
 import { BulkPrintModal } from '../components/BulkPrintModal';
 import { FleetVehiclePicker } from '../components/FleetVehiclePicker';
@@ -72,6 +72,53 @@ const TECH_PRESETS = [
 ];
 
 const FALLBACK_SIZES = ['1/4', '5/16', '3/8', '1/2', '5/8', '3/4', '1', '1-1/4'];
+
+const WARRANTY_FAULTS: Array<{
+  code: WarrantyFaultType;
+  label: string;
+  shortLabel: string;
+  defaultPayLabour: boolean;
+  hint: string;
+}> = [
+  {
+    code: 'MATERIAL_FAULT',
+    label: 'Material Fault',
+    shortLabel: 'Material Fault',
+    defaultPayLabour: true,
+    hint: 'Defective hose / fitting — technician labour PAID via Labour Bills (supplier claimable)',
+  },
+  {
+    code: 'CRIMPING_FAULT',
+    label: 'Crimping Fault',
+    shortLabel: 'Crimping Fault',
+    defaultPayLabour: false,
+    hint: 'Crimping / assembly rework — unpaid technician labour by default',
+  },
+  {
+    code: 'WELDING_LATHE_FAULT',
+    label: 'Welding / Lathe Fault',
+    shortLabel: 'Weld/Lathe Fault',
+    defaultPayLabour: false,
+    hint: 'Welding or lathe workmanship rework — unpaid technician labour by default',
+  },
+  {
+    code: 'GOODWILL_OTHER',
+    label: 'Goodwill / Other',
+    shortLabel: 'Goodwill',
+    defaultPayLabour: true,
+    hint: 'Approved goodwill warranty — technician labour paid by default',
+  },
+];
+
+function warrantyFaultLabel(code?: string | null): string {
+  const hit = WARRANTY_FAULTS.find((f) => f.code === String(code || '').toUpperCase());
+  return hit ? hit.shortLabel : 'Warranty';
+}
+
+function isWorkshopLabourDesc(desc: string): boolean {
+  const d = String(desc || '');
+  return /technical|crimp|weld|lathe/i.test(d) && !/weld(ed|ing)?\s*fitting/i.test(d) && !/fitting|rod|sundr/i.test(d);
+}
 
 export const InvoicesPage: React.FC = () => {
   const { isManager, isAdmin, canWrite } = useAuth();
@@ -145,6 +192,12 @@ export const InvoicesPage: React.FC = () => {
   const [roundToRupee, setRoundToRupee] = useState<boolean>(false);
   const [editingDraftId, setEditingDraftId] = useState<number | null>(null);
   const [isInternal, setIsInternal] = useState<boolean>(false);
+  const [isWarranty, setIsWarranty] = useState<boolean>(false);
+  const [warrantyFaultType, setWarrantyFaultType] = useState<WarrantyFaultType>('MATERIAL_FAULT');
+  const [payTechnicianLabour, setPayTechnicianLabour] = useState<boolean>(true);
+  const [originalInvoiceId, setOriginalInvoiceId] = useState<number | ''>('');
+  const [originalInvoiceNo, setOriginalInvoiceNo] = useState<string>('');
+  const [warrantyNotes, setWarrantyNotes] = useState<string>('');
   const [w1JobCardId, setW1JobCardId] = useState<number | ''>('');
   const [w1JobOptions, setW1JobOptions] = useState<Array<{ id: number; job_no: string; status: string; asset_code?: string; description?: string }>>([]);
 
@@ -297,6 +350,12 @@ export const InvoicesPage: React.FC = () => {
       setEditingDraftId(null);
       setInvoiceDate(new Date().toISOString().slice(0, 10));
       setIsInternal(true);
+      setIsWarranty(false);
+      setWarrantyFaultType('MATERIAL_FAULT');
+      setPayTechnicianLabour(true);
+      setOriginalInvoiceId('');
+      setOriginalInvoiceNo('');
+      setWarrantyNotes('');
       setBilledToName(mName || 'Internal / Own Fleet');
       setBilledToAddress('');
       setDeliveredToName('');
@@ -330,6 +389,12 @@ export const InvoicesPage: React.FC = () => {
     setEditingDraftId(null);
     setInvoiceDate(new Date().toISOString().slice(0, 10));
     setIsInternal(false);
+    setIsWarranty(false);
+    setWarrantyFaultType('MATERIAL_FAULT');
+    setPayTechnicianLabour(true);
+    setOriginalInvoiceId('');
+    setOriginalInvoiceNo('');
+    setWarrantyNotes('');
     setW1JobCardId('');
     setBilledToName('');
     setBilledToAddress('');
@@ -348,6 +413,7 @@ export const InvoicesPage: React.FC = () => {
 
   // Edit an existing Draft invoice
   const handleEditDraft = (draft: Invoice) => {
+    const draftIsWarranty = Boolean(draft.IsWarranty);
     setEditingDraftId(draft.InvoiceID);
     setInvoiceDate(String(draft.InvoiceDate || '').slice(0, 10));
     setBilledToName(draft.BilledToName || '');
@@ -360,20 +426,32 @@ export const InvoicesPage: React.FC = () => {
     setDiscount(draft.Discount || 0);
     setRoundToRupee(Boolean(draft.RoundOff));
     setIsInternal(Boolean(draft.IsInternal));
+    setIsWarranty(draftIsWarranty);
+    setWarrantyFaultType((draft.WarrantyFaultType as WarrantyFaultType) || 'MATERIAL_FAULT');
+    setPayTechnicianLabour(draft.PayTechnicianLabour !== undefined ? Boolean(draft.PayTechnicianLabour) : true);
+    setOriginalInvoiceId(draft.OriginalInvoiceID || '');
+    setOriginalInvoiceNo(draft.OriginalInvoiceNo || '');
+    setWarrantyNotes(draft.WarrantyNotes || '');
     setW1JobCardId((draft as any).W1JobCardID || '');
     setNextInvoiceNo(draft.InvoiceNo);
-    const draftItems: InvoiceLineItem[] = (draft.items || []).map((it: any) => ({
-      id: Date.now() + Math.random(),
-      inventoryId: it.InventoryID || null,
-      description: it.ItemDescription || '',
-      unit: it.Unit || 'pcs',
-      length: it.Length || 0,
-      qty: it.Qty || 1,
-      rate: it.Rate || 0,
-      cost: it.UnitCostAtBilling || 0,
-      marketMid: it.MarketRate || it.Rate || 0,
-      pricingSource: 'manual',
-    }));
+    const draftItems: InvoiceLineItem[] = (draft.items || []).map((it: any) => {
+      const preservedLabRate = draftIsWarranty && it.LabourPayRate != null && Number(it.LabourPayRate) > 0
+        ? Number(it.LabourPayRate)
+        : (it.Rate || 0);
+      return {
+        id: Date.now() + Math.random(),
+        inventoryId: it.InventoryID || null,
+        description: it.ItemDescription || '',
+        unit: it.Unit || 'pcs',
+        length: it.Length || 0,
+        qty: it.Qty || 1,
+        rate: preservedLabRate,
+        labourPayRate: it.LabourPayRate != null ? Number(it.LabourPayRate) : null,
+        cost: it.UnitCostAtBilling || it.Cost || 0,
+        marketMid: it.MarketRate || it.Rate || 0,
+        pricingSource: 'manual',
+      };
+    });
     setItems(draftItems);
     setSelectedInvoice(null);
     setIsCreateOpen(true);
@@ -617,15 +695,67 @@ export const InvoicesPage: React.FC = () => {
 
   // Totals
   const subTotal = useMemo(() => {
+    if (isWarranty) return 0;
     return round2(items.reduce((acc, it) => acc + (Number(it.qty) || 0) * (Number(it.rate) || 0), 0));
-  }, [items]);
+  }, [items, isWarranty]);
 
   const grandTotal = useMemo(() => {
+    if (isWarranty) return 0;
     let tot = subTotal - (Number(discount) || 0);
     if (tot < 0) tot = 0;
     if (roundToRupee) tot = Math.round(tot);
     return round2(tot);
-  }, [subTotal, discount, roundToRupee]);
+  }, [subTotal, discount, roundToRupee, isWarranty]);
+
+  const warrantyMaterialCost = useMemo(() => {
+    return round2(
+      items.reduce((acc, it) => {
+        if (it.inventoryId == null && isWorkshopLabourDesc(it.description)) return acc;
+        return acc + (Number(it.qty) || 0) * (Number(it.cost) || 0);
+      }, 0)
+    );
+  }, [items]);
+
+  const warrantyLabourPayout = useMemo(() => {
+    if (!isWarranty || !payTechnicianLabour) return 0;
+    return round2(
+      items.reduce((acc, it) => {
+        if (it.inventoryId != null || !isWorkshopLabourDesc(it.description)) return acc;
+        const unitRate = it.labourPayRate != null && Number(it.labourPayRate) > 0
+          ? Number(it.labourPayRate)
+          : (Number(it.rate) || 0);
+        return acc + (Number(it.qty) || 0) * unitRate;
+      }, 0)
+    );
+  }, [items, isWarranty, payTechnicianLabour]);
+
+  // Candidate original finalized invoices for Warranty Ref picker
+  const originalInvoiceOptions = useMemo(() => {
+    const q = billedToName.trim().toLowerCase();
+    return invoices
+      .filter((inv) => inv.Status === 'Finalized' && !inv.IsWarranty)
+      .sort((a, b) => {
+        const aMatch = q && (a.BilledToName || '').toLowerCase().includes(q) ? 1 : 0;
+        const bMatch = q && (b.BilledToName || '').toLowerCase().includes(q) ? 1 : 0;
+        if (aMatch !== bMatch) return bMatch - aMatch;
+        return b.InvoiceID - a.InvoiceID;
+      })
+      .slice(0, 60);
+  }, [invoices, billedToName]);
+
+  const buildPayloadItems = () =>
+    items.map((it) => {
+      if (!isWarranty) return it;
+      const isLab = it.inventoryId == null && isWorkshopLabourDesc(it.description);
+      const labRate = isLab
+        ? round2(it.labourPayRate != null && Number(it.labourPayRate) > 0 ? Number(it.labourPayRate) : Number(it.rate) || 0)
+        : 0;
+      return {
+        ...it,
+        rate: 0,
+        labourPayRate: isLab ? labRate : 0,
+      };
+    });
 
   // Save as Draft
   const handleSaveDraft = async () => {
@@ -639,6 +769,12 @@ export const InvoicesPage: React.FC = () => {
         invoiceId: editingDraftId,
         invoiceDate,
         isInternal,
+        isWarranty,
+        warrantyFaultType: isWarranty ? warrantyFaultType : null,
+        payTechnicianLabour: isWarranty ? payTechnicianLabour : true,
+        originalInvoiceId: isWarranty && originalInvoiceId ? Number(originalInvoiceId) : null,
+        originalInvoiceNo: isWarranty && originalInvoiceNo.trim() ? originalInvoiceNo.trim() : null,
+        warrantyNotes: isWarranty && warrantyNotes.trim() ? warrantyNotes.trim() : null,
         w1JobCardId: isInternal && w1JobCardId ? Number(w1JobCardId) : null,
         billedToName: billedToName.trim() || (isInternal ? 'Internal / Own Fleet' : 'Counter Customer'),
         billedToAddress,
@@ -647,9 +783,9 @@ export const InvoicesPage: React.FC = () => {
         poNo,
         poDate: poDate || null,
         deliveryDate: deliveryDate || null,
-        discount: Number(discount) || 0,
-        roundToRupee,
-        items,
+        discount: isWarranty ? 0 : (Number(discount) || 0),
+        roundToRupee: isWarranty ? false : roundToRupee,
+        items: buildPayloadItems(),
       };
       await apiRequest('/invoices/draft', {
         method: 'POST',
@@ -675,8 +811,14 @@ export const InvoicesPage: React.FC = () => {
       notify('Billed To Customer Name is required to finalize an invoice.');
       return;
     }
-    const typeLabel = isInternal ? 'INTERNAL FLEET (Expense GL 6900)' : 'COMMERCIAL (Receivable GL 1200)';
-    if (!window.confirm(`Finalize this ${typeLabel} invoice for ${finalBilledName}?\nGrand Total: ${formatLKR(grandTotal)}\n\nWARNING: Stock will be deducted immediately.`)) {
+    const confirmMsg = isWarranty
+      ? `Finalize this WARRANTY REPAIR (${warrantyFaultLabel(warrantyFaultType)}) for ${finalBilledName}?\n` +
+        `Customer Charge: Rs. 0.00 (Warranty — GL 6500)\n` +
+        `Absorbed Stock Cost: ${formatLKR(warrantyMaterialCost)}\n` +
+        `Technician Labour Payout: ${payTechnicianLabour ? `${formatLKR(warrantyLabourPayout)} (Paid via Labour Bills)` : 'Rs. 0.00 (Unpaid Rework)'}\n\n` +
+        `WARNING: Replacement stock will be deducted immediately.`
+      : `Finalize this ${isInternal ? 'INTERNAL FLEET (Expense GL 6900)' : 'COMMERCIAL (Receivable GL 1200)'} invoice for ${finalBilledName}?\nGrand Total: ${formatLKR(grandTotal)}\n\nWARNING: Stock will be deducted immediately.`;
+    if (!window.confirm(confirmMsg)) {
       return;
     }
     setCreateSubmitting(true);
@@ -685,6 +827,12 @@ export const InvoicesPage: React.FC = () => {
         invoiceId: editingDraftId,
         invoiceDate,
         isInternal,
+        isWarranty,
+        warrantyFaultType: isWarranty ? warrantyFaultType : null,
+        payTechnicianLabour: isWarranty ? payTechnicianLabour : true,
+        originalInvoiceId: isWarranty && originalInvoiceId ? Number(originalInvoiceId) : null,
+        originalInvoiceNo: isWarranty && originalInvoiceNo.trim() ? originalInvoiceNo.trim() : null,
+        warrantyNotes: isWarranty && warrantyNotes.trim() ? warrantyNotes.trim() : null,
         w1JobCardId: isInternal && w1JobCardId ? Number(w1JobCardId) : null,
         billedToName: finalBilledName,
         billedToAddress,
@@ -693,9 +841,9 @@ export const InvoicesPage: React.FC = () => {
         poNo,
         poDate: poDate || null,
         deliveryDate: deliveryDate || null,
-        discount: Number(discount) || 0,
-        roundToRupee,
-        items,
+        discount: isWarranty ? 0 : (Number(discount) || 0),
+        roundToRupee: isWarranty ? false : roundToRupee,
+        items: buildPayloadItems(),
       };
       await apiRequest('/invoices/finalize', {
         method: 'POST',
@@ -868,10 +1016,12 @@ export const InvoicesPage: React.FC = () => {
       const matchesSearch =
         !search.trim() ||
         inv.InvoiceNo.toLowerCase().includes(search.toLowerCase()) ||
-        inv.BilledToName.toLowerCase().includes(search.toLowerCase());
+        inv.BilledToName.toLowerCase().includes(search.toLowerCase()) ||
+        (inv.OriginalInvoiceNo || '').toLowerCase().includes(search.toLowerCase());
 
       const matchesStatus =
         statusFilter === 'All' ||
+        (statusFilter === 'Warranty' && Boolean(inv.IsWarranty)) ||
         (statusFilter === 'Paid' && inv.PaymentStatus === 'Paid') ||
         (statusFilter === 'Unpaid' && (inv.PaymentStatus === 'Unpaid' || inv.PaymentStatus === 'Partial')) ||
         (statusFilter === 'Pending Approval' && inv.Status === 'Pending Approval') ||
@@ -938,9 +1088,11 @@ export const InvoicesPage: React.FC = () => {
     let unpaidBal = 0;
     let drafts = 0;
     let pendingApproval = 0;
+    let warrantyCount = 0;
     invoices.forEach((i) => {
       if (i.Status === 'Draft') drafts++;
       if (i.Status === 'Pending Approval') pendingApproval++;
+      if (i.IsWarranty === 1 && i.Status !== 'Cancelled') warrantyCount++;
       if (i.Status === 'Finalized') {
         totalVal += i.GrandTotal || 0;
         unpaidBal += i.Balance || 0;
@@ -952,6 +1104,7 @@ export const InvoicesPage: React.FC = () => {
       unpaidBal: round2(unpaidBal),
       drafts,
       pendingApproval,
+      warrantyCount,
     };
   }, [invoices]);
 
@@ -971,6 +1124,13 @@ export const InvoicesPage: React.FC = () => {
     }
     if (inv.Status === 'Revised') {
       return <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-purple-50 text-purple-700 border border-purple-200"><RefreshCw className="w-3 h-3" /> Revised</span>;
+    }
+    if (inv.IsWarranty === 1) {
+      return (
+        <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-amber-100 text-amber-900 border border-amber-300">
+          <ShieldCheck className="w-3 h-3 text-amber-700" /> Warranty (Rs. 0)
+        </span>
+      );
     }
     if (inv.PaymentStatus === 'Paid') {
       return <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200"><CheckCircle2 className="w-3 h-3" /> Paid</span>;
@@ -1049,7 +1209,7 @@ export const InvoicesPage: React.FC = () => {
           </div>
 
           <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-xl text-xs font-semibold overflow-x-auto">
-            {['All', 'Draft', 'Pending Approval', 'Finalized', 'Paid', 'Unpaid', 'Cancelled'].map((tab) => (
+            {['All', 'Warranty', 'Draft', 'Pending Approval', 'Finalized', 'Paid', 'Unpaid', 'Cancelled'].map((tab) => (
               <button
                 key={tab}
                 onClick={() => setStatusFilter(tab)}
@@ -1060,6 +1220,11 @@ export const InvoicesPage: React.FC = () => {
                 }`}
               >
                 {tab}
+                {tab === 'Warranty' && stats.warrantyCount > 0 && (
+                  <span className="ml-1.5 px-1.5 py-0.2 bg-amber-600 text-white text-[10px] rounded-full">
+                    {stats.warrantyCount}
+                  </span>
+                )}
                 {tab === 'Pending Approval' && stats.pendingApproval > 0 && (
                   <span className="ml-1.5 px-1.5 py-0.2 bg-amber-500 text-white text-[10px] rounded-full">
                     {stats.pendingApproval}
@@ -1192,6 +1357,14 @@ export const InvoicesPage: React.FC = () => {
                     </td>
                     <td className="py-3.5 px-4 font-bold text-slate-800">
                       {inv.InvoiceNo}
+                      {inv.IsWarranty === 1 && (
+                        <span
+                          className="ml-2 text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-300"
+                          title={inv.OriginalInvoiceNo ? `Warranty Repair (${warrantyFaultLabel(inv.WarrantyFaultType)}) — Ref: ${inv.OriginalInvoiceNo}` : `Warranty Repair (${warrantyFaultLabel(inv.WarrantyFaultType)})`}
+                        >
+                          WARRANTY · {warrantyFaultLabel(inv.WarrantyFaultType).toUpperCase()}
+                        </span>
+                      )}
                       {inv.IsInternal === 1 && (
                         <span className="ml-2 text-[10px] font-bold px-1.5 py-0.5 rounded bg-blue-50 text-blue-600 border border-blue-200">
                           INTERNAL
@@ -1218,7 +1391,9 @@ export const InvoicesPage: React.FC = () => {
                       {formatLKR(inv.GrandTotal)}
                     </td>
                     <td className="py-3.5 px-4 text-right font-medium whitespace-nowrap">
-                      {inv.Status === 'Finalized' && inv.Balance > 0 ? (
+                      {inv.IsWarranty === 1 ? (
+                        <span className="text-amber-700 font-semibold text-xs">No Charge</span>
+                      ) : inv.Status === 'Finalized' && inv.Balance > 0 ? (
                         <span className="text-amber-600">{formatLKR(inv.Balance)}</span>
                       ) : inv.Status === 'Draft' ? (
                         <span className="text-slate-400">—</span>
@@ -1272,7 +1447,7 @@ export const InvoicesPage: React.FC = () => {
                         >
                           <Printer className="w-4 h-4" />
                         </a>
-                        {inv.Status === 'Finalized' && inv.IsInternal !== 1 && inv.PaymentStatus !== 'Paid' && canWrite && (
+                        {inv.Status === 'Finalized' && inv.IsInternal !== 1 && inv.IsWarranty !== 1 && inv.PaymentStatus !== 'Paid' && canWrite && (
                           <button
                             onClick={() => openPaymentModal(inv)}
                             title="Record Customer Payment"
@@ -1309,7 +1484,7 @@ export const InvoicesPage: React.FC = () => {
                             </button>
                           </>
                         )}
-                        {(isAdmin || isManager) && inv.Status === 'Finalized' && (
+                        {(isAdmin || isManager) && inv.Status === 'Finalized' && inv.IsWarranty !== 1 && (
                           <button
                             onClick={() => {
                               setReclassifyInvoice(inv);
@@ -1364,65 +1539,219 @@ export const InvoicesPage: React.FC = () => {
               {/* Invoice Type / Classification Selector */}
               <div
                 className={`p-4 rounded-2xl border transition-all ${
-                  isInternal
+                  isWarranty
+                    ? 'bg-amber-50/80 border-amber-300 ring-1 ring-amber-300'
+                    : isInternal
                     ? 'bg-blue-50/70 border-blue-200 ring-1 ring-blue-300'
                     : 'bg-slate-50/80 border-slate-200'
                 }`}
               >
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                   <div>
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-center gap-2 flex-wrap">
                       <label className="text-xs font-bold text-slate-700 uppercase tracking-wider">
                         Invoice Classification / Bill Type
                       </label>
                       <span
                         className={`text-[10px] font-bold px-2 py-0.5 rounded-full uppercase tracking-wider border ${
-                          isInternal
+                          isWarranty
+                            ? 'bg-amber-100 text-amber-900 border-amber-300'
+                            : isInternal
                             ? 'bg-blue-100 text-blue-800 border-blue-300'
                             : 'bg-indigo-100 text-indigo-800 border-indigo-300'
                         }`}
                       >
-                        {isInternal ? 'Internal Fleet Job (Expense GL 6900)' : 'Commercial Customer (Receivable GL 1200)'}
+                        {isWarranty
+                          ? 'Warranty Repair — No Charge (Expense GL 6500)'
+                          : isInternal
+                          ? 'Internal Fleet Job (Expense GL 6900)'
+                          : 'Commercial Customer (Receivable GL 1200)'}
                       </span>
                     </div>
                     <p className="text-xs text-slate-500 mt-1">
-                      {isInternal
+                      {isWarranty
+                        ? 'Warranty Repair: Customer / machine pays Rs. 0.00. Replacement stock deducts to GL 6500 (Warranty & Rework Repairs). Technician labour flows to Labour Bills only when Pay Labour is enabled.'
+                        : isInternal
                         ? 'Internal Work: Company-owned fleet, machinery, or workshop tools. No client receivable created. Workshop labour charges are tracked in the Labour Bills Workflow.'
                         : 'Commercial Bill: Standard external customer invoice. Posts to Trade Debtors (GL 1200) and tracks unpaid customer balance.'}
                     </p>
                   </div>
 
-                  <div className="inline-flex p-1 bg-white border border-slate-200 rounded-xl shadow-xs shrink-0">
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <div className="inline-flex p-1 bg-white border border-slate-200 rounded-xl shadow-xs">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsInternal(false);
+                          if (billedToName === 'Internal / Own Fleet') setBilledToName('');
+                        }}
+                        className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition ${
+                          !isInternal
+                            ? 'bg-indigo-600 text-white shadow-sm'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        <Building2 className="w-3.5 h-3.5" /> Commercial
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsInternal(true);
+                          if (!billedToName.trim()) setBilledToName('Internal / Own Fleet');
+                        }}
+                        className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition ${
+                          isInternal
+                            ? 'bg-blue-600 text-white shadow-sm'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        <Truck className="w-3.5 h-3.5" /> Company Fleet
+                      </button>
+                    </div>
+
                     <button
                       type="button"
                       onClick={() => {
-                        setIsInternal(false);
-                        if (billedToName === 'Internal / Own Fleet') setBilledToName('');
+                        const next = !isWarranty;
+                        setIsWarranty(next);
+                        if (next) {
+                          const meta = WARRANTY_FAULTS.find((f) => f.code === warrantyFaultType);
+                          setPayTechnicianLabour(meta ? meta.defaultPayLabour : true);
+                        }
                       }}
-                      className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition ${
-                        !isInternal
-                          ? 'bg-indigo-600 text-white shadow-sm'
-                          : 'text-slate-600 hover:text-slate-900'
+                      className={`px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 border transition ${
+                        isWarranty
+                          ? 'bg-amber-600 text-white border-amber-700 shadow-sm'
+                          : 'bg-white text-amber-800 border-amber-300 hover:bg-amber-50'
                       }`}
+                      title="Mark this job as a zero-charge Warranty Repair / Rework"
                     >
-                      <Building2 className="w-3.5 h-3.5" /> Commercial (External)
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setIsInternal(true);
-                        if (!billedToName.trim()) setBilledToName('Internal / Own Fleet');
-                      }}
-                      className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition ${
-                        isInternal
-                          ? 'bg-blue-600 text-white shadow-sm'
-                          : 'text-slate-600 hover:text-slate-900'
-                      }`}
-                    >
-                      <Truck className="w-3.5 h-3.5" /> Company Fleet (Internal)
+                      <ShieldCheck className="w-3.5 h-3.5" />
+                      <span>{isWarranty ? 'Warranty Repair: ON' : 'Warranty Repair'}</span>
                     </button>
                   </div>
                 </div>
+
+                {/* Expanded Warranty Fault Cause & Labour Payout Controls */}
+                {isWarranty && (
+                  <div className="mt-3 pt-3 border-t border-amber-200 space-y-3">
+                    <div>
+                      <label className="text-[11px] font-bold text-amber-900 uppercase tracking-wider block mb-1.5">
+                        1. Select Warranty Fault Cause *
+                      </label>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
+                        {WARRANTY_FAULTS.map((f) => {
+                          const active = warrantyFaultType === f.code;
+                          return (
+                            <button
+                              key={f.code}
+                              type="button"
+                              onClick={() => {
+                                setWarrantyFaultType(f.code);
+                                setPayTechnicianLabour(f.defaultPayLabour);
+                              }}
+                              className={`p-2.5 rounded-xl border text-left transition ${
+                                active
+                                  ? 'bg-amber-600 text-white border-amber-700 shadow-xs'
+                                  : 'bg-white text-slate-700 border-amber-200 hover:bg-amber-50'
+                              }`}
+                            >
+                              <div className="text-xs font-bold flex items-center justify-between gap-1">
+                                <span>{f.label}</span>
+                                <span
+                                  className={`text-[9px] font-extrabold px-1.5 py-0.5 rounded uppercase ${
+                                    active
+                                      ? 'bg-white/20 text-white'
+                                      : f.defaultPayLabour
+                                      ? 'bg-emerald-100 text-emerald-800'
+                                      : 'bg-rose-100 text-rose-800'
+                                  }`}
+                                >
+                                  {f.defaultPayLabour ? 'Pay Labour' : 'Unpaid Rework'}
+                                </span>
+                              </div>
+                              <p className={`text-[10px] mt-1 leading-snug ${active ? 'text-amber-50' : 'text-slate-500'}`}>
+                                {f.hint}
+                              </p>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-3 items-start">
+                      {/* Technician Labour Payout Switch */}
+                      <div className={`p-3 rounded-xl border ${payTechnicianLabour ? 'bg-emerald-50/80 border-emerald-200' : 'bg-rose-50/70 border-rose-200'}`}>
+                        <label className="flex items-start gap-2.5 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={payTechnicianLabour}
+                            onChange={(e) => setPayTechnicianLabour(e.target.checked)}
+                            className="mt-0.5 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500 cursor-pointer"
+                          />
+                          <div className="text-xs">
+                            <div className="font-bold text-slate-900">
+                              Pay Technician Labour
+                            </div>
+                            <div className="text-[11px] text-slate-600 mt-0.5">
+                              {payTechnicianLabour
+                                ? 'Workshop crimping/welding/lathe lines will flow into Labour Bills for payout (Customer still pays Rs. 0.00).'
+                                : 'Unpaid rework — technician receives Rs. 0.00 and this job will NOT enter Labour Bills.'}
+                            </div>
+                          </div>
+                        </label>
+                      </div>
+
+                      {/* Optional Original Invoice Reference */}
+                      <div className="space-y-1">
+                        <label className="text-[11px] font-bold text-amber-900 block">
+                          Original Invoice Ref (Optional)
+                        </label>
+                        <select
+                          value={originalInvoiceId}
+                          onChange={(e) => {
+                            const val = e.target.value ? Number(e.target.value) : '';
+                            setOriginalInvoiceId(val);
+                            const match = originalInvoiceOptions.find((x) => x.InvoiceID === val);
+                            setOriginalInvoiceNo(match ? match.InvoiceNo : '');
+                          }}
+                          className="w-full px-2.5 py-1.5 bg-white border border-amber-300 rounded-xl text-xs font-semibold text-slate-800 focus:outline-none focus:ring-2 focus:ring-amber-500/30"
+                        >
+                          <option value="">— No prior invoice linked (optional) —</option>
+                          {originalInvoiceOptions.map((orig) => (
+                            <option key={orig.InvoiceID} value={orig.InvoiceID}>
+                              {orig.InvoiceNo} · {orig.BilledToName} ({formatDate(orig.InvoiceDate)})
+                            </option>
+                          ))}
+                        </select>
+                        <input
+                          type="text"
+                          value={originalInvoiceNo}
+                          onChange={(e) => {
+                            setOriginalInvoiceNo(e.target.value);
+                            if (!e.target.value.trim()) setOriginalInvoiceId('');
+                          }}
+                          placeholder="Or type legacy ref (e.g. INV/2026/08/004)"
+                          className="w-full px-2.5 py-1 bg-white border border-amber-200 rounded-lg text-[11px] text-slate-700"
+                        />
+                      </div>
+
+                      {/* Warranty Reason / Supplier Batch Notes */}
+                      <div className="space-y-1">
+                        <label className="text-[11px] font-bold text-amber-900 block">
+                          Fault Reason / Supplier Batch Note
+                        </label>
+                        <textarea
+                          rows={2}
+                          value={warrantyNotes}
+                          onChange={(e) => setWarrantyNotes(e.target.value)}
+                          placeholder="e.g. 1/2&quot; R2 hose burst at ferrule — supplier batch defect / crimp leakage"
+                          className="w-full px-2.5 py-1.5 bg-white border border-amber-300 rounded-xl text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-amber-500/30"
+                        />
+                      </div>
+                    </div>
+                  </div>
+                )}
 
                 {/* Quick Machine / Plant Chips + Direct 1,464-Vehicle Fleet Picker when Internal is active */}
                 {isInternal && (
@@ -1775,44 +2104,73 @@ export const InvoicesPage: React.FC = () => {
               </div>
 
               {/* Totals Summary */}
-              <div className="bg-slate-50/80 rounded-2xl p-4 border border-slate-200 flex flex-col sm:flex-row justify-between items-end gap-4">
-                <div className="space-y-2 w-full sm:w-auto">
-                  <div className="flex items-center gap-3">
-                    <label className="text-xs font-semibold text-slate-600">Special Discount (LKR):</label>
-                    <input
-                      type="number"
-                      step="0.01"
-                      min="0"
-                      value={discount}
-                      onChange={(e) => setDiscount(parseFloat(e.target.value) || 0)}
-                      className="w-32 px-2 py-1 bg-white border border-slate-200 rounded-lg text-xs text-right font-semibold"
-                    />
-                  </div>
-                  <label className="flex items-center gap-2 text-xs text-slate-600 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={roundToRupee}
-                      onChange={(e) => setRoundToRupee(e.target.checked)}
-                      className="rounded text-indigo-600"
-                    />
-                    Round total to nearest Rupee
-                  </label>
-                </div>
-
-                <div className="text-right space-y-1 w-full sm:w-auto">
-                  <p className="text-xs text-slate-500">
-                    SubTotal: <span className="font-semibold text-slate-700">{formatLKR(subTotal)}</span>
-                  </p>
-                  {discount > 0 && (
-                    <p className="text-xs text-rose-600">
-                      Discount: -{formatLKR(discount)}
+              {isWarranty ? (
+                <div className="bg-amber-50/80 rounded-2xl p-4 border border-amber-300 flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
+                  <div className="space-y-1 text-xs text-amber-950">
+                    <div className="font-bold flex items-center gap-1.5">
+                      <ShieldCheck className="w-4 h-4 text-amber-700" />
+                      Warranty Repair Accounting Summary ({warrantyFaultLabel(warrantyFaultType)})
+                    </div>
+                    <p className="text-amber-800">
+                      Absorbed Replacement Stock Cost (GL 6500): <strong className="font-mono">{formatLKR(warrantyMaterialCost)}</strong>
                     </p>
-                  )}
-                  <p className="text-lg font-bold text-slate-900 border-t border-slate-200 pt-1 mt-1">
-                    Grand Total: <span className="text-indigo-600">{formatLKR(grandTotal)}</span>
-                  </p>
+                    <p className={payTechnicianLabour ? 'text-emerald-800 font-semibold' : 'text-rose-700 font-semibold'}>
+                      Technician Labour Payout:{' '}
+                      <strong className="font-mono">
+                        {payTechnicianLabour
+                          ? `${formatLKR(warrantyLabourPayout)} (Payable via Labour Bills)`
+                          : 'Rs. 0.00 (Unpaid Rework)'}
+                      </strong>
+                    </p>
+                  </div>
+                  <div className="text-right space-y-0.5 w-full sm:w-auto">
+                    <p className="text-[11px] font-bold uppercase tracking-wider text-amber-700">Customer / Machine Payable</p>
+                    <p className="text-xl font-extrabold text-amber-900 font-mono">
+                      Rs. 0.00
+                    </p>
+                    <p className="text-[11px] text-amber-700">Covered under Warranty (No Charge)</p>
+                  </div>
                 </div>
-              </div>
+              ) : (
+                <div className="bg-slate-50/80 rounded-2xl p-4 border border-slate-200 flex flex-col sm:flex-row justify-between items-end gap-4">
+                  <div className="space-y-2 w-full sm:w-auto">
+                    <div className="flex items-center gap-3">
+                      <label className="text-xs font-semibold text-slate-600">Special Discount (LKR):</label>
+                      <input
+                        type="number"
+                        step="0.01"
+                        min="0"
+                        value={discount}
+                        onChange={(e) => setDiscount(parseFloat(e.target.value) || 0)}
+                        className="w-32 px-2 py-1 bg-white border border-slate-200 rounded-lg text-xs text-right font-semibold"
+                      />
+                    </div>
+                    <label className="flex items-center gap-2 text-xs text-slate-600 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={roundToRupee}
+                        onChange={(e) => setRoundToRupee(e.target.checked)}
+                        className="rounded text-indigo-600"
+                      />
+                      Round total to nearest Rupee
+                    </label>
+                  </div>
+
+                  <div className="text-right space-y-1 w-full sm:w-auto">
+                    <p className="text-xs text-slate-500">
+                      SubTotal: <span className="font-semibold text-slate-700">{formatLKR(subTotal)}</span>
+                    </p>
+                    {discount > 0 && (
+                      <p className="text-xs text-rose-600">
+                        Discount: -{formatLKR(discount)}
+                      </p>
+                    )}
+                    <p className="text-lg font-bold text-slate-900 border-t border-slate-200 pt-1 mt-1">
+                      Grand Total: <span className="text-indigo-600">{formatLKR(grandTotal)}</span>
+                    </p>
+                  </div>
+                </div>
+              )}
             </div>
 
             {/* Modal Footer Actions */}
@@ -1839,9 +2197,11 @@ export const InvoicesPage: React.FC = () => {
                   type="button"
                   disabled={createSubmitting}
                   onClick={handleFinalize}
-                  className="px-5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-semibold shadow-sm transition flex items-center gap-1.5"
+                  className={`px-5 py-2 text-white rounded-xl text-xs font-semibold shadow-sm transition flex items-center gap-1.5 ${
+                    isWarranty ? 'bg-amber-600 hover:bg-amber-700' : 'bg-indigo-600 hover:bg-indigo-700'
+                  }`}
                 >
-                  <CheckCircle2 className="w-3.5 h-3.5" /> Finalize Invoice
+                  <CheckCircle2 className="w-3.5 h-3.5" /> {isWarranty ? 'Finalize Warranty Repair' : 'Finalize Invoice'}
                 </button>
               </div>
             </div>
@@ -2602,10 +2962,15 @@ export const InvoicesPage: React.FC = () => {
                   <FileText className="w-5 h-5" />
                 </div>
                 <div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-2 flex-wrap">
                     <h3 className="text-base font-bold text-slate-800">
-                      Invoice {selectedInvoice.InvoiceNo}
+                      {selectedInvoice.IsWarranty === 1 ? 'Warranty Repair' : 'Invoice'} {selectedInvoice.InvoiceNo}
                     </h3>
+                    {selectedInvoice.IsWarranty === 1 && (
+                      <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-900 border border-amber-300 uppercase tracking-wider">
+                        Warranty · {warrantyFaultLabel(selectedInvoice.WarrantyFaultType)}
+                      </span>
+                    )}
                     {selectedInvoice.IsInternal === 1 ? (
                       <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-blue-100 text-blue-700 border border-blue-200 uppercase tracking-wider">
                         Internal Fleet
@@ -2642,6 +3007,43 @@ export const InvoicesPage: React.FC = () => {
                       This invoice has been requested to transition from <strong>Internal Fleet</strong> to <strong>Commercial Customer</strong>. To maintain accounting integrity, the existing internal maintenance journal entries will remain in the General Ledger until a Manager authorizes the journal reversal and external commercial posting.
                     </p>
                   </div>
+                </div>
+              )}
+
+              {selectedInvoice.IsWarranty === 1 && (
+                <div className="bg-amber-50 border border-amber-300 rounded-2xl p-4 space-y-2 text-xs">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <span className="font-extrabold text-amber-900 flex items-center gap-1.5 text-sm">
+                      <ShieldCheck className="w-4 h-4 text-amber-700" />
+                      Warranty Repair — Zero Charge (GL 6500)
+                    </span>
+                    <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${selectedInvoice.PayTechnicianLabour ? 'bg-emerald-100 text-emerald-800 border-emerald-300' : 'bg-rose-100 text-rose-800 border-rose-300'}`}>
+                      {selectedInvoice.PayTechnicianLabour ? 'Technician Labour: PAYABLE via Labour Bills' : 'Technician Labour: UNPAID Rework'}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-amber-950">
+                    <div>
+                      <span className="text-amber-700 font-semibold">Fault Cause:</span>{' '}
+                      <strong>{warrantyFaultLabel(selectedInvoice.WarrantyFaultType)}</strong>
+                    </div>
+                    <div>
+                      <span className="text-amber-700 font-semibold">Original Invoice:</span>{' '}
+                      <strong className="font-mono">{selectedInvoice.OriginalInvoiceNo || 'Not linked'}</strong>
+                    </div>
+                    <div>
+                      <span className="text-amber-700 font-semibold">Payable Tech Labour:</span>{' '}
+                      <strong className="font-mono">
+                        {formatLKR(
+                          (selectedInvoice.items || []).reduce((s, it) => s + Number(it.LabourPayAmount || 0), 0)
+                        )}
+                      </strong>
+                    </div>
+                  </div>
+                  {selectedInvoice.WarrantyNotes && (
+                    <div className="pt-1 border-t border-amber-200 text-amber-900">
+                      <strong>Notes:</strong> {selectedInvoice.WarrantyNotes}
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -2682,11 +3084,22 @@ export const InvoicesPage: React.FC = () => {
                       {selectedInvoice.items && selectedInvoice.items.length > 0 ? (
                         selectedInvoice.items.map((it) => (
                           <tr key={it.InvoiceItemID}>
-                            <td className="py-2.5 px-3 font-medium text-slate-800">{it.ItemDescription}</td>
+                            <td className="py-2.5 px-3 font-medium text-slate-800">
+                              {it.ItemDescription}
+                              {selectedInvoice.IsWarranty === 1 && Number(it.LabourPayAmount || 0) > 0 && (
+                                <span className="ml-2 text-[10px] font-bold px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                  Tech Payout: {formatLKR(Number(it.LabourPayAmount))}
+                                </span>
+                              )}
+                            </td>
                             <td className="py-2.5 px-3 text-slate-500">{it.Unit}</td>
                             <td className="py-2.5 px-3 text-right">{it.Qty}</td>
-                            <td className="py-2.5 px-3 text-right">{formatLKR(it.Rate)}</td>
-                            <td className="py-2.5 px-3 text-right font-bold text-slate-900">{formatLKR(it.Amount)}</td>
+                            <td className="py-2.5 px-3 text-right">
+                              {selectedInvoice.IsWarranty === 1 ? 'Warranty' : formatLKR(it.Rate)}
+                            </td>
+                            <td className="py-2.5 px-3 text-right font-bold text-slate-900">
+                              {selectedInvoice.IsWarranty === 1 ? 'Rs. 0.00' : formatLKR(it.Amount)}
+                            </td>
                           </tr>
                         ))
                       ) : (
@@ -2775,7 +3188,7 @@ export const InvoicesPage: React.FC = () => {
                     </button>
                   </div>
                 )}
-                {(isAdmin || isManager) && selectedInvoice.Status === 'Finalized' && (
+                {(isAdmin || isManager) && selectedInvoice.Status === 'Finalized' && selectedInvoice.IsWarranty !== 1 && (
                   <button
                     onClick={() => {
                       setReclassifyInvoice(selectedInvoice);
@@ -2791,7 +3204,7 @@ export const InvoicesPage: React.FC = () => {
               </div>
 
               <div className="flex items-center gap-2.5">
-                {selectedInvoice.Status === 'Finalized' && selectedInvoice.IsInternal !== 1 && selectedInvoice.PaymentStatus !== 'Paid' && canWrite && (
+                {selectedInvoice.Status === 'Finalized' && selectedInvoice.IsInternal !== 1 && selectedInvoice.IsWarranty !== 1 && selectedInvoice.PaymentStatus !== 'Paid' && canWrite && (
                   <button
                     onClick={() => openPaymentModal(selectedInvoice)}
                     className="px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-semibold transition flex items-center gap-1.5 shadow-sm"

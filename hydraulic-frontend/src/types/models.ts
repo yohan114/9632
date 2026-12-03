@@ -45,6 +45,12 @@ export interface InventoryItem {
   PricingRuleApplied?: string;
 }
 
+export type WarrantyFaultType =
+  | 'MATERIAL_FAULT'
+  | 'CRIMPING_FAULT'
+  | 'WELDING_LATHE_FAULT'
+  | 'GOODWILL_OTHER';
+
 export interface InvoiceLineItem {
   id?: number;
   inventoryId?: number | null;
@@ -53,6 +59,8 @@ export interface InvoiceLineItem {
   length?: number;
   qty: number;
   rate: number;
+  labourPayRate?: number | null;
+  labourPayAmount?: number | null;
   amount?: number;
   cost?: number;
   marketMid?: number;
@@ -80,6 +88,12 @@ export interface Invoice {
   PaymentStatus: string;
   PaymentStatusDerived?: string;
   IsInternal: number;
+  IsWarranty?: number;
+  WarrantyFaultType?: WarrantyFaultType | null;
+  PayTechnicianLabour?: number;
+  OriginalInvoiceID?: number | null;
+  OriginalInvoiceNo?: string | null;
+  WarrantyNotes?: string | null;
   CustomerID?: number | null;
   MachineID?: number | null;
   SiteID?: string;
@@ -101,6 +115,8 @@ export interface Invoice {
     Qty: number;
     Rate: number;
     Amount: number;
+    LabourPayRate?: number | null;
+    LabourPayAmount?: number | null;
     ProductName?: string;
     SpecificationCode?: string;
     Cost?: number;

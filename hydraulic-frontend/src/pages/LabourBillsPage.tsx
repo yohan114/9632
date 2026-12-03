@@ -92,6 +92,43 @@ interface LabourBill {
   CreatedBy: string;
   ClosedAt?: string;
   ClosedBy?: string;
+  OurCost?: number;
+  MaterialCost?: number;
+  SundryCost?: number;
+  OutsideTotal?: number;
+  SourcingProfit?: number;
+  GrossMarginPct?: number;
+  AnalyzedJobCount?: number;
+}
+
+interface CumulativeProfitSummary {
+  cutoffDate?: string | null;
+  firstInvoiceDate?: string | null;
+  lastInvoiceDate?: string | null;
+  firstInvoiceNo?: string | null;
+  lastInvoiceNo?: string | null;
+  totalInvoicesIssued: number;
+  finalizedJobs: number;
+  cancelledInvoices: number;
+  revisedInvoices: number;
+  otherNonFinalized?: number;
+  inLabourBillsCount: number;
+  priorPaidCount: number;
+  unbilledFinalizedCount: number;
+  ourCost: number;
+  materialCost: number;
+  sundry: number;
+  outsideTotal: number;
+  sourcingProfit: number;
+  sourcingMarginPct: number;
+  netBilledRevenue: number;
+  directStockCost: number;
+  billedGrossProfit: number;
+  billedMarginPct: number;
+  totalLabourCharges: number;
+  labourBillsTotal: number;
+  priorPaidLabour: number;
+  unbilledLabour: number;
 }
 
 interface BillDetailsResponse {
@@ -121,6 +158,7 @@ interface BillDetailsResponse {
       hoseSize?: string;
     }>;
   };
+  cumulativeSummary?: CumulativeProfitSummary | null;
 }
 
 interface Settings {
@@ -149,6 +187,9 @@ interface UnbilledInvoiceItem {
   InvoiceDate: string;
   Customer: string;
   IsInternal?: boolean;
+  IsWarranty?: boolean;
+  WarrantyFaultType?: string | null;
+  OriginalInvoiceNo?: string | null;
   Crimping: number;
   Welding: number;
   Lathe: number;
@@ -232,17 +273,26 @@ export const LabourBillsPage: React.FC = () => {
   const [isPdfModalOpen, setIsPdfModalOpen] = useState<boolean>(false);
   const [pdfSections, setPdfSections] = useState<{
     voucher: boolean;
+    cumulative: boolean;
     labourItems: boolean;
     jobProfit: boolean;
     approvals: boolean;
     integrity: boolean;
   }>({
     voucher: true,
+    cumulative: true,
     labourItems: true,
     jobProfit: true,
     approvals: true,
     integrity: true,
   });
+
+  // Bill-by-Bill Consolidated Summary PDF Modal & Selection State
+  const [selectedBillIds, setSelectedBillIds] = useState<number[]>([]);
+  const [isSummaryPdfModalOpen, setIsSummaryPdfModalOpen] = useState<boolean>(false);
+  const [summaryPdfScope, setSummaryPdfScope] = useState<'filtered' | 'selected' | 'all'>('all');
+  const [summaryPdfOrder, setSummaryPdfOrder] = useState<'desc' | 'asc'>('desc');
+  const [summaryPdfIncludeJobs, setSummaryPdfIncludeJobs] = useState<boolean>(false);
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -662,6 +712,82 @@ export const LabourBillsPage: React.FC = () => {
     return bills.filter(isAwaitingMyAction).length;
   }, [bills, isAwaitingMyAction]);
 
+  const computeBillsAggregate = useCallback((list: LabourBill[]) => {
+    const totalJobs = list.reduce((s, b) => s + Number(b.JobCount || 0), 0);
+    const crimpingTotal = list.reduce((s, b) => s + Number(b.CrimpingTotal || 0), 0);
+    const weldingLatheTotal = list.reduce((s, b) => s + Number(b.WeldingTotal || 0) + Number(b.LatheTotal || 0), 0);
+    const totalLabour = list.reduce((s, b) => s + Number(b.TotalAmount || 0), 0);
+    const ourCost = list.reduce((s, b) => s + Number(b.OurCost || 0), 0);
+    const outsideTotal = list.reduce((s, b) => s + Number(b.OutsideTotal || 0), 0);
+    const totalProfit = list.reduce((s, b) => s + Number(b.SourcingProfit || 0), 0);
+    const marginPct = outsideTotal > 0 ? Math.round((totalProfit / outsideTotal) * 1000) / 10 : 0;
+    return {
+      billCount: list.length,
+      totalJobs,
+      crimpingTotal,
+      weldingLatheTotal,
+      totalLabour,
+      ourCost,
+      outsideTotal,
+      totalProfit,
+      marginPct,
+    };
+  }, []);
+
+  const visibleBillsTotals = useMemo(() => computeBillsAggregate(filteredBills), [filteredBills, computeBillsAggregate]);
+  const allBillsTotals = useMemo(() => computeBillsAggregate(bills), [bills, computeBillsAggregate]);
+
+  const summaryTargetBills = useMemo(() => {
+    if (summaryPdfScope === 'selected' && selectedBillIds.length > 0) {
+      const sel = new Set(selectedBillIds);
+      return bills.filter((b) => sel.has(b.BillID));
+    }
+    if (summaryPdfScope === 'filtered' && activeTab !== 'unbilled') {
+      return filteredBills;
+    }
+    return bills;
+  }, [summaryPdfScope, selectedBillIds, bills, filteredBills, activeTab]);
+
+  const summaryPreviewTotals = useMemo(
+    () => computeBillsAggregate(summaryTargetBills),
+    [summaryTargetBills, computeBillsAggregate]
+  );
+
+  const openSummaryPdfModal = (preferredScope?: 'filtered' | 'selected' | 'all') => {
+    if (preferredScope) {
+      setSummaryPdfScope(preferredScope);
+    } else if (selectedBillIds.length > 0) {
+      setSummaryPdfScope('selected');
+    } else if (activeTab !== 'unbilled' && filteredBills.length > 0 && filteredBills.length < bills.length) {
+      setSummaryPdfScope('filtered');
+    } else {
+      setSummaryPdfScope('all');
+    }
+    setIsSummaryPdfModalOpen(true);
+  };
+
+  const handleOpenSummaryPdf = (format: 'pdf' | 'html') => {
+    if (summaryTargetBills.length === 0) {
+      notify('No labour bills match the selected scope to print.');
+      return;
+    }
+    const qs = new URLSearchParams();
+    qs.set('order', summaryPdfOrder);
+    if (summaryPdfIncludeJobs) qs.set('includeJobs', '1');
+    if (summaryPdfScope === 'selected' && selectedBillIds.length > 0) {
+      qs.set('ids', selectedBillIds.join(','));
+      qs.set('label', `Selected ${selectedBillIds.length} Labour Bill${selectedBillIds.length === 1 ? '' : 's'}`);
+    } else if (summaryPdfScope === 'filtered' && activeTab !== 'unbilled' && filteredBills.length < bills.length) {
+      qs.set('ids', filteredBills.map((b) => b.BillID).join(','));
+      qs.set('label', `Filtered Labour Bills (${filteredBills.length})`);
+    } else {
+      qs.set('label', `All Labour Bills (${bills.length})`);
+    }
+    const url = `/api/hydraulic/labour-bills/summary/${format}?${qs.toString()}`;
+    window.open(url, '_blank');
+    setIsSummaryPdfModalOpen(false);
+  };
+
   // Trigger metrics
   const minAmt = settings?.MinAmount ?? 15000;
   const minJ = settings?.MinJobs ?? 10;
@@ -702,6 +828,18 @@ export const LabourBillsPage: React.FC = () => {
           </div>
 
           <div className="flex flex-wrap items-center gap-3">
+            {bills.length > 0 && (
+              <button
+                type="button"
+                onClick={() => openSummaryPdfModal()}
+                className="px-3.5 py-2 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-200 border border-emerald-400/40 text-xs font-bold flex items-center gap-2 transition"
+                title="Print or export consolidated Bill-by-Bill Total Profit & Total Jobs PDF"
+              >
+                <Printer className="w-4 h-4 text-emerald-300" />
+                <span>Print Bill-by-Bill Profit PDF</span>
+              </button>
+            )}
+
             {canAdminLB && (
               <button
                 onClick={() => setIsSettingsOpen(true)}
@@ -1142,11 +1280,19 @@ export const LabourBillsPage: React.FC = () => {
                             />
                           </td>
                           <td className="py-3.5 px-4 whitespace-nowrap">
-                            <div className="flex items-center gap-1.5">
+                            <div className="flex items-center gap-1.5 flex-wrap">
                               <span className="font-bold text-slate-900 font-mono">{item.InvoiceNo}</span>
                               {item.IsInternal && (
                                 <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-sky-100 text-sky-800">
                                   INTERNAL
+                                </span>
+                              )}
+                              {item.IsWarranty && (
+                                <span
+                                  className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-100 text-amber-900 border border-amber-300"
+                                  title={item.OriginalInvoiceNo ? `Warranty Repair (${item.WarrantyFaultType || 'Warranty'}) — Ref: ${item.OriginalInvoiceNo}` : `Warranty Repair (${item.WarrantyFaultType || 'Warranty'})`}
+                                >
+                                  WARRANTY · {(item.WarrantyFaultType || 'REPAIR').replace(/_/g, ' ')}
                                 </span>
                               )}
                             </div>
@@ -1199,17 +1345,93 @@ export const LabourBillsPage: React.FC = () => {
         </div>
       ) : (
         /* 4. Bills Table */
-        <div className="bg-white rounded-2xl border border-slate-200/80 overflow-hidden shadow-sm">
+        <div className="space-y-3">
+          {/* Bill-by-Bill Summary Strip & Selection Toolbar */}
+          {filteredBills.length > 0 && (
+            <div className="bg-gradient-to-r from-emerald-50/90 via-white to-indigo-50/70 rounded-2xl border border-emerald-200/80 px-4 py-3 flex flex-col lg:flex-row lg:items-center justify-between gap-3 shadow-xs">
+              <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5 text-xs">
+                <div className="flex items-center gap-1.5 text-slate-700">
+                  <TrendingUp className="w-4 h-4 text-emerald-600" />
+                  <span className="font-bold text-slate-900">Bill-by-Bill Totals ({visibleBillsTotals.billCount} Bills):</span>
+                </div>
+                <span className="text-slate-700">
+                  Total Jobs: <strong className="font-mono text-slate-900">{visibleBillsTotals.totalJobs}</strong>
+                </span>
+                <span className="text-slate-700">
+                  Total Labour: <strong className="font-mono text-indigo-700">{formatLKR(visibleBillsTotals.totalLabour)}</strong>
+                </span>
+                <span className="text-emerald-800">
+                  Total Sourcing Profit:{' '}
+                  <strong className="font-mono text-emerald-700">{formatLKR(visibleBillsTotals.totalProfit)}</strong>{' '}
+                  <span className="px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800 border border-emerald-200">
+                    {visibleBillsTotals.marginPct.toFixed(1)}%
+                  </span>
+                </span>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {selectedBillIds.length > 0 && (
+                  <>
+                    <span className="px-2.5 py-1 rounded-lg bg-indigo-100 text-indigo-800 text-[11px] font-bold">
+                      {selectedBillIds.length} selected
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedBillIds([])}
+                      className="px-2.5 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-600 text-xs font-semibold transition"
+                    >
+                      Clear
+                    </button>
+                  </>
+                )}
+                <button
+                  type="button"
+                  onClick={() => openSummaryPdfModal(selectedBillIds.length > 0 ? 'selected' : 'filtered')}
+                  className="px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center gap-1.5 shadow-xs transition"
+                >
+                  <Printer className="w-3.5 h-3.5" />
+                  <span>
+                    {selectedBillIds.length > 0
+                      ? `Print Selected (${selectedBillIds.length}) Profit PDF`
+                      : 'Print Summary PDF'}
+                  </span>
+                </button>
+              </div>
+            </div>
+          )}
+
+          <div className="bg-white rounded-2xl border border-slate-200/80 overflow-hidden shadow-sm">
           <div className="overflow-x-auto">
             <table className="w-full text-left text-sm">
               <thead className="bg-slate-50/80 border-b border-slate-200 text-[11px] font-bold text-slate-500 uppercase tracking-wider">
                 <tr>
+                  <th className="py-3.5 px-3 text-center w-10">
+                    <input
+                      type="checkbox"
+                      checked={
+                        filteredBills.length > 0 &&
+                        filteredBills.every((b) => selectedBillIds.includes(b.BillID))
+                      }
+                      onChange={(e) => {
+                        if (e.target.checked) {
+                          const visibleIds = filteredBills.map((b) => b.BillID);
+                          setSelectedBillIds((prev) => Array.from(new Set([...prev, ...visibleIds])));
+                        } else {
+                          const visibleSet = new Set(filteredBills.map((b) => b.BillID));
+                          setSelectedBillIds((prev) => prev.filter((id) => !visibleSet.has(id)));
+                        }
+                      }}
+                      className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer"
+                      title="Select all visible bills for summary PDF"
+                    />
+                  </th>
                   <th className="py-3.5 px-4">Bill No</th>
                   <th className="py-3.5 px-4">Generated Date</th>
                   <th className="py-3.5 px-4 text-center">Jobs</th>
                   <th className="py-3.5 px-4 text-right">Crimping</th>
                   <th className="py-3.5 px-4 text-right">Welding / Lathe</th>
-                  <th className="py-3.5 px-4 text-right">Total Amount</th>
+                  <th className="py-3.5 px-4 text-right">Total Labour</th>
+                  <th className="py-3.5 px-4 text-right bg-emerald-50/60 text-emerald-900">Total Profit (Margin)</th>
                   <th className="py-3.5 px-4 text-center">Workflow Status</th>
                   <th className="py-3.5 px-4 text-center">Integrity</th>
                   <th className="py-3.5 px-4 text-right">Action</th>
@@ -1218,14 +1440,14 @@ export const LabourBillsPage: React.FC = () => {
               <tbody className="divide-y divide-slate-100 text-slate-700">
                 {loading ? (
                   <tr>
-                    <td colSpan={9} className="py-12 text-center text-slate-500">
+                    <td colSpan={11} className="py-12 text-center text-slate-500">
                       <Loader2 className="w-6 h-6 text-indigo-500 animate-spin mx-auto mb-2" />
                       Loading labour bills...
                     </td>
                   </tr>
                 ) : filteredBills.length === 0 ? (
                   <tr>
-                    <td colSpan={9} className="py-12 text-center text-slate-500">
+                    <td colSpan={11} className="py-12 text-center text-slate-500">
                       <FileCheck className="w-8 h-8 text-slate-300 mx-auto mb-2" />
                       <p className="font-semibold text-slate-700">No labour bills found in this view.</p>
                       {unbilledItems.length > 0 && (
@@ -1245,14 +1467,31 @@ export const LabourBillsPage: React.FC = () => {
                 ) : (
                   filteredBills.map((b) => {
                     const needsMyAction = isAwaitingMyAction(b);
+                    const isBillChecked = selectedBillIds.includes(b.BillID);
+                    const profitVal = Number(b.SourcingProfit || 0);
+                    const marginVal = Number(b.GrossMarginPct || 0);
                     return (
                       <tr
                         key={b.BillID}
                         className={`hover:bg-slate-50/70 transition cursor-pointer ${
-                          needsMyAction ? 'bg-amber-50/30 font-medium' : ''
+                          isBillChecked ? 'bg-indigo-50/40' : needsMyAction ? 'bg-amber-50/30 font-medium' : ''
                         }`}
                         onClick={() => loadBillDetails(b.BillID)}
                       >
+                        <td className="py-3.5 px-3 text-center" onClick={(e) => e.stopPropagation()}>
+                          <input
+                            type="checkbox"
+                            checked={isBillChecked}
+                            onChange={(e) => {
+                              if (e.target.checked) {
+                                setSelectedBillIds((prev) => Array.from(new Set([...prev, b.BillID])));
+                              } else {
+                                setSelectedBillIds((prev) => prev.filter((id) => id !== b.BillID));
+                              }
+                            }}
+                            className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer"
+                          />
+                        </td>
                         <td className="py-3.5 px-4 whitespace-nowrap">
                           <div className="flex items-center gap-2">
                             <span className="font-bold text-slate-900 font-mono">{b.BillNo}</span>
@@ -1272,7 +1511,7 @@ export const LabourBillsPage: React.FC = () => {
                           <div className="text-[11px] text-slate-400">By: {b.CreatedBy}</div>
                         </td>
 
-                        <td className="py-3.5 px-4 text-center whitespace-nowrap font-semibold text-slate-800">
+                        <td className="py-3.5 px-4 text-center whitespace-nowrap font-bold text-slate-800 font-mono">
                           {b.JobCount}
                         </td>
 
@@ -1286,6 +1525,18 @@ export const LabourBillsPage: React.FC = () => {
 
                         <td className="py-3.5 px-4 text-right whitespace-nowrap font-mono text-sm font-bold text-slate-900">
                           {formatLKR(b.TotalAmount)}
+                        </td>
+
+                        <td
+                          className="py-3.5 px-4 text-right whitespace-nowrap font-mono bg-emerald-50/30"
+                          title={`Our Landed Cost: ${formatLKR(b.OurCost || 0)} · Outside Benchmark: ${formatLKR(b.OutsideTotal || 0)}`}
+                        >
+                          <div className={`text-sm font-bold ${profitVal >= 0 ? 'text-emerald-700' : 'text-rose-700'}`}>
+                            {formatLKR(profitVal)}
+                          </div>
+                          <div className="text-[10px] text-emerald-700/80 font-semibold">
+                            {b.OutsideTotal && b.OutsideTotal > 0 ? `${marginVal.toFixed(1)}% margin` : '—'}
+                          </div>
                         </td>
 
                         <td className="py-3.5 px-4 text-center whitespace-nowrap">
@@ -1342,7 +1593,38 @@ export const LabourBillsPage: React.FC = () => {
                   })
                 )}
               </tbody>
+              {!loading && filteredBills.length > 0 && (
+                <tfoot className="bg-slate-900 text-white font-mono text-xs border-t-2 border-slate-700">
+                  <tr>
+                    <td colSpan={3} className="py-3.5 px-4 font-sans font-extrabold uppercase tracking-wider text-[11px]">
+                      Grand Total ({visibleBillsTotals.billCount} Bill{visibleBillsTotals.billCount === 1 ? '' : 's'})
+                    </td>
+                    <td className="py-3.5 px-4 text-center font-extrabold text-sky-300 text-sm">
+                      {visibleBillsTotals.totalJobs}
+                    </td>
+                    <td className="py-3.5 px-4 text-right text-slate-200">
+                      {formatLKR(visibleBillsTotals.crimpingTotal)}
+                    </td>
+                    <td className="py-3.5 px-4 text-right text-slate-200">
+                      {formatLKR(visibleBillsTotals.weldingLatheTotal)}
+                    </td>
+                    <td className="py-3.5 px-4 text-right font-extrabold text-indigo-300 text-sm">
+                      {formatLKR(visibleBillsTotals.totalLabour)}
+                    </td>
+                    <td className="py-3.5 px-4 text-right font-extrabold text-emerald-300 text-sm">
+                      <div>{formatLKR(visibleBillsTotals.totalProfit)}</div>
+                      <div className="text-[10px] font-semibold text-emerald-200/90">
+                        {visibleBillsTotals.marginPct.toFixed(1)}% overall
+                      </div>
+                    </td>
+                    <td colSpan={3} className="py-3.5 px-4 text-right font-sans text-[11px] text-slate-300">
+                      Our: {formatLKR(visibleBillsTotals.ourCost)} · Out: {formatLKR(visibleBillsTotals.outsideTotal)}
+                    </td>
+                  </tr>
+                </tfoot>
+              )}
             </table>
+          </div>
           </div>
         </div>
       )}
@@ -1499,6 +1781,64 @@ export const LabourBillsPage: React.FC = () => {
                         </div>
                       </div>
                     )}
+
+                    {/* Cumulative Day 1 to Bill Closing Date Performance Strip */}
+                    {billDetails.cumulativeSummary && billDetails.cumulativeSummary.totalInvoicesIssued > 0 && (() => {
+                      const cum = billDetails.cumulativeSummary;
+                      return (
+                        <div className="rounded-2xl bg-emerald-50/50 border border-emerald-200 p-4 space-y-3">
+                          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1 border-b border-emerald-200/70 pb-2">
+                            <span className="text-xs font-extrabold text-emerald-900 uppercase tracking-wide flex items-center gap-1.5">
+                              <TrendingUp className="w-4 h-4 text-emerald-600" />
+                              Cumulative Workshop Performance — Day 1 to Bill Date
+                            </span>
+                            <span className="text-[11px] font-semibold text-emerald-700 font-mono">
+                              {formatDate(cum.firstInvoiceDate || '')} – {formatDate(cum.cutoffDate || cum.lastInvoiceDate || '')}
+                            </span>
+                          </div>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                            <div className="p-3 rounded-xl bg-white border border-emerald-200/70">
+                              <p className="text-[10px] font-bold text-slate-500 uppercase tracking-wide">Total Jobs (Day 1 → Bill Date)</p>
+                              <p className="text-base font-extrabold text-slate-900 font-mono mt-0.5">
+                                {cum.finalizedJobs} Finalized Jobs
+                              </p>
+                              <p className="text-[10px] text-slate-500 mt-0.5">
+                                <span className="font-bold text-slate-700">{cum.totalInvoicesIssued} total invoices issued</span>
+                                {cum.cancelledInvoices > 0 ? ` · ${cum.cancelledInvoices} cancelled` : ''}
+                                {cum.revisedInvoices > 0 ? ` · ${cum.revisedInvoices} revised` : ''}
+                              </p>
+                            </div>
+                            <div className="p-3 rounded-xl bg-white border border-emerald-200/70">
+                              <p className="text-[10px] font-bold text-blue-700 uppercase tracking-wide">Cumulative Landed vs Outside</p>
+                              <p className="text-sm font-extrabold text-blue-950 font-mono mt-0.5">
+                                {formatLKR(cum.ourCost)}
+                              </p>
+                              <p className="text-[10px] text-amber-700 font-semibold mt-0.5">
+                                Outside: {formatLKR(cum.outsideTotal)}
+                              </p>
+                            </div>
+                            <div className="p-3 rounded-xl bg-emerald-100/70 border border-emerald-300">
+                              <p className="text-[10px] font-extrabold text-emerald-900 uppercase tracking-wide">Cumulative Total Gross Profit</p>
+                              <p className="text-base font-extrabold text-emerald-950 font-mono mt-0.5">
+                                {formatLKR(cum.sourcingProfit)}
+                              </p>
+                              <p className="text-[10px] text-emerald-800 mt-0.5">
+                                Billed GP: <span className="font-bold">{formatLKR(cum.billedGrossProfit)}</span> ({cum.billedMarginPct.toFixed(1)}%)
+                              </p>
+                            </div>
+                            <div className="p-3 rounded-xl bg-white border border-emerald-200/70">
+                              <p className="text-[10px] font-bold text-emerald-700 uppercase tracking-wide">Cumulative Gross Margin %</p>
+                              <p className="text-base font-extrabold text-emerald-800 font-mono mt-0.5">
+                                {cum.sourcingMarginPct.toFixed(1)}%
+                              </p>
+                              <p className="text-[10px] text-slate-500 mt-0.5">
+                                {cum.inLabourBillsCount} in bills · {cum.priorPaidCount} prior settled{cum.unbilledFinalizedCount > 0 ? ` · ${cum.unbilledFinalizedCount} parts/unbilled` : ''}
+                              </p>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })()}
                   </div>
                 );
               })()}
@@ -1551,12 +1891,22 @@ export const LabourBillsPage: React.FC = () => {
                             return (
                               <tr key={item.BillItemID} className="hover:bg-slate-50/50">
                                 <td className="py-2 px-3 font-bold text-slate-900 font-sans">
-                                  <span>{item.InvoiceNo}</span>
-                                  {prof?.hoseSize && (
-                                    <span className="ml-1 text-[10px] px-1.5 py-0.2 rounded bg-slate-100 text-slate-600 font-mono">
-                                      {prof.hoseSize}
-                                    </span>
-                                  )}
+                                  <div className="flex items-center gap-1 flex-wrap">
+                                    <span>{item.InvoiceNo}</span>
+                                    {prof?.hoseSize && (
+                                      <span className="text-[10px] px-1.5 py-0.2 rounded bg-slate-100 text-slate-600 font-mono">
+                                        {prof.hoseSize}
+                                      </span>
+                                    )}
+                                    {Boolean((item as any).IsWarranty) && (
+                                      <span
+                                        className="text-[9px] font-extrabold px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-300"
+                                        title={(item as any).OriginalInvoiceNo ? `Ref: ${(item as any).OriginalInvoiceNo}` : 'Warranty Repair'}
+                                      >
+                                        WARRANTY · {String((item as any).WarrantyFaultType || 'REPAIR').replace(/_/g, ' ')}
+                                      </span>
+                                    )}
+                                  </div>
                                 </td>
                                 <td className="py-2 px-3 text-slate-500 font-sans">{formatDate(item.InvoiceDate)}</td>
                                 <td className="py-2 px-3 text-slate-700 font-sans truncate max-w-[150px]">
@@ -2145,6 +2495,7 @@ export const LabourBillsPage: React.FC = () => {
                   onClick={() =>
                     setPdfSections({
                       voucher: true,
+                      cumulative: true,
                       labourItems: true,
                       jobProfit: true,
                       approvals: true,
@@ -2153,13 +2504,14 @@ export const LabourBillsPage: React.FC = () => {
                   }
                   className="px-3 py-1.5 rounded-xl text-xs font-semibold bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 transition"
                 >
-                  All 5 Sections (Recommended)
+                  All 6 Sections (Recommended)
                 </button>
                 <button
                   type="button"
                   onClick={() =>
                     setPdfSections({
                       voucher: true,
+                      cumulative: true,
                       labourItems: true,
                       jobProfit: false,
                       approvals: true,
@@ -2168,13 +2520,14 @@ export const LabourBillsPage: React.FC = () => {
                   }
                   className="px-3 py-1.5 rounded-xl text-xs font-semibold bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 transition"
                 >
-                  Standard Voucher (No Profit)
+                  Standard Voucher (No Detail)
                 </button>
                 <button
                   type="button"
                   onClick={() =>
                     setPdfSections({
                       voucher: true,
+                      cumulative: true,
                       labourItems: false,
                       jobProfit: true,
                       approvals: true,
@@ -2205,10 +2558,31 @@ export const LabourBillsPage: React.FC = () => {
                 <div className="text-xs">
                   <div className="font-bold text-slate-900 flex items-center gap-1.5">
                     <FileText className="w-3.5 h-3.5 text-indigo-600" />
-                    Section 1: Labour Bill Voucher & Summary
+                    Section 1: Labour Bill Voucher &amp; Summary
                   </div>
                   <div className="text-slate-500 text-[11px] mt-0.5">
                     Includes bill metadata, period dates, total amount, settlement payee, and workshop certification sign-offs.
+                  </div>
+                </div>
+              </label>
+
+              {/* Section 1b: Cumulative Day-1 to Bill Date */}
+              <label className={`flex items-start gap-3 p-3 rounded-2xl border transition cursor-pointer ${
+                pdfSections.cumulative ? 'bg-emerald-50/50 border-emerald-200' : 'bg-slate-50 border-slate-200'
+              }`}>
+                <input
+                  type="checkbox"
+                  checked={pdfSections.cumulative}
+                  onChange={(e) => setPdfSections((prev) => ({ ...prev, cumulative: e.target.checked }))}
+                  className="mt-0.5 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500 cursor-pointer"
+                />
+                <div className="text-xs">
+                  <div className="font-bold text-slate-900 flex items-center gap-1.5">
+                    <TrendingUp className="w-3.5 h-3.5 text-emerald-600" />
+                    Cumulative Workshop Totals (Day 1 to Bill Date)
+                  </div>
+                  <div className="text-slate-500 text-[11px] mt-0.5">
+                    Shows all-jobs cumulative Total Gross Profit, Gross Margin %, Finalized Jobs &amp; Total Invoices Issued from Day 1 through this bill's closing date.
                   </div>
                 </div>
               </label>
@@ -2320,6 +2694,194 @@ export const LabourBillsPage: React.FC = () => {
                   <span>Download PDF Report</span>
                 </button>
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 10. Consolidated Bill-by-Bill Total Profit & Total Jobs Summary PDF Modal */}
+      {isSummaryPdfModalOpen && (
+        <div className="fixed inset-0 z-[75] flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs overflow-y-auto">
+          <div className="bg-white rounded-3xl shadow-2xl border border-slate-200 max-w-xl w-full p-6 space-y-5 animate-in fade-in zoom-in-95 duration-150 my-6">
+            <div className="flex items-start justify-between border-b border-slate-200 pb-4">
+              <div className="flex items-center gap-3">
+                <div className="p-2.5 rounded-2xl bg-emerald-50 text-emerald-700 border border-emerald-200">
+                  <TrendingUp className="w-6 h-6" />
+                </div>
+                <div>
+                  <h3 className="text-base font-bold text-slate-900">
+                    Print Bill-by-Bill Profit &amp; Total Jobs PDF
+                  </h3>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Executive summary across Labour Bills with Total Jobs, Labour Charges &amp; Sourcing Profit
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsSummaryPdfModalOpen(false)}
+                className="p-1.5 hover:bg-slate-100 rounded-xl text-slate-400 hover:text-slate-600 transition"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {/* Live Totals Preview */}
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+              <div className="p-3 rounded-2xl bg-slate-50 border border-slate-200">
+                <div className="text-[10px] font-bold text-slate-500 uppercase">Bills</div>
+                <div className="text-base font-extrabold text-slate-900 font-mono mt-0.5">
+                  {summaryPreviewTotals.billCount}
+                </div>
+              </div>
+              <div className="p-3 rounded-2xl bg-sky-50 border border-sky-200">
+                <div className="text-[10px] font-bold text-sky-700 uppercase">Total Jobs</div>
+                <div className="text-base font-extrabold text-sky-950 font-mono mt-0.5">
+                  {summaryPreviewTotals.totalJobs}
+                </div>
+              </div>
+              <div className="p-3 rounded-2xl bg-indigo-50 border border-indigo-200">
+                <div className="text-[10px] font-bold text-indigo-700 uppercase">Total Labour</div>
+                <div className="text-sm font-extrabold text-indigo-950 font-mono mt-0.5">
+                  {formatLKR(summaryPreviewTotals.totalLabour)}
+                </div>
+              </div>
+              <div className="p-3 rounded-2xl bg-emerald-50 border border-emerald-200">
+                <div className="text-[10px] font-bold text-emerald-700 uppercase">Total Profit</div>
+                <div className="text-sm font-extrabold text-emerald-900 font-mono mt-0.5">
+                  {formatLKR(summaryPreviewTotals.totalProfit)}
+                </div>
+                <div className="text-[10px] font-semibold text-emerald-700">
+                  {summaryPreviewTotals.marginPct.toFixed(1)}% margin
+                </div>
+              </div>
+            </div>
+
+            {/* Scope Selector */}
+            <div className="space-y-2">
+              <label className="text-xs font-bold text-slate-700">Which Bills to Include:</label>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setSummaryPdfScope('all')}
+                  className={`px-3 py-2 rounded-xl text-xs font-semibold border transition text-left ${
+                    summaryPdfScope === 'all'
+                      ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
+                      : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                  }`}
+                >
+                  <div>All Labour Bills</div>
+                  <div className={`text-[10px] mt-0.5 ${summaryPdfScope === 'all' ? 'text-indigo-100' : 'text-slate-400'}`}>
+                    {allBillsTotals.billCount} bills · {allBillsTotals.totalJobs} jobs
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  disabled={activeTab === 'unbilled' || filteredBills.length === 0}
+                  onClick={() => setSummaryPdfScope('filtered')}
+                  className={`px-3 py-2 rounded-xl text-xs font-semibold border transition text-left disabled:opacity-45 ${
+                    summaryPdfScope === 'filtered'
+                      ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
+                      : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                  }`}
+                >
+                  <div>Current Tab / Filter</div>
+                  <div className={`text-[10px] mt-0.5 ${summaryPdfScope === 'filtered' ? 'text-indigo-100' : 'text-slate-400'}`}>
+                    {filteredBills.length} bills · {visibleBillsTotals.totalJobs} jobs
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  disabled={selectedBillIds.length === 0}
+                  onClick={() => setSummaryPdfScope('selected')}
+                  className={`px-3 py-2 rounded-xl text-xs font-semibold border transition text-left disabled:opacity-45 ${
+                    summaryPdfScope === 'selected'
+                      ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
+                      : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                  }`}
+                >
+                  <div>Selected Bills</div>
+                  <div className={`text-[10px] mt-0.5 ${summaryPdfScope === 'selected' ? 'text-indigo-100' : 'text-slate-400'}`}>
+                    {selectedBillIds.length} checked
+                  </div>
+                </button>
+              </div>
+            </div>
+
+            {/* Order & Detail Toggle */}
+            <div className="space-y-3 pt-1">
+              <div className="flex items-center justify-between gap-3">
+                <label className="text-xs font-semibold text-slate-700">Bill Ordering:</label>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setSummaryPdfOrder('desc')}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition ${
+                      summaryPdfOrder === 'desc'
+                        ? 'bg-slate-900 text-white border-slate-900'
+                        : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+                    }`}
+                  >
+                    Newest First
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSummaryPdfOrder('asc')}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition ${
+                      summaryPdfOrder === 'asc'
+                        ? 'bg-slate-900 text-white border-slate-900'
+                        : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+                    }`}
+                  >
+                    Oldest First (Chronological)
+                  </button>
+                </div>
+              </div>
+
+              <label className={`flex items-start gap-3 p-3 rounded-2xl border transition cursor-pointer ${
+                summaryPdfIncludeJobs ? 'bg-emerald-50/50 border-emerald-200' : 'bg-slate-50 border-slate-200'
+              }`}>
+                <input
+                  type="checkbox"
+                  checked={summaryPdfIncludeJobs}
+                  onChange={(e) => setSummaryPdfIncludeJobs(e.target.checked)}
+                  className="mt-0.5 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500 cursor-pointer"
+                />
+                <div className="text-xs">
+                  <div className="font-bold text-slate-900">
+                    Include itemized job-by-job breakdown under each bill
+                  </div>
+                  <div className="text-slate-500 text-[11px] mt-0.5">
+                    Leave unchecked for a compact 1-page executive Bill-by-Bill Summary sheet. Check to append every invoice per bill on page 2+.
+                  </div>
+                </div>
+              </label>
+            </div>
+
+            <div className="border-t border-slate-200 pt-4 flex flex-wrap items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setIsSummaryPdfModalOpen(false)}
+                className="px-3.5 py-2 border border-slate-200 rounded-xl text-xs font-semibold text-slate-600 hover:bg-slate-50 transition"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => handleOpenSummaryPdf('html')}
+                className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-800 rounded-xl text-xs font-bold flex items-center gap-1.5 transition"
+              >
+                <Printer className="w-4 h-4" />
+                <span>Print Preview</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => handleOpenSummaryPdf('pdf')}
+                className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-md shadow-emerald-600/20 transition"
+              >
+                <Download className="w-4 h-4" />
+                <span>Export PDF</span>
+              </button>
             </div>
           </div>
         </div>

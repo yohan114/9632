@@ -13,7 +13,7 @@
  *   - Fallback inclusion of existing fleet_bills for sites without direct tank links
  *   - Actual work via Consumption Typ (fuel / L-per-unit) AND Coherent Meter Delta
  *   - Billable = max(meter, consTyp, minProrated(activeDays)), tagged: on fuel | on meter | on minimum | days on site
- *   - SSCL (2.5%) + VAT (18%) site rollup
+ *   - Tax-free consolidated site rollup (SSCL 0%, VAT 0%; SITE TOTAL = Net Rental + Fuel)
  *   - Exclusions callouts: Zero Fuel Here, Direct Settled (hired), Breakdown Period Exclusions, Unrated, Transfers & Corrections Excluded
  */
 
@@ -22,8 +22,8 @@ const breakdowns = require('./breakdowns');
 const fuelTimeline = require('./fuel_timeline');
 
 const MAX_PER_DAY = { KM: 1500, HOURS: 24 };
-const DEFAULT_SSCL_RATE = 0.025;
-const DEFAULT_VAT_RATE = 0.18;
+const DEFAULT_SSCL_RATE = 0;
+const DEFAULT_VAT_RATE = 0;
 
 const NON_MACHINE_CODE_RE = /^(TRANSFER|CORRECTION|LABORATORY|LAB|PUMP[-_ ]?ADJ|STOCK[-_ ]?ADJ)[-_ ]|^SITE[-_]|^(OTH-CEP03E|DATABASE CHANGING ERROR|ERROR CORRECTION|FIRE DRILL|GENERAL\s*\/\s*CLEANING)$/i;
 const NON_MACHINE_TEXT_RE = /\b(not a machine|transferred out|pump correction|stock adjustment|laboratory work)\b/i;
@@ -405,7 +405,8 @@ function buildSiteSummary(projectIdOrCode, periodKey, options = {}) {
   const minKmDefault = options.minKm != null ? Number(options.minKm) : 3000;
   const minDaysDefault = options.minDays != null ? Number(options.minDays) : workingDaysInMonth;
 
-  const { ssclRate, vatRate } = readTaxRatesFromSettings();
+  const ssclRate = DEFAULT_SSCL_RATE;
+  const vatRate = DEFAULT_VAT_RATE;
 
   // Tank -> Project lookup (covers site-owned tanks AND Central/unlinked bowsers via target_project_id)
   const tankProjectById = options._preloadedTankProjectById || new Map();
@@ -931,10 +932,10 @@ function buildSiteSummary(projectIdOrCode, periodKey, options = {}) {
   const fuelLitres = Math.round(lines.reduce((n, l) => n + l.fuelLitres, 0) * 100) / 100;
   const fuelCostCents = lines.reduce((n, l) => n + l.fuelCostCents, 0);
   const subtotalCents = rentalCents + fuelCostCents;
-  const ssclCents = Math.round(subtotalCents * ssclRate);
-  const vatLiableCents = subtotalCents + ssclCents;
-  const vatCents = Math.round(vatLiableCents * vatRate);
-  const grandTotalCents = vatLiableCents + vatCents;
+  const ssclCents = 0;
+  const vatLiableCents = subtotalCents;
+  const vatCents = 0;
+  const grandTotalCents = subtotalCents;
 
   const totalLostHireRevenueCents = lines.reduce((n, l) => n + (l.lostHireRevenueCents || 0), 0);
   const totalWorkshopRepairCostCents = lines.reduce((n, l) => n + (l.workshopRepairCostCents || 0), 0);

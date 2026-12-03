@@ -222,6 +222,8 @@ const POLICIES = [
 
   // --- Workshop Labour Bills & Approvals ---
   { method: 'GET', pattern: /^\/api\/labour-bills$/, permission: 'labourbill.view' },
+  { method: 'GET', pattern: /^\/api\/labour-bills\/summary\/html$/, permission: 'labourbill.view' },
+  { method: 'GET', pattern: /^\/api\/labour-bills\/summary\/pdf$/, permission: 'labourbill.view' },
   { method: 'GET', pattern: /^\/api\/labour-bills\/unbilled$/, permission: 'labourbill.view' },
   { method: 'GET', pattern: /^\/api\/labour-bills\/settings$/, permission: 'labourbill.view' },
   { method: 'PUT', pattern: /^\/api\/labour-bills\/settings$/, permission: 'labourbill.admin' },

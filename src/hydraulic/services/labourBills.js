@@ -22,6 +22,8 @@ const connection = require('../db');
 const money = require('../lib/money');
 const ledgerSvc = require('./ledger');
 const { ACC } = require('./glPosting');
+const jobProfit = require('./jobProfit');
+const { buildExportModel } = require('./jobProfitExport');
 
 const LABOUR_RE = /technical|crimp|weld|lathe/i;
 const NON_LABOUR_RE = /fitting|rod|sundr/i;
@@ -148,11 +150,17 @@ function fetchUnbilledLabour(db, opts = {}) {
 
   const rows = db.prepare(`
     SELECT i.InvoiceID, i.InvoiceNo, i.InvoiceDate, i.BilledToName, i.IsInternal,
-           ii.ItemDescription, ii.Qty, ii.Rate, ii.Amount
+           COALESCE(i.IsWarranty, 0) AS IsWarranty,
+           i.WarrantyFaultType,
+           COALESCE(i.PayTechnicianLabour, 1) AS PayTechnicianLabour,
+           i.OriginalInvoiceNo,
+           ii.ItemDescription, ii.Qty, ii.Rate, ii.Amount,
+           ii.LabourPayRate, ii.LabourPayAmount
     FROM Invoices i
     JOIN InvoiceItems ii ON i.InvoiceID = ii.InvoiceID
     WHERE UPPER(i.Status) = 'FINALIZED'
       AND COALESCE(i.TechChargePaid, 0) = 0
+      AND (COALESCE(i.IsWarranty, 0) = 0 OR COALESCE(i.PayTechnicianLabour, 0) = 1)
       AND i.InvoiceID NOT IN (SELECT InvoiceID FROM LabourBillItems)
       ${dateFilter}
     ORDER BY i.InvoiceDate ASC, i.InvoiceID ASC
@@ -170,6 +178,9 @@ function fetchUnbilledLabour(db, opts = {}) {
         InvoiceDate: String(r.InvoiceDate || '').slice(0, 10),
         Customer: r.BilledToName || 'Unknown',
         IsInternal: Boolean(r.IsInternal),
+        IsWarranty: Boolean(r.IsWarranty),
+        WarrantyFaultType: r.WarrantyFaultType || null,
+        OriginalInvoiceNo: r.OriginalInvoiceNo || null,
         Crimping: 0,
         Welding: 0,
         Lathe: 0,
@@ -178,7 +189,10 @@ function fetchUnbilledLabour(db, opts = {}) {
       });
     }
     const inv = invoicesMap.get(invId);
-    const amt = money.round2(r.Amount || (r.Qty * r.Rate));
+    const amt = r.IsWarranty
+      ? money.round2(r.LabourPayAmount != null ? r.LabourPayAmount : (money.num(r.Qty) * money.num(r.LabourPayRate)))
+      : money.round2(r.Amount || (r.Qty * r.Rate));
+    if (amt <= 0) continue;
     const desc = (r.ItemDescription || '').toLowerCase();
 
     if (desc.includes('crimp')) inv.Crimping = money.round2(inv.Crimping + amt);
@@ -417,7 +431,17 @@ function getBillDetails(billId) {
   const bill = db.prepare('SELECT * FROM LabourBills WHERE BillID = ?').get(billId);
   if (!bill) return null;
 
-  const items = db.prepare('SELECT * FROM LabourBillItems WHERE BillID = ? ORDER BY InvoiceDate ASC, InvoiceID ASC').all(billId);
+  const items = db.prepare(`
+    SELECT lbi.*,
+           COALESCE(i.IsInternal, 0) AS IsInternal,
+           COALESCE(i.IsWarranty, 0) AS IsWarranty,
+           i.WarrantyFaultType,
+           i.OriginalInvoiceNo
+      FROM LabourBillItems lbi
+      LEFT JOIN Invoices i ON i.InvoiceID = lbi.InvoiceID
+     WHERE lbi.BillID = ?
+     ORDER BY lbi.InvoiceDate ASC, lbi.InvoiceID ASC
+  `).all(billId);
   const approvals = db.prepare('SELECT * FROM LabourBillApprovals WHERE BillID = ? ORDER BY Seq ASC').all(billId);
 
   // Compute category totals from item lines
@@ -444,7 +468,17 @@ function verifyBillIntegrity(billId) {
   const bill = db.prepare('SELECT * FROM LabourBills WHERE BillID = ?').get(billId);
   if (!bill) return { valid: false, error: 'Bill not found' };
 
-  const items = db.prepare('SELECT * FROM LabourBillItems WHERE BillID = ? ORDER BY InvoiceDate ASC, InvoiceID ASC').all(billId);
+  const items = db.prepare(`
+    SELECT lbi.*,
+           COALESCE(i.IsInternal, 0) AS IsInternal,
+           COALESCE(i.IsWarranty, 0) AS IsWarranty,
+           i.WarrantyFaultType,
+           i.OriginalInvoiceNo
+      FROM LabourBillItems lbi
+      LEFT JOIN Invoices i ON i.InvoiceID = lbi.InvoiceID
+     WHERE lbi.BillID = ?
+     ORDER BY lbi.InvoiceDate ASC, lbi.InvoiceID ASC
+  `).all(billId);
   const approvals = db.prepare('SELECT * FROM LabourBillApprovals WHERE BillID = ? ORDER BY Seq ASC').all(billId);
 
   // 1. Verify content hash
@@ -614,7 +648,8 @@ async function addJobToBill(billId, invoiceId, { actor, role, reason } = {}) {
 
     // Fetch unbilled invoice
     const inv = db.prepare(`
-      SELECT i.InvoiceID, i.InvoiceNo, i.InvoiceDate, i.BilledToName, i.Status, i.TechChargePaid
+      SELECT i.InvoiceID, i.InvoiceNo, i.InvoiceDate, i.BilledToName, i.Status, i.TechChargePaid,
+             COALESCE(i.IsWarranty, 0) AS IsWarranty, COALESCE(i.PayTechnicianLabour, 1) AS PayTechnicianLabour
       FROM Invoices i
       WHERE i.InvoiceID = ?
     `).get(invoiceId);
@@ -631,6 +666,12 @@ async function addJobToBill(billId, invoiceId, { actor, role, reason } = {}) {
       err.httpStatus = 400;
       throw err;
     }
+    if (inv.IsWarranty && !inv.PayTechnicianLabour) {
+      const err = new Error('This warranty rework invoice is marked as unpaid technician labour and cannot be added to a labour bill.');
+      err.code = 'WARRANTY_UNPAID_REWORK';
+      err.httpStatus = 400;
+      throw err;
+    }
     if (inv.TechChargePaid) {
       const err = new Error('Invoice labour charge is already marked paid.');
       err.code = 'ALREADY_PAID';
@@ -639,11 +680,14 @@ async function addJobToBill(billId, invoiceId, { actor, role, reason } = {}) {
     }
 
     // Calculate labour lines
-    const lines = db.prepare('SELECT ItemDescription, Qty, Rate, Amount FROM InvoiceItems WHERE InvoiceID = ?').all(invoiceId);
+    const lines = db.prepare('SELECT ItemDescription, Qty, Rate, Amount, LabourPayRate, LabourPayAmount FROM InvoiceItems WHERE InvoiceID = ?').all(invoiceId);
     let crimp = 0, weld = 0, lathe = 0, tech = 0;
     for (const l of lines) {
       if (!isLabourItem(l.ItemDescription)) continue;
-      const amt = money.round2(l.Amount || (l.Qty * l.Rate));
+      const amt = inv.IsWarranty
+        ? money.round2(l.LabourPayAmount != null ? l.LabourPayAmount : (money.num(l.Qty) * money.num(l.LabourPayRate)))
+        : money.round2(l.Amount || (l.Qty * l.Rate));
+      if (amt <= 0) continue;
       const desc = (l.ItemDescription || '').toLowerCase();
       if (desc.includes('crimp')) crimp = money.round2(crimp + amt);
       else if (desc.includes('weld')) weld = money.round2(weld + amt);
@@ -1038,7 +1082,7 @@ function openSealedBill(billId, { actor, role, ip }) {
 }
 
 /**
- * List bills with summary counts
+ * List bills with summary counts and optional status / ID / date-range filters.
  */
 function listBills(query = {}) {
   const db = connection._db;
@@ -1056,11 +1100,44 @@ function listBills(query = {}) {
   const params = [];
 
   if (query.status && query.status !== 'all') {
-    sql += ' AND b.Status = ?';
-    params.push(query.status);
+    const statuses = String(query.status)
+      .split(',')
+      .map((s) => s.trim())
+      .filter((s) => s && s !== 'all');
+    if (statuses.length === 1) {
+      sql += ' AND b.Status = ?';
+      params.push(statuses[0]);
+    } else if (statuses.length > 1) {
+      sql += ` AND b.Status IN (${statuses.map(() => '?').join(',')})`;
+      params.push(...statuses);
+    }
   }
 
-  sql += ' GROUP BY b.BillID ORDER BY b.BillID DESC';
+  if (query.ids) {
+    const rawIds = Array.isArray(query.ids) ? query.ids : String(query.ids).split(',');
+    const idList = [...new Set(rawIds.map((v) => parseInt(String(v).trim(), 10)).filter((n) => Number.isFinite(n) && n > 0))];
+    if (idList.length > 0) {
+      sql += ` AND b.BillID IN (${idList.map(() => '?').join(',')})`;
+      params.push(...idList);
+    } else {
+      sql += ' AND 1 = 0';
+    }
+  }
+
+  if (query.from && /^\d{4}-\d{2}-\d{2}/.test(String(query.from).trim())) {
+    const fromDate = String(query.from).trim().slice(0, 10);
+    sql += ' AND COALESCE(b.PeriodTo, substr(b.CreatedAt, 1, 10)) >= ?';
+    params.push(fromDate);
+  }
+
+  if (query.to && /^\d{4}-\d{2}-\d{2}/.test(String(query.to).trim())) {
+    const toDate = String(query.to).trim().slice(0, 10);
+    sql += ' AND COALESCE(b.PeriodFrom, substr(b.CreatedAt, 1, 10)) <= ?';
+    params.push(toDate);
+  }
+
+  const orderDir = String(query.order || 'desc').toLowerCase() === 'asc' ? 'ASC' : 'DESC';
+  sql += ` GROUP BY b.BillID ORDER BY b.BillID ${orderDir}`;
   const bills = db.prepare(sql).all(...params);
 
   const counts = db.prepare(`
@@ -1096,6 +1173,373 @@ function listBills(query = {}) {
     unbilledItems: unbilledAll.items,
     activeUnbilledItems: unbilledActive.items,
     effectiveDate: settings?.EffectiveDate || null,
+  };
+}
+
+/**
+ * Enrich a list of LabourBills with bill-by-bill Job Profit Sourcing Benchmark metrics
+ * using a single batched jobProfitData query (zero N+1 overhead) plus consolidated grand totals.
+ *
+ * @param {Array<object>} bills Rows returned by listBills()
+ * @param {{includeItems?: boolean}} [opts]
+ * @returns {Promise<{bills: Array<object>, summaryTotals: object}>}
+ */
+async function enrichBillsWithProfit(bills = [], opts = {}) {
+  const includeItems = Boolean(opts.includeItems);
+  const emptyTotals = {
+    billCount: 0,
+    totalJobs: 0,
+    analyzedJobs: 0,
+    totalLabour: 0,
+    crimpingTotal: 0,
+    weldingTotal: 0,
+    latheTotal: 0,
+    weldingLatheTotal: 0,
+    techTotal: 0,
+    ourCost: 0,
+    materialCost: 0,
+    sundryCost: 0,
+    outsideTotal: 0,
+    totalProfit: 0,
+    marginPct: 0,
+  };
+  if (!Array.isArray(bills) || bills.length === 0) {
+    return { bills: [], summaryTotals: emptyTotals };
+  }
+
+  const db = connection._db;
+  const billIds = bills.map((b) => b.BillID).filter((id) => Number.isFinite(Number(id)));
+  const itemsByBill = new Map();
+  const allInvoiceNos = [];
+  const seenInv = new Set();
+
+  if (billIds.length > 0) {
+    const placeholders = billIds.map(() => '?').join(',');
+    const allItems = db.prepare(`
+      SELECT lbi.*,
+             COALESCE(i.IsInternal, 0) AS IsInternal,
+             COALESCE(i.IsWarranty, 0) AS IsWarranty,
+             i.WarrantyFaultType,
+             i.OriginalInvoiceNo
+        FROM LabourBillItems lbi
+        LEFT JOIN Invoices i ON i.InvoiceID = lbi.InvoiceID
+       WHERE lbi.BillID IN (${placeholders})
+       ORDER BY lbi.InvoiceDate ASC, lbi.InvoiceID ASC
+    `).all(...billIds);
+
+    for (const it of allItems) {
+      if (!itemsByBill.has(it.BillID)) itemsByBill.set(it.BillID, []);
+      itemsByBill.get(it.BillID).push(it);
+      if (it.InvoiceNo && !seenInv.has(it.InvoiceNo)) {
+        seenInv.add(it.InvoiceNo);
+        allInvoiceNos.push(it.InvoiceNo);
+      }
+    }
+  }
+
+  const blockByInvoiceNo = new Map();
+  if (allInvoiceNos.length > 0) {
+    try {
+      const profitData = await jobProfit.jobProfitData({ invoices: allInvoiceNos });
+      const exportModel = buildExportModel(profitData);
+      for (const blk of (exportModel.blocks || [])) {
+        if (blk && blk.invoiceNo) {
+          const matCost = money.round2(
+            (blk.lines || [])
+              .filter((l) => !l.isTech && !l.isLabour && !l.isSundry)
+              .reduce((s, l) => s + money.num(l.costAmount), 0)
+          );
+          blockByInvoiceNo.set(blk.invoiceNo, {
+            ourCost: money.round2(blk.ourCost),
+            materialCost: matCost,
+            sundryCost: money.round2(blk.sundry),
+            outsideTotal: money.round2(blk.outsideTotal),
+            sourcingProfit: money.round2(money.num(blk.outsideTotal) - money.num(blk.ourCost)),
+            hoseSize: blk.hoseSize || '',
+          });
+        }
+      }
+    } catch (err) {
+      console.warn('[labourBills] Failed to compute batched profit summary:', err.message);
+    }
+  }
+
+  const totals = { ...emptyTotals, billCount: bills.length };
+
+  const enriched = bills.map((b) => {
+    const bItems = itemsByBill.get(b.BillID) || [];
+    let ourCost = 0;
+    let materialCost = 0;
+    let sundryCost = 0;
+    let outsideTotal = 0;
+    let analyzedJobs = 0;
+
+    const mappedItems = bItems.map((it) => {
+      const p = blockByInvoiceNo.get(it.InvoiceNo) || null;
+      if (p) {
+        ourCost = money.round2(ourCost + p.ourCost);
+        materialCost = money.round2(materialCost + p.materialCost);
+        sundryCost = money.round2(sundryCost + p.sundryCost);
+        outsideTotal = money.round2(outsideTotal + p.outsideTotal);
+        analyzedJobs += 1;
+      }
+      const itemMarginPct = p && p.outsideTotal > 0
+        ? Math.round((p.sourcingProfit / p.outsideTotal) * 1000) / 10
+        : 0;
+      return includeItems
+        ? {
+            ...it,
+            OurCost: p ? p.ourCost : 0,
+            OutsideTotal: p ? p.outsideTotal : 0,
+            SourcingProfit: p ? p.sourcingProfit : 0,
+            GrossMarginPct: itemMarginPct,
+            HoseSize: p ? p.hoseSize : '',
+          }
+        : null;
+    });
+
+    const sourcingProfit = money.round2(outsideTotal - ourCost);
+    const grossMarginPct = outsideTotal > 0
+      ? Math.round((sourcingProfit / outsideTotal) * 1000) / 10
+      : 0;
+
+    const jobCount = Number(b.JobCount || bItems.length || 0);
+    const crimping = money.round2(b.CrimpingTotal || 0);
+    const welding = money.round2(b.WeldingTotal || 0);
+    const lathe = money.round2(b.LatheTotal || 0);
+    const tech = money.round2(b.TechTotal || 0);
+    const totalLabour = money.round2(b.TotalAmount || 0);
+
+    totals.totalJobs += jobCount;
+    totals.analyzedJobs += analyzedJobs;
+    totals.totalLabour = money.round2(totals.totalLabour + totalLabour);
+    totals.crimpingTotal = money.round2(totals.crimpingTotal + crimping);
+    totals.weldingTotal = money.round2(totals.weldingTotal + welding);
+    totals.latheTotal = money.round2(totals.latheTotal + lathe);
+    totals.weldingLatheTotal = money.round2(totals.weldingLatheTotal + welding + lathe);
+    totals.techTotal = money.round2(totals.techTotal + tech);
+    totals.ourCost = money.round2(totals.ourCost + ourCost);
+    totals.materialCost = money.round2(totals.materialCost + materialCost);
+    totals.sundryCost = money.round2(totals.sundryCost + sundryCost);
+    totals.outsideTotal = money.round2(totals.outsideTotal + outsideTotal);
+
+    const row = {
+      ...b,
+      OurCost: ourCost,
+      MaterialCost: materialCost,
+      SundryCost: sundryCost,
+      OutsideTotal: outsideTotal,
+      SourcingProfit: sourcingProfit,
+      GrossMarginPct: grossMarginPct,
+      AnalyzedJobCount: analyzedJobs,
+    };
+    if (includeItems) row.Items = mappedItems;
+    return row;
+  });
+
+  totals.totalProfit = money.round2(totals.outsideTotal - totals.ourCost);
+  totals.marginPct = totals.outsideTotal > 0
+    ? Math.round((totals.totalProfit / totals.outsideTotal) * 1000) / 10
+    : 0;
+
+  return { bills: enriched, summaryTotals: totals };
+}
+
+/**
+ * Compute cumulative workshop performance from Day 1 (first invoice) through
+ * an optional inclusive cutoffDate (YYYY-MM-DD, typically a Labour Bill's PeriodTo).
+ *
+ * Uses `substr(InvoiceDate, 1, 10) <= cutoffDate` so mixed ISO (`T00:00`) and
+ * SQL (` 00:00:00` / midday) timestamps on boundary dates are never dropped.
+ *
+ * @param {string|null} [cutoffDate] Inclusive YYYY-MM-DD date or null for all-time
+ * @returns {Promise<object>}
+ */
+async function getCumulativeProfitSummary(cutoffDate = null) {
+  const db = connection._db;
+  const cleanCutoff = (cutoffDate && /^\d{4}-\d{2}-\d{2}/.test(String(cutoffDate).trim()))
+    ? String(cutoffDate).trim().slice(0, 10)
+    : null;
+
+  const whereClause = cleanCutoff ? 'WHERE substr(i.InvoiceDate, 1, 10) <= ?' : '';
+  const params = cleanCutoff ? [cleanCutoff] : [];
+
+  const invRows = db.prepare(`
+    SELECT i.InvoiceID,
+           i.InvoiceNo,
+           substr(i.InvoiceDate, 1, 10) AS InvDate,
+           UPPER(COALESCE(i.Status, '')) AS StatusUpper,
+           COALESCE(i.TechChargePaid, 0) AS TechChargePaid,
+           COALESCE(i.IsWarranty, 0) AS IsWarranty,
+           UPPER(COALESCE(i.WarrantyFaultType, '')) AS WarrantyFaultType,
+           CASE WHEN EXISTS (
+             SELECT 1 FROM LabourBillItems lbi WHERE lbi.InvoiceID = i.InvoiceID
+           ) THEN 1 ELSE 0 END AS InLabourBill
+      FROM Invoices i
+      ${whereClause}
+     ORDER BY substr(i.InvoiceDate, 1, 10) ASC, i.InvoiceID ASC
+  `).all(...params);
+
+  let totalInvoicesIssued = invRows.length;
+  let finalizedJobs = 0;
+  let cancelledInvoices = 0;
+  let revisedInvoices = 0;
+  let otherNonFinalized = 0;
+  let inLabourBillsCount = 0;
+  let priorPaidCount = 0;
+  let unbilledFinalizedCount = 0;
+  let warrantyJobsCount = 0;
+  let warrantyMaterialFaultCount = 0;
+  let warrantyWorkmanshipFaultCount = 0;
+
+  const finalizedInvoiceNos = [];
+  const inBillsIdSet = new Set();
+  const warrantyIdSet = new Set();
+  let firstFinalDate = null;
+  let lastFinalDate = null;
+  let firstFinalNo = null;
+  let lastFinalNo = null;
+
+  for (const r of invRows) {
+    if (r.StatusUpper === 'FINALIZED') {
+      finalizedJobs += 1;
+      finalizedInvoiceNos.push(r.InvoiceNo);
+      if (!firstFinalDate) {
+        firstFinalDate = r.InvDate;
+        firstFinalNo = r.InvoiceNo;
+      }
+      lastFinalDate = r.InvDate;
+      lastFinalNo = r.InvoiceNo;
+
+      if (r.IsWarranty) {
+        warrantyJobsCount += 1;
+        warrantyIdSet.add(r.InvoiceID);
+        if (r.WarrantyFaultType === 'MATERIAL_FAULT') warrantyMaterialFaultCount += 1;
+        else if (r.WarrantyFaultType === 'CRIMPING_FAULT' || r.WarrantyFaultType === 'WELDING_LATHE_FAULT') warrantyWorkmanshipFaultCount += 1;
+      }
+
+      if (r.InLabourBill) {
+        inLabourBillsCount += 1;
+        inBillsIdSet.add(r.InvoiceID);
+      } else if (r.TechChargePaid) {
+        priorPaidCount += 1;
+      } else {
+        unbilledFinalizedCount += 1;
+      }
+    } else if (r.StatusUpper === 'CANCELLED') {
+      cancelledInvoices += 1;
+    } else if (r.StatusUpper === 'REVISED') {
+      revisedInvoices += 1;
+    } else {
+      otherNonFinalized += 1;
+    }
+  }
+
+  const firstInvoiceDate = firstFinalDate || (invRows[0] ? invRows[0].InvDate : null);
+  const lastInvoiceDate = lastFinalDate || (invRows.length ? invRows[invRows.length - 1].InvDate : null);
+  const firstInvoiceNo = firstFinalNo || (invRows[0] ? invRows[0].InvoiceNo : null);
+  const lastInvoiceNo = lastFinalNo || (invRows.length ? invRows[invRows.length - 1].InvoiceNo : null);
+
+  let ourCost = 0;
+  let materialCost = 0;
+  let sundry = 0;
+  let outsideTotal = 0;
+  let sourcingProfit = 0;
+  let sourcingMarginPct = 0;
+  let netBilledRevenue = 0;
+  let directStockCost = 0;
+  let billedGrossProfit = 0;
+  let billedMarginPct = 0;
+  let totalLabourCharges = 0;
+  let labourBillsTotal = 0;
+  let priorPaidLabour = 0;
+  let unbilledLabour = 0;
+  let warrantyTotalCost = 0;
+  let warrantyPayableLabour = 0;
+
+  if (finalizedInvoiceNos.length > 0) {
+    try {
+      const profitData = await jobProfit.jobProfitData({ invoices: finalizedInvoiceNos });
+      const exportModel = buildExportModel(profitData);
+
+      ourCost = money.round2(exportModel.totals.ourCost || 0);
+      materialCost = money.round2(exportModel.totals.materialCost || 0);
+      sundry = money.round2(exportModel.totals.sundry || 0);
+      outsideTotal = money.round2(exportModel.totals.outsideTotal || 0);
+      sourcingProfit = money.round2(outsideTotal - ourCost);
+      sourcingMarginPct = outsideTotal > 0
+        ? Math.round((sourcingProfit / outsideTotal) * 1000) / 10
+        : 0;
+
+      // On-screen Job Profit Analysis cross-check figures (Billed Revenue vs Direct Stock COGS)
+      netBilledRevenue = money.round2(exportModel.totals.invoiceTotal || profitData.totals.ourPrice || 0);
+      directStockCost = money.round2(profitData.totals.ourCost || 0);
+      billedGrossProfit = money.round2(
+        profitData.totals.grossProfit != null
+          ? profitData.totals.grossProfit
+          : (netBilledRevenue - directStockCost)
+      );
+      billedMarginPct = netBilledRevenue > 0
+        ? Math.round((billedGrossProfit / netBilledRevenue) * 1000) / 10
+        : 0;
+
+      totalLabourCharges = money.round2(profitData.totals.techCharges || exportModel.totals.techCharges || 0);
+      for (const blk of (exportModel.blocks || [])) {
+        if (blk && blk.isWarranty) {
+          warrantyTotalCost = money.round2(warrantyTotalCost + money.num(blk.ourCost));
+        }
+      }
+      for (const inv of (profitData.invoices || [])) {
+        const tc = money.num(inv.techCharges);
+        if (warrantyIdSet.has(inv.invoiceId)) {
+          warrantyPayableLabour = money.round2(warrantyPayableLabour + tc);
+        }
+        if (inBillsIdSet.has(inv.invoiceId)) {
+          labourBillsTotal = money.round2(labourBillsTotal + tc);
+        } else if (inv.techPaid) {
+          priorPaidLabour = money.round2(priorPaidLabour + tc);
+        } else {
+          unbilledLabour = money.round2(unbilledLabour + tc);
+        }
+      }
+    } catch (err) {
+      console.warn('[labourBills] Failed to compute cumulative profit summary:', err.message);
+    }
+  }
+
+  return {
+    cutoffDate: cleanCutoff,
+    firstInvoiceDate,
+    lastInvoiceDate,
+    firstInvoiceNo,
+    lastInvoiceNo,
+    totalInvoicesIssued,
+    finalizedJobs,
+    cancelledInvoices,
+    revisedInvoices,
+    otherNonFinalized,
+    inLabourBillsCount,
+    priorPaidCount,
+    unbilledFinalizedCount,
+    warrantyJobsCount,
+    warrantyMaterialFaultCount,
+    warrantyWorkmanshipFaultCount,
+    warrantyTotalCost,
+    warrantyPayableLabour,
+    ourCost,
+    materialCost,
+    sundry,
+    outsideTotal,
+    sourcingProfit,
+    sourcingMarginPct,
+    netBilledRevenue,
+    directStockCost,
+    billedGrossProfit,
+    billedMarginPct,
+    totalLabourCharges,
+    labourBillsTotal,
+    priorPaidLabour,
+    unbilledLabour,
   };
 }
 
@@ -1173,6 +1617,8 @@ module.exports = {
   payAndCloseBill,
   openSealedBill,
   listBills,
+  enrichBillsWithProfit,
+  getCumulativeProfitSummary,
   getSettings,
   updateSettings,
   startLabourBillScheduler,

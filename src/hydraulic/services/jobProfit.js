@@ -83,7 +83,11 @@ async function jobProfitData(opts = {}) {
   }
 
   const invs = await connection.query(
-    `SELECT InvoiceID, InvoiceNo, InvoiceDate, BilledToName, GrandTotal, TechChargePaid
+    `SELECT InvoiceID, InvoiceNo, InvoiceDate, BilledToName, GrandTotal, TechChargePaid,
+            COALESCE(IsWarranty, 0) AS IsWarranty,
+            WarrantyFaultType,
+            COALESCE(PayTechnicianLabour, 1) AS PayTechnicianLabour,
+            OriginalInvoiceNo
      FROM Invoices WHERE ${conds.join(' AND ')} ORDER BY InvoiceDate ASC, InvoiceID ASC`
   );
   if (!invs.length) return { invoices: [], totals: emptyTotals() };
@@ -91,6 +95,7 @@ async function jobProfitData(opts = {}) {
   const ids = invs.map((i) => i.InvoiceID);
   const items = await connection.query(`
     SELECT ii.InvoiceID, ii.ItemDescription, ii.Unit, ii.Length, ii.Qty, ii.Rate,
+           ii.LabourPayRate, ii.LabourPayAmount,
            COALESCE(ii.UnitCostAtBilling, inv.Cost, 0)  AS UnitCost,
            COALESCE(ii.MarketBillRate,  inv.MarketMid, 0) AS MarketRate,
            COALESCE(inv.MarketLow, 0) AS MarketLow,
@@ -121,26 +126,35 @@ async function jobProfitData(opts = {}) {
   }
 
   const rows = invs.map((inv) => {
+    const isWarranty = Boolean(inv.IsWarranty);
+    const payTechLabour = Boolean(inv.PayTechnicianLabour);
     const lines = (byInv.get(inv.InvoiceID) || []).map((it) => {
       const qty = money.num(it.Qty);
-      const rate = money.num(it.Rate);
+      const rate = isWarranty ? 0 : money.num(it.Rate);
       const isLabour = isTechCharge(it.ItemDescription || it.ProductName || '');
       const rawMarketRate = money.num(it.MarketRate);
       // For workshop labour lines with no separate outside benchmark, the billed rate is the market charge
-      const marketRate = isLabour && rawMarketRate === 0 ? rate : rawMarketRate;
+      const marketRate = isWarranty ? 0 : (isLabour && rawMarketRate === 0 ? rate : rawMarketRate);
       const unitCost = money.num(it.UnitCost);
-      const ourAmount = money.round2(qty * rate);
-      const outsideAmount = money.round2(qty * marketRate);
-      const ourCost = money.round2(qty * unitCost);
+      const labourPayRate = isWarranty && isLabour && payTechLabour ? money.round2(money.num(it.LabourPayRate)) : 0;
+      const labourPayAmount = isWarranty && isLabour && payTechLabour
+        ? money.round2(it.LabourPayAmount != null ? money.num(it.LabourPayAmount) : qty * labourPayRate)
+        : 0;
+      const ourAmount = isWarranty ? 0 : money.round2(qty * rate);
+      const outsideAmount = isWarranty ? 0 : money.round2(qty * marketRate);
+      const ourCost = isWarranty && isLabour ? 0 : money.round2(qty * unitCost);
 
       // (1) What the same part would have cost bought from a local supplier.
-      const oc = finance.outsideCostUnit({
-        marketLow: it.MarketLow,
-        rate: matchLineRate(rates, it),
-        marketMid: marketRate,
-        ratio,
-      });
-      const outsideCost = money.round2(qty * oc.unit);
+      // Warranty repairs carry Rs. 0 outside saving — they represent absorbed rework cost.
+      const oc = isWarranty
+        ? { unit: 0, basis: 'none' }
+        : finance.outsideCostUnit({
+            marketLow: it.MarketLow,
+            rate: matchLineRate(rates, it),
+            marketMid: marketRate,
+            ratio,
+          });
+      const outsideCost = isWarranty ? 0 : money.round2(qty * oc.unit);
 
       return {
         description: it.ItemDescription || it.ProductName || '',
@@ -150,6 +164,8 @@ async function jobProfitData(opts = {}) {
         qty,
         ourCostRate: money.round2(unitCost),
         ourBilledRate: money.round2(rate),
+        labourPayRate,
+        labourPayAmount,
         outsideCostRate: oc.unit,
         outsideRate: money.round2(marketRate),
         ourCost,
@@ -172,14 +188,20 @@ async function jobProfitData(opts = {}) {
 
     const t = totalLines(lines);
     const analysis = finance.jobProfitAnalysis(t);
-    const ourBill = money.round2(inv.GrandTotal);
-    const techCharges = money.round2(lines.filter((l) => l.isTech).reduce((a, l) => a + l.ourAmount, 0));
+    const ourBill = isWarranty ? 0 : money.round2(inv.GrandTotal);
+    const techCharges = isWarranty
+      ? (payTechLabour ? money.round2(lines.filter((l) => l.isTech).reduce((a, l) => a + l.labourPayAmount, 0)) : 0)
+      : money.round2(lines.filter((l) => l.isTech).reduce((a, l) => a + l.ourAmount, 0));
 
     return {
       invoiceId: inv.InvoiceID,
       invoiceNo: inv.InvoiceNo,
       invoiceDate: inv.InvoiceDate,
       customer: inv.BilledToName,
+      isWarranty,
+      warrantyFaultType: inv.WarrantyFaultType || null,
+      payTechnicianLabour: payTechLabour,
+      originalInvoiceNo: inv.OriginalInvoiceNo || null,
       ourBill,
       // Older invoices (before SSCL/VAT were dropped) have a tax-inclusive
       // GrandTotal. Tax is collected for the state, not shop income, so all
@@ -236,6 +258,15 @@ async function jobProfitData(opts = {}) {
   t.taxCollected = money.round2(t.ourBill - t.ourPrice);
   t.count = filtered.length;
   t.unpaidCount = filtered.filter((r) => r.techCharges > 0 && !r.techPaid).length;
+  const warrantyRows = filtered.filter((r) => r.isWarranty);
+  t.warranty = {
+    count: warrantyRows.length,
+    materialFaultCount: warrantyRows.filter((r) => r.warrantyFaultType === 'MATERIAL_FAULT').length,
+    workmanshipFaultCount: warrantyRows.filter((r) => r.warrantyFaultType === 'CRIMPING_FAULT' || r.warrantyFaultType === 'WELDING_LATHE_FAULT').length,
+    goodwillCount: warrantyRows.filter((r) => r.warrantyFaultType === 'GOODWILL_OTHER').length,
+    materialCost: money.round2(warrantyRows.reduce((s, r) => s + r.ourCost, 0)),
+    payableLabour: money.round2(warrantyRows.reduce((s, r) => s + r.techCharges, 0)),
+  };
   // How firm the outside-cost column is, so the UI can say where it came from.
   t.outsideCostBasis = filtered.reduce((a, r) => {
     r.lines.forEach((l) => { a[l.outsideCostBasis] = (a[l.outsideCostBasis] || 0) + 1; });
@@ -248,15 +279,23 @@ async function jobProfitData(opts = {}) {
 /** Total unpaid technical/crimping charge across ALL finalized invoices. */
 async function unpaidSummary() {
   const rows = await connection.query(`
-    SELECT ii.InvoiceID, ii.ItemDescription, ii.Qty, ii.Rate
+    SELECT ii.InvoiceID, ii.ItemDescription, ii.Qty, ii.Rate, ii.LabourPayRate, ii.LabourPayAmount,
+           COALESCE(i.IsWarranty, 0) AS IsWarranty, COALESCE(i.PayTechnicianLabour, 1) AS PayTechnicianLabour
     FROM InvoiceItems ii JOIN Invoices i ON ii.InvoiceID = i.InvoiceID
-    WHERE i.Status = 'Finalized' AND (i.TechChargePaid IS NULL OR i.TechChargePaid = 0)`);
+    WHERE i.Status = 'Finalized'
+      AND (i.TechChargePaid IS NULL OR i.TechChargePaid = 0)
+      AND (COALESCE(i.IsWarranty, 0) = 0 OR COALESCE(i.PayTechnicianLabour, 0) = 1)`);
   let total = 0;
   const jobs = new Set();
   for (const r of rows) {
     if (isTechCharge(r.ItemDescription)) {
-      total += money.num(r.Qty) * money.num(r.Rate);
-      jobs.add(r.InvoiceID);
+      const amt = r.IsWarranty
+        ? money.round2(r.LabourPayAmount != null ? r.LabourPayAmount : (money.num(r.Qty) * money.num(r.LabourPayRate)))
+        : money.num(r.Qty) * money.num(r.Rate);
+      if (amt > 0) {
+        total += amt;
+        jobs.add(r.InvoiceID);
+      }
     }
   }
   return { totalUnpaid: money.round2(total), count: jobs.size };

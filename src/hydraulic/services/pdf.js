@@ -45,6 +45,7 @@ async function htmlToPdf(html) {
     await page.setContent(html, { waitUntil: 'networkidle0' });
     return await page.pdf({
       format: 'A4',
+      preferCSSPageSize: true,
       printBackground: true,
       // No PDF margin — the invoice HTML is a full-A4 flex sheet that controls its
       // own padding and pins the footer to the bottom of the page.

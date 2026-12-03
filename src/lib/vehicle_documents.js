@@ -1107,31 +1107,12 @@ function getFleetComplianceSummary(options = {}) {
   const db = getDb();
   const today = options.today || getColomboToday();
 
-  // Fetch all registered fleet assets
+  // Fetch all registered fleet assets (vehicles are shared across workshops; only project-locked sites filter by projectId)
   let assetFilter = '';
   const params = [];
   if (options.projectId) {
     assetFilter = ' AND (current_project_id = ? OR home_project_id = ?)';
     params.push(options.projectId, options.projectId);
-  } else if (options.workshopId) {
-    if (multidb && typeof multidb.isMultiDb === 'function' && multidb.isMultiDb()) {
-      try {
-        const wsDb = multidb.getWorkshopDb(Number(options.workshopId));
-        if (wsDb) {
-          const ids = wsDb.prepare('SELECT DISTINCT asset_id FROM job_cards WHERE asset_id IS NOT NULL UNION SELECT DISTINCT asset_id FROM service_jobs WHERE asset_id IS NOT NULL').all().map(r => r.asset_id).filter(Boolean);
-          if (ids.length > 0) {
-            assetFilter = ' AND id IN (' + ids.join(',') + ')';
-          } else {
-            assetFilter = ' AND 1 = 0';
-          }
-        }
-      } catch {
-        assetFilter = ' AND 1 = 0';
-      }
-    } else {
-      assetFilter = ' AND (EXISTS (SELECT 1 FROM job_cards j WHERE j.asset_id = assets.id AND j.workshop_id = ?) OR EXISTS (SELECT 1 FROM service_jobs s WHERE s.asset_id = assets.id AND s.workshop_id = ?))';
-      params.push(options.workshopId, options.workshopId);
-    }
   }
   const assets = db.prepare(`
     SELECT id, code, registration, type, asset_class, status, home_project_id, current_project_id
@@ -1266,25 +1247,6 @@ function getUpcomingExpirations({ daysAhead = 30, today = getColomboToday(), pro
   if (projectId) {
     assetFilter = ' AND (a.current_project_id = ? OR a.home_project_id = ?)';
     params.push(projectId, projectId);
-  } else if (workshopId) {
-    if (multidb && typeof multidb.isMultiDb === 'function' && multidb.isMultiDb()) {
-      try {
-        const wsDb = multidb.getWorkshopDb(Number(workshopId));
-        if (wsDb) {
-          const ids = wsDb.prepare('SELECT DISTINCT asset_id FROM job_cards WHERE asset_id IS NOT NULL UNION SELECT DISTINCT asset_id FROM service_jobs WHERE asset_id IS NOT NULL').all().map(r => r.asset_id).filter(Boolean);
-          if (ids.length > 0) {
-            assetFilter = ' AND a.id IN (' + ids.join(',') + ')';
-          } else {
-            assetFilter = ' AND 1 = 0';
-          }
-        }
-      } catch {
-        assetFilter = ' AND 1 = 0';
-      }
-    } else {
-      assetFilter = ' AND (EXISTS (SELECT 1 FROM job_cards j WHERE j.asset_id = a.id AND j.workshop_id = ?) OR EXISTS (SELECT 1 FROM service_jobs s WHERE s.asset_id = a.id AND s.workshop_id = ?))';
-      params.push(workshopId, workshopId);
-    }
   }
 
   const rows = db.prepare(`
@@ -1358,9 +1320,6 @@ function getExpiryDashboard({ today = getColomboToday(), projectId = null, works
   if (projectId) {
     assetFilter = ' AND (a.current_project_id = ? OR a.home_project_id = ?)';
     mParams.push(projectId, projectId);
-  } else if (workshopId) {
-    assetFilter = ' AND (EXISTS (SELECT 1 FROM job_cards j WHERE j.asset_id = a.id AND j.workshop_id = ?) OR EXISTS (SELECT 1 FROM service_jobs s WHERE s.asset_id = a.id AND s.workshop_id = ?))';
-    mParams.push(workshopId, workshopId);
   }
 
   const missingRow = db.prepare(`

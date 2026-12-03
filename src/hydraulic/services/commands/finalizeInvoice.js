@@ -107,9 +107,11 @@ function executeFinalizeInvoice(command, principal = {}, dbOverride = null) {
     }
 
     // 5. Update Invoice status & stamp ownership
-    const paymentStatus = isInternal ? 'Not Applicable' : 'Unpaid';
-    db.prepare(`UPDATE Invoices SET Status = 'Finalized', IsInternal = ?, FinalizedAt = datetime('now'), PaymentStatus = ?
-                WHERE InvoiceID = ?`).run(isInternal, paymentStatus, invoiceId);
+    const isWarranty = Boolean(inv.IsWarranty);
+    const paymentStatus = isWarranty ? 'Warranty (No Charge)' : (isInternal ? 'Not Applicable' : 'Unpaid');
+    const techPaid = isWarranty && !inv.PayTechnicianLabour ? 1 : (inv.TechChargePaid || 0);
+    db.prepare(`UPDATE Invoices SET Status = 'Finalized', IsInternal = ?, FinalizedAt = datetime('now'), PaymentStatus = ?, TechChargePaid = ?
+                WHERE InvoiceID = ?`).run(isInternal, paymentStatus, techPaid, invoiceId);
 
     // 6. Post General Ledger Entry synchronously
     const journalResult = glPosting.postInvoice(invoiceId, { postedBy: actor });

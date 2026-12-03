@@ -939,9 +939,6 @@ router.get('/bills/site-summary/download.xlsx', requireAuth, requireCap('hire.bi
       breakdownDeductRs: Math.round(s.breakdownDeductCents || 0) / 100,
       rentalRs: Math.round(s.rentalCents) / 100,
       fuelRs: Math.round(s.fuelCostCents) / 100,
-      subtotalRs: Math.round(s.subtotalCents) / 100,
-      ssclRs: Math.round(s.ssclCents) / 100,
-      vatRs: Math.round(s.vatCents) / 100,
       grandTotalRs: Math.round(s.grandTotalCents) / 100,
       repairCostRs: Math.round(s.totalWorkshopRepairCostCents || 0) / 100,
       lostHireRs: Math.round(s.totalLostHireRevenueCents || 0) / 100,
@@ -1011,9 +1008,6 @@ router.get('/bills/site-summary/download.xlsx', requireAuth, requireCap('hire.bi
         { header: 'BD Deduct (Rs)', key: 'breakdownDeductRs', width: 15 },
         { header: 'Net Rental (Rs)', key: 'rentalRs', width: 16 },
         { header: 'Fuel Cost (Rs)', key: 'fuelRs', width: 16 },
-        { header: 'Subtotal (Rs)', key: 'subtotalRs', width: 16 },
-        { header: 'SSCL 2.5% (Rs)', key: 'ssclRs', width: 15 },
-        { header: 'VAT 18% (Rs)', key: 'vatRs', width: 15 },
         { header: 'Site Total (Rs)', key: 'grandTotalRs', width: 18 },
         { header: 'Workshop Repairs (Rs)', key: 'repairCostRs', width: 18 },
         { header: 'Lost Hire (Rs)', key: 'lostHireRs', width: 16 },
@@ -1150,8 +1144,8 @@ router.post('/bills/site-summary/generate', requireAuth, requireCap('hire.billin
         const bdDeductCents = l.breakdownDeductCents || 0;
         const grossRentalCents = l.grossRentalCents != null ? l.grossRentalCents : (l.rentalCents + bdDeductCents);
         const subtotalCents = l.rentalCents + l.fuelCostCents;
-        const ssclCents = Math.round(subtotalCents * s.ssclRate);
-        const vatCents = Math.round((subtotalCents + ssclCents) * s.vatRate);
+        const ssclCents = 0;
+        const vatCents = 0;
         const calculation = {
           actualUnits: l.actualUnits != null ? l.actualUnits : (l.consRefUnits || 0),
           minimumUnits: bdDeductCents > 0 ? (l.grossMinimumUnits || l.minimumProrated) : l.minimumProrated,
@@ -1162,11 +1156,11 @@ router.post('/bills/site-summary/generate', requireAuth, requireCap('hire.billin
           breakdownDays: l.breakdownDays || 0,
           breakdownDeductCents: bdDeductCents,
           subtotalCents,
-          ssclRate: s.ssclRate,
+          ssclRate: 0,
           ssclCents,
-          vatRate: s.vatRate,
+          vatRate: 0,
           vatCents,
-          grandTotalCents: subtotalCents + ssclCents + vatCents,
+          grandTotalCents: subtotalCents,
         };
 
         const invoiceNumber = targetStatus === 'FINAL'

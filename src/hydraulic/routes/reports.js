@@ -13,19 +13,39 @@ router.get('/api/dashboard', async (req, res) => {
     try {
         // Sales-by-month and receivables are both derived from ONE finalized-
         // invoice scan; the recent lists are small TOP-N reads.
-        // Internal fleet jobs (IsInternal = 1) are internal workshop costs, not outside sales/receivables.
-        const finalizedSql = `SELECT FinalizedAt, GrandTotal, AmountPaid FROM Invoices WHERE Status = 'Finalized' AND COALESCE(IsInternal, 0) = 0`;
+        // Internal fleet jobs (IsInternal = 1) and Warranty Repairs (IsWarranty = 1) are
+        // internal/warranty workshop costs, not outside sales/receivables.
+        const finalizedSql = `SELECT FinalizedAt, GrandTotal, AmountPaid FROM Invoices WHERE Status = 'Finalized' AND COALESCE(IsInternal, 0) = 0 AND COALESCE(IsWarranty, 0) = 0`;
         // Low stock is now per-item: Qty at/below that item's ReorderLevel (default 5).
         const lowStockSql = `SELECT InventoryID, UniqueID, ProductName, SpecificationCode, Qty, Unit, COALESCE(ReorderLevel, 5) AS ReorderLevel
                              FROM Inventory WHERE Qty <= COALESCE(ReorderLevel, 5)
                              ORDER BY (COALESCE(ReorderLevel, 5) - Qty) DESC, Qty ASC`;
-        const [invItems, invQty, lowStockItems, recentInvoices, movements, finalized] = await Promise.all([
+        const warrantyStatsSql = `
+            SELECT
+              COUNT(*) AS totalCount,
+              SUM(CASE WHEN UPPER(COALESCE(i.WarrantyFaultType, '')) = 'MATERIAL_FAULT' THEN 1 ELSE 0 END) AS materialFaultCount,
+              SUM(CASE WHEN UPPER(COALESCE(i.WarrantyFaultType, '')) IN ('CRIMPING_FAULT', 'WELDING_LATHE_FAULT') THEN 1 ELSE 0 END) AS workmanshipFaultCount,
+              ROUND(COALESCE((
+                SELECT SUM(COALESCE(ii.UnitCostAtBilling, 0) * COALESCE(ii.Qty, 0))
+                FROM InvoiceItems ii JOIN Invoices wi ON wi.InvoiceID = ii.InvoiceID
+                WHERE wi.Status = 'Finalized' AND COALESCE(wi.IsWarranty, 0) = 1
+              ), 0), 2) AS materialCost,
+              ROUND(COALESCE((
+                SELECT SUM(CASE WHEN COALESCE(wi.PayTechnicianLabour, 0) = 1 THEN COALESCE(ii.LabourPayAmount, 0) ELSE 0 END)
+                FROM InvoiceItems ii JOIN Invoices wi ON wi.InvoiceID = ii.InvoiceID
+                WHERE wi.Status = 'Finalized' AND COALESCE(wi.IsWarranty, 0) = 1
+              ), 0), 2) AS payableLabour
+            FROM Invoices i
+            WHERE i.Status = 'Finalized' AND COALESCE(i.IsWarranty, 0) = 1
+        `;
+        const [invItems, invQty, lowStockItems, recentInvoices, movements, finalized, wStatsRows] = await Promise.all([
             connection.query('SELECT COUNT(*) AS total FROM Inventory'),
             connection.query('SELECT SUM(Qty) AS totalQty FROM Inventory'),
             connection.query(lowStockSql).catch(() => connection.query('SELECT InventoryID, ProductName, Qty, Unit, 5 AS ReorderLevel FROM Inventory WHERE Qty <= 5')),
             connection.query("SELECT * FROM Invoices WHERE Status = 'Finalized' ORDER BY FinalizedAt DESC LIMIT 5"),
             connection.query('SELECT StockMovements.*, Inventory.ProductName FROM StockMovements LEFT JOIN Inventory ON StockMovements.InventoryID = Inventory.InventoryID ORDER BY MovementDate DESC LIMIT 5'),
             connection.query(finalizedSql).catch(() => connection.query(`SELECT FinalizedAt, GrandTotal, AmountPaid FROM Invoices WHERE Status = 'Finalized' AND COALESCE(IsInternal, 0) = 0`)),
+            connection.query(warrantyStatsSql).catch(() => []),
         ]);
 
         const salesByMonth = {};
@@ -41,6 +61,7 @@ router.get('/api/dashboard', async (req, res) => {
             if (bal > 0) { outstandingTotal += bal; outstandingCount++; }
         });
         outstandingTotal = money.round2(outstandingTotal);
+        const wRow = (wStatsRows && wStatsRows[0]) || {};
 
         res.json({
             stats: {
@@ -49,6 +70,11 @@ router.get('/api/dashboard', async (req, res) => {
                 lowStock: lowStockItems.length,
                 outstandingTotal,
                 outstandingCount,
+                warrantyCount: Number(wRow.totalCount || 0),
+                warrantyMaterialFaultCount: Number(wRow.materialFaultCount || 0),
+                warrantyWorkmanshipFaultCount: Number(wRow.workmanshipFaultCount || 0),
+                warrantyMaterialCost: money.round2(wRow.materialCost || 0),
+                warrantyPayableLabour: money.round2(wRow.payableLabour || 0),
             },
             lowStockItems,
             recentInvoices,
@@ -66,7 +92,7 @@ router.get('/api/receivables', async (req, res) => {
     try {
         const data = await connection.query(
             `SELECT InvoiceID, InvoiceNo, InvoiceDate, BilledToName, GrandTotal, AmountPaid, FinalizedAt
-             FROM Invoices WHERE Status = 'Finalized' AND COALESCE(IsInternal, 0) = 0 ORDER BY InvoiceDate ASC`
+             FROM Invoices WHERE Status = 'Finalized' AND COALESCE(IsInternal, 0) = 0 AND COALESCE(IsWarranty, 0) = 0 ORDER BY InvoiceDate ASC`
         );
         const rows = [];
         let outstandingTotal = 0;
@@ -108,7 +134,7 @@ async function priceAnalysis() {
                SUM(ii.Qty) AS QtySold, SUM(ii.Qty * ii.Rate) AS OurRevenue
         FROM ((InvoiceItems ii INNER JOIN Invoices inv ON ii.InvoiceID = inv.InvoiceID)
               INNER JOIN Inventory i ON ii.InventoryID = i.InventoryID)
-        WHERE inv.Status = 'Finalized' AND COALESCE(inv.IsInternal, 0) = 0
+        WHERE inv.Status = 'Finalized' AND COALESCE(inv.IsInternal, 0) = 0 AND COALESCE(inv.IsWarranty, 0) = 0
         GROUP BY ii.InventoryID, i.UniqueID, i.ProductName, i.SpecificationCode, i.Unit, i.Cost, i.MarketMid, i.Price
     `);
 
@@ -148,7 +174,7 @@ async function priceAnalysis() {
                SUM(ii.Qty * COALESCE(i.MarketMid, 0)) AS MarketRevenue
         FROM ((InvoiceItems ii INNER JOIN Invoices inv ON ii.InvoiceID = inv.InvoiceID)
               LEFT JOIN Inventory i ON ii.InventoryID = i.InventoryID)
-        WHERE inv.Status = 'Finalized' AND COALESCE(inv.IsInternal, 0) = 0
+        WHERE inv.Status = 'Finalized' AND COALESCE(inv.IsInternal, 0) = 0 AND COALESCE(inv.IsWarranty, 0) = 0
         GROUP BY substr(inv.InvoiceDate, 1, 7)
         ORDER BY Month ASC
     `);

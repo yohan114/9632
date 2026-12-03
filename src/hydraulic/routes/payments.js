@@ -13,7 +13,7 @@ const router = express.Router();
 router.get('/api/invoices/:id/payments', async (req, res) => {
     try {
         const id = sql.n(req.params.id);
-        const invoice = await connection.query(`SELECT GrandTotal, AmountPaid, Status, IsInternal FROM Invoices WHERE InvoiceID = ${id}`);
+        const invoice = await connection.query(`SELECT GrandTotal, AmountPaid, Status, IsInternal, COALESCE(IsWarranty, 0) AS IsWarranty FROM Invoices WHERE InvoiceID = ${id}`);
         if (invoice.length === 0) return res.status(404).json({ error: 'Invoice not found' });
         let payments = [];
         try {
@@ -24,9 +24,10 @@ router.get('/api/invoices/:id/payments', async (req, res) => {
             allocations = await connection.query(`SELECT * FROM ReceiptAllocations WHERE InvoiceID = ${id} ORDER BY AllocationID ASC`);
         } catch (_) {}
         const isInternal = Boolean(invoice[0].IsInternal);
+        const isWarranty = Boolean(invoice[0].IsWarranty);
         const pay = billing.paymentStatus(invoice[0].GrandTotal, invoice[0].AmountPaid);
-        // Only a finalized external invoice can carry an outstanding balance; drafts,
-        // cancelled, superseded and internal fleet invoices report zero so they never look like
+        // Only a finalized external non-warranty invoice can carry an outstanding balance; drafts,
+        // cancelled, superseded, warranty, and internal fleet invoices report zero so they never look like
         // receivables.
         const isFinalized = invoice[0].Status === 'Finalized';
         res.json({
@@ -34,8 +35,8 @@ router.get('/api/invoices/:id/payments', async (req, res) => {
             invoiceStatus: invoice[0].Status,
             grandTotal: money.round2(invoice[0].GrandTotal),
             amountPaid: pay.amountPaid,
-            balance: isFinalized && !isInternal ? pay.balance : 0,
-            status: isFinalized ? (isInternal ? 'Internal' : pay.status) : invoice[0].Status,
+            balance: isFinalized && !isInternal && !isWarranty ? pay.balance : 0,
+            status: isFinalized ? (isWarranty ? 'Warranty' : (isInternal ? 'Internal' : pay.status)) : invoice[0].Status,
             payments,
             allocations,
         });
@@ -67,8 +68,14 @@ router.post('/api/invoices/:id/payments', async (req, res) => {
         let posting = null;
         let createdPaymentId = null;
         await invoiceMutex.runExclusive(async () => {
-            const invoice = await connection.query(`SELECT GrandTotal, AmountPaid, Status, IsInternal FROM Invoices WHERE InvoiceID = ${id}`);
+            const invoice = await connection.query(`SELECT GrandTotal, AmountPaid, Status, IsInternal, COALESCE(IsWarranty, 0) AS IsWarranty FROM Invoices WHERE InvoiceID = ${id}`);
             if (invoice.length === 0) { const e = new Error('Invoice not found'); e.httpStatus = 404; throw e; }
+            if (invoice[0].IsWarranty === 1) {
+                const e = new Error('Payments cannot be recorded against zero-charge Warranty Repair invoices.');
+                e.httpStatus = 409;
+                e.code = 'WARRANTY_NO_CHARGE';
+                throw e;
+            }
             if (invoice[0].IsInternal === 1) {
                 const e = new Error('Payments cannot be recorded against internal company work.');
                 e.httpStatus = 409;

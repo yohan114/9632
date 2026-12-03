@@ -18,6 +18,7 @@ const fs = require('fs');
 const path = require('path');
 const billing = require('./billing');
 const money = require('../lib/money');
+const warrantyLib = require('../lib/warranty');
 
 const INK = '#0f172a';
 const ACCENT = '#2563eb';
@@ -126,6 +127,16 @@ function getInvoiceStyles(isBulk = false) {
   .footer .vat .k { color: ${ACCENT}; display: block; margin-bottom: 2px; }
   .voided { background: #7f1d1d; color: #fff; text-align: center; font-weight: 800; letter-spacing: 2px;
             text-transform: uppercase; font-size: 12px; padding: 8px 12px; }
+  .warranty-banner { background: #FEF3C7; color: #92400E; border-bottom: 2px solid #D97706; text-align: center;
+                     font-weight: 800; letter-spacing: 1.4px; text-transform: uppercase; font-size: 11px; padding: 7px 12px;
+                     -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+  .warranty-box { background: #FFFBEB; border: 1.5px solid #F59E0B; border-left: 5px solid #D97706; border-radius: 6px;
+                  padding: 9px 12px; margin: 0 0 14px; font-size: 11px; color: #78350F;
+                  -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+  .warranty-box .w-grid { display: flex; flex-wrap: wrap; gap: 16px; }
+  .warranty-box .w-item strong { color: #92400E; }
+  .warranty-box .w-internal { margin-top: 6px; padding-top: 6px; border-top: 1px dashed #F59E0B; color: #1E293B; font-size: 10.5px; }
+  .doc .copy.warranty { background: #D97706; color: #fff; }
   ${isBulk ? `
   @media screen {
     body { background: #0f172a; padding-bottom: 40px; }
@@ -156,23 +167,29 @@ function buildInvoiceSheet(invoice, items, opts = {}) {
   const outside = docView === 'CUSTOMER' || opts.billType === 'outside';
   const isDetailed = docView === 'COMPANY_DETAILED';
 
+  const isWarranty = !!invoice.IsWarranty;
+  const faultText = isWarranty ? warrantyLib.faultLabel(invoice.WarrantyFaultType) : '';
+  const payTechLabour = isWarranty ? Boolean(invoice.PayTechnicianLabour) : true;
+
   const rows = (items || []).map((it) => ({
     desc: it.ItemDescription || it.ProductName || '',
     unit: it.Unit || '',
     qty: money.num(it.Qty),
-    rate: money.num(it.Rate),
+    rate: isWarranty ? 0 : money.num(it.Rate),
     cost: money.num(it.UnitCostAtBilling != null ? it.UnitCostAtBilling : it.Cost),
+    labourPayAmount: isWarranty && payTechLabour ? money.round2(money.num(it.LabourPayAmount)) : 0,
   }));
 
   const totals = billing.computeTotals({
     items: rows.map((r) => ({ qty: r.qty, rate: r.rate })),
-    ssclRate: money.num(invoice.SSCLRate),
-    vatRate: money.num(invoice.VATRate),
-    discount: money.num(invoice.Discount),
-    roundToRupee: Math.abs(money.num(invoice.RoundOff)) > 0,
+    ssclRate: isWarranty ? 0 : money.num(invoice.SSCLRate),
+    vatRate: isWarranty ? 0 : money.num(invoice.VATRate),
+    discount: isWarranty ? 0 : money.num(invoice.Discount),
+    roundToRupee: !isWarranty && Math.abs(money.num(invoice.RoundOff)) > 0,
   });
 
   const totalCost = money.round2(rows.reduce((a, r) => a + money.round2(r.qty * r.cost), 0));
+  const totalWarrantyLabour = money.round2(rows.reduce((a, r) => a + money.num(r.labourPayAmount), 0));
 
   const itemRows = rows.map((r, i) => {
     const desc = outside ? outsideDesc(r.desc, r.unit) : r.desc;
@@ -182,9 +199,9 @@ function buildInvoiceSheet(invoice, items, opts = {}) {
       <td class="c">${i + 1}</td>
       <td>${esc(desc)}</td>
       <td class="c">${qtyCell}</td>
-      <td class="r">${fmt(r.rate)}</td>
+      <td class="r">${isWarranty ? 'Warranty' : fmt(r.rate)}</td>
       ${isDetailed ? `<td class="r">${fmt(r.cost)}</td><td class="r">${fmt(money.round2(r.qty * r.cost))}</td>` : ''}
-      <td class="r">${fmt(money.round2(r.qty * r.rate))}</td>
+      <td class="r">${isWarranty ? 'Rs. 0.00' : fmt(money.round2(r.qty * r.rate))}</td>
     </tr>`;
   }).join('');
 
@@ -193,13 +210,15 @@ function buildInvoiceSheet(invoice, items, opts = {}) {
   const sign = assetDataUri('signature.png');
 
   const isInternal = !!invoice.IsInternal;
-  const copyBadge = isInternal
-    ? 'INTERNAL SERVICE / COST STATEMENT — Own Fleet'
-    : isDetailed
-      ? 'COMPANY DETAILED COPY — Internal Review'
-      : outside
-        ? 'OUTSIDE BILL — Customer Copy'
-        : 'INTERNAL BILL — Company Copy';
+  const copyBadge = isWarranty
+    ? `WARRANTY REPAIR — No Charge (${faultText})`
+    : isInternal
+      ? 'INTERNAL SERVICE / COST STATEMENT — Own Fleet'
+      : isDetailed
+        ? 'COMPANY DETAILED COPY — Internal Review'
+        : outside
+          ? 'OUTSIDE BILL — Customer Copy'
+          : 'INTERNAL BILL — Company Copy';
 
   const voidBanner = invoice.Status === 'Revised'
     ? 'NOT VALID — this invoice has been revised and replaced'
@@ -210,6 +229,7 @@ function buildInvoiceSheet(invoice, items, opts = {}) {
   return `
   <div class="sheet">
   ${voidBanner ? `<div class="voided">${esc(voidBanner)}</div>` : ''}
+  ${isWarranty && !voidBanner ? `<div class="warranty-banner">WARRANTY REPAIR — NO CHARGE (Rs. 0.00) &nbsp;·&nbsp; ${esc(faultText)}</div>` : ''}
   <div class="wrap">
     <div class="head">
       <div class="brand">
@@ -218,17 +238,35 @@ function buildInvoiceSheet(invoice, items, opts = {}) {
         <div class="strip"><span class="dot">·</span> ${esc(BUSINESS.tagline)}</div>
       </div>
       <div class="doc">
-        <div class="title">IN<span>V</span>OICE</div>
+        <div class="title">${isWarranty ? 'WARRANTY <span>REPAIR</span> NOTE' : 'IN<span>V</span>OICE'}</div>
         <div class="ref">Ref: <strong>${esc(invoice.InvoiceNo || '')}</strong></div>
         <div class="ref">Date: ${fmtDate(invoice.InvoiceDate)}</div>
-        <div class="copy${outside ? ' outside' : ''}">${copyBadge}</div>
+        <div class="copy${isWarranty ? ' warranty' : (outside ? ' outside' : '')}">${esc(copyBadge)}</div>
       </div>
     </div>
 
     <div class="parties">
-      <div class="box"><h4>Billed To</h4><div class="v">${esc(invoice.BilledToName || 'Walk-in Customer')}</div><div>${esc(invoice.BilledToAddress || '')}</div></div>
+      <div class="box"><h4>${isWarranty ? 'Customer / Machine Unit' : 'Billed To'}</h4><div class="v">${esc(invoice.BilledToName || 'Walk-in Customer')}</div><div>${esc(invoice.BilledToAddress || '')}</div></div>
       ${invoice.DeliveredToName ? `<div class="box"><h4>Delivered To</h4><div class="v">${esc(invoice.DeliveredToName)}</div><div>${esc(invoice.DeliveredToAddress || '')}</div></div>` : ''}
     </div>
+
+    ${isWarranty ? `
+    <div class="warranty-box">
+      <div class="w-grid">
+        <div class="w-item"><strong>Fault Category:</strong> ${esc(faultText)}</div>
+        ${invoice.OriginalInvoiceNo ? `<div class="w-item"><strong>Original Invoice Ref:</strong> ${esc(invoice.OriginalInvoiceNo)}</div>` : ''}
+        <div class="w-item"><strong>Customer Charge:</strong> Rs. 0.00 (Covered Under Warranty)</div>
+      </div>
+      ${invoice.WarrantyNotes ? `<div style="margin-top:5px;"><strong>Fault / Inspection Notes:</strong> ${esc(invoice.WarrantyNotes)}</div>` : ''}
+      ${isDetailed ? `
+      <div class="w-internal">
+        <strong>Internal Workshop Accounting (GL 6500):</strong>
+        Absorbed Material Cost: <strong>${fmt(totalCost)}</strong> &nbsp;|&nbsp;
+        Technician Labour Payout: <strong>${payTechLabour ? `${fmt(totalWarrantyLabour)} (Payable via Labour Bills)` : 'Rs. 0.00 (Unpaid Workmanship Rework)'}</strong>
+      </div>
+      ` : ''}
+    </div>
+    ` : ''}
 
     <table class="items">
       <thead><tr><th class="c">#</th><th>Description</th><th class="c">Qty</th><th class="r">Rate</th>${isDetailed ? '<th class="r">Unit Cost</th><th class="r">Total Cost</th>' : ''}<th class="r">Amount</th></tr></thead>
@@ -236,6 +274,10 @@ function buildInvoiceSheet(invoice, items, opts = {}) {
     </table>
 
     <div class="totals"><table>
+      ${isWarranty ? `
+      <tr class="grand"><td>Total Payable (Warranty)</td><td class="r">Rs. 0.00</td></tr>
+      ${isDetailed ? `<tr><td>Absorbed Replacement Cost</td><td class="r">${fmt(totalCost)}</td></tr><tr><td>Payable Tech Labour</td><td class="r">${payTechLabour ? fmt(totalWarrantyLabour) : 'Rs. 0.00 (Unpaid)'}</td></tr>` : ''}
+      ` : `
       ${taxRow('Sub Total', totals.subTotal)}
       ${totals.ssclAmount ? taxRow(`SSCL (${totals.ssclRate}%)`, totals.ssclAmount) : ''}
       ${totals.vatAmount ? taxRow(`VAT (${totals.vatRate}%)`, totals.vatAmount) : ''}
@@ -243,6 +285,7 @@ function buildInvoiceSheet(invoice, items, opts = {}) {
       ${totals.roundOff ? taxRow('Round Off', totals.roundOff) : ''}
       <tr class="grand"><td>Total Due</td><td class="r">${fmt(totals.grandTotal)}</td></tr>
       ${isDetailed ? `<tr><td>Total Cost</td><td class="r">${fmt(totalCost)}</td></tr><tr><td>Gross Margin</td><td class="r">${fmt(totals.grandTotal - totalCost)}</td></tr>` : ''}
+      `}
     </table></div>
 
     ${invoice.Notes ? `<div class="notes"><strong>Notes:</strong> ${esc(invoice.Notes)}</div>` : ''}
@@ -251,7 +294,7 @@ function buildInvoiceSheet(invoice, items, opts = {}) {
       <div class="box">
         ${sign ? `<img src="${sign}" alt="signature">` : ''}
         <div class="line"></div>
-        <div class="label">System Generated Invoice</div>
+        <div class="label">${isWarranty ? 'Warranty Repair Authorized Signatory' : 'System Generated Invoice'}</div>
       </div>
     </div>
   </div>

@@ -36,8 +36,11 @@ async function api(path, opts = {}) {
   }
   const method = (opts.method || 'GET').toUpperCase();
   const isRefPath = method === 'GET' && REF_CACHE_PATHS.has(path.split('?')[0]);
+  const refCacheKey = isRefPath
+    ? `${(typeof ME !== 'undefined' && ME && ME.storeLocationId) || '0'}::${path}`
+    : null;
   if (isRefPath) {
-    const hit = refCache.get(path);
+    const hit = refCache.get(refCacheKey);
     if (hit && Date.now() - hit.time < 60000) return JSON.parse(JSON.stringify(hit.data));
   }
   const baseUrl = (window.WORKSHOPONE_API_BASE || '').replace(/\/+$/, '');
@@ -73,7 +76,7 @@ async function api(path, opts = {}) {
     if (res.status === 428 && data && data.mfaSetupRequired && ME) { ME.mfaSetupRequired = true; forceMfaSetup(); }
     throw e;
   }
-  if (isRefPath) refCache.set(path, { time: Date.now(), data });
+  if (isRefPath) refCache.set(refCacheKey, { time: Date.now(), data });
   return data;
 }
 
@@ -711,6 +714,9 @@ function wireLiveUpdates() {
   };
   const curRoute = () => location.hash.replace('#/', '').split('?')[0].split('/')[0] || 'dashboard';
   LiveERP.on('data_changed', (p) => {
+    if (p && ['asset', 'asset_alias', 'mechanic', 'product'].includes(p.entity)) {
+      clearRefCache();
+    }
     const cur = curRoute();
     if (LIVE_AGG_ROUTES.includes(cur) || ((p && LIVE_ENTITY_ROUTES[p.entity]) || []).includes(cur)) refresh();
   });
@@ -974,35 +980,73 @@ function setCategoryPicker(root, categoryId) {
 }
 const catPath = (row) => (row.parent_category || row.category || '') + (row.sub_category ? ' › ' + row.sub_category : '');
 
-// Searchable vehicle/asset picker: type to search, click to select. Emits two form
+// Searchable vehicle/asset picker: type to search, click or press Enter to select. Emits two form
 // fields — `asset_id` (selected id) and `asset` (typed text, resolved server-side if
 // no id was picked). Call wireAssetPicker(modalBody) after inserting the HTML.
 function assetPickerHtml(label) {
   return `<label>${esc(label)}</label>
     <div class="apick" style="position:relative">
-      <input type="text" name="asset" class="apick-input" autocomplete="off" placeholder="Type a vehicle code…">
+      <input type="text" name="asset" class="apick-input" autocomplete="off" placeholder="Type code, E&C no, reg no, or brand…">
       <input type="hidden" name="asset_id">
-      <div class="apick-menu" style="position:absolute;z-index:60;left:0;right:0;top:100%;background:var(--surface);border:1px solid var(--border);border-radius:8px;box-shadow:var(--shadow);max-height:220px;overflow:auto;display:none"></div>
+      <div class="apick-menu" style="position:absolute;z-index:60;left:0;right:0;top:100%;background:var(--surface);border:1px solid var(--border);border-radius:8px;box-shadow:var(--shadow);max-height:240px;overflow:auto;display:none"></div>
     </div>`;
 }
 function wireAssetPicker(root, onPick) {
   qsa('.apick', root).forEach((pick) => {
     const input = qs('.apick-input', pick), hidden = qs('input[type=hidden]', pick), menu = qs('.apick-menu', pick);
     let deb;
-    const close = () => { menu.style.display = 'none'; };
+    let reqSeq = 0;
+    let activeIdx = -1;
+    const close = () => { menu.style.display = 'none'; activeIdx = -1; };
+    const markActive = (idx) => {
+      const items = qsa('.apick-item', menu);
+      if (!items.length) { activeIdx = -1; return; }
+      activeIdx = ((idx % items.length) + items.length) % items.length;
+      items.forEach((el, i) => { el.style.background = i === activeIdx ? 'rgba(0,102,255,0.10)' : ''; });
+      if (items[activeIdx] && items[activeIdx].scrollIntoView) items[activeIdx].scrollIntoView({ block: 'nearest' });
+    };
+    const chooseItem = (it) => {
+      if (!it) return;
+      input.value = it.dataset.code;
+      hidden.value = it.dataset.id;
+      close();
+      hidden.dispatchEvent(new Event('change', { bubbles: true }));
+      if (onPick) onPick(it.dataset.id, it.dataset.code);
+    };
     const search = async () => {
       hidden.value = ''; // typing invalidates any prior selection until re-picked
+      const seq = ++reqSeq;
       let rows = [];
       try { rows = await api('/assets/search?q=' + encodeURIComponent(input.value.trim()) + '&limit=25'); } catch (e) { return; }
-      if (!rows.length) { menu.innerHTML = '<div class="muted" style="padding:8px 10px">No match — will be queued for linking</div>'; menu.style.display = 'block'; return; }
-      menu.innerHTML = rows.map((r) => `<div class="apick-item" data-id="${r.id}" data-code="${esc(r.code)}" style="padding:7px 10px;cursor:pointer;border-bottom:1px solid var(--border)">${esc(r.registration || r.code)}${(r.registration && r.code && r.registration !== r.code) ? ` <span class="muted">· ${esc(r.code)}</span>` : ''}</div>`).join('');
+      if (seq !== reqSeq) return;
+      if (!rows.length) { menu.innerHTML = '<div class="muted" style="padding:8px 10px">No match — will be queued for linking</div>'; menu.style.display = 'block'; activeIdx = -1; return; }
+      menu.innerHTML = rows.map((r) => {
+        const primary = r.registration || r.code;
+        const extras = [];
+        if (r.registration && r.code && r.registration !== r.code) extras.push(r.code);
+        if (r.ec_code && r.ec_code !== primary && r.ec_code !== r.code) extras.push('E&C: ' + r.ec_code);
+        const desc = [r.brand, r.type].filter(Boolean).join(' ');
+        if (desc) extras.push(desc);
+        const siteTag = r.current_project_name ? ` <span class="badge" style="font-size:10px;margin-left:4px">${esc(r.current_project_name)}</span>` : '';
+        return `<div class="apick-item" data-id="${r.id}" data-code="${esc(r.code)}" style="padding:7px 10px;cursor:pointer;border-bottom:1px solid var(--border)"><b>${esc(primary)}</b>${extras.length ? ` <span class="muted">· ${esc(extras.join(' · '))}</span>` : ''}${siteTag}</div>`;
+      }).join('');
       menu.style.display = 'block';
+      activeIdx = -1;
       qsa('.apick-item', menu).forEach((it) => {
-        it.onmousedown = (e) => { e.preventDefault(); input.value = it.dataset.code; hidden.value = it.dataset.id; close(); if (onPick) onPick(it.dataset.id, it.dataset.code); };
+        it.onmousedown = (e) => { e.preventDefault(); chooseItem(it); };
       });
     };
-    input.oninput = () => { clearTimeout(deb); deb = setTimeout(search, 200); };
+    input.oninput = () => { clearTimeout(deb); deb = setTimeout(search, 180); };
     input.onfocus = search;
+    input.onkeydown = (e) => {
+      if (menu.style.display === 'none') return;
+      const items = qsa('.apick-item', menu);
+      if (!items.length) return;
+      if (e.key === 'ArrowDown') { e.preventDefault(); markActive(activeIdx + 1); }
+      else if (e.key === 'ArrowUp') { e.preventDefault(); markActive(activeIdx <= 0 ? items.length - 1 : activeIdx - 1); }
+      else if (e.key === 'Enter' && activeIdx >= 0) { e.preventDefault(); chooseItem(items[activeIdx]); }
+      else if (e.key === 'Escape') { close(); }
+    };
     input.onblur = () => setTimeout(close, 150);
   });
 }
@@ -1557,6 +1601,7 @@ async function openStoreLocationSwitcherModal() {
           ME.activeWorkshopId = (target && target.workshop_id) || null;
           ME.activeProjectId = (target && target.project_id) || null;
           ME.storeType = target ? target.store_type : null;
+          clearRefCache();
           try { localStorage.setItem('wo_active_store_id', String(sid)); } catch (_) {}
           const topbarBadgeText = qs('#topbar_site_name');
           if (topbarBadgeText) topbarBadgeText.textContent = sname;
@@ -2840,19 +2885,29 @@ async function dashVehicleMonth(c, month, assetId) {
 
 async function newAssetModal() {
   const projects = await api('/projects');
-  const opts = [{ value: '', label: '—' }, ...projects.map((p) => ({ value: p.id, label: p.name }))];
+  const opts = [{ value: '', label: '— Unassigned / Central Pool —' }, ...projects.map((p) => ({ value: p.id, label: p.name }))];
+  const defaultProjId = (ME && ME.activeProjectId) ? String(ME.activeProjectId) : '';
   modal('New Asset', `
-    <div class="row">${field('Code *', 'code', { placeholder: 'e.g. 28-4314' })}${field('Class', 'asset_class', { type: 'select', options: ['vehicle', 'plant', 'generator', 'tool', 'machine', 'other'].map((v) => ({ value: v, label: v })) })}</div>
+    <div class="row">${field('Code *', 'code', { placeholder: 'e.g. 28-4314 or HEX-49' })}${field('Class', 'asset_class', { type: 'select', options: ['vehicle', 'plant', 'generator', 'tool', 'machine', 'other'].map((v) => ({ value: v, label: v })) })}</div>
     <div class="row">${field('Brand', 'brand')}${field('Type', 'type')}</div>
-    <div class="row">${field('Home Project', 'home_project_id', { type: 'select', options: opts })}${field('Registration', 'registration')}</div>
+    <div class="row">${field('Home Project', 'home_project_id', { type: 'select', options: opts, value: defaultProjId })}${field('Registration', 'registration')}</div>
     <div class="row">${field('E&C No', 'ec_code', { placeholder: 'e.g. EC-102' })}<label style="display:flex;align-items:center;gap:8px;margin-top:20px;cursor:pointer"><input type="checkbox" id="f_in_register" checked style="width:auto"> <span style="font-weight:600">Include in Registered Fleet</span></label></div>
+    <p class="muted" style="font-size:11.5px;margin:4px 0 0">Tip: Select a Home Project if this vehicle belongs to a project site store so it also appears in that site's Asset Register.</p>
     <div style="margin-top:14px;text-align:right"><button class="primary" id="save">Create</button></div>`, (body, close) => {
     qs('#save', body).onclick = async () => {
       const d = formData(body);
+      d.code = String(d.code || '').trim();
+      if (d.registration) d.registration = String(d.registration).trim();
+      if (d.ec_code) d.ec_code = String(d.ec_code).trim();
+      if (!/[A-Za-z0-9]/.test(d.code)) {
+        toast('Please enter a valid asset code containing letters or digits.', 'err');
+        return;
+      }
       d.current_project_id = d.home_project_id;
       d.in_register = qs('#f_in_register', body).checked ? 1 : 0;
       try {
         await api('/assets', { method: 'POST', body: d });
+        clearRefCache();
         toast('Asset created successfully', 'ok');
         close();
         render();
@@ -14812,10 +14867,11 @@ function wireMrnTarget(root, idp, opts) {
     state.job_id = sel ? sel.value : '';
     if (sel) sel.onchange = () => { state.job_id = sel.value; };
   };
-  // The asset picker fills its hidden id on mousedown — hook the same event.
+  // The asset picker fills its hidden id on mousedown or Enter — hook both so open job cards load.
   root.addEventListener('mousedown', (e) => {
     if (e.target.closest && e.target.closest('.apick-item')) setTimeout(loadJobs, 0);
   }, true);
+  if (hidden) hidden.addEventListener('change', () => setTimeout(loadJobs, 0));
   if (input) input.addEventListener('input', () => { state.job_id = ''; jobsEl.innerHTML = 'Any vehicle can be requested for — a job card is optional.'; });
 
   if (opts && opts.asset_id) {
@@ -17660,7 +17716,7 @@ async function renderServiceRecords(c) {
 
   // Populate vehicle selector dropdown for 1-click vehicle history
   try {
-    const assets = await api('/assets');
+    const assets = await api('/assets?limit=10000');
     if (Array.isArray(assets) && assets.length && qs('#vselect', c)) {
       const items = assets
         .map((a) => {

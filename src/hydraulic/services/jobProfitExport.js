@@ -67,8 +67,29 @@ function buildExportModel(data) {
   const totals = (data && data.totals) || {};
 
   const blocks = invoices.map((inv) => {
+    const isWarranty = Boolean(inv.isWarranty);
+    const payTechLabour = inv.payTechnicianLabour !== false;
     const lines = (inv.lines || []).map((l) => {
       const isLabour = isShopLabour(l.description) || !!l.isTech;
+      if (isWarranty) {
+        // Warranty Repair: outside benchmark is ALWAYS 0 (rework absorption, no saving).
+        // Material lines carry landed stock cost; labour lines carry payable workshop
+        // labour ONLY when PayTechnicianLabour = 1 (e.g. Material Fault), else Rs. 0.
+        const wLabRate = isLabour && payTechLabour ? money.num(l.labourPayRate) : 0;
+        const wLabAmt = isLabour && payTechLabour ? money.num(l.labourPayAmount) : 0;
+        return {
+          description: l.description,
+          unit: l.unit,
+          qty: l.qty,
+          costRate: isLabour ? wLabRate : l.ourCostRate,
+          costAmount: isLabour ? wLabAmt : l.ourCost,
+          outsideRate: 0,
+          outsideAmount: 0,
+          isTech: isLabour,
+          isLabour: isLabour && wLabAmt > 0,
+          isSundry: false,
+        };
+      }
       // For labour lines, the market rate is taken as the outside benchmark.
       // If no separate outside rate was set, the billed rate is the market charge.
       const outsideRate = isLabour && money.num(l.outsideRate) === 0
@@ -115,13 +136,17 @@ function buildExportModel(data) {
     });
 
     const ourCost = money.round2(jobCost + sundry);
-    const outsideTotal = money.round2(lines.reduce((a, l) => a + money.num(l.outsideAmount), 0));
-    const invoiceTotal = inv.ourPrice;
+    const outsideTotal = isWarranty ? 0 : money.round2(lines.reduce((a, l) => a + money.num(l.outsideAmount), 0));
+    const invoiceTotal = isWarranty ? 0 : inv.ourPrice;
 
     return {
       invoiceNo: inv.invoiceNo,
       date: inv.invoiceDate ? String(inv.invoiceDate).slice(0, 10) : '',
       customer: inv.customer || 'Walk-in',
+      isWarranty,
+      warrantyFaultType: inv.warrantyFaultType || null,
+      payTechnicianLabour: payTechLabour,
+      originalInvoiceNo: inv.originalInvoiceNo || null,
       hoseSize: hoseSizeOf(inv.lines),
       lines,
       ourCost,

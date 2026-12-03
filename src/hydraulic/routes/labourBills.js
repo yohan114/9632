@@ -7,7 +7,7 @@ const labourBills = require('../services/labourBills');
 const jobProfit = require('../services/jobProfit');
 const { buildExportModel } = require('../services/jobProfitExport');
 const pdf = require('../services/pdf');
-const { buildLabourBillHtml } = require('../services/labourBillPdf');
+const { buildLabourBillHtml, buildLabourBillsSummaryHtml } = require('../services/labourBillPdf');
 const { wantsBrowserHtml, injectPrintToolbar } = require('../lib/printToolbar');
 const router = express.Router();
 
@@ -41,13 +41,86 @@ function stageActorRole(req, canonicalRole) {
   return r;
 }
 
-// 1. List bills
+// 1. List bills (enriched with bill-by-bill Job Profit & consolidated grand totals)
 router.get('/api/labour-bills', async (req, res) => {
   try {
     const data = labourBills.listBills(req.query);
-    res.json(data);
+    const enriched = await labourBills.enrichBillsWithProfit(data.bills);
+    res.json({
+      ...data,
+      bills: enriched.bills,
+      summaryTotals: enriched.summaryTotals,
+    });
   } catch (err) {
     res.status(500).json({ error: err.message });
+  }
+});
+
+async function renderLabourBillsSummaryHtmlForRequest(req) {
+  const includeJobs = req.query.includeJobs === '1' || req.query.includeJobs === 'true';
+  const data = labourBills.listBills(req.query);
+  const enriched = await labourBills.enrichBillsWithProfit(data.bills, { includeItems: includeJobs });
+
+  const filterParts = [];
+  if (req.query.ids) {
+    filterParts.push(`Selected ${enriched.bills.length} Bill${enriched.bills.length === 1 ? '' : 's'}`);
+  } else if (req.query.status && req.query.status !== 'all') {
+    filterParts.push(`Status: ${String(req.query.status).replace(/,/g, ', ')}`);
+  } else {
+    filterParts.push(`All Labour Bills (${enriched.bills.length})`);
+  }
+  if (req.query.from || req.query.to) {
+    filterParts.push(`${req.query.from || 'Start'} to ${req.query.to || 'Present'}`);
+  }
+  const filterLabel = req.query.label
+    ? String(req.query.label).trim().slice(0, 80)
+    : filterParts.join(' · ');
+
+  const cumulativeCutoff = req.query.to ? String(req.query.to).trim().slice(0, 10) : null;
+  const cumulativeSummary = await labourBills.getCumulativeProfitSummary(cumulativeCutoff);
+
+  const html = buildLabourBillsSummaryHtml(enriched.bills, enriched.summaryTotals, {
+    filterLabel,
+    includeJobs,
+    generatedBy: getActor(req),
+    cumulativeSummary,
+  });
+  return { bills: enriched.bills, summaryTotals: enriched.summaryTotals, cumulativeSummary, html, filterLabel };
+}
+
+// 1c. Consolidated Bill-by-Bill Total Profit & Total Jobs Print-ready HTML
+router.get('/api/labour-bills/summary/html', async (req, res) => {
+  try {
+    const out = await renderLabourBillsSummaryHtmlForRequest(req);
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.send(injectPrintToolbar(out.html, 'Labour Bills — Bill-by-Bill Profit & Jobs Summary'));
+  } catch (err) {
+    res.status(500).json({ error: 'Could not render Labour Bills summary print view. ' + err.message });
+  }
+});
+
+// 1d. Consolidated Bill-by-Bill Total Profit & Total Jobs PDF (Puppeteer or print-ready HTML fallback)
+router.get('/api/labour-bills/summary/pdf', async (req, res) => {
+  try {
+    const out = await renderLabourBillsSummaryHtmlForRequest(req);
+    if (!pdf.isAvailable()) {
+      if (wantsBrowserHtml(req)) {
+        res.setHeader('Content-Type', 'text/html; charset=utf-8');
+        return res.send(injectPrintToolbar(out.html, 'Labour Bills — Bill-by-Bill Profit & Jobs Summary'));
+      }
+      return res.status(501).json({
+        error: 'PDF export is not available on the server (puppeteer is not installed).',
+        code: 'PDF_UNAVAILABLE',
+      });
+    }
+    const buffer = await pdf.htmlToPdf(out.html);
+    const stamp = new Date().toISOString().slice(0, 10);
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename="Labour_Bills_Profit_Summary_${stamp}.pdf"`);
+    res.send(buffer);
+  } catch (err) {
+    console.error('Labour bills summary PDF generation failed:', err.message);
+    res.status(500).json({ error: 'Could not generate Labour Bills summary PDF. ' + err.message });
   }
 });
 
@@ -163,7 +236,14 @@ router.get('/api/labour-bills/:id', async (req, res) => {
       }
     }
 
-    res.json({ ...details, profitSummary });
+    let cumulativeSummary = null;
+    try {
+      cumulativeSummary = await labourBills.getCumulativeProfitSummary(details.bill.PeriodTo || null);
+    } catch (e) {
+      console.warn('Could not compute cumulative profit summary for bill details:', e.message);
+    }
+
+    res.json({ ...details, profitSummary, cumulativeSummary });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -177,6 +257,7 @@ async function renderLabourBillHtmlForRequest(req, res) {
   const sectionsParam = req.query.sections ? String(req.query.sections).split(',') : null;
   const sections = {
     voucher: sectionsParam ? sectionsParam.includes('voucher') : req.query.voucher !== 'false',
+    cumulative: sectionsParam ? sectionsParam.includes('cumulative') : req.query.cumulative !== 'false',
     labourItems: sectionsParam ? sectionsParam.includes('labourItems') : req.query.labourItems !== 'false',
     jobProfit: sectionsParam ? sectionsParam.includes('jobProfit') : req.query.jobProfit !== 'false',
     approvals: sectionsParam ? sectionsParam.includes('approvals') : req.query.approvals !== 'false',
@@ -194,7 +275,16 @@ async function renderLabourBillHtmlForRequest(req, res) {
     }
   }
 
-  const html = buildLabourBillHtml(details, profitModel, { sections });
+  let cumulativeSummary = null;
+  if (sections.cumulative) {
+    try {
+      cumulativeSummary = await labourBills.getCumulativeProfitSummary(details.bill.PeriodTo || null);
+    } catch (e) {
+      console.warn('Could not compute cumulative profit summary for labour bill PDF:', e.message);
+    }
+  }
+
+  const html = buildLabourBillHtml(details, profitModel, { sections, cumulativeSummary });
   return { details, html };
 }
 

@@ -43,6 +43,20 @@
     users: 'People & Users',
   };
 
+  const PUMP_CONSOLE_SECTIONS = [
+    { key: 'issue-queue', icon: '⛽', label: 'Fuel Issue — Approved Queue', shortLabel: '1. Fuel Issue Queue', sub: 'Dispense approved requests', hash: '#/fuel?tab=site-console&section=issue-queue', keywords: 'pump issue dispense approved queue fuel request' },
+    { key: 'fuel-add', icon: '🚛', label: 'Fuel Add — Receive to Tank', shortLabel: '2. Fuel Add to Tank', sub: 'Receive bulk fuel deliveries', hash: '#/fuel?tab=site-console&section=fuel-add', keywords: 'pump add receive delivery bowser tank refill' },
+    { key: 'issue-history', icon: '📋', label: 'Fuel Issue History', shortLabel: '3. Fuel Issue History', sub: 'Past slips & change requests', hash: '#/fuel?tab=site-console&section=issue-history', keywords: 'pump issue history slips change correction' },
+    { key: 'add-history', icon: '📜', label: 'Fuel Add History', shortLabel: '4. Fuel Add History', sub: 'Tank bulk deliveries log', hash: '#/fuel?tab=site-console&section=add-history', keywords: 'pump add history tank deliveries log' },
+  ];
+
+  const SECTION_LABELS = {
+    'issue-queue': '1. Fuel Issue — Approved Queue',
+    'fuel-add': '2. Fuel Add — Receive to Tank',
+    'issue-history': '3. Fuel Issue History',
+    'add-history': '4. Fuel Add History',
+  };
+
   const QUICK_SUBTABS = [
     { parent: 'stores', label: 'Stores → Material Requests (MRN)', sub: 'Inventory request workflow', hash: '#/stores?tab=mrn', icon: '📦', keywords: 'mrn requisition request material' },
     { parent: 'stores', label: 'Stores → On-Hand Stock', sub: 'Current shelf balances & search', hash: '#/stores?tab=onhand', icon: '📦', keywords: 'stock balance shelf items inventory' },
@@ -50,6 +64,10 @@
     { parent: 'stores', label: 'Stores → Material Transfers (MTN)', sub: 'Inter-store dispatch & receive', hash: '#/stores?tab=transfers', icon: '🚚', keywords: 'mtn transfer dispatch receive' },
     { parent: 'stores', label: 'Stores → Goods Received (GRN)', sub: 'Supplier deliveries & receipts', hash: '#/stores?tab=grn', icon: '🧾', keywords: 'grn goods received note' },
     { parent: 'fuel', label: 'Fuel Operations → Site Pump Console', sub: 'Pump dispensing console', hash: '#/fuel?tab=site-console', icon: '⛽', keywords: 'pump dispenser console site' },
+    { parent: 'fuel', label: 'Site Pump Console → 1. Fuel Issue (Approved Queue)', sub: 'Dispense approved requests', hash: '#/fuel?tab=site-console&section=issue-queue', icon: '⛽', keywords: 'pump issue dispense approved queue' },
+    { parent: 'fuel', label: 'Site Pump Console → 2. Fuel Add (Receive to Tank)', sub: 'Receive bulk fuel into tank', hash: '#/fuel?tab=site-console&section=fuel-add', icon: '🚛', keywords: 'pump add receive delivery tank refill' },
+    { parent: 'fuel', label: 'Site Pump Console → 3. Fuel Issue History', sub: 'Past slips & admin change requests', hash: '#/fuel?tab=site-console&section=issue-history', icon: '📋', keywords: 'pump issue history change request' },
+    { parent: 'fuel', label: 'Site Pump Console → 4. Fuel Add History (Deliveries)', sub: 'Tank bulk deliveries log', hash: '#/fuel?tab=site-console&section=add-history', icon: '📜', keywords: 'pump add history deliveries tank' },
     { parent: 'fuel', label: 'Fuel Operations → Fuel Issues Ledger', sub: 'Fuel issue entries & slips', hash: '#/fuel', icon: '⛽', keywords: 'fuel issues log slips diesel' },
     { parent: 'jobs', label: 'Job Cards → Job Requests', sub: 'Raise, certify & approve requests', hash: '#/jobrequests', icon: '📋', keywords: 'jr job request approve certify' },
     { parent: 'access', label: 'Access Control → People & Users', sub: 'Accounts, roles & caps', hash: '#/access?tab=people', icon: '👥', keywords: 'users accounts password staff' },
@@ -299,15 +317,93 @@
     `;
   }
 
+  function isPumpOnlyUser(me) {
+    return !!(me && me.fuelScope && me.fuelScope.isPumpOnly);
+  }
+
+  function currentConsoleSectionFromHash(rawHash) {
+    const qStr = String(rawHash || location.hash || '').split('?')[1] || '';
+    const sec = new URLSearchParams(qStr).get('section') || 'issue-queue';
+    return SECTION_LABELS[sec] ? sec : 'issue-queue';
+  }
+
+  function setPumpSectionCounts(counts) {
+    state.pumpCounts = counts && typeof counts === 'object' ? counts : {};
+    const navEl = qs('#nav');
+    if (!navEl) return;
+    qsa('[data-pump-badge]', navEl).forEach((el) => {
+      const k = el.dataset.pumpBadge;
+      const n = Number(state.pumpCounts[k] || 0);
+      el.textContent = n > 99 ? '99+' : String(n);
+      el.style.display = n > 0 ? 'inline-flex' : 'none';
+    });
+  }
+
   function renderGroupsHtml() {
     const nav = getNav();
     const groupMap = getNavGroupMap();
+    const me = getMe();
+    const pumpOnly = isPumpOnlyUser(me);
+    const activePumpSec = currentConsoleSectionFromHash(location.hash);
     const q = state.filterQuery.trim().toLowerCase();
     const activeGroup = getGroupForRoute(state.currentRoute);
 
     return getGroupOrder().map((g) => {
       const allGroupItems = nav.filter((n) => (groupMap[n[0]] || 'Overview') === g && isNavVisible(n));
       if (!allGroupItems.length) return '';
+
+      if (pumpOnly && g === 'Fuel Management' && allGroupItems.some((n) => n[0] === 'fuel')) {
+        const matchedSecs = q
+          ? PUMP_CONSOLE_SECTIONS.filter((s) => `${s.label} ${s.shortLabel} ${s.sub} ${s.keywords} ${g}`.toLowerCase().includes(q))
+          : PUMP_CONSOLE_SECTIONS;
+        const otherItems = allGroupItems.filter((n) => n[0] !== 'fuel');
+        const matchedOther = q
+          ? otherItems.filter((n) => `${n[2]} ${n[0]} ${g} ${ROUTE_KEYWORDS[n[0]] || ''}`.toLowerCase().includes(q))
+          : otherItems;
+        if (q && !matchedSecs.length && !matchedOther.length) return '';
+
+        const isOpen = q ? true : (state.groupOpen[g] !== false || g === activeGroup);
+        const meta = GROUP_META[g] || { icon: '•' };
+        const secHtml = matchedSecs.map((s) => {
+          const isAct = state.currentRoute === 'fuel' && activePumpSec === s.key;
+          const cnt = Number((state.pumpCounts && state.pumpCounts[s.key]) || 0);
+          const showBadge = s.key === 'issue-queue' ? cnt > 0 : cnt > 0;
+          const badgeTone = s.key === 'issue-queue' ? 'tone-amber' : '';
+          return `
+            <div class="nav-item-row">
+              <a href="${esc(s.hash)}" class="nav-link ${isAct ? 'active' : ''}" data-route="fuel" data-console-section="${esc(s.key)}" title="${esc(s.label)}">
+                <span class="ico">${s.icon}</span>
+                <span class="nav-text">${esc(s.shortLabel)}</span>
+                <span class="nav-badge ${badgeTone}" data-pump-badge="${esc(s.key)}" style="display:${showBadge ? 'inline-flex' : 'none'}">${esc(cnt > 99 ? '99+' : String(cnt))}</span>
+              </a>
+            </div>
+          `;
+        }).join('');
+        const otherHtml = matchedOther.map((n) => {
+          const r = n[0];
+          const active = state.currentRoute === r ? 'active' : '';
+          return `
+            <div class="nav-item-row">
+              <a href="${esc(n[4] || '#/' + r)}" class="nav-link ${active}" data-route="${esc(r)}" title="${esc(n[2])}">
+                <span class="ico">${n[1]}</span>
+                <span class="nav-text">${esc(n[2])}</span>
+                ${badgeHtmlFor(r)}
+              </a>
+            </div>
+          `;
+        }).join('');
+        return `
+          <div class="nav-section ${isOpen ? '' : 'is-collapsed'}" data-group="${esc(g)}">
+            <button type="button" class="nav-group-btn" data-toggle-group="${esc(g)}" aria-expanded="${isOpen ? 'true' : 'false'}" title="${esc(g)}">
+              <span class="nav-group-ico">${meta.icon}</span>
+              <span class="nav-group-label">${esc(g)}</span>
+              <span class="nav-group-dot ${Number((state.pumpCounts && state.pumpCounts['issue-queue']) || 0) > 0 ? 'has-badge' : ''}" title="Active items inside"></span>
+              <span class="nav-chev">▾</span>
+            </button>
+            <div class="nav-group-items">${secHtml}${otherHtml}</div>
+          </div>
+        `;
+      }
 
       const matching = q
         ? allGroupItems.filter((n) => {
@@ -489,8 +585,10 @@
     const pageLabel = getLabelForRoute(route);
     const qStr = String(rawHash || '').split('?')[1] || '';
     const sp = new URLSearchParams(qStr);
-    const tabKey = sp.get('tab');
+    const tabKey = sp.get('tab') || (route === 'fuel' && isPumpOnlyUser(getMe()) ? 'site-console' : '');
     const tabLabel = tabKey ? (TAB_LABELS[tabKey] || tabKey.replace(/[_-]+/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase())) : '';
+    const secKey = (route === 'fuel' && tabKey === 'site-console') ? currentConsoleSectionFromHash(rawHash) : '';
+    const secLabel = secKey ? (SECTION_LABELS[secKey] || '') : '';
     const details = (detailParts || []).filter(Boolean);
 
     let trail = `
@@ -499,6 +597,7 @@
         <span class="bc-sep">›</span>
         <a href="#/${esc(route)}" class="bc-page">${esc(pageLabel)}</a>
         ${tabLabel ? `<span class="bc-sep">›</span><span class="bc-tab">${esc(tabLabel)}</span>` : ''}
+        ${secLabel ? `<span class="bc-sep">›</span><span class="bc-tab">${esc(secLabel)}</span>` : ''}
         ${details.length ? `<span class="bc-sep">›</span><span class="bc-detail">#${esc(details.join('/'))}</span>` : ''}
       </div>
     `;
@@ -522,9 +621,13 @@
       state.groupOpen[activeGroup] = true;
     }
 
+    const activePumpSec = state.currentRoute === 'fuel' ? currentConsoleSectionFromHash(rawHash) : '';
     let firstMatch = null;
     qsa('.nav-link', navEl).forEach((a) => {
-      const isActive = a.dataset.route === state.currentRoute;
+      const hasConsoleSec = Boolean(a.dataset && a.dataset.consoleSection);
+      const isActive = hasConsoleSec
+        ? (a.dataset.route === state.currentRoute && a.dataset.consoleSection === activePumpSec)
+        : (a.dataset.route === state.currentRoute);
       a.classList.toggle('active', isActive);
       if (isActive && !firstMatch) firstMatch = a;
     });
@@ -1185,9 +1288,11 @@
   if (typeof window !== 'undefined') {
     window.WONav = {
       GROUP_META,
+      PUMP_CONSOLE_SECTIONS,
       syncShell,
       resetShell,
       syncStoreLabel,
+      setPumpSectionCounts,
       togglePin,
       openDrawer,
       closeDrawer,

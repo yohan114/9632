@@ -33,9 +33,25 @@ function listAssets(query = {}, user = null) {
   const clauses = [];
   const params = [];
   if (query.q) {
-    clauses.push('(a.code LIKE ? OR a.brand LIKE ? OR a.type LIKE ? OR a.registration LIKE ?)');
-    const like = '%' + query.q + '%';
-    params.push(like, like, like, like);
+    const qStr = String(query.q).trim();
+    const qNorm = aliases.normalize(qStr);
+    const like = '%' + qStr + '%';
+    const orParts = [
+      'a.code LIKE ?',
+      'a.brand LIKE ?',
+      'a.type LIKE ?',
+      'a.registration LIKE ?',
+      'a.ec_code LIKE ?',
+    ];
+    params.push(like, like, like, like, like);
+    if (qNorm) {
+      const normLike = '%' + qNorm + '%';
+      orParts.push('a.code_norm LIKE ?');
+      orParts.push("UPPER(REPLACE(REPLACE(COALESCE(a.registration, ''), '-', ''), ' ', '')) LIKE ?");
+      orParts.push("UPPER(REPLACE(REPLACE(COALESCE(a.ec_code, ''), '-', ''), ' ', '')) LIKE ?");
+      params.push(normLike, normLike, normLike);
+    }
+    clauses.push('(' + orParts.join(' OR ') + ')');
   }
   if (user && !user.isAllSitesMode) {
     if (user.activeProjectId) {
@@ -52,17 +68,26 @@ function listAssets(query = {}, user = null) {
         clauses.push('(a.current_project_id = ? OR a.home_project_id = ?)');
         params.push(user.activeProjectId, user.activeProjectId);
       }
-    } else if (user.activeWorkshopId) {
-      if (query.workshop_id && toInt(query.workshop_id) !== user.activeWorkshopId) {
+    } else if (user.activeWorkshopId && query.workshop_id) {
+      // Vehicles are shared across all workshops (Stage 3). Only narrow by workshop
+      // job/service history when an explicit ?workshop_id= report filter is requested.
+      if (toInt(query.workshop_id) !== user.activeWorkshopId) {
         clauses.push('1 = 0');
       } else {
         clauses.push('(EXISTS (SELECT 1 FROM job_cards j WHERE j.asset_id = a.id AND j.workshop_id = ?) OR EXISTS (SELECT 1 FROM service_jobs s WHERE s.asset_id = a.id AND s.workshop_id = ?))');
         params.push(user.activeWorkshopId, user.activeWorkshopId);
       }
     }
-  } else if (query.project_id) {
-    clauses.push('a.current_project_id = ?');
-    params.push(toInt(query.project_id));
+  } else {
+    if (query.project_id) {
+      clauses.push('a.current_project_id = ?');
+      params.push(toInt(query.project_id));
+    }
+    if (query.workshop_id) {
+      const wsId = toInt(query.workshop_id);
+      clauses.push('(EXISTS (SELECT 1 FROM job_cards j WHERE j.asset_id = a.id AND j.workshop_id = ?) OR EXISTS (SELECT 1 FROM service_jobs s WHERE s.asset_id = a.id AND s.workshop_id = ?))');
+      params.push(wsId, wsId);
+    }
   }
   if (query.status) { clauses.push('a.status = ?'); params.push(query.status); }
   if (query.asset_class) { clauses.push('a.asset_class = ?'); params.push(query.asset_class); }
@@ -81,7 +106,7 @@ function listAssets(query = {}, user = null) {
        LEFT JOIN projects p ON p.id = a.current_project_id
        ${where}
       ORDER BY a.code
-      LIMIT ${Math.max(1, Math.min(100000, toInt(query.limit, 200)))}`,
+      LIMIT ${Math.max(1, Math.min(100000, toInt(query.limit, 5000)))}`,
     ...params
   );
 }
@@ -109,29 +134,85 @@ router.get('/export.xlsx', requireCap('assets.export', 'assets.view'), asyncHand
   }]);
 }));
 
-// Lightweight typeahead for vehicle/asset pickers — scoped to user project/workshop
+// Lightweight typeahead for vehicle/asset pickers.
+// Returns non-sensitive identifier fields only (no costs, docs, or job details) so newly added,
+// unassigned, and temporarily cross-site vehicles can always be selected in Jobs, Stores, and MRN.
+// Project-scoped users get their own project ranked first, then unassigned pool, then other sites.
 router.get('/search', asyncHandler((req, res) => {
   const q = String(req.query.q || '').trim();
+  const qNorm = aliases.normalize(q);
   const user = req.user;
-  const clauses = [];
+  const includeInactive = req.query.include_inactive === '1' || req.query.include_inactive === 'true';
+  const clauses = ["TRIM(COALESCE(a.code, '')) <> ''"];
   const params = [];
+
+  if (!includeInactive) {
+    clauses.push("LOWER(COALESCE(a.status, 'active')) NOT IN ('scrapped', 'decommissioned', 'sold', 'disposed')");
+  }
   if (q) {
     const like = '%' + q + '%';
-    clauses.push('(code LIKE ? OR registration LIKE ? OR ec_code LIKE ?)');
-    params.push(like, like, like);
-  }
-  if (user && !user.isAllSitesMode) {
-    if (user.activeProjectId) {
-      clauses.push('(current_project_id = ? OR home_project_id = ?)');
-      params.push(user.activeProjectId, user.activeProjectId);
-    } else if (user.activeWorkshopId) {
-      clauses.push('(EXISTS (SELECT 1 FROM job_cards j WHERE j.asset_id = assets.id AND j.workshop_id = ?) OR EXISTS (SELECT 1 FROM service_jobs s WHERE s.asset_id = assets.id AND s.workshop_id = ?))');
-      params.push(user.activeWorkshopId, user.activeWorkshopId);
+    const orParts = [
+      'a.code LIKE ?',
+      'a.registration LIKE ?',
+      'a.ec_code LIKE ?',
+      'a.brand LIKE ?',
+      'a.type LIKE ?',
+    ];
+    params.push(like, like, like, like, like);
+    if (qNorm) {
+      const normLike = '%' + qNorm + '%';
+      orParts.push('a.code_norm LIKE ?');
+      orParts.push("UPPER(REPLACE(REPLACE(COALESCE(a.registration, ''), '-', ''), ' ', '')) LIKE ?");
+      orParts.push("UPPER(REPLACE(REPLACE(COALESCE(a.ec_code, ''), '-', ''), ' ', '')) LIKE ?");
+      orParts.push('EXISTS (SELECT 1 FROM asset_aliases al WHERE al.asset_id = a.id AND al.resolved = 1 AND al.raw_norm LIKE ?)');
+      params.push(normLike, normLike, normLike, normLike);
     }
+    clauses.push('(' + orParts.join(' OR ') + ')');
   }
+
+  const orderParts = [];
+  const orderParams = [];
+  if (q && qNorm) {
+    const prefixLike = qNorm + '%';
+    orderParts.push(
+      `CASE
+         WHEN a.code_norm = ?
+           OR UPPER(REPLACE(REPLACE(COALESCE(a.registration, ''), '-', ''), ' ', '')) = ?
+           OR UPPER(REPLACE(REPLACE(COALESCE(a.ec_code, ''), '-', ''), ' ', '')) = ? THEN 0
+         WHEN a.code_norm LIKE ?
+           OR UPPER(REPLACE(REPLACE(COALESCE(a.registration, ''), '-', ''), ' ', '')) LIKE ?
+           OR UPPER(REPLACE(REPLACE(COALESCE(a.ec_code, ''), '-', ''), ' ', '')) LIKE ? THEN 1
+         ELSE 2
+       END ASC`
+    );
+    orderParams.push(qNorm, qNorm, qNorm, prefixLike, prefixLike, prefixLike);
+  }
+  if (user && !user.isAllSitesMode && user.activeProjectId) {
+    orderParts.push(
+      `CASE
+         WHEN a.current_project_id = ? OR a.home_project_id = ? THEN 0
+         WHEN a.current_project_id IS NULL AND a.home_project_id IS NULL THEN 1
+         ELSE 2
+       END ASC`
+    );
+    orderParams.push(user.activeProjectId, user.activeProjectId);
+  }
+  orderParts.push('a.in_register DESC');
+  orderParts.push(q ? 'a.code ASC' : 'a.id DESC');
+
   const where = clauses.length ? 'WHERE ' + clauses.join(' AND ') : '';
-  const orderClause = q ? 'ORDER BY in_register DESC, code' : 'ORDER BY in_register DESC, code';
-  res.json(all(`SELECT id, code, registration, asset_class FROM assets ${where} ${orderClause} LIMIT ${Math.max(1, Math.min(1000, toInt(req.query.limit, 20)))}`, ...params));
+  const limit = Math.max(1, Math.min(1000, toInt(req.query.limit, 25)));
+  res.json(all(
+    `SELECT a.id, a.code, a.registration, a.ec_code, a.asset_class, a.brand, a.type, a.status,
+            a.current_project_id, p.name AS current_project_name
+       FROM assets a
+       LEFT JOIN projects p ON p.id = a.current_project_id
+       ${where}
+      ORDER BY ${orderParts.join(', ')}
+      LIMIT ${limit}`,
+    ...params,
+    ...orderParams
+  ));
 }));
 
 // Stage C Pillar 2: Duplicate Detection, Dry-Run Preview, Safe Merge & Quick Triage
@@ -364,54 +445,64 @@ router.get('/:id', requireCap('assets.view'), asyncHandler((req, res) => {
 }));
 
 router.post('/', requireCap('assets.create'), asyncHandler((req, res) => {
-  const b = req.body;
+  const b = { ...(req.body || {}) };
   require_(b, ['code']);
-  const norm = aliases.normalize(b.code);
+  const code = String(b.code).trim();
+  const norm = aliases.normalize(code);
+  if (!norm) {
+    return res.status(400).json({ error: 'Asset code must contain at least one letter or digit' });
+  }
   if (get('SELECT id FROM assets WHERE code_norm = ?', norm)) return res.status(409).json({ error: 'Asset code already exists' });
+
+  if (b.registration !== undefined && b.registration !== null) b.registration = String(b.registration).trim();
+  if (b.ec_code !== undefined && b.ec_code !== null) b.ec_code = String(b.ec_code).trim();
+
+  // If a project-scoped site user creates a new asset without choosing a project,
+  // inherit their active project so the asset is immediately visible in their register.
+  if (req.user && !req.user.isAllSitesMode && req.user.activeProjectId) {
+    if (b.home_project_id === undefined || b.home_project_id === '' || b.home_project_id === null) {
+      b.home_project_id = req.user.activeProjectId;
+    }
+    if (b.current_project_id === undefined || b.current_project_id === '' || b.current_project_id === null) {
+      b.current_project_id = b.home_project_id || req.user.activeProjectId;
+    }
+  }
 
   // Default in_register to 1 when adding an asset manually from UI/API unless explicitly set to 0
   const inRegister = b.in_register !== undefined ? (Number(b.in_register) ? 1 : 0) : 1;
   const given = MUTABLE.filter((c) => c !== 'in_register' && b[c] !== undefined);
   const cols = ['code', 'code_norm', 'in_register', ...given];
-  const vals = [b.code, norm, inRegister, ...given.map((c) => cleanValue(c, b[c]))];
+  const vals = [code, norm, inRegister, ...given.map((c) => cleanValue(c, b[c]))];
   const info = run(`INSERT INTO assets (${cols.join(',')}) VALUES (${cols.map(() => '?').join(',')})`, ...vals);
   const newAssetId = info.lastInsertRowid;
+  const created = get('SELECT * FROM assets WHERE id = ?', newAssetId);
 
-  // Auto-resolve any pending aliases that match the new asset's code or registration
-  const regNorm = b.registration ? aliases.normalize(b.registration) : null;
-  const pending = all(
-    'SELECT id FROM asset_aliases WHERE (raw_norm = ? OR (raw_norm = ? AND ? IS NOT NULL)) AND resolved = 0',
-    norm, regNorm, regNorm
-  );
-  for (const p of pending) {
-    aliases.linkAlias(p.id, newAssetId);
-  }
-  // Record canonical code and registration aliases as resolved
-  aliases.bumpAlias(norm, b.code, newAssetId, true, 'manual');
-  if (regNorm && regNorm !== norm) {
-    aliases.bumpAlias(regNorm, b.registration, newAssetId, true, 'manual');
-  }
+  // Auto-resolve pending aliases and record canonical code, registration, and E&C aliases
+  aliases.syncAssetCanonicalAliases(created, 'manual');
 
-  audit.record({ userId: req.user.id, entity: 'asset', entityId: newAssetId, action: 'create', after: { code: b.code, in_register: inRegister } });
+  audit.record({ userId: req.user.id, entity: 'asset', entityId: newAssetId, action: 'create', after: { code, in_register: inRegister } });
   try {
     const config = require('../config');
     if (config.hydraulicEnabled) {
       require('../hydraulic/assetBridge').autoSyncMachineLinks({ actor: (req.user && req.user.username) || 'asset-create' });
     }
   } catch (_) {}
-  res.status(201).json(get('SELECT * FROM assets WHERE id = ?', newAssetId));
+  res.status(201).json(created);
 }));
 
 router.patch('/:id', requireCap('assets.edit'), asyncHandler((req, res) => {
   const id = toInt(req.params.id);
   const before = get('SELECT * FROM assets WHERE id = ?', id);
   if (!before) return res.status(404).json({ error: 'Asset not found' });
+  const body = { ...(req.body || {}) };
+  if (body.registration !== undefined && body.registration !== null) body.registration = String(body.registration).trim();
+  if (body.ec_code !== undefined && body.ec_code !== null) body.ec_code = String(body.ec_code).trim();
   const sets = [];
   const params = [];
   for (const c of MUTABLE) {
-    if (req.body[c] !== undefined) {
+    if (body[c] !== undefined) {
       sets.push(`${c} = ?`);
-      params.push(cleanValue(c, req.body[c]));
+      params.push(cleanValue(c, body[c]));
     }
   }
   if (!sets.length) return res.json(before);
@@ -422,6 +513,9 @@ router.patch('/:id', requireCap('assets.edit'), asyncHandler((req, res) => {
     require('../lib/operations').recordEdit(req.user, before, get('SELECT * FROM assets WHERE id = ?', id));
   });
   const after = get('SELECT * FROM assets WHERE id = ?', id);
+  if (after.registration !== before.registration || after.ec_code !== before.ec_code) {
+    aliases.syncAssetCanonicalAliases(after, 'manual');
+  }
   audit.record({ userId: req.user.id, entity: 'asset', entityId: id, action: 'update', before, after });
   res.json(after);
 }));

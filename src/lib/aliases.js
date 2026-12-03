@@ -52,26 +52,44 @@ function bumpAlias(rawNorm, rawText, assetId, resolved, source) {
   return info.lastInsertRowid;
 }
 
+function findAssetByNorm(norm) {
+  if (!norm) return null;
+  const byCode = get('SELECT id FROM assets WHERE code_norm = ? ORDER BY in_register DESC, id ASC LIMIT 1', norm);
+  if (byCode) return { asset: byCode, via: 'code_norm' };
+  const byAlt = get(
+    `SELECT id FROM assets
+      WHERE (UPPER(REPLACE(REPLACE(COALESCE(ec_code, ''), '-', ''), ' ', '')) = ?
+          OR UPPER(REPLACE(REPLACE(COALESCE(registration, ''), '-', ''), ' ', '')) = ?)
+        AND LOWER(COALESCE(status, 'active')) NOT IN ('scrapped', 'decommissioned', 'sold', 'disposed')
+      ORDER BY in_register DESC, id ASC
+      LIMIT 1`,
+    norm, norm
+  );
+  if (byAlt) return { asset: byAlt, via: 'reg_or_ec' };
+  return null;
+}
+
 /**
  * Resolve raw text to an asset id, learning as it goes.
- * @returns {{assetId:number|null, aliasId:number, resolved:boolean, via:string}}
+ * @returns {{assetId:number|null, aliasId:number|null, resolved:boolean, via:string}}
  */
 function resolveAsset(rawText, opts = {}) {
   const source = opts.source || null;
+  const shouldRecord = opts.record !== false;
   const norm = normalize(rawText);
   if (!norm) return { assetId: null, aliasId: null, resolved: false, via: 'empty' };
 
-  // 1. exact match on canonical code_norm
-  let asset = get('SELECT id FROM assets WHERE code_norm = ?', norm);
-  if (asset) {
-    const aliasId = bumpAlias(norm, rawText, asset.id, true, source);
-    return { assetId: asset.id, aliasId, resolved: true, via: 'code_norm' };
+  // 1. exact match on canonical code_norm, registration, or ec_code
+  const direct = findAssetByNorm(norm);
+  if (direct) {
+    const aliasId = shouldRecord ? bumpAlias(norm, rawText, direct.asset.id, true, source) : null;
+    return { assetId: direct.asset.id, aliasId, resolved: true, via: direct.via };
   }
 
   // 2. previously-resolved alias
   const alias = get('SELECT id, asset_id, resolved FROM asset_aliases WHERE raw_norm = ?', norm);
   if (alias && alias.resolved && alias.asset_id) {
-    bumpAlias(norm, rawText, alias.asset_id, true, source);
+    if (shouldRecord) bumpAlias(norm, rawText, alias.asset_id, true, source);
     return { assetId: alias.asset_id, aliasId: alias.id, resolved: true, via: 'alias' };
   }
 
@@ -80,17 +98,68 @@ function resolveAsset(rawText, opts = {}) {
   if (token) {
     const tokenNorm = normalize(token);
     if (tokenNorm && tokenNorm !== norm) {
-      asset = get('SELECT id FROM assets WHERE code_norm = ?', tokenNorm);
-      if (asset) {
-        const aliasId = bumpAlias(norm, rawText, asset.id, true, source);
-        return { assetId: asset.id, aliasId, resolved: true, via: 'extracted_code' };
+      const tokenMatch = findAssetByNorm(tokenNorm);
+      if (tokenMatch) {
+        const aliasId = shouldRecord ? bumpAlias(norm, rawText, tokenMatch.asset.id, true, source) : null;
+        return { assetId: tokenMatch.asset.id, aliasId, resolved: true, via: 'extracted_code' };
+      }
+      const tokenAlias = get('SELECT id, asset_id, resolved FROM asset_aliases WHERE raw_norm = ?', tokenNorm);
+      if (tokenAlias && tokenAlias.resolved && tokenAlias.asset_id) {
+        const aliasId = shouldRecord ? bumpAlias(norm, rawText, tokenAlias.asset_id, true, source) : tokenAlias.id;
+        return { assetId: tokenAlias.asset_id, aliasId, resolved: true, via: 'extracted_alias' };
       }
     }
   }
 
-  // 3. queue a pending alias for a human to link — never lost
+  // 3. queue a pending alias for a human to link — never lost (unless read-only lookup)
+  if (!shouldRecord) return { assetId: null, aliasId: null, resolved: false, via: 'unmatched' };
   const aliasId = bumpAlias(norm, rawText, null, false, source);
   return { assetId: null, aliasId, resolved: false, via: 'pending' };
+}
+
+/**
+ * Sync canonical aliases (code, registration, ec_code) for an asset and
+ * retroactively resolve any matching pending aliases.
+ */
+function syncAssetCanonicalAliases(asset, source = 'manual') {
+  if (!asset || !asset.id) return { linked: 0 };
+  const pairs = [];
+  const seen = new Set();
+  for (const raw of [asset.code, asset.registration, asset.ec_code]) {
+    if (raw === null || raw === undefined) continue;
+    const trimmed = String(raw).trim();
+    const n = normalize(trimmed);
+    if (!n || seen.has(n)) continue;
+    seen.add(n);
+    pairs.push({ raw: trimmed, norm: n });
+  }
+  let linked = 0;
+  for (const p of pairs) {
+    const pending = all('SELECT id FROM asset_aliases WHERE raw_norm = ? AND resolved = 0', p.norm);
+    for (const row of pending) {
+      linkAlias(row.id, asset.id);
+      linked++;
+    }
+    bumpAlias(p.norm, p.raw, asset.id, true, source);
+  }
+  return { linked };
+}
+
+/**
+ * Idempotent reconciliation: link any unresolved asset_aliases whose raw_norm
+ * already matches an active asset's code_norm, registration, or ec_code.
+ */
+function reconcilePendingAliases() {
+  const pending = all("SELECT id, raw_norm FROM asset_aliases WHERE resolved = 0 AND raw_norm IS NOT NULL AND raw_norm <> ''");
+  let linked = 0;
+  for (const row of pending) {
+    const hit = findAssetByNorm(row.raw_norm);
+    if (hit && hit.asset && hit.asset.id) {
+      linkAlias(row.id, hit.asset.id);
+      linked++;
+    }
+  }
+  return { checked: pending.length, linked };
 }
 
 /** Link a pending alias to an asset (a human's decision). Auto-resolves next time and cascades to unallocated records. */
@@ -151,7 +220,9 @@ function findOrCreateAsset(code, extra = {}) {
     extra.current_project_id || extra.home_project_id || null,
     extra.status || 'active'
   );
-  return get('SELECT * FROM assets WHERE id = ?', info.lastInsertRowid);
+  const created = get('SELECT * FROM assets WHERE id = ?', info.lastInsertRowid);
+  syncAssetCanonicalAliases(created, extra.source || 'auto');
+  return created;
 }
 
 /**
@@ -283,6 +354,8 @@ module.exports = {
   resolveAsset,
   bumpAlias,
   linkAlias,
+  syncAssetCanonicalAliases,
+  reconcilePendingAliases,
   pendingAliases,
   findOrCreateAsset,
   queryAliasQueue,

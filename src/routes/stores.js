@@ -3437,7 +3437,19 @@ router.get('/pipeline/trace', requireAuth, asyncHandler((req, res) => {
             const j = get('SELECT id FROM job_cards WHERE job_no = ?', rawQ);
             if (j) jobId = j.id;
             else {
-              const a = get('SELECT id FROM assets WHERE code = ? OR registration = ?', rawQ, rawQ);
+              const rawNorm = aliases.normalize(rawQ);
+              const a = get(
+                `SELECT id FROM assets
+                  WHERE UPPER(code) = UPPER(?)
+                     OR UPPER(COALESCE(registration, '')) = UPPER(?)
+                     OR UPPER(COALESCE(ec_code, '')) = UPPER(?)
+                     OR (code_norm = ? AND ? <> '')
+                     OR (UPPER(REPLACE(REPLACE(COALESCE(registration, ''), '-', ''), ' ', '')) = ? AND ? <> '')
+                     OR (UPPER(REPLACE(REPLACE(COALESCE(ec_code, ''), '-', ''), ' ', '')) = ? AND ? <> '')
+                  ORDER BY in_register DESC, id ASC
+                  LIMIT 1`,
+                rawQ, rawQ, rawQ, rawNorm, rawNorm, rawNorm, rawNorm, rawNorm, rawNorm
+              );
               if (a) {
                 const nearJob = get('SELECT id FROM job_cards WHERE asset_id = ? ORDER BY id DESC LIMIT 1', a.id);
                 if (nearJob) jobId = nearJob.id;

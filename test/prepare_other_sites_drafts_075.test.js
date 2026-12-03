@@ -147,15 +147,16 @@ test('Migration 075 replaces stale FINAL bills with clean zero-double-billing DR
   // Verify exact rate, unit, and breakdown calculations on DRAFT bills + line items
   const byCode = Object.fromEntries(activeNovBills.map((b) => [b.asset_code, b]));
 
-  // DC-12 (Double Cab @ BATTI-02, 0 fuel): 3,000 km @ Rs 70/km WET = Rs 210,000 + SSCL 2.5% + VAT 18%
+  // DC-12 (Double Cab @ BATTI-02, 0 fuel): 3,000 km @ Rs 70/km WET = Rs 210,000 (tax-free Site Summary DRAFT)
   assert.equal(byCode['DC-12'].project_id, 45);
   assert.equal(byCode['DC-12'].rate_basis, 'KM');
   assert.equal(byCode['DC-12'].billing_mode, 'WET');
   assert.equal(byCode['DC-12'].billable_units, 3000);
   assert.equal(byCode['DC-12'].rental_amount_cents, 21000000);
   assert.equal(byCode['DC-12'].fuel_cost_cents, 0);
-  assert.equal(byCode['DC-12'].sscl_cents, Math.round(21000000 * 0.025));
-  assert.equal(byCode['DC-12'].vat_cents, Math.round((21000000 + byCode['DC-12'].sscl_cents) * 0.18));
+  assert.equal(byCode['DC-12'].sscl_cents, 0);
+  assert.equal(byCode['DC-12'].vat_cents, 0);
+  assert.equal(byCode['DC-12'].grand_total_cents, 21000000);
 
   // GE-11 (Generator @ BATTI-02, 0 fuel): 25 working days max (never 30!) @ Rs 7,500/day WET = Rs 187,500
   assert.equal(byCode['GE-11'].rate_basis, 'DAILY');

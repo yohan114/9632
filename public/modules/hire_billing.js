@@ -301,7 +301,7 @@
           <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:12px">
             <div>
               <h2 style="margin:0">🧾 Site Summary Bill (Consolidated Monthly Site Statement)</h2>
-              <p class="muted" style="margin:3px 0 0 0;font-size:12px">Generates one combined statement per site (Projects &amp; Sites registry · Active working days excluding breakdown period · Actual Cons Typ vs Meter vs Prorated Minimum + Site Pump Fuel + SSCL &amp; VAT + Transfers Excluded).</p>
+              <p class="muted" style="margin:3px 0 0 0;font-size:12px">Generates one combined statement per site (Projects &amp; Sites registry · Active working days excluding breakdown period · Actual Cons Typ vs Meter vs Prorated Minimum + Site Pump Fuel + Transfers Excluded).</p>
             </div>
             <button class="btn sm" id="btn_ss_close">✕ Close</button>
           </div>
@@ -520,10 +520,6 @@
                 ` : ''}
                 <div style="display:flex;justify-content:space-between;padding:4px 0;border-bottom:1px solid var(--border)"><span>${s.breakdownDeductCents > 0 ? 'Net machine rental' : 'Machine rental'}</span><b>${fmtCents(s.rentalCents)}</b></div>
                 <div style="display:flex;justify-content:space-between;padding:4px 0;border-bottom:1px solid var(--border)"><span>Fuel issued here (${fmtNum(s.fuelLitres, 1)} L${esc(fuelNote)})</span><b>${fmtCents(s.fuelCostCents)}</b></div>
-                <div style="display:flex;justify-content:space-between;padding:4px 0;border-bottom:1px solid var(--border)"><span>Subtotal</span><b>${fmtCents(s.subtotalCents)}</b></div>
-                <div style="display:flex;justify-content:space-between;padding:4px 0;border-bottom:1px solid var(--border)"><span>SSCL (${fmtNum(s.ssclRate * 100, 1)}%)</span><b>${fmtCents(s.ssclCents)}</b></div>
-                <div style="display:flex;justify-content:space-between;padding:4px 0;border-bottom:1px solid var(--border)"><span>Value liable to VAT</span><b>${fmtCents(s.vatLiableCents)}</b></div>
-                <div style="display:flex;justify-content:space-between;padding:4px 0;border-bottom:1px solid var(--border)"><span>VAT (${fmtNum(s.vatRate * 100, 1)}%)</span><b>${fmtCents(s.vatCents)}</b></div>
                 <div style="display:flex;justify-content:space-between;padding:8px 10px;background:#0f172a;color:#fff;border-radius:4px;margin-top:6px;font-weight:800">
                   <span>SITE TOTAL (FINAL BILL)</span><span style="color:#f59e0b">${fmtCents(s.grandTotalCents)}</span>
                 </div>
@@ -535,7 +531,7 @@
 
       async function loadSummary() {
         const bodyEl = modalEl.querySelector('#ss_preview_body');
-        bodyEl.innerHTML = '<div style="padding:24px;text-align:center" class="muted">Calculating Site Summary Bill (days on site, breakdown period exclusions, consumption typ, coherent meters, prorated minimums &amp; taxes)...</div>';
+        bodyEl.innerHTML = '<div style="padding:24px;text-align:center" class="muted">Calculating Site Summary Bill (days on site, breakdown period exclusions, consumption typ, coherent meters, prorated minimums)...</div>';
         try {
           const data = await api(`/hire/bills/site-summary?${buildQueryStr()}`);
           const list = data.summaries || (data.summary ? [data.summary] : []);

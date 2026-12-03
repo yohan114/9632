@@ -87,7 +87,11 @@ function postEntry(entry) {
   const check = ledger.validateEntry(entry.lines);
   if (!check.ok) throw new LedgerError(check.error);
 
-  const chart = accounts();
+  let chart = accounts();
+  if (check.lines.some((l) => !chart.has(l.accountCode))) {
+    clearAccountCache();
+    chart = accounts();
+  }
   for (const line of check.lines) {
     const acct = chart.get(line.accountCode);
     if (!acct) throw new LedgerError(`Account ${line.accountCode} is not in the chart of accounts`);

@@ -208,12 +208,14 @@ test('Site Summary engine calculates consTyp, coherentMeterDelta, prorated min, 
   assert.equal(sum.transfersExcludedLitres, 330);
   assert.equal(sum.transfersExcludedCents, 330 * 38200);
 
-  // Tax math: SSCL 2.5%, VAT 18%
+  // Tax-free Site Summary statement: SSCL = 0, VAT = 0, SITE TOTAL = Subtotal
   assert.equal(sum.subtotalCents, sum.rentalCents + sum.fuelCostCents);
-  assert.equal(sum.ssclCents, Math.round(sum.subtotalCents * 0.025));
-  assert.equal(sum.vatLiableCents, sum.subtotalCents + sum.ssclCents);
-  assert.equal(sum.vatCents, Math.round(sum.vatLiableCents * 0.18));
-  assert.equal(sum.grandTotalCents, sum.vatLiableCents + sum.vatCents);
+  assert.equal(sum.ssclRate, 0);
+  assert.equal(sum.ssclCents, 0);
+  assert.equal(sum.vatRate, 0);
+  assert.equal(sum.vatLiableCents, sum.subtotalCents);
+  assert.equal(sum.vatCents, 0);
+  assert.equal(sum.grandTotalCents, sum.subtotalCents);
 });
 
 test('Site Summary HTTP endpoints: JSON, CSP-safe print HTML, PDF/Excel download, and batch Bill Generation', async () => {
@@ -240,11 +242,28 @@ test('Site Summary HTTP endpoints: JSON, CSP-safe print HTML, PDF/Excel download
   assert.match(htmlRes.text, /TRANSFER-CEP-03-WADAKADA/);
   assert.match(htmlRes.text, /dom-actions\.js/);
   assert.doesNotMatch(htmlRes.text, /\sonclick=/i);
+  assert.doesNotMatch(htmlRes.text, /SSCL|Value liable to VAT|VAT \(|VAT Reg No/i);
 
   // 3. Excel Export
   const xlsxRes = await reqRaw('/api/hire/bills/site-summary/download.xlsx?projectId=117&month=2026-09');
   assert.equal(xlsxRes.status, 200);
   assert.equal(xlsxRes.buf.slice(0, 2).toString('utf8'), 'PK');
+  const ExcelJS = require('exceljs');
+  const wb = new ExcelJS.Workbook();
+  await wb.xlsx.load(xlsxRes.buf);
+  const totalsWs = wb.getWorksheet('Site Totals');
+  assert.ok(totalsWs);
+  const headers = totalsWs.getRow(1).values.slice(1).map((h) => String(h || ''));
+  assert.ok(!headers.some((h) => /SSCL|VAT/i.test(h)), `Unexpected tax column in Site Totals: ${headers.join(', ')}`);
+  const netIdx = headers.indexOf('Net Rental (Rs)') + 1;
+  const fuelIdx = headers.indexOf('Fuel Cost (Rs)') + 1;
+  const siteTotIdx = headers.indexOf('Site Total (Rs)') + 1;
+  assert.ok(netIdx > 0 && fuelIdx > 0 && siteTotIdx > 0);
+  const row2 = totalsWs.getRow(2);
+  assert.equal(
+    Math.round(Number(row2.getCell(siteTotIdx).value) * 100),
+    Math.round((Number(row2.getCell(netIdx).value) + Number(row2.getCell(fuelIdx).value)) * 100)
+  );
 
   // 4. PDF Export (returns valid PDF if Edge/Chrome available, or graceful HTML fallback)
   const pdfRes = await reqRaw('/api/hire/bills/site-summary/download.pdf?projectId=117&month=2026-09');
@@ -509,14 +528,16 @@ test('25-working-day breakdown deduction (120 hr Hourly & 3,000 km Per-KM) deduc
   assert.equal(byCode['DT-30'].breakdownDeductCents, 7200000);
   assert.equal(byCode['DT-30'].rentalCents, 28800000);
 
-  // Totals & taxes
+  // Totals (tax-free Site Summary statement)
   assert.equal(sum.grossRentalCents, 96000000);
   assert.equal(sum.breakdownDeductCents, 19200000);
   assert.equal(sum.rentalCents, 76800000);
   assert.equal(sum.subtotalCents, 76800000 + 1528000 + 1910000);
-  assert.equal(sum.ssclCents, Math.round(sum.subtotalCents * 0.025));
-  assert.equal(sum.vatCents, Math.round((sum.subtotalCents + sum.ssclCents) * 0.18));
-  assert.equal(sum.grandTotalCents, sum.subtotalCents + sum.ssclCents + sum.vatCents);
+  assert.equal(sum.ssclRate, 0);
+  assert.equal(sum.ssclCents, 0);
+  assert.equal(sum.vatRate, 0);
+  assert.equal(sum.vatCents, 0);
+  assert.equal(sum.grandTotalCents, sum.subtotalCents);
 
   // Printable HTML renders working days & breakdown deduction rows
   const htmlRes = await reqRaw('/api/hire/bills/site-summary/print.html?projectId=123&month=2026-11');
@@ -525,6 +546,7 @@ test('25-working-day breakdown deduction (120 hr Hourly & 3,000 km Per-KM) deduc
   assert.match(htmlRes.text, /Gross machine rental/);
   assert.match(htmlRes.text, /Less: Breakdown rental deduction/);
   assert.match(htmlRes.text, /SITE TOTAL \(FINAL BILL\)/);
+  assert.doesNotMatch(htmlRes.text, /SSCL|Value liable to VAT|VAT \(|VAT Reg No/i);
   assert.doesNotMatch(htmlRes.text, /Breakdown period/i);
   assert.doesNotMatch(htmlRes.text, /COMPANY REPAIR &amp; DOWNTIME COST IMPACT/i);
   assert.doesNotMatch(htmlRes.text, /COMPANY REPAIR & DOWNTIME COST IMPACT/i);
@@ -544,6 +566,11 @@ test('25-working-day breakdown deduction (120 hr Hourly & 3,000 km Per-KM) deduc
   assert.equal(exBill.breakdown_days, 5);
   assert.equal(exBill.breakdown_deduct_cents, 12000000);
   assert.equal(exBill.subtotal_cents, 48000000 + 1528000);
+  assert.equal(exBill.sscl_rate, 0);
+  assert.equal(exBill.sscl_cents, 0);
+  assert.equal(exBill.vat_rate, 0);
+  assert.equal(exBill.vat_cents, 0);
+  assert.equal(exBill.grand_total_cents, exBill.subtotal_cents);
 
   const bdLi = get("SELECT * FROM fleet_bill_line_items WHERE bill_id = ? AND item_type = 'BREAKDOWN_DEDUCT'", exBill.id);
   assert.ok(bdLi && bdLi.amount_cents === 12000000 && bdLi.is_deduction === 1);
@@ -589,6 +616,44 @@ test('Welding generator (WG) & Generators bill max 25 working days in 31-day mon
   assert.equal(get("SELECT rental_amount_cents FROM fleet_bills WHERE id = 'b-wg13-draft'").rental_amount_cents, 25 * 650000);
   assert.equal(get("SELECT billable_units FROM fleet_bills WHERE id = 'b-wg13-final'").billable_units, 31);
   assert.equal(mig071.runMigration(rawDb).draftBillsRecalculated, 0);
+});
+
+test('Site Summary Bill stays tax-free even when billing.ssclRate/vatRate settings exist, while Tab 1 calc keeps SSCL + VAT', async () => {
+  const calc = require('../src/lib/billing/calc');
+  run("INSERT OR REPLACE INTO settings (key, value) VALUES ('billing.ssclRate', '0.025')");
+  run("INSERT OR REPLACE INTO settings (key, value) VALUES ('billing.vatRate', '0.18')");
+  try {
+    const sum = siteSummary.buildSiteSummary(117, '2026-09');
+    assert.equal(sum.ssclRate, 0);
+    assert.equal(sum.ssclCents, 0);
+    assert.equal(sum.vatRate, 0);
+    assert.equal(sum.vatCents, 0);
+    assert.equal(sum.grandTotalCents, sum.subtotalCents);
+
+    const allRes = await reqRaw('/api/hire/bills/site-summary?projectId=ALL&month=2026-09');
+    assert.equal(allRes.status, 200);
+    const allJson = JSON.parse(allRes.text);
+    assert.equal(allJson.combined.ssclCents, 0);
+    assert.equal(allJson.combined.vatCents, 0);
+    assert.equal(allJson.combined.grandTotalCents, allJson.combined.subtotalCents);
+
+    // Option A: Tab 1 manual single-machine billing keeps SSCL 2.5% + VAT 18%
+    const manualBill = calc.calculateRentalBill({
+      billingMode: 'hourly',
+      rateBasis: 'w',
+      actualUnits: 120,
+      minimumUnits: 120,
+      rateCents: 200000,
+      fuelCostCents: 0,
+    });
+    assert.equal(manualBill.ssclRate, 0.025);
+    assert.equal(manualBill.ssclCents, Math.round(manualBill.subtotalCents * 0.025));
+    assert.equal(manualBill.vatRate, 0.18);
+    assert.equal(manualBill.vatCents, Math.round((manualBill.subtotalCents + manualBill.ssclCents) * 0.18));
+    assert.equal(manualBill.grandTotalCents, manualBill.subtotalCents + manualBill.ssclCents + manualBill.vatCents);
+  } finally {
+    run("DELETE FROM settings WHERE key IN ('billing.ssclRate', 'billing.vatRate')");
+  }
 });
 
 test.after(async () => {

@@ -686,6 +686,12 @@ if (require.main === module) {
       console.error('[hydraulic] Initialization error:', err.message);
     });
   }
+  try {
+    const rec = require('./lib/aliases').reconcilePendingAliases();
+    if (rec && rec.linked > 0) {
+      console.log(`[aliases] Reconciled ${rec.linked} pending asset alias(es) against existing fleet assets`);
+    }
+  } catch (_) {}
   const pruneExpiredSessions = () => {
     try {
       const { run } = require('./db');
