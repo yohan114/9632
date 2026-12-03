@@ -1353,6 +1353,23 @@ function migrate() {
     console.warn('Migration 080 Bulk Tank Transfers skipped:', err.message);
   }
 
+  // Manual Request Date on Transport Fuel Requests (Migration 081)
+  try {
+    const hasFr = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'fuel_requests'").get();
+    const reqCols081 = hasFr ? db.prepare('PRAGMA table_info(fuel_requests)').all().map((c) => c.name) : [];
+    const missingRequestDate = hasFr && !reqCols081.includes('request_date');
+    const needs081 = !db.prepare("SELECT 1 FROM settings WHERE key = 'migration_081_done'").get() || missingRequestDate;
+    if (needs081) {
+      const r081 = require('../migrate/081_fuel_request_date').runMigration(db);
+      db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('migration_081_done', '1')").run();
+      if (r081 && (r081.addedColumn || r081.backfilledRows)) {
+        console.log('=== Migration 081 Completed:', JSON.stringify(r081), '===');
+      }
+    }
+  } catch (err) {
+    console.warn('Migration 081 Fuel Request Date skipped:', err.message);
+  }
+
   return db;
 }
 

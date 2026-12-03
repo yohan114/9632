@@ -434,13 +434,18 @@ router.get(
     caps: ['fuel.transport.view', 'fuel.transport.request', 'fuel.view'],
   }),
   asyncHandler(async (req, res) => {
+    const rawReqDate = req.query.requestDate || req.query.request_date;
+    const calcIssueDate = req.query.issueDate
+      || (rawReqDate && /^\d{4}-\d{2}-\d{2}$/.test(String(rawReqDate).trim())
+        ? `${String(rawReqDate).trim()} 23:59:59`
+        : rawReqDate);
     const result = transportRequests.calculateRecommendedFuel({
       assetCode: req.query.assetCode || req.query.vehicleCode,
       assetId: req.query.assetId,
       meterReading: req.query.meterReading,
       prevMeterReading: req.query.prevMeterReading,
       approxKm: req.query.approxKm,
-      issueDate: req.query.issueDate,
+      issueDate: calcIssueDate,
     });
     res.json(result);
   })
@@ -512,6 +517,7 @@ router.post(
         action: 'created',
         id: created.id,
         requestNo: created.request_no,
+        requestDate: created.request_date,
         status: created.status,
         projectId: created.project_id,
         targetTankId: created.target_tank_id,

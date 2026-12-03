@@ -14,7 +14,8 @@ process.env.BACKUP_DIR = path.join(TMP, 'backups');
 process.env.BACKUP_INTERVAL_MINUTES = '0';
 delete process.env.MULTIDB;
 
-const { migrate, run, get, all } = require('../src/db');
+const { rawDb, migrate, run, get, all } = require('../src/db');
+const transportRequests = require('../src/lib/fuel/transport_requests');
 const auth = require('../src/lib/auth');
 const capabilities = require('../src/lib/capabilities');
 const permissions = require('../src/lib/permissions');
@@ -70,8 +71,8 @@ test('Setup multi-site transport fuel fixtures, tanks, vehicles & rate cards', a
   capabilities.seedCapabilities();
 
   const reqCols = all('PRAGMA table_info(fuel_requests)').map((c) => c.name);
-  for (const col of ['running_chart_no', 'approx_km', 'recommended_litres', 'is_full_tank', 'target_tank_id']) {
-    assert.ok(reqCols.includes(col), `fuel_requests missing migration 062 column ${col}`);
+  for (const col of ['running_chart_no', 'approx_km', 'recommended_litres', 'is_full_tank', 'target_tank_id', 'request_date']) {
+    assert.ok(reqCols.includes(col), `fuel_requests missing migration column ${col}`);
   }
   const issCols = all('PRAGMA table_info(fuel_issues)').map((c) => c.name);
   for (const col of ['variance_litres', 'cross_check_status', 'is_full_tank']) {
@@ -399,6 +400,125 @@ test('Multi-site CEP-03 >20% excess request requires Manager approval, blocks ba
   const xlsxRes = await reqJson('/api/fuel/cross-check.xlsx', { cookie: managerCookie });
   assert.equal(xlsxRes.status, 200);
   assert.ok(xlsxRes.buffer.length > 500 && xlsxRes.buffer.slice(0, 2).toString() === 'PK', 'Valid XLSX zip header expected');
+});
+
+test('Manual requestDate persists, defaults to current SLST date when blank, validates invalid dates, supports date-aware meter lookup & XLSX export', async () => {
+  const todaySlst = transportRequests.todayLocalStr();
+
+  // 1. Blank requestDate automatically falls back to current SLST date
+  const blankDateReq = await reqJson('/api/fuel/requests', {
+    method: 'POST',
+    cookie: transportCookie,
+    body: {
+      assetCode: 'DC-25',
+      requestDate: '',
+      runningChartNo: 'RC-BDG-AUTO-DATE',
+      meterReading: 12250,
+      approxKm: 50,
+      tripTotalFuel: 5,
+      sourceMode: 'TANK',
+      targetTankId: 'tk-badalgama',
+    },
+  });
+  assert.equal(blankDateReq.status, 201, JSON.stringify(blankDateReq.body));
+  assert.equal(blankDateReq.body.request_date, todaySlst);
+  assert.ok(blankDateReq.body.requested_at, 'requested_at audit timestamp must be preserved');
+
+  // 2. Invalid dates are rejected with 400
+  for (const badDate of ['2026-02-31', '2026-13-01', 'not-a-date']) {
+    const badRes = await reqJson('/api/fuel/requests', {
+      method: 'POST',
+      cookie: transportCookie,
+      body: {
+        assetCode: 'DC-25',
+        requestDate: badDate,
+        runningChartNo: 'RC-BAD-DATE',
+        meterReading: 12260,
+        tripTotalFuel: 10,
+        targetTankId: 'tk-badalgama',
+      },
+    });
+    assert.equal(badRes.status, 400, `Expected 400 for invalid date ${badDate}`);
+    assert.match(badRes.body.error, /Invalid.*Request Date/i);
+  }
+
+  // 3. Date-aware meter lookup for backdated manual Running Chart request
+  run(`
+    INSERT INTO fuel_issues (
+      id, issue_no, asset_id, asset_code, vehicle_ref, fuel_type, litres,
+      fuel_price_cents, total_cost_cents, meter_reading, meter_type, issue_date,
+      source_tank_id, target_project_id, issued_by, is_voided
+    ) VALUES
+      ('fi-hist-nov20', 'FI-2026-900001', 701, 'DC-25', 'DC-25', 'AUTO_DIESEL', 20, 38500, 770000, 11800, 'KM', '2026-11-20 09:00:00', 'tk-badalgama', 10, 3, 0),
+      ('fi-hist-dec01', 'FI-2026-900002', 701, 'DC-25', 'DC-25', 'AUTO_DIESEL', 25, 38500, 962500, 12300, 'KM', '2026-12-01 09:00:00', 'tk-badalgama', 10, 3, 0)
+  `);
+
+  const backCalc = await reqJson('/api/fuel/recommend-calc?assetCode=DC-25&meterReading=11950&requestDate=2026-11-25', {
+    cookie: transportCookie,
+  });
+  assert.equal(backCalc.status, 200);
+  assert.equal(backCalc.body.ok, true, `Backdated meter should compare against Nov 20 (11800), not Dec 1 (12300): ${JSON.stringify(backCalc.body)}`);
+  assert.equal(backCalc.body.prevMeter, 11800);
+  assert.equal(backCalc.body.meterDelta, 150);
+  assert.equal(backCalc.body.recommendedLitres, 15);
+
+  const manualReq = await reqJson('/api/fuel/requests', {
+    method: 'POST',
+    cookie: transportCookie,
+    body: {
+      assetCode: 'DC-25',
+      requestDate: '2026-11-25',
+      runningChartNo: 'RC-BDG-NOV25',
+      meterReading: 11950,
+      tripTotalFuel: 15,
+      sourceMode: 'TANK',
+      targetTankId: 'tk-badalgama',
+    },
+  });
+  assert.equal(manualReq.status, 201, JSON.stringify(manualReq.body));
+  assert.equal(manualReq.body.request_date, '2026-11-25');
+  assert.equal(manualReq.body.prev_meter_reading, 11800);
+  assert.equal(manualReq.body.recommended_litres, 15);
+  assert.match(manualReq.body.request_no, /^FR-2026-/);
+
+  // 4. Cross-check date filter & XLSX export reflect manual request_date
+  const ccNov = await reqJson('/api/fuel/cross-check?fromDate=2026-11-25&toDate=2026-11-25', { cookie: managerCookie });
+  assert.equal(ccNov.status, 200);
+  assert.ok(ccNov.body.rows.some((r) => r.request_id === manualReq.body.id && r.request_date === '2026-11-25'));
+
+  const xlsxNov = await reqJson('/api/fuel/cross-check.xlsx?fromDate=2026-11-25&toDate=2026-11-25', { cookie: managerCookie });
+  assert.equal(xlsxNov.status, 200);
+  const ExcelJS = require('exceljs');
+  const wb = new ExcelJS.Workbook();
+  await wb.xlsx.load(xlsxNov.buffer);
+  const ws = wb.worksheets[0];
+  const headers = ws.getRow(1).values;
+  assert.ok(headers.includes('Request Date'), 'Cross-Check XLSX must include Request Date column');
+  const reqDateColIdx = headers.indexOf('Request Date');
+  let foundNov25 = false;
+  ws.eachRow((row, rowNumber) => {
+    if (rowNumber > 1 && row.getCell(reqDateColIdx).value === '2026-11-25') foundNov25 = true;
+  });
+  assert.ok(foundNov25, 'Cross-Check XLSX must export manual Request Date 2026-11-25');
+
+  // 5. Migration 081 idempotency & SLST backfill for legacy rows
+  run(`
+    INSERT INTO fuel_requests (
+      id, request_no, asset_id, asset_code, project_id, target_tank_id,
+      fuel_type, requested_litres, status, requested_by, requested_at, request_date
+    ) VALUES (
+      'fr-legacy-utc', 'FR-2026-LEG01', 701, 'DC-25', 10, 'tk-badalgama',
+      'AUTO_DIESEL', 20, 'APPROVED', 2, '2026-11-28 20:30:00', NULL
+    )
+  `);
+  const m081 = require('../src/migrate/081_fuel_request_date');
+  const firstRun = m081.runMigration(rawDb);
+  assert.equal(firstRun.addedColumn, false);
+  assert.equal(firstRun.backfilledRows, 1);
+  // 2026-11-28 20:30:00 UTC + 05:30 = 2026-11-29 02:00:00 SLST -> 2026-11-29
+  assert.equal(get("SELECT request_date FROM fuel_requests WHERE id = 'fr-legacy-utc'").request_date, '2026-11-29');
+  const secondRun = m081.runMigration(rawDb);
+  assert.equal(secondRun.backfilledRows, 0, 'Migration 081 must be idempotent on repeat runs');
 });
 
 test.after(() => {

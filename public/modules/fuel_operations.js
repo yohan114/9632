@@ -1647,6 +1647,9 @@
                         </td>
                         <td>
                           ${fmtReqDateTimeCell(reqItem.requested_at, reqItem.approved_at)}
+                          ${reqItem.request_date && reqItem.request_date !== (typeof slDate === 'function' ? slDate(reqItem.requested_at) : String(reqItem.requested_at || '').slice(0, 10))
+                            ? `<div style="margin-top:2px"><span class="badge" style="font-size:10px;background:rgba(37,99,235,0.12);color:#1d4ed8">📅 Req Date: ${esc(reqItem.request_date)}</span></div>`
+                            : ''}
                         </td>
                         <td>
                           ${vehBadge(reqItem, { stacked: true })}
@@ -2683,6 +2686,10 @@
                   <input type="text" id="fr_chart" class="input sm" placeholder="RC-2026-... or Site Log" style="width:100%">
                 </div>
               </div>
+              <div>
+                <label style="font-size:12px;font-weight:600">Request Date <span class="muted" style="font-weight:400">(Blank = Today)</span></label>
+                <input type="date" id="fr_request_date" class="input sm" style="width:100%">
+              </div>
               <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
                 <div>
                   <label style="font-size:12px;font-weight:600">Current Meter <span id="fr_meter_star">*</span></label>
@@ -2748,7 +2755,7 @@
           tbody.innerHTML = requests.map((r) => `
             <tr>
               <td style="font-family:monospace;font-size:11px">${esc(r.request_no || r.id.slice(0, 8))}</td>
-              <td>${esc(String(r.requested_at || '').slice(0, 10))}</td>
+              <td>${esc(r.request_date || (typeof slDate === 'function' ? slDate(r.requested_at) : String(r.requested_at || '').slice(0, 10)))}</td>
               <td>${vehBadge(r, { stacked: true })}<div class="muted" style="font-size:10.5px;margin-top:2px">RC:${esc(r.running_chart_no || 'Site Log')}</div></td>
               <td style="text-align:right;font-weight:700">${r.recommended_litres != null ? fmtNum(r.recommended_litres, 1) + 'L rec / ' : ''}${r.is_full_tank ? '<span class="badge" style="background:#7c3aed;color:#fff">FULL TANK</span>' : fmtNum(r.approved_litres || r.requested_litres, 1) + ' L'}</td>
               <td>${r.meter_faulty ? `<span class="badge warn" title="${esc(r.meter_fault_reason || 'Meter Faulty')}">⚠️ FAULTY</span>` : (r.meter_reading ? fmtNum(r.meter_reading, 1) : '—')}</td>
@@ -2820,6 +2827,7 @@
             method: 'POST',
             body: {
               assetCode: qs('#fr_code', box).value.trim(),
+              requestDate: (qs('#fr_request_date', box) && qs('#fr_request_date', box).value.trim()) || null,
               runningChartNo: qs('#fr_chart', box).value.trim() || null,
               meterReading: isFaulty ? null : meterVal,
               meterFaulty: isFaulty,

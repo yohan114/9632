@@ -44,6 +44,14 @@
     return new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 10);
   }
 
+  function reqDateDisplay(r) {
+    if (r && r.request_date) return String(r.request_date).slice(0, 10);
+    if (r && r.requested_at) {
+      return typeof slDate === 'function' ? slDate(r.requested_at) : String(r.requested_at).slice(0, 10);
+    }
+    return '—';
+  }
+
   function crossCheckBadge(status, varianceLitres, variancePct) {
     const varTxt = varianceLitres != null
       ? ` (${varianceLitres > 0 ? '+' : ''}${fmtNum(varianceLitres, 1)} L${variancePct != null ? ` / ${variancePct > 0 ? '+' : ''}${fmtNum(variancePct, 1)}%` : ''})`
@@ -165,6 +173,10 @@
             <div><span class="muted">Meter / Approx Run:</span><br><b>${reqRow.meter_faulty ? '<span class="badge warn">⚠️ FAULTY</span>' : (reqRow.meter_reading ? fmtNum(reqRow.meter_reading, 1) : '—')}</b> ${reqRow.approx_km ? `(${fmtNum(reqRow.approx_km, 1)} ${reqRow.meter_type === 'KM' ? 'km' : 'hr'})` : ''}</div>
             <div><span class="muted">Recommended Norm:</span><br><b style="color:#0369a1">${recL != null ? fmtNum(recL, 1) + ' L' : 'No Norm'}</b></div>
             <div><span class="muted">Site Requested:</span><br>${isFull ? '<span class="badge" style="background:#7c3aed;color:#fff">FULL TANK</span>' : `<b>${fmtNum(reqRow.requested_litres, 1)} L</b>`}${reqRow.exceeds_norm ? ' <span class="badge danger" style="font-size:10px">&gt;20% OVER</span>' : ''}</div>
+          </div>
+          <div style="margin-top:6px;padding-top:6px;border-top:1px dashed rgba(37,99,235,0.2);display:flex;flex-wrap:wrap;gap:12px">
+            <span><b>Request Date:</b> ${esc(reqDateDisplay(reqRow))}</span>
+            ${reqRow.requested_at ? `<span><b>Submitted:</b> ${esc(typeof slDateTime === 'function' ? slDateTime(reqRow.requested_at) : String(reqRow.requested_at).slice(0, 16).replace('T', ' '))} <span class="muted">(SLST)</span></span>` : ''}
           </div>
           ${reqRow.driver_name || reqRow.trip_purpose ? `<div style="margin-top:6px;padding-top:6px;border-top:1px dashed rgba(37,99,235,0.2)"><b>Driver:</b> ${esc(reqRow.driver_name || '—')} &nbsp;·&nbsp; <b>Purpose:</b> ${esc(reqRow.trip_purpose || '—')}</div>` : ''}
         </div>
@@ -350,8 +362,9 @@
             <div><span class="muted">Recommended Norm:</span><br><b style="color:#0369a1">${recLitres != null ? fmtNum(recLitres, 1) + ' L' : 'No Norm'}</b></div>
             <div><span class="muted">Approved / Requested:</span><br>${isFullTank ? '<span class="badge" style="background:#7c3aed;color:#fff">FULL TANK (Enter After Fill)</span>' : (reqRow.approved_litres != null && Number(reqRow.approved_litres) !== Number(reqRow.requested_litres) ? `<b style="color:#15803d">${fmtNum(reqRow.approved_litres, 1)} L</b> <span class="muted">(Req: ${fmtNum(reqRow.requested_litres, 1)}L)</span>` : `<b>${fmtNum(reqRow.requested_litres, 1)} L</b>`)}</div>
           </div>
-          ${reqRow.requested_at ? `<div style="margin-top:6px;padding-top:6px;border-top:1px dashed rgba(37,99,235,0.2);display:flex;flex-wrap:wrap;gap:12px">
-            <span><b>Requested:</b> ${esc(typeof slDateTime === 'function' ? slDateTime(reqRow.requested_at) : String(reqRow.requested_at).slice(0, 16).replace('T', ' '))} <span class="muted">(SLST${typeof timeAgo === 'function' ? ' · ' + esc(timeAgo(reqRow.requested_at)) : ''})</span></span>
+          ${(reqRow.request_date || reqRow.requested_at) ? `<div style="margin-top:6px;padding-top:6px;border-top:1px dashed rgba(37,99,235,0.2);display:flex;flex-wrap:wrap;gap:12px">
+            <span><b>Request Date:</b> ${esc(reqDateDisplay(reqRow))}</span>
+            ${reqRow.requested_at ? `<span><b>Requested:</b> ${esc(typeof slDateTime === 'function' ? slDateTime(reqRow.requested_at) : String(reqRow.requested_at).slice(0, 16).replace('T', ' '))} <span class="muted">(SLST${typeof timeAgo === 'function' ? ' · ' + esc(timeAgo(reqRow.requested_at)) : ''})</span></span>` : ''}
             ${reqRow.approved_at ? `<span><b>Approved:</b> ${esc(typeof slDateTime === 'function' ? slDateTime(reqRow.approved_at) : String(reqRow.approved_at).slice(0, 16).replace('T', ' '))}</span>` : ''}
           </div>` : ''}
           ${reqRow.driver_name || reqRow.trip_purpose ? `<div style="margin-top:6px;padding-top:6px;border-top:1px dashed rgba(37,99,235,0.2)"><b>Driver:</b> ${esc(reqRow.driver_name || '—')} &nbsp;·&nbsp; <b>Trip:</b> ${esc(reqRow.trip_purpose || '—')}</div>` : ''}
@@ -371,7 +384,12 @@
               <input type="number" step="0.01" min="0" id="pd_price_rs" class="input" placeholder="Auto tariff" style="width:100%">
             </div>
             <div>
-              <label style="font-size:12px;font-weight:600">Issue Date &amp; Time</label>
+              <label style="font-size:12px;font-weight:600;display:flex;justify-content:space-between;align-items:center;gap:4px">
+                <span>Issue Date &amp; Time</span>
+                ${reqRow.request_date && reqRow.request_date !== localTodayStr()
+                  ? `<button type="button" id="pd_use_req_date" style="background:none;border:none;padding:0;color:#2563eb;font-size:10.5px;font-weight:600;cursor:pointer;text-decoration:underline" title="Set Issue Date to the Request Date">Use ${esc(reqRow.request_date)}</button>`
+                  : ''}
+              </label>
               <input type="datetime-local" id="pd_date" class="input" style="width:100%">
             </div>
           </div>
@@ -431,6 +449,16 @@
 
     const dateInp = modal.querySelector('#pd_date');
     dateInp.value = localNowInputStr();
+    const useReqDateBtn = modal.querySelector('#pd_use_req_date');
+    if (useReqDateBtn && reqRow.request_date) {
+      useReqDateBtn.onclick = () => {
+        const curTime = (dateInp.value && dateInp.value.length >= 16)
+          ? dateInp.value.slice(11, 16)
+          : localNowInputStr().slice(11, 16);
+        dateInp.value = `${reqRow.request_date}T${curTime}`;
+        loadTariff();
+      };
+    }
     loadVehicleComplianceWarning(modal.querySelector('#pd_compliance_banner'), {
       assetId: reqRow.asset_id,
       assetCode: reqRow.asset_code,
@@ -763,11 +791,19 @@
 
               <div id="tfr_compliance_banner" style="display:none;justify-content:space-between;align-items:center;gap:8px;padding:8px 10px;border-radius:6px;font-size:12px"></div>
 
-              <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px">
+              <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+                <div>
+                  <label style="font-size:12px;font-weight:600">Request Date <span class="muted" style="font-weight:400">(Optional)</span></label>
+                  <input type="date" id="tfr_request_date" class="input" style="width:100%">
+                  <div id="tfr_date_hint" class="muted" style="font-size:11px;margin-top:3px">Auto: Today (${esc(localTodayStr())}) if not selected</div>
+                </div>
                 <div>
                   <label id="tfr_chart_label" style="font-size:12px;font-weight:600">Running Chart No <span id="tfr_chart_star">*</span></label>
                   <input type="text" id="tfr_chart_no" required class="input" placeholder="e.g. RC-2026-1042" style="width:100%">
                 </div>
+              </div>
+
+              <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
                 <div>
                   <label style="font-size:12px;font-weight:600">Driver / Operator</label>
                   <input type="text" id="tfr_driver" class="input" placeholder="Driver name" style="width:100%">
@@ -871,6 +907,8 @@
       const form = qs('#tf_form_request', box);
       if (form) {
         const assetInp = qs('#tfr_asset', box);
+        const requestDateInp = qs('#tfr_request_date', box);
+        const dateHintEl = qs('#tfr_date_hint', box);
         const prevMeterInp = qs('#tfr_prev_meter', box);
         const meterInp = qs('#tfr_meter', box);
         const meterFaultyChk = qs('#tfr_meter_faulty', box);
@@ -890,7 +928,42 @@
 
         let lastRecommended = null;
         let manualApproxEdited = false;
+        let manualPrevMeterEdited = false;
         let calcTimer = null;
+
+        function syncRequestDateHint() {
+          if (!dateHintEl || !requestDateInp) return;
+          const v = requestDateInp.value.trim();
+          if (v) {
+            dateHintEl.innerHTML = `<span style="color:#1d4ed8;font-weight:600">📅 Manual date: ${esc(v)}</span> · <button type="button" id="tfr_date_clear" style="background:none;border:none;padding:0;color:#64748b;font-size:11px;cursor:pointer;text-decoration:underline">Clear (use today)</button>`;
+            const clr = qs('#tfr_date_clear', dateHintEl);
+            if (clr) {
+              clr.onclick = () => {
+                requestDateInp.value = '';
+                syncRequestDateHint();
+                if (assetInp.value.trim()) {
+                  if (!manualPrevMeterEdited) prevMeterInp.value = '';
+                  if (!manualApproxEdited) approxInp.value = '';
+                  runRecommendCalc();
+                }
+              };
+            }
+          } else {
+            dateHintEl.textContent = `Auto: Today (${localTodayStr()}) if not selected`;
+          }
+        }
+        if (requestDateInp) {
+          requestDateInp.onchange = () => {
+            syncRequestDateHint();
+            if (assetInp.value.trim()) {
+              if (!manualPrevMeterEdited) prevMeterInp.value = '';
+              if (!manualApproxEdited) approxInp.value = '';
+              runRecommendCalc();
+            }
+          };
+          requestDateInp.oninput = syncRequestDateHint;
+          syncRequestDateHint();
+        }
 
         function syncFaultyUi() {
           const faulty = !!(meterFaultyChk && meterFaultyChk.checked);
@@ -954,6 +1027,7 @@
             if (meterInp.value !== '') q.set('meterReading', meterInp.value);
             if (prevMeterInp.value !== '') q.set('prevMeterReading', prevMeterInp.value);
             if (manualApproxEdited && approxInp.value !== '') q.set('approxKm', approxInp.value);
+            if (requestDateInp && requestDateInp.value.trim()) q.set('requestDate', requestDateInp.value.trim());
             const res = await api(`/fuel/recommend-calc?${q.toString()}`);
 
             // Toggle Running Chart requirement for site HOURS machines vs road KM vehicles
@@ -1011,6 +1085,7 @@
         }
 
         assetInp.oninput = () => {
+          manualPrevMeterEdited = false;
           prevMeterInp.value = '';
           if (!manualApproxEdited) approxInp.value = '';
           clearTimeout(calcTimer);
@@ -1021,7 +1096,11 @@
           }, 240);
         };
         meterInp.oninput = () => { clearTimeout(calcTimer); calcTimer = setTimeout(runRecommendCalc, 240); };
-        prevMeterInp.oninput = () => { clearTimeout(calcTimer); calcTimer = setTimeout(runRecommendCalc, 240); };
+        prevMeterInp.oninput = () => {
+          manualPrevMeterEdited = prevMeterInp.value.trim() !== '';
+          clearTimeout(calcTimer);
+          calcTimer = setTimeout(runRecommendCalc, 240);
+        };
 
         const prefillVeh = (queryParams.get('vehicle') || '').trim();
         if (prefillVeh && assetInp && !assetInp.value) {
@@ -1063,6 +1142,7 @@
                 assetId: pickedVeh ? pickedVeh.id : undefined,
                 assetCode: pickedVeh ? (pickedVeh.code || pickedVeh.ec_code || pickedVeh.registration) : assetInp.value.trim(),
                 projectId: projectSel.value ? Number(projectSel.value) : null,
+                requestDate: (requestDateInp && requestDateInp.value.trim()) || null,
                 runningChartNo: qs('#tfr_chart_no', box).value.trim() || null,
                 driverName: qs('#tfr_driver', box).value.trim() || null,
                 tripPurpose: qs('#tfr_purpose', box).value.trim() || null,
@@ -1086,7 +1166,9 @@
               : `${created.request_no} sent straight to Pump Operator Queue!`);
             form.reset();
             syncFaultyUi();
+            syncRequestDateHint();
             manualApproxEdited = false;
+            manualPrevMeterEdited = false;
             lastRecommended = null;
             approvalWarn.style.display = 'none';
             await Promise.all([refreshSummary(), loadRecent()]);
@@ -1114,7 +1196,7 @@
             <div style="padding:9px 10px;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;gap:8px;align-items:center">
               <div>
                 <div><b style="font-family:monospace">${esc(r.request_no)}</b> · ${vehBadge(r)} ${r.running_chart_no ? `<span class="muted">RC:${esc(r.running_chart_no)}</span>` : ''}</div>
-                <div class="muted" style="font-size:11.5px">${esc(r.project_name)} · ${esc(r.target_tank_name || r.station_name || '—')} · Rec: <b>${r.recommended_litres != null ? fmtNum(r.recommended_litres, 1) + 'L' : '—'}</b> · ${r.is_full_tank ? 'Full Tank' : (r.approved_litres != null && Number(r.approved_litres) !== Number(r.requested_litres) ? 'App: <b>' + fmtNum(r.approved_litres, 1) + 'L</b> (Req ' + fmtNum(r.requested_litres, 1) + 'L)' : 'Req: ' + fmtNum(r.requested_litres, 1) + 'L')}</div>
+                <div class="muted" style="font-size:11.5px">📅 <b>${esc(reqDateDisplay(r))}</b> · ${esc(r.project_name)} · ${esc(r.target_tank_name || r.station_name || '—')} · Rec: <b>${r.recommended_litres != null ? fmtNum(r.recommended_litres, 1) + 'L' : '—'}</b> · ${r.is_full_tank ? 'Full Tank' : (r.approved_litres != null && Number(r.approved_litres) !== Number(r.requested_litres) ? 'App: <b>' + fmtNum(r.approved_litres, 1) + 'L</b> (Req ' + fmtNum(r.requested_litres, 1) + 'L)' : 'Req: ' + fmtNum(r.requested_litres, 1) + 'L')}</div>
               </div>
               <div style="text-align:right">
                 ${statusBadge(r)}
@@ -1201,7 +1283,8 @@
             <tr>
               <td>
                 <div style="font-family:monospace;font-weight:700">${esc(r.request_no)}</div>
-                <div class="muted" style="font-size:11px">${esc(String(r.requested_at || '').slice(0, 16).replace('T', ' '))}</div>
+                <div style="font-size:11.5px;font-weight:600" title="${r.requested_at ? 'Submitted: ' + esc(typeof slDateTime === 'function' ? slDateTime(r.requested_at) : String(r.requested_at).slice(0, 16).replace('T', ' ')) + ' SLST' : ''}">📅 ${esc(reqDateDisplay(r))}</div>
+                ${r.requested_at ? `<div class="muted" style="font-size:10px">${esc(typeof slDateTime === 'function' ? slDateTime(r.requested_at) : String(r.requested_at).slice(0, 16).replace('T', ' '))}</div>` : ''}
               </td>
               <td>
                 <div><b>${esc(r.project_name)}</b></div>
@@ -1353,7 +1436,8 @@
             <tr>
               <td>
                 <div style="font-family:monospace;font-weight:700">${esc(r.request_no)}</div>
-                <div class="muted" style="font-size:11px">${r.issue_no ? esc(r.issue_no) + ' · ' + esc(String(r.issue_date || '').slice(0, 10)) : 'Awaiting pump issue'}</div>
+                <div class="muted" style="font-size:11px">${r.issue_no ? esc(r.issue_no) + ' · ' + esc(String(r.issue_date || '').slice(0, 10)) : 'Req: ' + esc(reqDateDisplay(r)) + ' · Awaiting pump issue'}</div>
+                ${r.issue_no && r.request_date && r.request_date !== String(r.issue_date || '').slice(0, 10) ? `<div class="muted" style="font-size:10px">Req Date: ${esc(r.request_date)}</div>` : ''}
               </td>
               <td>
                 <div><b>${esc(r.project_name)}</b></div>

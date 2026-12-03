@@ -66,6 +66,37 @@ function round2(n) {
   return Math.round(Number(n) * 100) / 100;
 }
 
+function todayLocalStr(now = new Date()) {
+  // Sri Lanka Standard Time is UTC+5:30 year-round (no DST)
+  return new Date(now.getTime() + 5.5 * 60 * 60 * 1000).toISOString().slice(0, 10);
+}
+
+function normalizeRequestDate(raw) {
+  if (raw === undefined || raw === null) {
+    return { requestDate: todayLocalStr(), isManual: false };
+  }
+  const str = String(raw).trim();
+  if (!str) {
+    return { requestDate: todayLocalStr(), isManual: false };
+  }
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(str);
+  if (!m) {
+    throw httpError(400, 'Invalid Request Date. Expected YYYY-MM-DD format.');
+  }
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const check = new Date(Date.UTC(year, month - 1, day));
+  if (
+    check.getUTCFullYear() !== year
+    || check.getUTCMonth() + 1 !== month
+    || check.getUTCDate() !== day
+  ) {
+    throw httpError(400, `Invalid calendar Request Date: ${str}`);
+  }
+  return { requestDate: str, isManual: true };
+}
+
 function lookupRateCardForAsset(asset) {
   if (!asset) return null;
   const direct = get('SELECT * FROM fleet_rental_rates WHERE asset_id = ? ORDER BY updated_at DESC LIMIT 1', asset.id);
@@ -282,8 +313,20 @@ function computeCrossCheck({
 
 function hydrateRequestRow(row) {
   if (!row) return null;
+  let fallbackDate = null;
+  if (!row.request_date && row.requested_at) {
+    const raw = String(row.requested_at).trim();
+    if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) {
+      fallbackDate = raw;
+    } else {
+      const iso = raw.replace(' ', 'T') + (/[zZ]|[+-]\d\d:?\d\d$/.test(raw) ? '' : 'Z');
+      const parsed = new Date(iso);
+      fallbackDate = !Number.isNaN(parsed.getTime()) ? todayLocalStr(parsed) : raw.slice(0, 10);
+    }
+  }
   return attachVehicleLabels({
     ...row,
+    request_date: row.request_date || fallbackDate,
     is_full_tank: !!row.is_full_tank,
     needs_approval: !!row.needs_approval,
     exceeds_norm: !!row.exceeds_norm,
@@ -346,6 +389,10 @@ function createTransportRequest(payload = {}, actor = null) {
     throw httpError(400, 'Current Running Chart meter reading (> 0) is required (or mark Meter Faulty with a reason)');
   }
 
+  const { requestDate, isManual: isManualDate } = normalizeRequestDate(
+    payload.requestDate !== undefined ? payload.requestDate : payload.request_date
+  );
+
   const isFullTank = !!(payload.isFullTank ?? payload.is_full_tank);
   const sourceMode = String(payload.sourceMode || payload.source_mode || 'TANK').toUpperCase() === 'STATION'
     ? 'STATION'
@@ -357,7 +404,7 @@ function createTransportRequest(payload = {}, actor = null) {
     meterReading: meterFaulty ? null : meterVal,
     prevMeterReading: payload.prevMeterReading,
     approxKm: payload.approxKm,
-    issueDate: payload.issueDate,
+    issueDate: payload.issueDate || (isManualDate ? `${requestDate} 23:59:59` : undefined),
   });
 
   // Road vehicles (KM) require a Running Chart No; heavy site machines (HOURS) allow optional Running Chart / Machine Log #
@@ -426,7 +473,7 @@ function createTransportRequest(payload = {}, actor = null) {
   const initialApprovedLitres = initialStatus === 'APPROVED' && !isFullTank && requestedLitres > 0 ? requestedLitres : null;
 
   const reqId = `freq-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-  const reqNo = `FR-${new Date().getFullYear()}-${Math.floor(10000 + Math.random() * 90000)}`;
+  const reqNo = `FR-${requestDate.slice(0, 4)}-${Math.floor(10000 + Math.random() * 90000)}`;
   const fuelType = String(payload.fuelType || (targetTank && targetTank.fuel_type) || 'AUTO_DIESEL').toUpperCase();
   const resolvedCode = resolvedAsset
     ? (resolvedAsset.code || resolvedAsset.ec_code || resolvedAsset.registration)
@@ -434,14 +481,14 @@ function createTransportRequest(payload = {}, actor = null) {
 
   run(`
     INSERT INTO fuel_requests (
-      id, request_no, asset_id, asset_code, project_id, target_tank_id, source_mode, station_name,
+      id, request_no, request_date, asset_id, asset_code, project_id, target_tank_id, source_mode, station_name,
       fuel_type, requested_litres, approved_litres, meter_reading, prev_meter_reading, meter_type,
       meter_faulty, meter_fault_reason,
       approx_km, consumption_norm, consumption_basis, recommended_litres, trip_total_fuel,
       is_full_tank, needs_approval, exceeds_norm, requested_channel, running_chart_no, driver_name, trip_purpose,
       reason, notes, status, requested_by, requested_at, approved_by, approved_at
     ) VALUES (
-      ?, ?, ?, ?, ?, ?, ?, ?,
+      ?, ?, ?, ?, ?, ?, ?, ?, ?,
       ?, ?, ?, ?, ?, ?,
       ?, ?,
       ?, ?, ?, ?, ?,
@@ -449,7 +496,7 @@ function createTransportRequest(payload = {}, actor = null) {
       ?, ?, ?, ?, datetime('now'), ?, CASE WHEN ? = 'APPROVED' THEN datetime('now') ELSE NULL END
     )
   `,
-    reqId, reqNo, resolvedAsset ? resolvedAsset.id : null, resolvedCode, projectId,
+    reqId, reqNo, requestDate, resolvedAsset ? resolvedAsset.id : null, resolvedCode, projectId,
     targetTank ? targetTank.id : null, sourceMode, stationName,
     fuelType, requestedLitres, initialApprovedLitres, meterFaulty ? null : meterVal, calc.prevMeter, calc.meterType,
     meterFaulty ? 1 : 0, meterFaulty ? meterFaultReason : null,
@@ -472,6 +519,8 @@ function createTransportRequest(payload = {}, actor = null) {
       action: 'fuel.request.created',
       after: {
         requestNo: reqNo,
+        requestDate,
+        isManualDate,
         assetCode: resolvedCode,
         runningChartNo,
         requestedChannel,
@@ -903,11 +952,11 @@ function getCrossCheckReport({
     }
   }
   if (fromDate) {
-    conds.push('substr(COALESCE(fi.issue_date, fr.requested_at), 1, 10) >= ?');
+    conds.push('substr(COALESCE(fi.issue_date, fr.request_date, fr.requested_at), 1, 10) >= ?');
     params.push(String(fromDate).slice(0, 10));
   }
   if (toDate) {
-    conds.push('substr(COALESCE(fi.issue_date, fr.requested_at), 1, 10) <= ?');
+    conds.push('substr(COALESCE(fi.issue_date, fr.request_date, fr.requested_at), 1, 10) <= ?');
     params.push(String(toDate).slice(0, 10));
   }
   if (search) {
@@ -962,6 +1011,7 @@ function getCrossCheckReport({
            fr.approved_litres,
            fr.review_note,
            fr.is_full_tank,
+           COALESCE(fr.request_date, substr(fr.requested_at, 1, 10)) AS request_date,
            fr.requested_at,
            COALESCE(u1.full_name, u1.username) AS requester_name,
            fi.id AS issue_id,
@@ -986,7 +1036,7 @@ function getCrossCheckReport({
       LEFT JOIN users u1 ON u1.id = fr.requested_by
       LEFT JOIN users u2 ON u2.id = fi.issued_by
      ${where}
-     ORDER BY COALESCE(fi.issue_date, fr.requested_at) DESC
+     ORDER BY COALESCE(fi.issue_date, fr.request_date, fr.requested_at) DESC
      LIMIT ?
   `, ...params, lim);
 
@@ -1051,6 +1101,7 @@ async function buildCrossCheckWorkbook(report) {
   const ws = wb.addWorksheet('Transport Fuel Cross-Check');
   ws.columns = [
     { header: 'Request No', key: 'request_no', width: 16 },
+    { header: 'Request Date', key: 'request_date', width: 14 },
     { header: 'Status', key: 'request_status', width: 13 },
     { header: 'Site / Project', key: 'project_name', width: 22 },
     { header: 'Pump / Station', key: 'pump_or_station', width: 22 },
@@ -1086,9 +1137,10 @@ async function buildCrossCheckWorkbook(report) {
     const labeled = attachVehicleLabels(r);
     const row = ws.addRow({
       ...labeled,
+      request_date: r.request_date || String(r.requested_at || '').slice(0, 10),
       meter_faulty_label: r.meter_faulty ? 'FAULTY' : 'OK',
       full_tank_label: r.is_full_tank ? 'FULL TANK' : 'FIXED',
-      issue_or_req_date: r.issue_date || r.requested_at || '',
+      issue_or_req_date: r.issue_date || r.request_date || r.requested_at || '',
     });
     if (['OVER_RECOMMENDED', 'OVER_REQUESTED', 'METER_MISMATCH'].includes(r.cross_check_status)) {
       row.getCell('cross_check_status').fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFEE2E2' } };
@@ -1107,6 +1159,8 @@ module.exports = {
   APPROVAL_OVER_PCT,
   CROSS_CHECK_OVER_PCT,
   CROSS_CHECK_UNDER_PCT,
+  todayLocalStr,
+  normalizeRequestDate,
   calculateRecommendedFuel,
   computeCrossCheck,
   createTransportRequest,
