@@ -1184,10 +1184,10 @@ const NAV_MODULE = {
   'transport-fuel': 'fuel_transport', fuel: 'fuel', 'fuel-tanks': 'fuel_tanks', 'fuel-readings': 'fuel_readings', runningcharts: 'running_charts', 'running-charts': 'running_charts', 'fuel-prices': 'fuel_prices', 'fuel-reports': 'fuel_reports', 'fuel-alerts': 'fuel_alerts',
   'hydraulic-dashboard': 'hydraulic', 'hydraulic-invoices': 'hydraulic_billing', 'hydraulic-jobs': 'hydraulic_jobs', 'hydraulic-inventory': 'hydraulic_inventory', 'hydraulic-profit': 'hydraulic_jobs', 'hydraulic-labour-bills': 'hydraulic_labour_bills', 'hydraulic-procurement': 'hydraulic_procurement', 'hydraulic-ledger': 'hydraulic_ledger',
   'vehicle-costing': 'costing', 'hire-billing': 'hire', 'fleet-profitability': 'finance',
-  assets: 'assets', vehicledocuments: 'vehicle_docs', jobs: 'jobs', jobrequests: 'jobrequests', field: 'field', operations: 'operations', dailywork: 'dailywork', 'mechanics-kpi': 'dailywork', services: 'filters', lubecapacities: 'lubricants',
+  assets: 'assets', vehicledocuments: 'vehicle_docs', jobs: 'jobs', jobrequests: 'jobrequests', field: 'field', operations: 'operations', dailywork: 'dailywork', 'mechanics-kpi': 'dailywork', services: 'services', lubecapacities: 'lubricants',
   labour: 'labour', stores: 'stores', tools: 'tools', stocktake: 'stores', stockcockpit: 'stores', generalstock: 'stores', oil: 'oil', batteries: 'batteries', filters: 'filters', filterstock: 'filters',
   projects: 'projects', aliases: 'aliases', attention: 'attention', progress: 'daily_progress',
-  teardown: 'cost_teardown', reports: 'reports', tyrebattery: 'reports',
+  teardown: 'cost_teardown', reports: 'reports', tyrebattery: 'tb_reports',
   // The request screen belongs to whoever may raise one. The ledger above stays on 'reports',
   // because reading what was issued is a different question from being allowed to issue it.
   tbrequests: 'tb_request',
@@ -1535,7 +1535,7 @@ function initActiveContext() {
 async function openStoreLocationSwitcherModal() {
   modal('Active Store & Site Location Context', '<div class="muted" style="padding:20px">Loading store locations…</div>', async (mBody, close) => {
     try {
-      const stores = await api('/store-locations?active_only=true');
+      const stores = canDo('stores.locations.view') ? await api('/store-locations?active_only=true') : [];
       const activeName = (ME && ME.storeName) || (ME && ME.primaryStore && ME.primaryStore.store_name) || 'Central Main Stores';
       const myStores = (ME && ME.storeLocations) || [];
       const isAdminUser = isAdmin() || (ME && ME.isMainStore);
@@ -2610,7 +2610,7 @@ async function dashMain(c) {
   const [d, mc, wm, vdocSum] = await Promise.all([
     api('/reports/dashboard'), canView('reports') ? api('/reports/monthly') : null,
     api('/dashboard/workflow-monitor').catch(() => null),
-    api('/vehicle-documents/compliance-summary').catch(() => null),
+    canDo('vehicle_docs.view') ? api('/vehicle-documents/compliance-summary').catch(() => null) : null,
   ]);
   if (seq !== _renderSeq || !c.isConnected) return;
   const na = d.needs_attention || {};
@@ -12578,7 +12578,9 @@ async function storesCockpit(body, sp) {
 
   // Fetch physical store locations and fallback workshops
   let storeLocations = [];
-  try { storeLocations = await api('/store-locations?active_only=true'); } catch {}
+  if (canDo('stores.locations.view')) {
+    try { storeLocations = await api('/store-locations?active_only=true'); } catch {}
+  }
   let workshops = [];
   try {
     const wsRes = await api('/workshops');
@@ -13076,7 +13078,9 @@ async function storesRebalanceView(body, sp) {
 
   // Fetch physical store locations and fallback workshops
   let storeLocations = [];
-  try { storeLocations = await api('/store-locations?active_only=true'); } catch {}
+  if (canDo('stores.locations.view')) {
+    try { storeLocations = await api('/store-locations?active_only=true'); } catch {}
+  }
   let workshops = [];
   try {
     const wsRes = await api('/workshops');
@@ -22183,7 +22187,18 @@ async function mtnModal(existing, onDone) {
   // Places (Stage 2): workshops, projects and sites, offered as you type "From" and "To". Picking
   // one links the note to that place; anything else typed (a machine, "Head Office") stays text.
   const placeList = await api('/stores/places').catch(() => []);
-  const storeLocList = await api('/store-locations?active_only=true').catch(() => []);
+  const storeLocList = canDo('stores.locations.view')
+    ? await api('/store-locations?active_only=true').catch(() => [])
+    : [];
+  const defaultFromStoreId = !existing && !v.from_store_location_id && storeLocList.length
+    ? (() => {
+        const myId = Number((ME && (ME.activeStoreId || ME.storeLocationId || (ME.primaryStore && (ME.primaryStore.store_location_id || ME.primaryStore.id)))) || 0);
+        return myId && storeLocList.some((l) => Number(l.id) === myId) ? myId : null;
+      })()
+    : null;
+  const initFromStoreId = v.from_store_location_id != null ? Number(v.from_store_location_id) : defaultFromStoreId;
+  const initFromStore = initFromStoreId ? storeLocList.find((l) => Number(l.id) === initFromStoreId) : null;
+  const initFromLocation = v.from_location || (initFromStore ? `[${initFromStore.code}] ${initFromStore.name}` : '');
   const placeOf = (text) => { const p = placeList.find((x) => x.label === String(text || '').trim()); return p ? p.key : undefined; };
   const wsd = wsMulti() ? await workshopsData().catch(() => null) : null;
   const fld = (...args) => `<div class="fld">${field(...args)}</div>`;
@@ -22199,17 +22214,17 @@ async function mtnModal(existing, onDone) {
           <label style="font-size:12px;display:block;margin-bottom:3px">From physical store</label>
           <select name="from_store_location_id" class="input">
             <option value="">-- Non-store transfer / Free text --</option>
-            ${storeLocList.map(l => `<option value="${l.id}"${(v.from_store_location_id === l.id) ? ' selected' : ''}>[${esc(l.code)}] ${esc(l.name)}</option>`).join('')}
+            ${storeLocList.map(l => `<option value="${l.id}"${(initFromStoreId === Number(l.id)) ? ' selected' : ''}>[${esc(l.code)}] ${esc(l.name)}</option>`).join('')}
           </select>
         </div>
         <div class="fld">
           <label style="font-size:12px;display:block;margin-bottom:3px">To physical store</label>
           <select name="to_store_location_id" class="input">
             <option value="">-- Non-store transfer / Free text --</option>
-            ${storeLocList.map(l => `<option value="${l.id}"${(v.to_store_location_id === l.id) ? ' selected' : ''}>[${esc(l.code)}] ${esc(l.name)}</option>`).join('')}
+            ${storeLocList.map(l => `<option value="${l.id}"${(Number(v.to_store_location_id) === Number(l.id)) ? ' selected' : ''}>[${esc(l.code)}] ${esc(l.name)}</option>`).join('')}
           </select>
         </div>` : ''}
-        ${fld('From location', 'from_location', { value: v.from_location || '' })}
+        ${fld('From location', 'from_location', { value: initFromLocation })}
         ${fld('To location', 'to_location', { value: v.to_location || '' })}
         ${fld('Transferred by', 'transferred_by', { value: v.transferred_by || '' })}
         ${fld('Received by', 'received_by', { value: v.received_by || '' })}

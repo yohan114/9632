@@ -1516,6 +1516,24 @@ function migrate() {
     console.warn('Migration 091 Job Card Inspections skipped:', err.message);
   }
 
+  // Migration 092: Permission Audit & MTN Tenancy Remediations (one-time gated backfill)
+  try {
+    const needs092 = !db.prepare("SELECT 1 FROM settings WHERE key = 'migration_092_perm_remediation_done'").get();
+    if (needs092) {
+      const r092 = require('../migrate/092_permission_remediations').runMigration(db);
+      db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('migration_092_perm_remediation_done', '1')").run();
+      if (r092 && !r092.skipped) {
+        const total = (r092.dispatchFixed || 0) + (r092.bandulaCentralAdded || 0) + (r092.toolsRestored || 0)
+          + (r092.mainStoreUpgraded || 0) + (r092.roleCapsBackfilled || 0) + (r092.userServiceCapsSynced || 0);
+        if (total > 0) {
+          console.log('=== Migration 092 Permission Remediations Completed:', JSON.stringify(r092), '===');
+        }
+      }
+    }
+  } catch (err) {
+    console.warn('Migration 092 Permission Remediations skipped:', err.message);
+  }
+
   return db;
 }
 

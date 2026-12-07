@@ -1245,6 +1245,14 @@ router.post('/people/:id/copy-from', requireCap('access.manage'), asyncHandler((
 
   const sourcePerms = all('SELECT section, level FROM user_permissions WHERE user_id = ?', sourceId);
   const sourceCaps = all('SELECT capability, granted FROM user_capabilities WHERE user_id = ?', sourceId);
+  const includeStores = !(req.body && req.body.include_stores === false);
+  const sourceStores = includeStores
+    ? all(
+        `SELECT store_location_id, can_view, can_receive, can_issue, can_dispatch, can_count, can_request
+           FROM store_location_access WHERE user_id = ?`,
+        sourceId
+      )
+    : [];
 
   for (const sp of sourcePerms) {
     rules.assertCanSetLevel(req.user, sp.section, sp.level);
@@ -1263,6 +1271,25 @@ router.post('/people/:id/copy-from', requireCap('access.manage'), asyncHandler((
     for (const sc of sourceCaps) {
       capabilities.setUserCapability(targetId, sc.capability, !!sc.granted, req.user.id);
     }
+    if (includeStores && sourceStores.length > 0) {
+      run('DELETE FROM store_location_access WHERE user_id = ?', targetId);
+      for (const st of sourceStores) {
+        run(
+          `INSERT INTO store_location_access
+             (user_id, store_location_id, can_view, can_receive, can_issue, can_dispatch, can_count, can_request)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          targetId,
+          st.store_location_id,
+          st.can_view ? 1 : 0,
+          st.can_receive ? 1 : 0,
+          st.can_issue ? 1 : 0,
+          st.can_dispatch ? 1 : 0,
+          st.can_count ? 1 : 0,
+          st.can_request ? 1 : 0
+        );
+      }
+
+    }
   });
 
   audit.record({
@@ -1271,7 +1298,11 @@ router.post('/people/:id/copy-from', requireCap('access.manage'), asyncHandler((
     entityId: targetId,
     action: 'copy_from',
     reason: (req.body && req.body.reason) || null,
-    after: { copied_from_user_id: sourceId, source_username: sourceUser.username },
+    after: {
+      copied_from_user_id: sourceId,
+      source_username: sourceUser.username,
+      copied_store_locations: sourceStores.length,
+    },
   });
 
   res.json({ ok: true, message: `Copied overrides from ${sourceUser.username} to ${targetUser.username}.` });

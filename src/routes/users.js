@@ -178,13 +178,13 @@ router.post('/', requireCap('users.manage'), asyncHandler((req, res) => {
 
   // Assign physical store location access if provided
   if (storeId) {
-    const isMain = roles.includes('main_storekeeper');
+    const defaultCanDispatch = roles.some((r) => ['storekeeper', 'main_storekeeper', 'site_storekeeper'].includes(r));
     const p = b.store_permissions || {};
     const perms = {
       can_view: p.can_view != null ? (p.can_view ? 1 : 0) : 1,
       can_receive: p.can_receive != null ? (p.can_receive ? 1 : 0) : 1,
       can_issue: p.can_issue != null ? (p.can_issue ? 1 : 0) : 1,
-      can_dispatch: p.can_dispatch != null ? (p.can_dispatch ? 1 : 0) : (isMain ? 1 : 0),
+      can_dispatch: p.can_dispatch != null ? (p.can_dispatch ? 1 : 0) : (defaultCanDispatch ? 1 : 0),
       can_count: p.can_count != null ? (p.can_count ? 1 : 0) : 1,
       can_request: p.can_request != null ? (p.can_request ? 1 : 0) : 1
     };

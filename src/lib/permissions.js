@@ -18,8 +18,7 @@
 //   requireModule(section, neededLevel) gates routers and endpoints.
 //   GET/HEAD -> 'view'
 //   POST -> 'add'
-//   PUT/PATCH -> 'edit'
-//   DELETE -> 'full'
+//   PUT/PATCH/DELETE -> 'edit'
 // ===========================================================================
 
 const { get, all, run } = require('../db');
@@ -105,7 +104,7 @@ const MODULE_KEYS = MODULES.map((m) => m.key);
 const DEFAULT_MATRIX = {
   storekeeper: {
     dashboard: 'view', master_dashboard: 'none', jobs: 'view', jobrequests: 'none', field: 'view', operations: 'view',
-    dailywork: 'none', services: 'view', lubricants: 'view', assets: 'view', vehicle_docs: 'view', labour: 'none',
+    dailywork: 'none', services: 'add', lubricants: 'view', assets: 'view', vehicle_docs: 'view', labour: 'none',
     stores: 'full', oil: 'full', batteries: 'full', filters: 'full', tools: 'full', service_plan: 'view',
     projects: 'view', aliases: 'view', attention: 'view', daily_progress: 'view', cost_teardown: 'view',
     purchasing: 'view', tb_requests: 'edit', tb_request: 'edit', tb_purchase: 'edit', tb_grn: 'edit', tb_issue: 'edit',
@@ -117,7 +116,7 @@ const DEFAULT_MATRIX = {
   main_storekeeper: {
     dashboard: 'view', master_dashboard: 'none', jobs: 'view', jobrequests: 'none', field: 'view', operations: 'view',
     dailywork: 'none', services: 'view', lubricants: 'view', assets: 'view', vehicle_docs: 'view', labour: 'none',
-    stores: 'view', oil: 'view', batteries: 'view', filters: 'view', tools: 'view', service_plan: 'view',
+    stores: 'full', oil: 'full', batteries: 'full', filters: 'full', tools: 'full', service_plan: 'view',
     projects: 'view', aliases: 'view', attention: 'view', daily_progress: 'view', cost_teardown: 'view',
     purchasing: 'view', tb_requests: 'view', tb_request: 'view', tb_purchase: 'view', tb_grn: 'view', tb_issue: 'none',
     tb_reports: 'view', reports: 'view', workshops: 'none', access: 'none', users: 'none',

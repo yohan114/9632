@@ -326,13 +326,27 @@ app.use('/api/projects', projectsGate, require('./routes/projects'));
 // stores-edit level: the Workshop Engineer and Operational Manager who sign off an
 // MRN deliberately hold only stores=view (they must not edit stock). Let those three
 // POST paths past the module-edit gate; each route still enforces its own requireRole.
-const MRN_APPROVAL_PATH = /\/mrn\/\d+\/(certify|approve|reject)$/;
+const MRN_CREATE_PATH = /^\/mrn$/;
+const MRN_APPROVAL_PATH = /^\/mrn\/\d+\/(certify|approve|reject|site-authority-review|close|reopen)$/;
+const MRN_LINE_CANCEL_PATH = /^\/mrn(?:-lines|\/line)\/\d+\/cancel$/;
+const MTN_APPROVAL_PATH = /^\/mtn\/[^/]+\/(approve|reject)$/;
+const GRN_APPROVAL_PATH = /^\/grn(?:-vouchers)?\/[^/]+\/(approve|reject)$/;
+const MIN_APPROVAL_PATH = /^\/min\/[^/]+\/(approve|reject)$/;
 // Head office approves a stock take (stores plan, Part 2) the same way: by capability, from stores=view.
 const COUNT_APPROVAL_PATH = /^\/counts\/\d+\/(approve|send-back|cancel)$/;
 // And a manager approves a disposal note (Part 4); the route checks the capability.
 const DISPOSAL_APPROVAL_PATH = /^\/disposals\/\d+\/(approve|cancel)$/;
 const storesGate = (req, res, next) =>
-  (req.method === 'POST' && (MRN_APPROVAL_PATH.test(req.path) || COUNT_APPROVAL_PATH.test(req.path) || DISPOSAL_APPROVAL_PATH.test(req.path)))
+  (req.method === 'POST' && (
+    MRN_CREATE_PATH.test(req.path) ||
+    MRN_APPROVAL_PATH.test(req.path) ||
+    MRN_LINE_CANCEL_PATH.test(req.path) ||
+    MTN_APPROVAL_PATH.test(req.path) ||
+    GRN_APPROVAL_PATH.test(req.path) ||
+    MIN_APPROVAL_PATH.test(req.path) ||
+    COUNT_APPROVAL_PATH.test(req.path) ||
+    DISPOSAL_APPROVAL_PATH.test(req.path)
+  ))
     ? next()
     : requireModule('stores')(req, res, next);
 app.use('/api/stores', storesGate, require('./routes/stores'));
@@ -340,12 +354,22 @@ app.use('/api/store-locations', require('./routes/store_locations'));
 app.use('/api/stores/locations', require('./routes/store_locations'));
 app.use('/api/general-stock', requireModule('stores'), require('./routes/general_stock'));
 const requireServicePlanModule = requireModule('service_plan');
+const requireServicesModule = requireModule('services');
 const requireFiltersModule = requireModule('filters');
-const filtersGate = (req, res, next) => (
-  req.path === '/service-plan' || req.path.startsWith('/service-plan/')
-    ? requireServicePlanModule(req, res, next)
-    : requireFiltersModule(req, res, next)
-);
+const filtersGate = (req, res, next) => {
+  if (req.path === '/service-plan' || req.path.startsWith('/service-plan/')) {
+    return requireServicePlanModule(req, res, next);
+  }
+  if (
+    req.path === '/services' ||
+    req.path.startsWith('/services/') ||
+    req.path.startsWith('/attachments/') ||
+    req.path === '/resolve-site'
+  ) {
+    return requireServicesModule(req, res, next);
+  }
+  return requireFiltersModule(req, res, next);
+};
 app.use('/api/oil', requireModule('oil'), require('./routes/oil'));
 app.use('/api/batteries', requireModule('batteries'), require('./routes/batteries'));
 app.use('/api/filters', filtersGate, require('./routes/filters'));

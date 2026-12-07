@@ -1564,7 +1564,7 @@ router.get('/mrn/:id/closure-check', requireAuth, asyncHandler((req, res) => {
 router.post('/mrn/:id/close', requireAuth, chainPipeline.idempotencyGuard('mrn_close'), asyncHandler((req, res) => {
   const id = toInt(req.params.id);
   { const no = scope.mrnRefusal(req.user, id); if (no) return res.status(403).json(no); }
-  if (!hasCap(req.user, 'stores.mrn.approve') && !req.user.is_admin) {
+  if (!hasCap(req.user, 'stores.mrn.approve') && !isAdmin(req.user)) {
     return res.status(403).json({ error: 'Permission denied: only authorized managers or admins can close a request' });
   }
   try {
@@ -1578,7 +1578,7 @@ router.post('/mrn/:id/close', requireAuth, chainPipeline.idempotencyGuard('mrn_c
 router.post('/mrn/:id/reopen', requireAuth, chainPipeline.idempotencyGuard('mrn_reopen'), asyncHandler((req, res) => {
   const id = toInt(req.params.id);
   { const no = scope.mrnRefusal(req.user, id); if (no) return res.status(403).json(no); }
-  if (!hasCap(req.user, 'stores.mrn.approve') && !req.user.is_admin) {
+  if (!hasCap(req.user, 'stores.mrn.approve') && !isAdmin(req.user)) {
     return res.status(403).json({ error: 'Permission denied: only authorized managers or admins can reopen a closed request' });
   }
   try {
@@ -2226,7 +2226,7 @@ router.post('/mrn-lines/:id/cancel', requireAuth, chainPipeline.idempotencyGuard
   const line = get('SELECT mrn_id FROM mrn_lines WHERE id = ?', id);
   if (!line) return res.status(404).json({ error: 'MRN line not found' });
   { const no = scope.mrnRefusal(req.user, line.mrn_id); if (no) return res.status(403).json(no); }
-  if (!hasCap(req.user, 'stores.mrn.edit', 'stores.mrn.approve') && !req.user.is_admin) {
+  if (!hasCap(req.user, 'stores.mrn.edit', 'stores.mrn.approve') && !isAdmin(req.user)) {
     return res.status(403).json({ error: 'Permission denied: only users who can edit or approve MRNs may cancel line items' });
   }
   try {
@@ -2242,7 +2242,7 @@ router.post('/mrn/line/:id/cancel', requireAuth, chainPipeline.idempotencyGuard(
   const line = get('SELECT mrn_id FROM mrn_lines WHERE id = ?', id);
   if (!line) return res.status(404).json({ error: 'MRN line not found' });
   { const no = scope.mrnRefusal(req.user, line.mrn_id); if (no) return res.status(403).json(no); }
-  if (!hasCap(req.user, 'stores.mrn.edit', 'stores.mrn.approve') && !req.user.is_admin) {
+  if (!hasCap(req.user, 'stores.mrn.edit', 'stores.mrn.approve') && !isAdmin(req.user)) {
     return res.status(403).json({ error: 'Permission denied: only users who can edit or approve MRNs may cancel line items' });
   }
   try {
@@ -3057,16 +3057,43 @@ router.post('/grn/:id/reject', requireCap('stores.grn.reject'), guardReceipt, as
   res.json(get('SELECT * FROM grn WHERE id = ?', id));
 }));
 
+function validateSigInput(raw) {
+  const s = clean(raw);
+  if (!s) return { ok: true, value: null };
+  if (s.length > 500000) return { ok: false, error: 'Signature payload exceeds size limit' };
+  if (/^data:/i.test(s)) {
+    if (!/^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=\r\n]+$/i.test(s)) {
+      return { ok: false, error: 'Invalid signature image format' };
+    }
+    return { ok: true, value: s };
+  }
+  if (/<\s*script|javascript:|on\w+\s*=/i.test(s)) {
+    return { ok: false, error: 'Invalid signature characters' };
+  }
+  return { ok: true, value: s };
+}
+
 router.post('/grn-vouchers/:id/sign', requireCap('stores.grn.receive'), guardVoucher, asyncHandler((req, res) => {
   const id = toInt(req.params.id);
   const v = get('SELECT * FROM grn_vouchers WHERE id = ?', id);
   if (!v) return res.status(404).json({ error: 'GRN voucher not found' });
+  if ((req.body.approved_by !== undefined || req.body.approved_sig !== undefined) && !hasCap(req.user, 'stores.grn.approve') && !isAdmin(req.user)) {
+    return res.status(403).json({ error: 'Segregation of duties: GRN approval signature requires stores.grn.approve capability' });
+  }
   const sets = [];
   const params = [];
   if (req.body.prepared_by !== undefined) { sets.push('prepared_by = ?'); params.push(clean(req.body.prepared_by)); }
-  if (req.body.prepared_sig !== undefined) { sets.push('prepared_sig = ?', 'prepared_at = datetime("now")'); params.push(clean(req.body.prepared_sig)); }
+  if (req.body.prepared_sig !== undefined) {
+    const chk = validateSigInput(req.body.prepared_sig);
+    if (!chk.ok) return res.status(400).json({ error: chk.error });
+    sets.push('prepared_sig = ?', "prepared_at = datetime('now')"); params.push(chk.value);
+  }
   if (req.body.approved_by !== undefined) { sets.push('approved_by = ?'); params.push(clean(req.body.approved_by)); }
-  if (req.body.approved_sig !== undefined) { sets.push('approved_sig = ?', 'approved_at = datetime("now")'); params.push(clean(req.body.approved_sig)); }
+  if (req.body.approved_sig !== undefined) {
+    const chk = validateSigInput(req.body.approved_sig);
+    if (!chk.ok) return res.status(400).json({ error: chk.error });
+    sets.push('approved_sig = ?', "approved_at = datetime('now')"); params.push(chk.value);
+  }
   if (sets.length) {
     run(`UPDATE grn_vouchers SET ${sets.join(', ')} WHERE id = ?`, ...params, id);
   }
@@ -5302,14 +5329,29 @@ router.post('/min/:id/sign', requireCap('stores.issue'), guardMin, asyncHandler(
   const id = toInt(req.params.id);
   const note = get('SELECT * FROM min_notes WHERE id = ?', id);
   if (!note) return res.status(404).json({ error: 'MIN note not found' });
+  if ((req.body.approved_by !== undefined || req.body.approved_sig !== undefined) && !hasCap(req.user, 'stores.min.approve') && !isAdmin(req.user)) {
+    return res.status(403).json({ error: 'Segregation of duties: MIN approval signature requires stores.min.approve capability' });
+  }
   const sets = [];
   const params = [];
   if (req.body.requested_by !== undefined) { sets.push('requested_by = ?'); params.push(clean(req.body.requested_by)); }
-  if (req.body.requested_sig !== undefined) { sets.push('requested_sig = ?', 'requested_at = datetime("now")'); params.push(clean(req.body.requested_sig)); }
+  if (req.body.requested_sig !== undefined) {
+    const chk = validateSigInput(req.body.requested_sig);
+    if (!chk.ok) return res.status(400).json({ error: chk.error });
+    sets.push('requested_sig = ?', "requested_at = datetime('now')"); params.push(chk.value);
+  }
   if (req.body.approved_by !== undefined) { sets.push('approved_by = ?'); params.push(clean(req.body.approved_by)); }
-  if (req.body.approved_sig !== undefined) { sets.push('approved_sig = ?', 'approved_at = datetime("now")'); params.push(clean(req.body.approved_sig)); }
+  if (req.body.approved_sig !== undefined) {
+    const chk = validateSigInput(req.body.approved_sig);
+    if (!chk.ok) return res.status(400).json({ error: chk.error });
+    sets.push('approved_sig = ?', "approved_at = datetime('now')"); params.push(chk.value);
+  }
   if (req.body.received_by !== undefined) { sets.push('received_by = ?'); params.push(clean(req.body.received_by)); }
-  if (req.body.received_sig !== undefined) { sets.push('received_sig = ?', 'received_at = datetime("now")'); params.push(clean(req.body.received_sig)); }
+  if (req.body.received_sig !== undefined) {
+    const chk = validateSigInput(req.body.received_sig);
+    if (!chk.ok) return res.status(400).json({ error: chk.error });
+    sets.push('received_sig = ?', "received_at = datetime('now')"); params.push(chk.value);
+  }
   if (sets.length) {
     run(`UPDATE min_notes SET ${sets.join(', ')} WHERE id = ?`, ...params, id);
   }
@@ -5577,6 +5619,24 @@ function locationAtPlace(key) {
   return p && Number(storeLocations.resolveLegacyStoreId(p.id)) === ws ? Number(p.id) : null;
 }
 
+function resolveStoreLocationFromText(str) {
+  const raw = clean(str);
+  if (!raw) return null;
+  const upperRaw = raw.toUpperCase().trim();
+  const norm = upperRaw.replace(/[^A-Z0-9/ -]/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!norm) return null;
+  const locs = all('SELECT id, code, name FROM store_locations WHERE COALESCE(active, 1) = 1');
+  for (const l of locs) {
+    const code = String(l.code || '').toUpperCase().trim();
+    const name = String(l.name || '').toUpperCase().trim();
+    const bracketed = `[${code}] ${name}`;
+    if (upperRaw === bracketed || norm === code || norm === name || norm === `${code} ${name}`) {
+      return Number(l.id);
+    }
+  }
+  return null;
+}
+
 function endsOf(b) {
   const out = {};
   for (const side of ['from', 'to']) {
@@ -5623,17 +5683,21 @@ router.post('/mtn', requireCap('stores.mtn.edit'), chainPipeline.idempotencyGuar
   // Someone with no store at all (scope.reach's rule: no store context) writes notes as before -
   // between two outside places too - and the workshop rules decide what they then see.
   if (!mtnScope.isGlobal && (hasStoreContext(req.user) || fromLocId || toLocId)) {
-    // An end picked from the places list (Stage 2: w:<workshop>, loc:<id>) names its store location
-    // just as well as from_store_location_id does; without this a storekeeper using the picker was
-    // refused every transfer. A workshop with no location of its own names none.
-    const fromCheck = fromLocId || locationAtPlace(ends.from_place);
-    const toCheck = toLocId || locationAtPlace(ends.to_place);
-    const canFrom = fromCheck && mtnScope.canAccess(fromCheck, 'dispatch');
-    const canTo = toCheck && mtnScope.canAccess(toCheck, 'receive');
-    if (!canFrom && !canTo) {
-      return res.status(403).json({
-        error: 'Tenancy boundary violation: You must be assigned to either the origin or destination store location to transfer items.'
-      });
+    // An end picked from the places list (Stage 2: w:<workshop>, loc:<id>) or matching a physical
+    // store name/code names its store location just as well as from_store_location_id does.
+    // Pure non-store / paper transfers (neither end resolves to a physical store) do not cross a
+    // store tenancy boundary; when either end is a physical store, the user must be authorized to
+    // dispatch from the origin store or receive at the destination store.
+    const fromCheck = fromLocId || locationAtPlace(ends.from_place) || resolveStoreLocationFromText(ends.from_location);
+    const toCheck = toLocId || locationAtPlace(ends.to_place) || resolveStoreLocationFromText(ends.to_location);
+    if (fromCheck || toCheck) {
+      const canFrom = fromCheck && mtnScope.canAccess(fromCheck, 'dispatch');
+      const canTo = toCheck && mtnScope.canAccess(toCheck, 'receive');
+      if (!canFrom && !canTo) {
+        return res.status(403).json({
+          error: 'Tenancy boundary violation: You must be assigned to either the origin or destination store location to transfer items.'
+        });
+      }
     }
   }
 
@@ -5918,14 +5982,19 @@ router.post('/mtn/:id/dispatch', requireCap('stores.mtn.edit'), guardMtn, chainP
   if (!m) return res.status(404).json({ error: 'MTN not found' });
 
   const issueStoreScope = require('../lib/context').storeScopeFor(req.user);
-  const fromStoreId = m.from_store_location_id || m.from_store_id || m.workshop_id;
+  let fromStoreId = m.from_store_location_id || null;
+  if (!fromStoreId && (m.from_store_id || m.workshop_id)) {
+    const resolved = storeLocations.resolvePhysicalStore(m.from_store_id || m.workshop_id);
+    fromStoreId = resolved ? Number(resolved.id) : (m.from_store_id || m.workshop_id);
+  }
   const activeStoreId = (req.activeContext && req.activeContext.activeStoreId) || req.user.activeStoreId || (req.user.storeLocations && req.user.storeLocations[0] && req.user.storeLocations[0].id) || req.user.store_location_id;
 
-  if (!issueStoreScope.isGlobal) {
-    if (fromStoreId && activeStoreId && Number(fromStoreId) !== Number(activeStoreId)) {
+  if (!issueStoreScope.isGlobal && fromStoreId) {
+    const assignedOrigin = Array.isArray(issueStoreScope.storeIds) && issueStoreScope.storeIds.includes(Number(fromStoreId));
+    if (!assignedOrigin) {
       return res.status(403).json({ error: 'Only the origin store may dispatch this transfer.' });
     }
-    if (fromStoreId && !issueStoreScope.canAccess(fromStoreId, 'dispatch')) {
+    if (!issueStoreScope.canAccess(fromStoreId, 'dispatch')) {
       return res.status(403).json({ error: 'You do not have authorization to dispatch MTNs from this store location.' });
     }
   }
@@ -5975,14 +6044,19 @@ router.post('/mtn/:id/receive', requireCap('stores.mtn.edit'), guardMtn, asyncHa
   if (!m) return res.status(404).json({ error: 'MTN not found' });
 
   const receiveStoreScope = require('../lib/context').storeScopeFor(req.user);
-  const toStoreId = m.to_store_location_id || m.to_store_id;
+  let toStoreId = m.to_store_location_id || null;
+  if (!toStoreId && m.to_store_id) {
+    const resolved = storeLocations.resolvePhysicalStore(m.to_store_id);
+    toStoreId = resolved ? Number(resolved.id) : m.to_store_id;
+  }
   const activeStoreId = (req.activeContext && req.activeContext.activeStoreId) || req.user.activeStoreId || (req.user.storeLocations && req.user.storeLocations[0] && req.user.storeLocations[0].id) || req.user.store_location_id;
 
-  if (!receiveStoreScope.isGlobal) {
-    if (toStoreId && activeStoreId && Number(toStoreId) !== Number(activeStoreId)) {
+  if (!receiveStoreScope.isGlobal && toStoreId) {
+    const assignedDest = Array.isArray(receiveStoreScope.storeIds) && receiveStoreScope.storeIds.includes(Number(toStoreId));
+    if (!assignedDest) {
       return res.status(403).json({ error: 'Only the destination store may receive or accept this transfer.' });
     }
-    if (toStoreId && !receiveStoreScope.canAccess(toStoreId, 'receive')) {
+    if (!receiveStoreScope.canAccess(toStoreId, 'receive')) {
       return res.status(403).json({ error: 'You do not have authorization to receive MTNs addressed to this destination store.' });
     }
   }
@@ -6026,14 +6100,19 @@ router.post('/mtn/:id/accept', requireCap('stores.mtn.edit'), guardMtn, chainPip
   if (!m) return res.status(404).json({ error: 'MTN not found' });
 
   const receiveStoreScope = require('../lib/context').storeScopeFor(req.user);
-  const toStoreId = m.to_store_location_id || m.to_store_id;
+  let toStoreId = m.to_store_location_id || null;
+  if (!toStoreId && m.to_store_id) {
+    const resolved = storeLocations.resolvePhysicalStore(m.to_store_id);
+    toStoreId = resolved ? Number(resolved.id) : m.to_store_id;
+  }
   const activeStoreId = (req.activeContext && req.activeContext.activeStoreId) || req.user.activeStoreId || (req.user.storeLocations && req.user.storeLocations[0] && req.user.storeLocations[0].id) || req.user.store_location_id;
 
-  if (!receiveStoreScope.isGlobal) {
-    if (toStoreId && activeStoreId && Number(toStoreId) !== Number(activeStoreId)) {
+  if (!receiveStoreScope.isGlobal && toStoreId) {
+    const assignedDest = Array.isArray(receiveStoreScope.storeIds) && receiveStoreScope.storeIds.includes(Number(toStoreId));
+    if (!assignedDest) {
       return res.status(403).json({ error: 'Only the destination store may receive or accept this transfer.' });
     }
-    if (toStoreId && !receiveStoreScope.canAccess(toStoreId, 'receive')) {
+    if (!receiveStoreScope.canAccess(toStoreId, 'receive')) {
       return res.status(403).json({ error: 'You do not have authorization to accept MTNs addressed to this destination store.' });
     }
   }
@@ -6077,16 +6156,35 @@ router.post('/mtn/:id/sign', requireCap('stores.mtn.edit'), guardMtn, asyncHandl
   const id = toInt(req.params.id);
   const m = get('SELECT * FROM mtn WHERE id = ?', id);
   if (!m) return res.status(404).json({ error: 'MTN not found' });
+  if ((req.body.approved_by !== undefined || req.body.approved_sig !== undefined) && !hasCap(req.user, 'stores.mtn.approve') && !isAdmin(req.user)) {
+    return res.status(403).json({ error: 'Segregation of duties: MTN approval signature requires stores.mtn.approve capability' });
+  }
   const sets = [];
   const params = [];
   if (req.body.prepared_by !== undefined) { sets.push('prepared_by = ?'); params.push(clean(req.body.prepared_by)); }
-  if (req.body.prepared_sig !== undefined) { sets.push('prepared_sig = ?', 'prepared_at = datetime("now")'); params.push(clean(req.body.prepared_sig)); }
+  if (req.body.prepared_sig !== undefined) {
+    const chk = validateSigInput(req.body.prepared_sig);
+    if (!chk.ok) return res.status(400).json({ error: chk.error });
+    sets.push('prepared_sig = ?', "prepared_at = datetime('now')"); params.push(chk.value);
+  }
   if (req.body.approved_by !== undefined) { sets.push('approved_by = ?'); params.push(clean(req.body.approved_by)); }
-  if (req.body.approved_sig !== undefined) { sets.push('approved_sig = ?', 'approved_at = datetime("now")'); params.push(clean(req.body.approved_sig)); }
+  if (req.body.approved_sig !== undefined) {
+    const chk = validateSigInput(req.body.approved_sig);
+    if (!chk.ok) return res.status(400).json({ error: chk.error });
+    sets.push('approved_sig = ?', "approved_at = datetime('now')"); params.push(chk.value);
+  }
   if (req.body.received_by !== undefined) { sets.push('received_by = ?'); params.push(clean(req.body.received_by)); }
-  if (req.body.received_sig !== undefined) { sets.push('received_sig = ?', 'received_at = datetime("now")'); params.push(clean(req.body.received_sig)); }
+  if (req.body.received_sig !== undefined) {
+    const chk = validateSigInput(req.body.received_sig);
+    if (!chk.ok) return res.status(400).json({ error: chk.error });
+    sets.push('received_sig = ?', "received_at = datetime('now')"); params.push(chk.value);
+  }
   if (req.body.accepted_by !== undefined) { sets.push('accepted_by = ?'); params.push(clean(req.body.accepted_by)); }
-  if (req.body.accepted_sig !== undefined) { sets.push('accepted_sig = ?', 'accepted_at = datetime("now")'); params.push(clean(req.body.accepted_sig)); }
+  if (req.body.accepted_sig !== undefined) {
+    const chk = validateSigInput(req.body.accepted_sig);
+    if (!chk.ok) return res.status(400).json({ error: chk.error });
+    sets.push('accepted_sig = ?', "accepted_at = datetime('now')"); params.push(chk.value);
+  }
   if (sets.length) {
     run(`UPDATE mtn SET ${sets.join(', ')} WHERE id = ?`, ...params, id);
   }

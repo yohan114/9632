@@ -1185,7 +1185,7 @@ router.put('/services/:id', asyncHandler((req, res) => {
 // Void / Delete a service record safely:
 // Marks status='VOIDED', posts exact compensating return entries to stock_ledger for any issued
 // lubricants, removes filter stock_moves so shelf balances reconcile cleanly, and frees linked job_requests.
-router.delete('/services/:id', asyncHandler((req, res) => {
+router.delete('/services/:id', requireCap('services.delete'), asyncHandler((req, res) => {
   const id = toInt(req.params.id);
   const before = get('SELECT * FROM service_jobs WHERE id = ?', id);
   if (!before) return res.status(404).json({ error: 'Service not found' });

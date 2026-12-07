@@ -2623,11 +2623,13 @@
 
       let complianceMap = {};
       let complianceCodeMap = {};
-      api('/vehicle-documents/compliance-badges').then((res) => {
-        complianceMap = (res && res.by_asset_id) || {};
-        complianceCodeMap = (res && res.by_code) || {};
-        paintAllocComplianceBadges();
-      }).catch(() => {});
+      if (typeof canDo !== 'function' || canDo('vehicle_docs.view')) {
+        api('/vehicle-documents/compliance-badges').then((res) => {
+          complianceMap = (res && res.by_asset_id) || {};
+          complianceCodeMap = (res && res.by_code) || {};
+          paintAllocComplianceBadges();
+        }).catch(() => {});
+      }
 
       function findComplianceFor(assetId, code) {
         if (assetId && complianceMap[String(assetId)]) return complianceMap[String(assetId)];
