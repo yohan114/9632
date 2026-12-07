@@ -40,6 +40,7 @@ const evidencePhotos = require('../lib/evidence_photos');
 const reorderRebalance = require('../lib/reorder_rebalance');
 const storeLocations = require('../lib/store_locations');
 const pricingQueue = require('../lib/pricing_queue');
+const siteAttribution = require('../lib/site_attribution');
 
 // The store a list is narrowed to: the one asked for (the screens send X-Store-Location-Id), else
 // the person's own store. Someone in all-sites mode (head office, the Central Main Stores) who asks
@@ -3988,9 +3989,9 @@ function syncIssueToLedgers(issueId) {
       }
 
       run(`
-        INSERT INTO stock_ledger (product_id, kind, qty, balance_after, unit_price, asset_id, job_id, consumer, mr_no, txn_date, store_id, physical_store_id, source_issue_id)
-        VALUES (?, 'issue', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `, prodId, -Math.abs(iss.qty), newBal, price, assetId || null, iss.job_id || null, iss.purpose || iss.description, iss.min_no || 'Store Issue', iss.issue_date, iss.store_id || null, targetStoreId, iss.id);
+        INSERT INTO stock_ledger (product_id, kind, qty, balance_after, unit_price, asset_id, project_id, project_id_source, job_id, consumer, mr_no, txn_date, store_id, physical_store_id, source_issue_id)
+        VALUES (?, 'issue', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `, prodId, -Math.abs(iss.qty), newBal, price, assetId || null, iss.project_id || null, iss.project_id_source || null, iss.job_id || null, iss.purpose || iss.description, iss.min_no || 'Store Issue', iss.issue_date, iss.store_id || null, targetStoreId, iss.id);
       run('UPDATE products SET stock_qty = COALESCE(stock_qty, 0) - ? WHERE id = ?', Math.abs(iss.qty), prodId);
     }
   } else {
@@ -4047,9 +4048,9 @@ function syncIssueToLedgers(issueId) {
         }
 
         run(`
-          INSERT INTO general_item_txns (store_item_id, txn_type, qty, balance_after, unit_price, asset_id, job_id, ref, txn_date, store_id, physical_store_id, source_issue_id)
-          VALUES (?, 'issue', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `, storeItemId, -Math.abs(iss.qty), newBal, price, assetId || null, iss.job_id || null, iss.min_no || iss.purpose || 'Store Issue', iss.issue_date, iss.store_id || null, targetStoreId, iss.id);
+          INSERT INTO general_item_txns (store_item_id, txn_type, qty, balance_after, unit_price, asset_id, project_id, project_id_source, job_id, ref, txn_date, store_id, physical_store_id, source_issue_id)
+          VALUES (?, 'issue', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `, storeItemId, -Math.abs(iss.qty), newBal, price, assetId || null, iss.project_id || null, iss.project_id_source || null, iss.job_id || null, iss.min_no || iss.purpose || 'Store Issue', iss.issue_date, iss.store_id || null, targetStoreId, iss.id);
         run('UPDATE store_items SET balance = COALESCE(balance, 0) - ? WHERE id = ?', Math.abs(iss.qty), storeItemId);
       }
     }
@@ -4230,10 +4231,15 @@ router.post('/stock-issue', requireCap('stores.stock_issue'), asyncHandler((req,
 
     let physStoreId = fabStoreId || rec.physical_store_id || null;
     let legStoreId = isFabricationCard ? 1 : (rec.store_id || null);
+    const issSite = siteAttribution.resolveSiteAtDate(assetId, issueDate, {
+      explicitProjectId: toInt(ln.project_id || b.project_id),
+      jobCardId: jobId,
+      physicalStoreId: physStoreId,
+    });
     const info = run(
-      `INSERT INTO issues (asset_id, job_id, grn_id, store_item_id, description, qty, unit_price, issue_date, issued_by, category, category_id, min_id, min_no, purpose, physical_store_id, store_id)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      assetId, jobId, rec.grn_id, rec.store_item_id || null, rec.description, qty, linePrice, issueDate, issuedBy,
+      `INSERT INTO issues (asset_id, project_id, project_id_source, job_id, grn_id, store_item_id, description, qty, unit_price, issue_date, issued_by, category, category_id, min_id, min_no, purpose, physical_store_id, store_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      assetId, issSite.project_id, issSite.project_id_source, jobId, rec.grn_id, rec.store_item_id || null, rec.description, qty, linePrice, issueDate, issuedBy,
       cat.category, cat.category_id, minId, minNo, purposeText, physStoreId, legStoreId);
 
     // Was the cost already booked AT RECEIPT? That is specifically a source_type='grn' part —
@@ -4321,10 +4327,15 @@ router.post('/stock-issue', requireCap('stores.stock_issue'), asyncHandler((req,
       // The issue document.
       let physStoreId = fabStoreId || null;
       let legStoreId = isFabricationCard ? 1 : null;
+      const catIssSite = siteAttribution.resolveSiteAtDate(assetId, issueDate, {
+        explicitProjectId: toInt(ln.project_id || b.project_id),
+        jobCardId: jobId,
+        physicalStoreId: physStoreId,
+      });
       const info = run(
-        `INSERT INTO issues (asset_id, job_id, store_item_id, description, qty, unit_price, issue_date, issued_by, category, category_id, min_id, min_no, purpose, physical_store_id, store_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        assetId, jobId, item.source_table === 'store_items' ? item.source_id : null,
+        `INSERT INTO issues (asset_id, project_id, project_id_source, job_id, store_item_id, description, qty, unit_price, issue_date, issued_by, category, category_id, min_id, min_no, purpose, physical_store_id, store_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        assetId, catIssSite.project_id, catIssSite.project_id_source, jobId, item.source_table === 'store_items' ? item.source_id : null,
         item.name, qty, linePrice, issueDate, issuedBy, cat.category, cat.category_id, minId, minNo, clean(ln.note) || purposeText,
         physStoreId, legStoreId);
 
@@ -4920,11 +4931,17 @@ router.post('/issues', requireCap('stores.issue'), chainPipeline.idempotencyGuar
     if (mn && mn.chain_no) chainNo = mn.chain_no;
   }
 
+  const directIssSite = siteAttribution.resolveSiteAtDate(assetId, issueDate, {
+    explicitProjectId: toInt(b.project_id),
+    jobCardId: jobId,
+    physicalStoreId: physStoreId,
+  });
+
   const issueId = tx(() => {
     const info = run(
-      `INSERT INTO issues (asset_id, job_id, service_id, store_item_id, description, qty, unit_price, issue_date, issued_by, category, category_id, grn_id, mrn_line_id, chain_no, physical_store_id, store_id)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      assetId || null, jobId, serviceId, toInt(b.store_item_id), b.description, qty,
+      `INSERT INTO issues (asset_id, project_id, project_id_source, job_id, service_id, store_item_id, description, qty, unit_price, issue_date, issued_by, category, category_id, grn_id, mrn_line_id, chain_no, physical_store_id, store_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      assetId || null, directIssSite.project_id, directIssSite.project_id_source, jobId, serviceId, toInt(b.store_item_id), b.description, qty,
       unitPrice, issueDate, b.issued_by || null, cat.category, cat.category_id, grnId, mrnLineId, chainNo,
       physStoreId, legStoreId
     );
@@ -5160,11 +5177,16 @@ router.post('/min', requireCap('stores.issue'), chainPipeline.idempotencyGuard('
 
       let linePhysStoreId = isFabrication ? targetPhysStoreId : (it.physical_store_id != null && it.physical_store_id !== '' ? toInt(it.physical_store_id) : targetPhysStoreId);
       let lineLegStoreId = isFabrication ? 1 : (it.store_id != null && it.store_id !== '' ? toInt(it.store_id) : null);
+      const minIssSite = siteAttribution.resolveSiteAtDate(assetId, issueDate, {
+        explicitProjectId: toInt(it.project_id || b.project_id),
+        jobCardId: jobId,
+        physicalStoreId: linePhysStoreId,
+      });
       const ins = run(
-        `INSERT INTO issues (asset_id, job_id, store_item_id, description, qty, unit, unit_price,
+        `INSERT INTO issues (asset_id, project_id, project_id_source, job_id, store_item_id, description, qty, unit, unit_price,
                              issue_date, issued_by, category, category_id, min_id, min_no, purpose, chain_no, physical_store_id, store_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        assetId, jobId, sId, desc, q, unit, unitPrice,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        assetId, minIssSite.project_id, minIssSite.project_id_source, jobId, sId, desc, q, unit, unitPrice,
         issueDate, reqBy, catName, catId, minId, minNo, clean(it.purpose) || purpose, chainNo,
         linePhysStoreId, lineLegStoreId
       );

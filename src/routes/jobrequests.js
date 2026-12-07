@@ -199,6 +199,15 @@ router.post('/', requireCap('jobrequests.create', 'jobrequests.create_fabricatio
     workTarget, category, drawingRef, drawingPath, drawingFilename, costCentre, quantityOrSize, deliverTo,
     driverName, contactNo
   );
+  try {
+    if (assetId && meterReading) {
+      require('../lib/asset_meters').syncFromText(null, {
+        assetId,
+        meterText: meterReading,
+        dateStr: b.req_date || new Date().toISOString().slice(0, 10),
+      });
+    }
+  } catch (_) {}
   audit.record({ userId: req.user.id, entity: 'job_request', entityId: result.lastInsertRowid, action: 'create', after: { jr_no: jrNo } });
   // Raising a request is never blocked — transport must always be able to log a fault.
   // The one-open-card rule bites at approval, so flag it here as a heads-up instead.
@@ -384,6 +393,16 @@ router.patch('/:id', requireCap('jobrequests.edit'), asyncHandler((req, res) => 
        LEFT JOIN job_cards j ON j.id = r.job_id
        LEFT JOIN service_jobs s ON s.id = r.service_id
       WHERE r.id = ?`, id);
+
+  try {
+    if (updated && updated.asset_id && updated.meter_reading) {
+      require('../lib/asset_meters').syncFromText(null, {
+        assetId: updated.asset_id,
+        meterText: updated.meter_reading,
+        dateStr: updated.req_date || null,
+      });
+    }
+  } catch (_) {}
 
   res.json({
     request: updated,

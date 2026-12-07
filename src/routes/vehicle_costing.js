@@ -8,6 +8,7 @@ const { asyncHandler } = require('../lib/http');
 const emitter = require('../lib/emitter');
 const audit = require('../lib/audit');
 const breakdowns = require('../lib/billing/breakdowns');
+const siteAttribution = require('../lib/site_attribution');
 
 const router = express.Router();
 
@@ -385,42 +386,141 @@ router.get('/fleet-summary', requireAuth, requireModule('costing'), asyncHandler
     month = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
   }
 
-  const assets = all(`
-    SELECT a.id, a.code, a.registration, COALESCE(a.category, a.type) AS category, a.brand, a.type model, p.name project_name
-      FROM assets a
-      LEFT JOIN projects p ON p.id = COALESCE(a.current_project_id, a.home_project_id)
-     ORDER BY a.code
-  `);
+  let siteFilter = siteAttribution.parseStrictProjectFilter(req.query);
+  if (!siteFilter.specified && req.user && !req.user.isAllSitesMode && req.user.activeProjectId) {
+    siteFilter = { specified: true, projectId: Number(req.user.activeProjectId), subSiteId: null, invalid: false, raw: String(req.user.activeProjectId) };
+  }
 
-  // Grouped bulk queries for speed
+  const zeroTotals = {
+    total_hiring_revenue: 0,
+    total_repair_cost: 0,
+    total_service_cost: 0,
+    total_hydraulic_hose_cost: 0,
+    total_hydraulic_hose_verified_cost: 0,
+    total_diesel_cost: 0,
+    total_diesel_litres: 0,
+    total_driver_other_cost: 0,
+    total_driver_other_costs: 0,
+    total_expenses: 0,
+    total_net_profit: 0,
+    fleet_profit_margin_percent: 0,
+    total_breakdown_days: 0,
+    total_lost_hire_revenue: 0,
+    total_breakdown_impact: 0,
+    fleet_availability_percent: 100,
+  };
+
+  if (siteFilter.invalid) {
+    return res.json({
+      month,
+      project_id: null,
+      project_name: null,
+      filter_invalid: true,
+      totals: zeroTotals,
+      vehicles: [],
+    });
+  }
+
+  const filterPid = siteFilter.specified ? siteFilter.projectId : null;
+  const selectedProject = filterPid != null ? get('SELECT id, code, name FROM projects WHERE id = ?', filterPid) : null;
+  const txAssetIds = new Set();
+  const noteAsset = (id) => {
+    const n = Number(id);
+    if (Number.isInteger(n) && n > 0) txAssetIds.add(n);
+  };
+  const pArg = filterPid != null ? [filterPid] : [];
+
+  // Grouped bulk queries — strictly scoped by transaction-level project_id when site filter is active
   const directRevMap = new Map(
-    all(`SELECT asset_id, COALESCE(SUM(total_revenue), 0) AS r FROM vehicle_hiring_revenue WHERE month = ? GROUP BY asset_id`, month)
-      .map(x => [x.asset_id, x.r])
+    all(
+      `SELECT asset_id, COALESCE(SUM(total_revenue), 0) AS r
+         FROM vehicle_hiring_revenue
+        WHERE month = ?${filterPid != null ? ' AND project_id = ?' : ''}
+        GROUP BY asset_id`,
+      month, ...pArg
+    ).map((x) => { noteAsset(x.asset_id); return [x.asset_id, x.r]; })
   );
   const fleetBillRevMap = new Map(
-    all(`SELECT asset_id, ROUND(COALESCE(SUM(rental_amount_cents), 0) / 100.0, 2) AS r FROM fleet_bills WHERE period_key = ? AND status != 'VOID' GROUP BY asset_id`, month)
-      .map(x => [x.asset_id, x.r])
+    all(
+      `SELECT asset_id, ROUND(COALESCE(SUM(rental_amount_cents), 0) / 100.0, 2) AS r
+         FROM fleet_bills
+        WHERE period_key = ? AND status != 'VOID'${filterPid != null ? ' AND project_id = ?' : ''}
+        GROUP BY asset_id`,
+      month, ...pArg
+    ).map((x) => { noteAsset(x.asset_id); return [x.asset_id, x.r]; })
   );
   const hasLegacyBills = hasTable('bill_line_items') && hasTable('bills');
   const legacyBillRevMap = hasLegacyBills
     ? new Map(
-        all(`SELECT bli.asset_id, COALESCE(SUM(bli.net_amount), 0) AS r FROM bill_line_items bli JOIN bills b ON b.id = bli.bill_id WHERE strftime('%Y-%m', b.period_start) = ? GROUP BY bli.asset_id`, month)
-          .map(x => [x.asset_id, x.r])
+        all(
+          `SELECT bli.asset_id, COALESCE(SUM(bli.net_amount), 0) AS r
+             FROM bill_line_items bli
+             JOIN bills b ON b.id = bli.bill_id
+            WHERE strftime('%Y-%m', b.period_start) = ?${filterPid != null ? ' AND b.project_id = ?' : ''}
+            GROUP BY bli.asset_id`,
+          month, ...pArg
+        ).map((x) => { noteAsset(x.asset_id); return [x.asset_id, x.r]; })
       )
     : new Map();
 
   const issuesCostMap = new Map(
-    all(`SELECT asset_id, COALESCE(SUM(qty * COALESCE(unit_price, 0)), 0) AS c FROM issues WHERE strftime('%Y-%m', issue_date) = ? AND COALESCE(voided, 0) = 0 GROUP BY asset_id`, month)
-      .map(x => [x.asset_id, x.c])
+    all(
+      `SELECT asset_id, COALESCE(SUM(qty * COALESCE(unit_price, 0)), 0) AS c
+         FROM issues
+        WHERE strftime('%Y-%m', issue_date) = ?
+          AND service_id IS NULL
+          AND COALESCE(voided, 0) = 0${filterPid != null ? ' AND project_id = ?' : ''}
+        GROUP BY asset_id`,
+      month, ...pArg
+    ).map((x) => { noteAsset(x.asset_id); return [x.asset_id, x.c]; })
   );
   const jobPartsCostMap = new Map(
-    all(`SELECT jc.asset_id, COALESCE(SUM(jp.qty * COALESCE(jp.unit_price, 0)), 0) AS c FROM job_parts jp JOIN job_cards jc ON jc.id = jp.job_id WHERE strftime('%Y-%m', COALESCE(jc.completed_at, jc.started_at, jc.closed_at, jc.requested_at, jc.created_at)) = ? GROUP BY jc.asset_id`, month)
-      .map(x => [x.asset_id, x.c])
+    all(
+      `SELECT jc.asset_id, COALESCE(SUM(jp.qty * COALESCE(jp.unit_price, 0)), 0) AS c
+         FROM job_parts jp
+         JOIN job_cards jc ON jc.id = jp.job_id
+        WHERE strftime('%Y-%m', COALESCE(jc.completed_at, jc.started_at, jc.closed_at, jc.requested_at, jc.created_at)) = ?
+          AND COALESCE(jc.status, '') <> 'REJECTED'${filterPid != null ? ' AND jc.project_id = ?' : ''}
+        GROUP BY jc.asset_id`,
+      month, ...pArg
+    ).map((x) => { noteAsset(x.asset_id); return [x.asset_id, x.c]; })
   );
   const jobLabourCostMap = new Map(
-    all(`SELECT jc.asset_id, COALESCE(SUM(COALESCE(jl.amount, jl.hours * COALESCE(jl.rate, 0))), 0) AS c FROM job_labour jl JOIN job_cards jc ON jc.id = jl.job_id WHERE strftime('%Y-%m', COALESCE(jl.work_date, jc.completed_at, jc.started_at, jc.closed_at, jc.requested_at, jc.created_at)) = ? GROUP BY jc.asset_id`, month)
-      .map(x => [x.asset_id, x.c])
+    all(
+      `SELECT jc.asset_id, COALESCE(SUM(COALESCE(jl.amount, jl.hours * COALESCE(jl.rate, 0))), 0) AS c
+         FROM job_labour jl
+         JOIN job_cards jc ON jc.id = jl.job_id
+        WHERE strftime('%Y-%m', COALESCE(jl.work_date, jc.completed_at, jc.started_at, jc.closed_at, jc.requested_at, jc.created_at)) = ?
+          AND COALESCE(jc.status, '') <> 'REJECTED'${filterPid != null ? ' AND jc.project_id = ?' : ''}
+        GROUP BY jc.asset_id`,
+      month, ...pArg
+    ).map((x) => { noteAsset(x.asset_id); return [x.asset_id, x.c]; })
   );
+
+  // Service records strictly scoped by s.project_id
+  const serviceCostMap = new Map();
+  try {
+    const svcSql = `(
+      (SELECT COALESCE(SUM(COALESCE(NULLIF(sf.price, 0), fp.unit_price, 0) * COALESCE(sf.qty, 1)), 0)
+         FROM service_filters sf LEFT JOIN filter_prices fp ON fp.filter_no_norm = sf.filter_no_norm WHERE sf.service_id = s.id)
+      + (SELECT COALESCE(SUM(COALESCE(so.price, 0)), 0) FROM service_oils so WHERE so.service_id = s.id)
+      + (SELECT COALESCE(SUM(COALESCE(sp.amount, COALESCE(sp.qty, 1) * COALESCE(sp.rate, 0))), 0) FROM service_parts sp WHERE sp.service_id = s.id)
+      + COALESCE(s.labour_charge, 0) + COALESCE(s.sundry_amount, 0) + COALESCE(s.external_service_charge, 0)
+    )`;
+    for (const sr of all(
+      `SELECT s.asset_id,
+              ROUND(COALESCE(SUM(CASE WHEN (${svcSql}) > 0 THEN (${svcSql}) ELSE COALESCE(s.grand_total, 0) END), 0), 2) AS c
+         FROM service_jobs s
+        WHERE s.asset_id IS NOT NULL
+          AND COALESCE(s.status, 'ACTIVE') <> 'VOIDED'
+          AND substr(s.service_date, 1, 7) = ?${filterPid != null ? ' AND s.project_id = ?' : ''}
+        GROUP BY s.asset_id`,
+      month, ...pArg
+    )) {
+      noteAsset(sr.asset_id);
+      serviceCostMap.set(sr.asset_id, Number(sr.c) || 0);
+    }
+  } catch (_) {}
 
   const fuelCostMap = new Map(
     all(`
@@ -428,18 +528,21 @@ router.get('/fleet-summary', requireAuth, requireModule('costing'), asyncHandler
              COALESCE(SUM(fi.litres), 0) AS litres,
              COALESCE(SUM(${FUEL_TOTAL_COST_EXPR}), 0) AS cost
         FROM fuel_issues fi
-       WHERE strftime('%Y-%m', fi.issue_date) = ? AND COALESCE(fi.is_voided, fi.voided, 0) = 0
+        LEFT JOIN fuel_tanks ft ON CAST(ft.id AS TEXT) = CAST(COALESCE(fi.source_tank_id, fi.bulk_tank_id) AS TEXT)
+       WHERE strftime('%Y-%m', fi.issue_date) = ?
+         AND COALESCE(fi.is_voided, fi.voided, 0) = 0
+         ${filterPid != null ? 'AND COALESCE(ft.project_id, fi.target_project_id, fi.project_id, fi.source_project_id) = ?' : ''}
        GROUP BY fi.asset_id
-    `, month).map(x => [x.asset_id, x])
+    `, month, ...pArg).map((x) => { noteAsset(x.asset_id); return [x.asset_id, x]; })
   );
 
   const driverCostMap = new Map(
     all(`
       SELECT asset_id, COALESCE(SUM(COALESCE(amount, driver_salary + bata_ot + other_expenses)), 0) AS c
         FROM vehicle_driver_other_costs
-       WHERE month = ?
+       WHERE month = ?${filterPid != null ? ' AND project_id = ?' : ''}
        GROUP BY asset_id
-    `, month).map(x => [x.asset_id, x.c])
+    `, month, ...pArg).map((x) => { noteAsset(x.asset_id); return [x.asset_id, x.c]; })
   );
 
   let bdMetricsMap = new Map();
@@ -453,13 +556,50 @@ router.get('/fleet-summary', requireAuth, requireModule('costing'), asyncHandler
   try {
     const config = require('../config');
     if (config.hydraulicEnabled) {
-      hydFleetMap = require('../hydraulic/assetBridge').getFleetHydraulicCostMap(month);
+      hydFleetMap = require('../hydraulic/assetBridge').getFleetHydraulicCostMap(month, { projectId: filterPid });
+      for (const [aid, entry] of hydFleetMap.entries()) {
+        if (entry && (entry.count > 0 || entry.billed_total > 0)) noteAsset(aid);
+      }
     }
   } catch (_) {}
+
+  let assets;
+  if (filterPid != null) {
+    const txIds = [...txAssetIds];
+    if (txIds.length > 0) {
+      const marks = txIds.map(() => '?').join(',');
+      assets = all(`
+        SELECT a.id, a.code, a.registration, COALESCE(a.category, a.type) AS category, a.brand, a.type model,
+               a.current_project_id, p.name project_name
+          FROM assets a
+          LEFT JOIN projects p ON p.id = COALESCE(a.current_project_id, a.home_project_id)
+         WHERE a.current_project_id = ? OR a.id IN (${marks})
+         ORDER BY a.code
+      `, filterPid, ...txIds);
+    } else {
+      assets = all(`
+        SELECT a.id, a.code, a.registration, COALESCE(a.category, a.type) AS category, a.brand, a.type model,
+               a.current_project_id, p.name project_name
+          FROM assets a
+          LEFT JOIN projects p ON p.id = COALESCE(a.current_project_id, a.home_project_id)
+         WHERE a.current_project_id = ?
+         ORDER BY a.code
+      `, filterPid);
+    }
+  } else {
+    assets = all(`
+      SELECT a.id, a.code, a.registration, COALESCE(a.category, a.type) AS category, a.brand, a.type model,
+             a.current_project_id, p.name project_name
+        FROM assets a
+        LEFT JOIN projects p ON p.id = COALESCE(a.current_project_id, a.home_project_id)
+       ORDER BY a.code
+    `);
+  }
 
   const summaryRows = [];
   let fleetRevenue = 0;
   let fleetRepair = 0;
+  let fleetService = 0;
   let fleetDiesel = 0;
   let fleetDriverOther = 0;
   let fleetBreakdownDays = 0;
@@ -475,7 +615,8 @@ router.get('/fleet-summary', requireAuth, requireModule('costing'), asyncHandler
     const issuesCost = issuesCostMap.get(a.id) || 0;
     const jobPartsCost = jobPartsCostMap.get(a.id) || 0;
     const jobLabourCost = jobLabourCostMap.get(a.id) || 0;
-    const workshopRepair = Math.round((issuesCost + jobPartsCost + jobLabourCost) * 100) / 100;
+    const serviceCost = Math.round((serviceCostMap.get(a.id) || 0) * 100) / 100;
+    const workshopRepair = Math.round((issuesCost + jobPartsCost + jobLabourCost + serviceCost) * 100) / 100;
 
     const fuelRow = fuelCostMap.get(a.id) || { litres: 0, cost: 0 };
     const dieselLitres = Math.round((fuelRow.litres || 0) * 100) / 100;
@@ -505,10 +646,14 @@ router.get('/fleet-summary', requireAuth, requireModule('costing'), asyncHandler
 
     fleetRevenue += hiringRevenue;
     fleetRepair += repairCost;
+    fleetService += serviceCost;
     fleetDiesel += dieselCost;
     fleetDriverOther += driverOtherCost;
     fleetBreakdownDays += breakdownDays;
     fleetLostHireRevenue += lostHireRevenue;
+
+    const isCurrentAtFilterSite = filterPid == null ? true : Number(a.current_project_id || 0) === filterPid;
+    const siteAssignmentStatus = filterPid == null ? 'ALL' : (isCurrentAtFilterSite ? 'CURRENT' : 'TRANSFERRED_OUT');
 
     summaryRows.push({
       id: a.id,
@@ -518,9 +663,14 @@ router.get('/fleet-summary', requireAuth, requireModule('costing'), asyncHandler
       category: a.category,
       brand: a.brand,
       model: a.model,
-      project_name: a.project_name,
+      project_name: filterPid != null ? (selectedProject ? selectedProject.name : `Project #${filterPid}`) : a.project_name,
+      current_project_id: a.current_project_id || null,
+      current_project_name: a.project_name || 'Unassigned',
+      site_assignment_status: siteAssignmentStatus,
+      is_transferred_out: siteAssignmentStatus === 'TRANSFERRED_OUT',
       hiring_revenue: hiringRevenue,
       repair_cost: repairCost,
+      service_cost: serviceCost,
       hydraulic_hose_cost: hydEntry.billed_total,
       hydraulic_hose_verified_cost: hydVerified,
       hydraulic_hose_pending_cost: hydEntry.pending_total || 0,
@@ -555,9 +705,14 @@ router.get('/fleet-summary', requireAuth, requireModule('costing'), asyncHandler
 
   res.json({
     month,
+    project_id: filterPid,
+    project_name: selectedProject ? selectedProject.name : null,
+    current_assets_count: summaryRows.filter((r) => !r.is_transferred_out).length,
+    transferred_out_assets_count: summaryRows.filter((r) => r.is_transferred_out).length,
     totals: {
       total_hiring_revenue: Math.round(fleetRevenue * 100) / 100,
       total_repair_cost: Math.round(fleetRepair * 100) / 100,
+      total_service_cost: Math.round(fleetService * 100) / 100,
       total_hydraulic_hose_cost: Math.round(fleetHydraulicHose * 100) / 100,
       total_hydraulic_hose_verified_cost: Math.round(fleetHydraulicVerified * 100) / 100,
       total_diesel_cost: Math.round(fleetDiesel * 100) / 100,
@@ -663,12 +818,13 @@ const handlePostHiringRevenue = asyncHandler((req, res) => {
 
   const invoiceNo = clean(req.body.invoice_no);
   const notes = clean(req.body.notes);
+  const siteAttr = siteAttribution.resolveSiteAtDate(assetId, date, { explicitProjectId: projectId });
 
   const info = run(`
     INSERT INTO vehicle_hiring_revenue (
-      asset_id, date, month, project_id, hire_type, quantity, hire_rate, total_revenue, invoice_no, notes, created_by
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `, assetId, date, month, projectId, hireType, quantity, hireRate, totalRevenue, invoiceNo, notes, req.user.id);
+      asset_id, date, month, project_id, project_id_source, hire_type, quantity, hire_rate, total_revenue, invoice_no, notes, created_by
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `, assetId, date, month, siteAttr.project_id, siteAttr.project_id_source, hireType, quantity, hireRate, totalRevenue, invoiceNo, notes, req.user.id);
 
   audit.record({
     userId: req.user.id,
@@ -756,13 +912,14 @@ router.post('/driver-costs', requireAuth, requireModule('costing', 'add'), async
   if (!amount || amount <= 0) {
     amount = Math.round((driverSalary + bataOt + otherExpenses) * 100) / 100;
   }
+  const siteAttr = siteAttribution.resolveSiteAtDate(assetId, date, { explicitProjectId: projectId });
 
   const info = run(`
     INSERT INTO vehicle_driver_other_costs (
-      asset_id, date, month, project_id, cost_type, driver_name,
+      asset_id, date, month, project_id, project_id_source, cost_type, driver_name,
       driver_salary, bata_ot, other_expenses, amount, description, created_by
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `, assetId, date, month, projectId, costType, driverName,
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `, assetId, date, month, siteAttr.project_id, siteAttr.project_id_source, costType, driverName,
      driverSalary, bataOt, otherExpenses, amount, description, req.user.id);
 
   audit.record({

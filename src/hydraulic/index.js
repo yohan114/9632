@@ -175,6 +175,9 @@ async function init(opts = {}) {
     if (assetBridge && typeof assetBridge.autoSyncMachineLinks === 'function') {
       assetBridge.autoSyncMachineLinks();
     }
+    if (assetBridge && typeof assetBridge.backfillUnlinkedInternalInvoices === 'function') {
+      assetBridge.backfillUnlinkedInternalInvoices();
+    }
   } catch (e) {
     console.warn('[hydraulic] Asset bridge auto-sync warning:', e.message);
   }

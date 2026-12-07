@@ -73,64 +73,92 @@ router.get(
   const params = [];
 
   if (resolvedId) {
-    conds.push('u.asset_id = ?');
+    conds.push('m.asset_id = ?');
     params.push(resolvedId);
   }
   if (sourceFilter && sourceFilter !== 'ALL') {
-    conds.push('UPPER(u.source) = ?');
-    params.push(sourceFilter);
+    if (sourceFilter === 'RUNNING_CHART') {
+      conds.push("UPPER(m.source) IN ('RUNNING_CHART', 'DAILY_LOG')");
+    } else if (sourceFilter === 'MANUAL') {
+      conds.push("UPPER(m.source) IN ('MANUAL', 'MANUAL_ENTRY')");
+    } else {
+      conds.push('UPPER(m.source) = ?');
+      params.push(sourceFilter);
+    }
   }
   if (typeFilter && typeFilter !== 'ALL') {
-    conds.push('UPPER(u.meter_type) = ?');
+    conds.push('UPPER(m.meter_type) = ?');
     params.push(typeFilter);
   }
   if (search) {
-    conds.push('(UPPER(u.asset_code) LIKE UPPER(?) OR UPPER(u.asset_reg) LIKE UPPER(?) OR UPPER(u.notes) LIKE UPPER(?))');
-    params.push(`%${search}%`, `%${search}%`, `%${search}%`);
+    conds.push(
+      '(UPPER(m.asset_code) LIKE UPPER(?) OR UPPER(m.asset_reg) LIKE UPPER(?) OR UPPER(COALESCE(m.notes, \'\')) LIKE UPPER(?) OR UPPER(COALESCE(m.running_chart_no, \'\')) LIKE UPPER(?))'
+    );
+    params.push(`%${search}%`, `%${search}%`, `%${search}%`, `%${search}%`);
   }
 
   const where = conds.length ? `WHERE ${conds.join(' AND ')}` : '';
+  const hasRcTbl = hasTable('running_chart_entries') && hasTable('running_chart_imports');
+  const hasFiTbl = hasTable('fuel_issues');
+  const rcExpr = hasRcTbl
+    ? `(SELECT NULLIF(TRIM(rc.r_chart_no), '') FROM running_chart_entries rc
+         JOIN running_chart_imports rci ON rci.id = rc.import_id
+        WHERE rci.status = 'COMMITTED' AND rc.asset_id = u.asset_id AND rc.entry_date = substr(u.reading_date, 1, 10)
+          AND rc.r_chart_no IS NOT NULL AND TRIM(rc.r_chart_no) != ''
+        ORDER BY rc.id DESC LIMIT 1)`
+    : 'NULL';
+  const fiExpr = hasFiTbl
+    ? `(SELECT NULLIF(TRIM(fi.running_chart_no), '') FROM fuel_issues fi
+        WHERE fi.asset_id = u.asset_id AND substr(fi.issue_date, 1, 10) = substr(u.reading_date, 1, 10)
+          AND COALESCE(fi.voided, 0) = 0 AND COALESCE(fi.is_voided, 0) = 0
+          AND fi.running_chart_no IS NOT NULL AND TRIM(fi.running_chart_no) != ''
+        ORDER BY fi.id DESC LIMIT 1)`
+    : 'NULL';
 
   const rows = all(`
     SELECT * FROM (
-      SELECT CAST(mr.id AS TEXT) AS id,
-             mr.asset_id,
-             COALESCE(a.code, a.ec_code) AS asset_code,
-             a.registration AS asset_reg,
-             a.category AS asset_category,
-             mr.reading AS reading,
-             COALESCE(mr.meter_type, 'HOURS') AS meter_type,
-             mr.reading_date,
-             COALESCE(usr.full_name, usr.username, 'Operator') AS recorded_by_name,
-             UPPER(COALESCE(mr.source, 'MANUAL')) AS source,
-             mr.notes
-        FROM meter_readings mr
-        JOIN assets a ON a.id = mr.asset_id
-        LEFT JOIN users usr ON usr.id = mr.recorded_by
-      UNION ALL
-      SELECT fmr.id AS id,
-             fmr.asset_id,
-             COALESCE(a.code, a.ec_code, fmr.asset_code) AS asset_code,
-             a.registration AS asset_reg,
-             a.category AS asset_category,
-             fmr.meter_reading AS reading,
-             COALESCE(fmr.meter_type, 'HOURS') AS meter_type,
-             fmr.reading_date,
-             COALESCE(usr.full_name, usr.username, 'Pump Operator') AS recorded_by_name,
-             UPPER(COALESCE(fmr.source, 'FUEL_ISSUE')) AS source,
-             'Fuel System Reading' AS notes
-        FROM fuel_meter_readings fmr
-        LEFT JOIN assets a ON a.id = fmr.asset_id
-        LEFT JOIN users usr ON usr.id = fmr.recorded_by
-       WHERE NOT EXISTS (
-         SELECT 1 FROM meter_readings mr2
-          WHERE mr2.asset_id = fmr.asset_id
-            AND ABS(mr2.reading - fmr.meter_reading) < 0.1
-            AND substr(mr2.reading_date, 1, 10) = substr(fmr.reading_date, 1, 10)
-       )
-    ) u
+      SELECT u.*,
+             COALESCE(${rcExpr}, ${fiExpr}) AS running_chart_no
+        FROM (
+          SELECT CAST(mr.id AS TEXT) AS id,
+                 mr.asset_id,
+                 COALESCE(a.code, a.ec_code) AS asset_code,
+                 a.registration AS asset_reg,
+                 a.category AS asset_category,
+                 mr.reading AS reading,
+                 COALESCE(mr.meter_type, 'HOURS') AS meter_type,
+                 mr.reading_date,
+                 COALESCE(usr.full_name, usr.username, 'Operator') AS recorded_by_name,
+                 UPPER(COALESCE(mr.source, 'MANUAL')) AS source,
+                 mr.notes
+            FROM meter_readings mr
+            JOIN assets a ON a.id = mr.asset_id
+            LEFT JOIN users usr ON usr.id = mr.recorded_by
+          UNION ALL
+          SELECT fmr.id AS id,
+                 fmr.asset_id,
+                 COALESCE(a.code, a.ec_code, fmr.asset_code) AS asset_code,
+                 a.registration AS asset_reg,
+                 a.category AS asset_category,
+                 fmr.meter_reading AS reading,
+                 COALESCE(fmr.meter_type, 'HOURS') AS meter_type,
+                 fmr.reading_date,
+                 COALESCE(usr.full_name, usr.username, 'Pump Operator') AS recorded_by_name,
+                 UPPER(COALESCE(fmr.source, 'FUEL_ISSUE')) AS source,
+                 'Fuel System Reading' AS notes
+            FROM fuel_meter_readings fmr
+            LEFT JOIN assets a ON a.id = fmr.asset_id
+            LEFT JOIN users usr ON usr.id = fmr.recorded_by
+           WHERE NOT EXISTS (
+             SELECT 1 FROM meter_readings mr2
+              WHERE mr2.asset_id = fmr.asset_id
+                AND ABS(mr2.reading - fmr.meter_reading) < 0.1
+                AND substr(mr2.reading_date, 1, 10) = substr(fmr.reading_date, 1, 10)
+           )
+        ) u
+    ) m
     ${where}
-    ORDER BY u.reading_date DESC, u.reading DESC
+    ORDER BY m.reading_date DESC, m.reading DESC
     LIMIT ?
   `, ...params, limit);
 
@@ -197,14 +225,12 @@ router.post(
         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
       `, `mr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, asset.id, asset.code || asset.ec_code, reading, meterType, readingDate, fmrSource, actorId);
 
-      run(`
-        UPDATE assets
-           SET current_hours = CASE
-                 WHEN current_hours IS NULL OR current_hours < ? THEN ?
-                 ELSE current_hours
-               END
-         WHERE id = ?
-      `, reading, reading, asset.id);
+      require('../lib/asset_meters').syncAssetMeterSnapshot(null, {
+        assetId: asset.id,
+        value: reading,
+        unit: meterType,
+        dateStr: readingDate,
+      });
     });
 
     audit.record({
@@ -240,8 +266,18 @@ router.get(
   }),
   asyncHandler((req, res) => {
     const date = clean(req.query.date);
-    const condSql = date ? 'WHERE substr(c.condition_date, 1, 10) = ?' : '';
-    const params = date ? [date] : [];
+    const statusFilter = clean(req.query.status).toUpperCase();
+    const whereClauses = [];
+    const params = [];
+    if (date) {
+      whereClauses.push('substr(c.condition_date, 1, 10) = ?');
+      params.push(date);
+    }
+    if (statusFilter) {
+      whereClauses.push('UPPER(c.state) = ?');
+      params.push(statusFilter);
+    }
+    const condSql = whereClauses.length ? `WHERE ${whereClauses.join(' AND ')}` : '';
 
     const hasLegacyDc = hasTable('daily_conditions');
     const fuelDcSql = `
@@ -255,6 +291,7 @@ router.get(
                0 AS hours_worked,
                fdc.location AS project_name,
                COALESCE(u.full_name, u.username, 'Site Operator') AS recorded_by_name,
+               fdc.breakdown_reason AS reason,
                fdc.breakdown_reason AS notes
           FROM fuel_daily_conditions fdc
           LEFT JOIN assets a ON a.id = fdc.asset_id
@@ -272,6 +309,7 @@ router.get(
                dc.hours_worked,
                p.name AS project_name,
                COALESCE(u.full_name, u.username) AS recorded_by_name,
+               dc.notes AS reason,
                dc.notes
           FROM daily_conditions dc
           JOIN assets a ON a.id = dc.asset_id
@@ -288,7 +326,7 @@ router.get(
       ) c
       ${condSql}
       ORDER BY c.condition_date DESC, c.asset_code ASC
-      LIMIT 200
+      LIMIT 500
     `, ...params);
 
     res.json({ date: date || 'ALL', rows });

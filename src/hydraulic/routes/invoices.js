@@ -507,6 +507,40 @@ function setInvoiceW1JobCard(invoiceId, w1JobCardId) {
     } catch (_) {}
 }
 
+function parseW1ProjectId(body) {
+    if (!body) return null;
+    const raw = body.w1ProjectId ?? body.w1_project_id ?? body.project_id ?? body.projectId;
+    if (raw === undefined || raw === null || raw === '') return null;
+    const n = parseInt(raw, 10);
+    return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+function stampInvoiceW1Project(invoiceId, { explicitProjectId = null, w1JobCardId = null, machineId = null, invoiceDate = null, isInternal = false } = {}) {
+    try {
+        const cols = connection._db.prepare('PRAGMA table_info(Invoices)').all();
+        if (!cols.some((c) => c.name === 'W1ProjectID')) return;
+        let assetId = null;
+        if (machineId != null) {
+            const m = connection._db.prepare('SELECT W1AssetID FROM Machines WHERE MachineID = ?').get(Number(machineId));
+            if (m && m.W1AssetID) assetId = Number(m.W1AssetID);
+        }
+        if (!isInternal && !assetId && !w1JobCardId && !explicitProjectId) {
+            connection._db.prepare("UPDATE Invoices SET W1ProjectID = NULL, W1ProjectSource = 'unassigned' WHERE InvoiceID = ?").run(invoiceId);
+            return;
+        }
+        const siteAttribution = require('../../lib/site_attribution');
+        const d = invoiceDate instanceof Date
+            ? invoiceDate.toISOString().slice(0, 10)
+            : (invoiceDate ? String(invoiceDate).slice(0, 10) : new Date().toISOString().slice(0, 10));
+        const attr = siteAttribution.resolveSiteAtDate(assetId, d, {
+            explicitProjectId: explicitProjectId != null ? Number(explicitProjectId) : null,
+            jobCardId: w1JobCardId || null,
+        });
+        connection._db.prepare('UPDATE Invoices SET W1ProjectID = ?, W1ProjectSource = ? WHERE InvoiceID = ?')
+            .run(attr.project_id, attr.project_id_source, invoiceId);
+    } catch (_) {}
+}
+
 // Column list + value tuple shared by draft insert and finalize.
 
 function invoiceHeaderColumns() {
@@ -600,6 +634,13 @@ router.post('/api/invoices/draft', async (req, res) => {
                         }
                     } catch (_) {}
                 }
+                stampInvoiceW1Project(invId, {
+                    explicitProjectId: parseW1ProjectId(body),
+                    w1JobCardId: parseW1JobCardId(body),
+                    machineId: ownership.machineId,
+                    invoiceDate: invDate,
+                    isInternal: ownership.isInternal,
+                });
                 return { invoiceId: invId, invoiceNo };
             }
 
@@ -611,7 +652,15 @@ router.post('/api/invoices/draft', async (req, res) => {
             );
             const invoiceId = await resolveInvoiceIdByNo(invoiceNo);
             await insertItems(invoiceId, items, totals.lineAmounts, null, { isWarranty: warranty.isWarranty === 1 });
-            setInvoiceW1JobCard(invoiceId, parseW1JobCardId(body));
+            const w1JidNew = parseW1JobCardId(body);
+            setInvoiceW1JobCard(invoiceId, w1JidNew);
+            stampInvoiceW1Project(invoiceId, {
+                explicitProjectId: parseW1ProjectId(body),
+                w1JobCardId: w1JidNew,
+                machineId: ownership.machineId,
+                invoiceDate: invDate,
+                isInternal: ownership.isInternal,
+            });
             return { invoiceId, invoiceNo };
         });
 
@@ -734,7 +783,15 @@ router.post('/api/invoices/finalize', async (req, res) => {
                         `UPDATE Invoices SET InvoiceDate = ${sql.dbDate(invDate)}, PONo = ${sql.q(body.poNo)}, PODate = ${sql.dbDate(body.poDate)}, DeliveryDate = ${sql.dbDate(body.deliveryDate)}, BilledToName = ${sql.q(body.billedToName)}, BilledToAddress = ${sql.q(body.billedToAddress)}, DeliveredToName = ${sql.q(body.deliveredToName)}, DeliveredToAddress = ${sql.q(body.deliveredToAddress)}, SubTotal = ${totals.subTotal}, SSCLRate = ${totals.ssclRate}, SSCLAmount = ${totals.ssclAmount}, VATRate = ${totals.vatRate}, VATAmount = ${totals.vatAmount}, Discount = ${totals.discount}, RoundOff = ${totals.roundOff}, GrandTotal = ${totals.grandTotal}, Status = 'Finalized', PaymentStatus = '${finalPaymentStatus}', TechChargePaid = ${initialTechChargePaid}, FinalizedAt = Now(), CustomerID = ${ownership.customerId != null ? ownership.customerId : 'NULL'}, MachineID = ${ownership.machineId != null ? ownership.machineId : 'NULL'}, IsInternal = ${ownership.isInternal ? 1 : 0}, SiteID = ${body.siteId ? sql.q(body.siteId) : "'main'"}, IsWarranty = ${warranty.isWarranty}, WarrantyFaultType = ${warranty.isWarranty && warranty.faultType ? sql.q(warranty.faultType) : 'NULL'}, PayTechnicianLabour = ${warranty.isWarranty ? warranty.payTechnicianLabour : 1}, OriginalInvoiceID = ${warranty.isWarranty && warranty.originalInvoiceId ? sql.n(warranty.originalInvoiceId) : 'NULL'}, OriginalInvoiceNo = ${warranty.isWarranty && warranty.originalInvoiceNo ? sql.q(warranty.originalInvoiceNo) : 'NULL'}, WarrantyNotes = ${warranty.isWarranty && warranty.warrantyNotes ? sql.q(warranty.warrantyNotes) : 'NULL'} WHERE InvoiceID = ${invoiceId}`
                     );
                 }
-                setInvoiceW1JobCard(invoiceId, parseW1JobCardId(body));
+                const w1JidFin = parseW1JobCardId(body);
+                setInvoiceW1JobCard(invoiceId, w1JidFin);
+                stampInvoiceW1Project(invoiceId, {
+                    explicitProjectId: parseW1ProjectId(body),
+                    w1JobCardId: w1JidFin,
+                    machineId: ownership.machineId,
+                    invoiceDate: invDate,
+                    isInternal: ownership.isInternal,
+                });
                 markWarrantyOverheadStatus(invoiceId, warranty);
 
                 // Post the sale / warranty expense to the ledger. If ledger posting fails, it throws and unwinds!

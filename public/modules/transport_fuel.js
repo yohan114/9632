@@ -29,6 +29,75 @@
     return Number(val).toLocaleString(undefined, { minimumFractionDigits: dec, maximumFractionDigits: dec });
   }
 
+  function computeActualConsumptionClient({ running, fuelLitres, basis, standardNormRaw = null, recommendedLitres = null }) {
+    const b = String(basis || '').toLowerCase() === 'km' ? 'km' : 'hr';
+    const unit = b === 'km' ? 'km/L' : 'L/hr';
+    const runUnit = b === 'km' ? 'km' : 'hr';
+    const runNum = running != null && running !== '' ? Number(running) : null;
+    const fuelNum = fuelLitres != null && fuelLitres !== '' ? Number(fuelLitres) : null;
+
+    let actual = null;
+    if (Number.isFinite(runNum) && runNum > 0 && Number.isFinite(fuelNum) && fuelNum > 0) {
+      const raw = b === 'km' ? (runNum / fuelNum) : (fuelNum / runNum);
+      if (Number.isFinite(raw) && raw > 0) actual = Math.round(raw * 100) / 100;
+    }
+
+    let std = null;
+    const rawNorm = standardNormRaw != null && standardNormRaw !== '' ? Number(standardNormRaw) : null;
+    if (Number.isFinite(rawNorm) && rawNorm > 0) {
+      const disp = b === 'km' ? (1 / rawNorm) : rawNorm;
+      if (Number.isFinite(disp) && disp > 0) std = Math.round(disp * 100) / 100;
+    } else if (Number.isFinite(runNum) && runNum > 0 && recommendedLitres != null && Number(recommendedLitres) > 0) {
+      const rec = Number(recommendedLitres);
+      const disp = b === 'km' ? (runNum / rec) : (rec / runNum);
+      if (Number.isFinite(disp) && disp > 0) std = Math.round(disp * 100) / 100;
+    }
+
+    let status = 'NA';
+    let overPct = null;
+    if (actual != null) {
+      if (std == null || std <= 0) {
+        status = 'NO_STANDARD';
+      } else {
+        const overRatio = b === 'km' ? (std / actual) - 1 : (actual / std) - 1;
+        overPct = Number.isFinite(overRatio) ? Math.round(overRatio * 1000) / 10 : null;
+        if (overRatio > 0.15) status = 'HIGH';
+        else if (overRatio > 0.001) status = 'WATCH';
+        else status = 'NORMAL';
+      }
+    }
+
+    return {
+      basis: b,
+      unit,
+      runningUnit: runUnit,
+      totalRunning: Number.isFinite(runNum) && runNum > 0 ? Math.round(runNum * 10) / 10 : null,
+      fuelLitres: Number.isFinite(fuelNum) && fuelNum > 0 ? Math.round(fuelNum * 100) / 100 : null,
+      actual,
+      display: actual != null ? `${actual.toFixed(2)} ${unit}` : '—',
+      standard: std,
+      standardDisplay: std != null ? `${std.toFixed(2)} ${unit}` : '—',
+      overPct,
+      status,
+    };
+  }
+
+  function consumptionStatusBadge(status, overPct) {
+    if (status === 'HIGH') {
+      return `<span class="badge danger" style="background:#dc2626;color:#fff;font-size:10px">HIGH${overPct != null ? ` (+${fmtNum(overPct, 1)}%)` : ''}</span>`;
+    }
+    if (status === 'WATCH') {
+      return `<span class="badge warn" style="background:#d97706;color:#fff;font-size:10px">ABOVE NORM${overPct != null ? ` (+${fmtNum(overPct, 1)}%)` : ''}</span>`;
+    }
+    if (status === 'NORMAL') {
+      return '<span class="badge ok" style="background:#059669;color:#fff;font-size:10px">NORMAL</span>';
+    }
+    if (status === 'NO_STANDARD') {
+      return '<span class="badge" style="background:#64748b;color:#fff;font-size:10px">NO STD</span>';
+    }
+    return '';
+  }
+
   function fmtLkr(val) {
     return 'Rs ' + Number(val || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   }
@@ -483,6 +552,11 @@
     dateInp.onchange = loadTariff;
     priceRsInp.oninput = () => { priceEdited = priceRsInp.value.trim() !== ''; };
 
+    const pdFaultyChk = modal.querySelector('#pd_meter_faulty');
+    const pdFaultWrap = modal.querySelector('#pd_fault_reason_wrap');
+    const pdFaultReasonInp = modal.querySelector('#pd_meter_fault_reason');
+    const pdMeterInp = modal.querySelector('#pd_meter');
+
     function updateVariancePreview() {
       const l = Number(litresInp.value || 0);
       if (!l || l <= 0) {
@@ -490,6 +564,44 @@
         return;
       }
       varBanner.style.display = 'block';
+
+      const basis = reqRow.consumption_basis === 'km' || (!reqRow.consumption_basis && reqRow.meter_type === 'KM') ? 'km' : 'hr';
+      const isFaulty = !!(pdFaultyChk && pdFaultyChk.checked);
+      const enteredMeter = !isFaulty && pdMeterInp && pdMeterInp.value !== '' ? Number(pdMeterInp.value) : null;
+      const prevM = reqRow.prev_meter_reading != null ? Number(reqRow.prev_meter_reading) : null;
+      let effRunning = null;
+      if (!isFaulty && Number.isFinite(enteredMeter) && Number.isFinite(prevM) && enteredMeter > prevM) {
+        effRunning = Math.round((enteredMeter - prevM) * 10) / 10;
+      } else if (reqRow.approx_km != null && Number(reqRow.approx_km) > 0) {
+        effRunning = Number(reqRow.approx_km);
+      }
+
+      const ac = computeActualConsumptionClient({
+        running: effRunning,
+        fuelLitres: l,
+        basis,
+        standardNormRaw: reqRow.consumption_norm,
+        recommendedLitres: recLitres,
+      });
+
+      const formulaTxt = ac.actual != null
+        ? (ac.basis === 'km'
+          ? `${fmtNum(ac.totalRunning, 1)} km ÷ ${fmtNum(ac.fuelLitres, 1)} L`
+          : `${fmtNum(ac.fuelLitres, 1)} L ÷ ${fmtNum(ac.totalRunning, 1)} hr`)
+        : 'Enter valid running delta & fuel qty';
+      const acColor = ac.status === 'HIGH' ? '#dc2626' : (ac.status === 'NORMAL' ? '#059669' : (ac.status === 'WATCH' ? '#d97706' : 'inherit'));
+      const acLineHtml = `
+        <div style="margin-top:6px;padding-top:6px;border-top:1px dashed rgba(15,23,42,0.18);display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px">
+          <div>
+            <b>Actual Consumption${isFullTank ? ' (Full Tank)' : ''}:</b>
+            <span style="font-weight:800;color:${acColor};margin-left:4px">${esc(ac.display)}</span>
+            ${ac.standard != null ? `<span class="muted" style="margin-left:6px">(Std: ${esc(ac.standardDisplay)})</span>` : ''}
+            ${consumptionStatusBadge(ac.status, ac.overPct)}
+          </div>
+          <span class="muted" style="font-size:11px">${esc(formulaTxt)}</span>
+        </div>
+      `;
+
       if (recLitres != null && recLitres > 0) {
         const diff = Math.round((l - recLitres) * 10) / 10;
         const pct = Math.round(((l - recLitres) / recLitres) * 1000) / 10;
@@ -497,20 +609,17 @@
         const under = l < recLitres * 0.65;
         varBanner.style.background = over ? 'rgba(220,38,38,0.12)' : (under ? 'rgba(245,158,11,0.12)' : 'rgba(16,185,129,0.1)');
         varBanner.style.border = over ? '1px solid #dc2626' : (under ? '1px solid #d97706' : '1px solid rgba(16,185,129,0.35)');
-        varBanner.innerHTML = `${over ? '🚨 <b>CROSS-CHECK WARNING:</b> Exceeds recommended fuel by ' : (under ? '⚠️ <b>LOW FILL NOTICE:</b> Below recommended by ' : '✅ <b>CROSS-CHECK OK:</b> Variance vs Recommended: ')}<b>${diff > 0 ? '+' : ''}${fmtNum(diff, 1)} L (${pct > 0 ? '+' : ''}${fmtNum(pct, 1)}%)</b>`;
+        varBanner.innerHTML = `${over ? '🚨 <b>CROSS-CHECK WARNING:</b> Exceeds recommended fuel by ' : (under ? '⚠️ <b>LOW FILL NOTICE:</b> Below recommended by ' : '✅ <b>CROSS-CHECK OK:</b> Variance vs Recommended: ')}<b>${diff > 0 ? '+' : ''}${fmtNum(diff, 1)} L (${pct > 0 ? '+' : ''}${fmtNum(pct, 1)}%)</b>${acLineHtml}`;
       } else {
         varBanner.style.background = 'rgba(100,116,139,0.1)';
         varBanner.style.border = '1px solid rgba(100,116,139,0.3)';
-        varBanner.innerHTML = `ℹ️ Issuing <b>${fmtNum(l, 1)} L</b> against request <b>${esc(reqRow.request_no)}</b> (No vehicle consumption norm configured).`;
+        varBanner.innerHTML = `ℹ️ Issuing <b>${fmtNum(l, 1)} L</b> against request <b>${esc(reqRow.request_no)}</b> (No vehicle consumption norm configured).${acLineHtml}`;
       }
     }
     litresInp.oninput = updateVariancePreview;
+    if (pdMeterInp) pdMeterInp.oninput = updateVariancePreview;
     updateVariancePreview();
 
-    const pdFaultyChk = modal.querySelector('#pd_meter_faulty');
-    const pdFaultWrap = modal.querySelector('#pd_fault_reason_wrap');
-    const pdFaultReasonInp = modal.querySelector('#pd_meter_fault_reason');
-    const pdMeterInp = modal.querySelector('#pd_meter');
     if (pdFaultyChk) {
       pdFaultyChk.onchange = () => {
         const isFaulty = pdFaultyChk.checked;
@@ -519,6 +628,7 @@
           pdMeterInp.disabled = isFaulty;
           if (isFaulty) pdMeterInp.value = '';
         }
+        updateVariancePreview();
       };
     }
 
@@ -1376,9 +1486,15 @@
               <input type="date" id="tfcc_from" class="input sm">
               <input type="date" id="tfcc_to" class="input sm">
               <input type="text" id="tfcc_search" class="input sm" placeholder="Search Req, Issue, Vehicle, Chart...">
-              <button class="btn sm" id="tfcc_export" style="background:#0f766e;color:#fff">📥 Export Excel (.xlsx)</button>
+              <button type="button" class="btn sm" id="tfcc_print">🖨️ Print / PDF</button>
+              <button type="button" class="btn sm" id="tfcc_export" style="background:#0f766e;color:#fff">📥 Export Excel (.xlsx)</button>
             </div>
           </div>
+
+          <div id="tfcc_audit_summary" class="tf-audit-summary-box">
+            <div class="muted" style="font-size:12px">Loading Cross-Check &amp; Variance Audit summary...</div>
+          </div>
+
           <div style="overflow-x:auto">
             <table class="table" style="width:100%;font-size:12px">
               <thead>
@@ -1387,16 +1503,17 @@
                   <th>Site &amp; Pump/Station</th>
                   <th>Vehicle &amp; Chart #</th>
                   <th>Meter Movement</th>
-                  <th style="text-align:right">Approx KM/Hr</th>
+                  <th style="text-align:right">Total Running</th>
                   <th style="text-align:right">Recommended</th>
                   <th style="text-align:right">Requested</th>
-                  <th style="text-align:right">Actual Issued</th>
+                  <th style="text-align:right">Actual / Full Tank</th>
+                  <th style="text-align:right">Actual Consumption</th>
                   <th style="text-align:right">Variance</th>
                   <th>Cross-Check Flag</th>
                 </tr>
               </thead>
               <tbody id="tfcc_tbody">
-                <tr><td colspan="10" class="muted" style="text-align:center;padding:24px">Loading cross-check report...</td></tr>
+                <tr><td colspan="11" class="muted" style="text-align:center;padding:24px">Loading cross-check report...</td></tr>
               </tbody>
             </table>
           </div>
@@ -1422,17 +1539,88 @@
       qs('#tfcc_export', box).onclick = () => {
         window.open(`/api/fuel/cross-check.xlsx?${buildQuery()}`, '_blank');
       };
+      qs('#tfcc_print', box).onclick = () => {
+        window.open(`/api/fuel/cross-check/print.html?${buildQuery()}`, '_blank');
+      };
+
+      function renderAuditSummaryBox(summary) {
+        const sumEl = qs('#tfcc_audit_summary', box);
+        if (!sumEl) return;
+        const s = summary || {};
+        const ac = s.actualConsumption || {};
+        const km = ac.km || null;
+        const hr = ac.hr || null;
+
+        const renderBucketLine = (title, bucket) => {
+          if (!bucket) return '';
+          const statusCls = bucket.status === 'HIGH' ? 'high' : (bucket.status === 'NORMAL' ? 'ok' : (bucket.status === 'WATCH' ? 'watch' : ''));
+          const valCls = bucket.status === 'HIGH' ? 'high' : (bucket.status === 'NORMAL' ? 'ok' : (bucket.status === 'WATCH' ? 'watch' : ''));
+          const inputsBreakdown = bucket.validCount > 0
+            ? (bucket.basis === 'km'
+              ? `Total Running: <b>${fmtNum(bucket.totalRunning, 1)} km</b> ÷ Fuel Qty: <b>${fmtNum(bucket.totalFuelLitres, 1)} L</b> (${bucket.validCount} issue${bucket.validCount === 1 ? '' : 's'})`
+              : `Fuel Qty: <b>${fmtNum(bucket.totalFuelLitres, 1)} L</b> ÷ Total Running: <b>${fmtNum(bucket.totalRunning, 1)} hr</b> (${bucket.validCount} issue${bucket.validCount === 1 ? '' : 's'})`)
+            : 'Requires positive Total Running &amp; Fuel / Full Tank Qty (guarded against zero/missing values)';
+          const fullTankHelper = bucket.fullTankCount > 0
+            ? `<div class="muted" style="font-size:11px;margin-top:2px">⛽ Full Tank Subset (${bucket.fullTankCount}): <b>${esc(bucket.fullTankActualConsumptionDisplay)}</b> (${bucket.basis === 'km' ? `${fmtNum(bucket.fullTankRunning, 1)} km ÷ ${fmtNum(bucket.fullTankFuelLitres, 1)} L` : `${fmtNum(bucket.fullTankFuelLitres, 1)} L ÷ ${fmtNum(bucket.fullTankRunning, 1)} hr`})</div>`
+            : '';
+
+          return `
+            <div class="tf-audit-line tf-audit-line-actual ${statusCls}" data-actual-consumption-line="${esc(bucket.basis)}">
+              <div>
+                <div style="font-weight:700;display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                  <span>⛽ ${esc(title)}</span>
+                  ${consumptionStatusBadge(bucket.status, bucket.overPct)}
+                </div>
+                <div class="muted" style="font-size:11.5px;margin-top:2px">${inputsBreakdown}</div>
+                ${fullTankHelper}
+              </div>
+              <div style="text-align:right">
+                <div class="tf-cons-val ${valCls}">${esc(bucket.actualConsumptionDisplay || '—')}</div>
+                <div class="muted" style="font-size:11px">Standard / Expected: <b>${esc(bucket.standardConsumptionDisplay || '—')}</b></div>
+              </div>
+            </div>
+          `;
+        };
+
+        sumEl.innerHTML = `
+          <div class="tf-audit-lines">
+            <div class="tf-audit-line" style="border-bottom:1px dashed var(--border);padding-bottom:8px">
+              <div>
+                <b>Cross-Check &amp; Variance Audit Totals</b>
+                <span class="muted" style="font-size:11.5px;margin-left:6px">(${s.fulfilledCount || 0} fulfilled · ${s.fullTankCount || 0} Full Tank · ${s.flaggedCount || 0} flagged)</span>
+              </div>
+              <div style="display:flex;gap:14px;flex-wrap:wrap;font-size:12px">
+                <span>Recommended: <b style="color:#0369a1">${fmtNum(s.totalRecommendedLitres || 0, 1)} L</b></span>
+                <span>Actual Issued / Full Tank: <b>${fmtNum(s.totalActualLitres || 0, 1)} L</b></span>
+                <span>Net Variance: <b style="color:${(s.netVarianceLitres || 0) > 0 ? '#dc2626' : '#059669'}">${(s.netVarianceLitres || 0) > 0 ? '+' : ''}${fmtNum(s.netVarianceLitres || 0, 1)} L</b></span>
+              </div>
+            </div>
+            ${renderBucketLine('Actual Consumption — Vehicles (km/L)', km)}
+            ${renderBucketLine('Actual Consumption — Machinery (L/hr)', hr)}
+          </div>
+        `;
+      }
 
       async function loadCrossCheck() {
         const tbody = qs('#tfcc_tbody', box);
         try {
           const res = await api(`/fuel/cross-check?${buildQuery()}`);
+          renderAuditSummaryBox(res.summary);
           const rows = res.rows || [];
           if (!rows.length) {
-            tbody.innerHTML = '<tr><td colspan="10" class="muted" style="text-align:center;padding:24px">No cross-check records found for this filter.</td></tr>';
+            tbody.innerHTML = '<tr><td colspan="11" class="muted" style="text-align:center;padding:24px">No cross-check records found for this filter.</td></tr>';
             return;
           }
-          tbody.innerHTML = rows.map((r) => `
+          tbody.innerHTML = rows.map((r) => {
+            const consColor = r.consumption_status === 'HIGH'
+              ? '#dc2626'
+              : (r.consumption_status === 'NORMAL' ? '#059669' : (r.consumption_status === 'WATCH' ? '#d97706' : 'inherit'));
+            const breakdownTxt = r.actual_consumption != null
+              ? (r.consumption_basis_resolved === 'km'
+                ? `${fmtNum(r.total_running, 1)} km ÷ ${fmtNum(r.fuel_qty_litres, 1)} L`
+                : `${fmtNum(r.fuel_qty_litres, 1)} L ÷ ${fmtNum(r.total_running, 1)} hr`)
+              : '';
+            return `
             <tr>
               <td>
                 <div style="font-family:monospace;font-weight:700">${esc(r.request_no)}</div>
@@ -1448,16 +1636,22 @@
                 <div class="muted" style="font-size:11px;margin-top:2px">RC: ${esc(r.running_chart_no || 'Site Log')}${r.driver_name ? ' · ' + esc(r.driver_name) : ''}</div>
               </td>
               <td>${r.meter_faulty ? `<span class="badge warn" title="${esc(r.meter_fault_reason || 'Meter Faulty')}">⚠️ FAULTY</span>` : (r.prev_meter_reading != null ? fmtNum(r.prev_meter_reading, 1) + ' → ' : '') + (r.issue_meter_reading || r.request_meter_reading ? '<b>' + fmtNum(r.issue_meter_reading || r.request_meter_reading, 1) + '</b>' : '—')}</td>
-              <td style="text-align:right">${r.approx_km != null ? fmtNum(r.approx_km, 1) : '—'}</td>
+              <td style="text-align:right">${r.total_running != null ? `<b>${fmtNum(r.total_running, 1)}</b> <span class="muted">${esc(r.running_unit || '')}</span>` : '—'}</td>
               <td style="text-align:right;font-weight:700;color:#0369a1">${r.recommended_litres != null ? fmtNum(r.recommended_litres, 1) + ' L' : '—'}</td>
               <td style="text-align:right">${r.is_full_tank ? '<span class="badge" style="background:#7c3aed;color:#fff">FULL TANK</span>' : fmtNum(r.requested_litres, 1) + ' L'}</td>
               <td style="text-align:right;font-weight:700">${r.actual_litres != null ? fmtNum(r.actual_litres, 1) + ' L' : '—'}</td>
+              <td style="text-align:right">
+                <div style="font-weight:800;color:${consColor}">${esc(r.actual_consumption_display || '—')}</div>
+                ${breakdownTxt ? `<div class="muted" style="font-size:10px">${esc(breakdownTxt)}</div>` : ''}
+                ${r.standard_consumption_display && r.standard_consumption_display !== '—' ? `<div class="muted" style="font-size:10px">Std: ${esc(r.standard_consumption_display)}</div>` : ''}
+              </td>
               <td style="text-align:right;font-weight:700;color:${(r.variance_litres || 0) > 0 ? '#dc2626' : '#059669'}">${r.variance_litres != null ? (r.variance_litres > 0 ? '+' : '') + fmtNum(r.variance_litres, 1) + ' L' : '—'}</td>
               <td>${r.actual_litres != null ? crossCheckBadge(r.cross_check_status, null, r.variance_pct) : statusBadge({ status: r.request_status })}</td>
             </tr>
-          `).join('');
+          `;
+          }).join('');
         } catch (err) {
-          tbody.innerHTML = `<tr><td colspan="10" class="err">${esc(err.message)}</td></tr>`;
+          tbody.innerHTML = `<tr><td colspan="11" class="err">${esc(err.message)}</td></tr>`;
         }
       }
 
@@ -1480,7 +1674,7 @@
         rtTimer = setTimeout(() => {
           if (!document.body.contains(content)) return;
           refreshSummary();
-          if (activeTab === 'queue' || activeTab === 'request' || activeTab === 'transfers') renderActiveTab();
+          if (activeTab === 'queue' || activeTab === 'request' || activeTab === 'transfers' || activeTab === 'crosscheck') renderActiveTab();
         }, 350);
       };
       const onAssetChanged = async (p) => {

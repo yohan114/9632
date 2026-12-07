@@ -368,7 +368,8 @@ function jobReport(id) {
     unpriced: received.filter((g) => g.unit_price == null).length,
     outside_labour: r2(dailyWork.reduce((s, w) => s + (Number(w.outside_labour) || 0), 0)),
   };
-  return { job, requested, received, dailyWork, parts, oil, general, totals };
+  const inspections = require('../lib/job_inspections').getJobInspectionData(id, { job, readOnly: true });
+  return { job, requested, received, dailyWork, parts, oil, general, totals, inspections };
 }
 
 router.get('/job/:id/report', requireView('jobs', 'reports'), asyncHandler((req, res) => {
@@ -406,6 +407,15 @@ router.get('/job/:id/report.html', requireView('jobs', 'reports'), asyncHandler(
   .hdr span{color:#555;font-size:10px;text-transform:uppercase;letter-spacing:.05em}
   .tot{display:flex;gap:0;flex-wrap:wrap;border:1px solid #000;margin:8px 0}
   .tot div{padding:6px 10px;border-right:1px solid #ccc;min-width:110px} .tot b{display:block;font-size:14px}
+  .insp-badge{display:inline-block;padding:2px 7px;border-radius:10px;font-size:10px;font-weight:700;border:1px solid #999;margin-right:6px}
+  .insp-done{background:#dcfce7;color:#166534;border-color:#86efac}
+  .insp-pend{background:#fef3c7;color:#92400e;border-color:#fcd34d}
+  .insp-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:6px}
+  .insp-thumbs{display:flex;flex-wrap:wrap;gap:6px;margin-top:4px}
+  .insp-thumb{width:115px;border:1px solid #ccc;border-radius:4px;overflow:hidden;background:#fafafa;page-break-inside:avoid}
+  .insp-thumb img{width:100%;height:78px;object-fit:cover;display:block}
+  .insp-thumb-meta{font-size:9px;color:#444;padding:3px 4px;line-height:1.25}
+  .insp-sec-box{border:1px solid #bbb;border-radius:4px;padding:6px 8px;margin-bottom:8px;page-break-inside:avoid}
   button{padding:8px 14px;font-size:14px;margin:10px 0;cursor:pointer}
   @media print{.noprint{display:none}}
 </style></head><body>
@@ -445,6 +455,45 @@ ${s.oil.length ? sect(4, 'Oil & lubricants issued',
 ${s.general.length ? sect(5, 'General / store items issued',
   [{ h: 'Date' }, { h: 'Item' }, { h: 'Qty', num: true }, { h: 'Value', num: true }],
   s.general.map((g) => `<tr><td>${d(g.txn_date)}</td><td>${esc(g.item_name)}</td><td class="num">${Math.abs(Number(g.qty) || 0)}</td><td class="num">${m(Math.abs(Number(g.qty) || 0) * (Number(g.unit_price) || 0))}</td></tr>`).join(''), '') : ''}
+
+${(() => {
+  const insp = s.inspections;
+  if (!insp) return '';
+  const bf = insp.stages.BEFORE_WORK;
+  const af = insp.stages.AFTER_WORK;
+  const activeSections = (insp.section_definitions || []).filter((sec) => {
+    const bSec = bf.sections[sec.key];
+    const aSec = af.sections[sec.key];
+    return (bSec && (bSec.photo_count > 0 || bSec.notes)) || (aSec && (aSec.photo_count > 0 || aSec.notes));
+  });
+  if (!activeSections.length && insp.total_photos === 0) return '';
+  const renderStageCol = (title, secData) => `<div>
+    <div style="font-weight:700;font-size:11px;color:#333;border-bottom:1px solid #ddd;padding-bottom:2px;margin-bottom:4px">${esc(title)} (${secData.photo_count} photo${secData.photo_count === 1 ? '' : 's'})</div>
+    ${secData.notes ? `<div style="font-size:10.5px;margin-bottom:4px;color:#222"><b>Remarks:</b> ${esc(secData.notes)}</div>` : ''}
+    ${secData.photos.length
+      ? `<div class="insp-thumbs">${secData.photos.map((p) => `<div class="insp-thumb">
+          <img src="${esc(p.image_url)}" alt="${esc(p.caption || secData.label)}">
+          <div class="insp-thumb-meta">
+            ${p.caption ? `<div><b>${esc(p.caption)}</b></div>` : ''}
+            <div>${esc(p.uploaded_by_name || '')}</div>
+            <div>${esc(String(p.created_at || '').slice(0, 16).replace('T', ' '))}</div>
+          </div>
+        </div>`).join('')}</div>`
+      : '<div style="font-size:10.5px;color:#777">No photos recorded</div>'}
+  </div>`;
+  return `<h2>6. Vehicle Photo Inspection Summary (Before &amp; After Work)</h2>
+    <div style="margin-bottom:8px">
+      <span class="insp-badge ${bf.status === 'DONE' ? 'insp-done' : 'insp-pend'}">Before Inspection: ${esc(bf.status_label)} (${bf.photo_count} photo${bf.photo_count === 1 ? '' : 's'})</span>
+      <span class="insp-badge ${af.status === 'DONE' ? 'insp-done' : 'insp-pend'}">After Inspection: ${esc(af.status_label)} (${af.photo_count} photo${af.photo_count === 1 ? '' : 's'})</span>
+    </div>
+    ${activeSections.map((sec) => `<div class="insp-sec-box">
+      <div style="font-weight:700;font-size:11.5px;margin-bottom:4px">${esc(sec.label)} <span style="font-weight:400;color:#666">— ${esc(sec.hint)}</span></div>
+      <div class="insp-grid">
+        ${renderStageCol('Before Work', bf.sections[sec.key])}
+        ${renderStageCol('After Work', af.sections[sec.key])}
+      </div>
+    </div>`).join('')}`;
+})()}
 
 <h2>Cost summary</h2>
 <div class="tot">
@@ -1449,6 +1498,9 @@ function assetTeardown(id, ws = null) {
 
   return { asset, buckets, jobs, parts, mechanics, hydraulicHose, workshop_id: ws };
 }
+
+// Stage 1 Upgraded Cost Teardown APIs (/api/reports/teardown/summary, /vehicle/:id, /periods, /sections)
+router.use('/teardown', require('./cost_teardown'));
 
 router.get('/teardown/asset/:id', requireModule('cost_teardown'), asyncHandler((req, res) => {
   const t = assetTeardown(toInt(req.params.id), reportWs(req));

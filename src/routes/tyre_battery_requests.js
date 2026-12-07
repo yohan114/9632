@@ -30,6 +30,7 @@ const units = require('../lib/tb_units');
 const unitPhotos = require('../lib/unit_photos');
 const stock = require('../lib/stock');
 const stockRule = require('../lib/stock_rule');
+const siteAttribution = require('../lib/site_attribution');
 
 const fail = (status, msg) => { const e = new Error(msg); e.status = status; throw e; };
 const scope = require('../lib/scope');
@@ -359,12 +360,18 @@ router.post('/issue', requireModule('tb_issue'), asyncHandler((req, res) => {
     }
   }
 
+  const tbSiteAttr = siteAttribution.resolveSiteAtDate(line.asset_id, issueDate, {
+    explicitProjectId: toInt(b.project_id),
+    jobCardId: line.job_id,
+    siteText: line.site,
+  });
+
   const write = (q, serial, position) => run(
     `INSERT INTO tyre_battery_issues
-       (kind, issue_date, vehicle, asset_id, site, qty, qty_raw, category, category_norm,
+       (kind, issue_date, vehicle, asset_id, project_id, project_id_source, site, qty, qty_raw, category, category_norm,
         min_number, km, unit_price, source, spec_id, mrn_line_id, serial_no, position, issued_by, job_id)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'request', ?, ?, ?, ?, ?, ?)`,
-    line.kind, issueDate, asset ? asset.code : null, line.asset_id, line.site, q, String(q),
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'request', ?, ?, ?, ?, ?, ?)`,
+    line.kind, issueDate, asset ? asset.code : null, line.asset_id, tbSiteAttr.project_id, tbSiteAttr.project_id_source, line.site, q, String(q),
     line.spec_label, tb.parse(line.kind, line.spec_label || '').spec_key,
     line.mrn_no, line.km_reading == null ? '' : String(line.km_reading),
     price == null ? null : price, line.spec_id, line.id, serial, position,

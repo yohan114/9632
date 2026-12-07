@@ -149,6 +149,8 @@
 
       codeInp.oninput = () => { clearTimeout(timer); timer = setTimeout(checkLive, 200); };
       valInp.oninput = () => { clearTimeout(timer); timer = setTimeout(checkLive, 200); };
+      const dateInp = modal.querySelector('#nr_date');
+      if (dateInp) dateInp.onchange = () => { clearTimeout(timer); checkLive(); };
 
       modal.querySelector('#btn_nr_cancel').onclick = () => modal.remove();
       modal.onclick = (e) => { if (e.target === modal) modal.remove(); };
@@ -172,6 +174,13 @@
           modal.remove();
           switchTab('meters');
         } catch (err) {
+          if (guardBox) {
+            guardBox.style.background = 'rgba(239,68,68,0.12)';
+            guardBox.innerHTML = `🚫 <b>${esc(err.message)}</b>`;
+          }
+          if (overWrap && /Meter Guard|below last|previous|spike|Roll|override/i.test(err.message)) {
+            overWrap.style.display = 'flex';
+          }
           if (typeof toast === 'function') toast('Meter Guard: ' + err.message, 'err');
         }
       };
@@ -247,10 +256,11 @@
     async function renderMetersTab(box) {
       box.innerHTML = `
         <div class="card" style="padding:12px;margin-bottom:14px;display:flex;gap:10px;align-items:center;flex-wrap:wrap">
-          <input type="text" id="mr_search" class="input sm" placeholder="Search vehicle code, reg no, notes..." style="flex:1;min-width:220px">
+          <input type="text" id="mr_search" class="input sm" placeholder="Search vehicle code, reg no, R Chart No, notes..." style="flex:1;min-width:220px">
           <select id="mr_source" class="input sm">
             <option value="ALL">All Reading Sources</option>
-            <option value="MANUAL">Manual / Running Chart</option>
+            <option value="RUNNING_CHART">Running Chart (Daily / Excel)</option>
+            <option value="MANUAL">Manual Entry</option>
             <option value="FUEL_ISSUE">Fuel Dispense Slip</option>
           </select>
           <button class="btn sm primary" id="btn_mr_filter">Filter</button>
@@ -267,13 +277,14 @@
                 <th style="padding:10px 12px">Category</th>
                 <th style="padding:10px 12px">Unit</th>
                 <th style="padding:10px 12px;text-align:right">Meter Reading</th>
+                <th style="padding:10px 12px">R Chart No</th>
                 <th style="padding:10px 12px">Source</th>
                 <th style="padding:10px 12px">Recorded By</th>
                 <th style="padding:10px 12px">Notes</th>
               </tr>
             </thead>
             <tbody id="mr_tbody">
-              <tr><td colspan="9" style="text-align:center;padding:24px" class="muted">Loading unified meter readings...</td></tr>
+              <tr><td colspan="10" style="text-align:center;padding:24px" class="muted">Loading unified meter readings...</td></tr>
             </tbody>
           </table>
         </div>
@@ -287,7 +298,7 @@
           const rows = await api(`/meters?search=${encodeURIComponent(search)}&source=${encodeURIComponent(source)}&limit=350`);
           qs('#mr_count', box).textContent = `Showing ${rows.length} meter records`;
           if (!rows.length) {
-            tbody.innerHTML = '<tr><td colspan="9" style="text-align:center;padding:24px" class="muted">No matching meter readings found.</td></tr>';
+            tbody.innerHTML = '<tr><td colspan="10" style="text-align:center;padding:24px" class="muted">No matching meter readings found.</td></tr>';
             return;
           }
           tbody.innerHTML = rows.map((r) => `
@@ -300,13 +311,14 @@
               <td style="padding:9px 12px" class="muted">${esc(r.asset_category || '—')}</td>
               <td style="padding:9px 12px"><span class="badge">${esc(r.meter_type || 'HOURS')}</span></td>
               <td style="padding:9px 12px;text-align:right;font-weight:800">${fmtNum(r.reading, 1)}</td>
+              <td style="padding:9px 12px">${r.running_chart_no ? `<span class="badge">${esc(r.running_chart_no)}</span>` : '—'}</td>
               <td style="padding:9px 12px"><span class="badge" style="background:rgba(37,99,235,0.1);color:#1d4ed8">${esc(r.origin || r.source || 'MANUAL')}</span></td>
               <td style="padding:9px 12px">${esc(r.recorded_by_name || 'System')}</td>
               <td style="padding:9px 12px" class="muted">${esc(r.notes || '—')}</td>
             </tr>
           `).join('');
         } catch (err) {
-          tbody.innerHTML = `<tr><td colspan="9" class="err" style="padding:20px">${esc(err.message)}</td></tr>`;
+          tbody.innerHTML = `<tr><td colspan="10" class="err" style="padding:20px">${esc(err.message)}</td></tr>`;
         }
       }
 
@@ -352,27 +364,33 @@
         const st = qs('#cd_filter_status', box).value;
         const tbody = qs('#cd_tbody', box);
         try {
-          const rows = await api(`/meters/conditions?status=${encodeURIComponent(st)}`);
+          const res = await api(`/meters/conditions?status=${encodeURIComponent(st)}`);
+          const rows = Array.isArray(res) ? res : (res && Array.isArray(res.rows) ? res.rows : []);
           if (!rows.length) {
             tbody.innerHTML = '<tr><td colspan="8" style="text-align:center;padding:24px" class="muted">No daily condition records found.</td></tr>';
             return;
           }
-          tbody.innerHTML = rows.map((r) => `
+          tbody.innerHTML = rows.map((r) => {
+            const condDate = String(r.condition_date || r.date || '').slice(0, 10);
+            const condState = r.state || r.status || 'WORKING';
+            const badge = condState === 'BREAKDOWN'
+              ? '<span class="badge danger">🔴 BREAKDOWN</span>'
+              : (condState === 'IDLE'
+                ? '<span class="badge warn">🟡 IDLE / STANDBY</span>'
+                : '<span class="badge ok">🟢 WORKING</span>');
+            return `
             <tr>
-              <td style="padding:9px 12px">${esc(String(r.date || '').slice(0, 10))}</td>
+              <td style="padding:9px 12px">${esc(condDate)}</td>
               <td style="padding:9px 12px"><b>${esc(r.asset_code || '—')}</b></td>
               <td style="padding:9px 12px">${esc(r.asset_reg || '—')}</td>
               <td style="padding:9px 12px">${esc(r.asset_category || '—')}</td>
-              <td style="padding:9px 12px">
-                ${r.status === 'BREAKDOWN'
-                  ? '<span class="badge danger">🔴 BREAKDOWN</span>'
-                  : '<span class="badge ok">🟢 WORKING</span>'}
-              </td>
+              <td style="padding:9px 12px">${badge}</td>
               <td style="padding:9px 12px">${esc(r.reason || '—')}</td>
-              <td style="padding:9px 12px" class="muted">${esc(r.notes || '—')}</td>
+              <td style="padding:9px 12px" class="muted">${esc(r.notes || r.project_name || '—')}</td>
               <td style="padding:9px 12px">${esc(r.recorded_by_name || 'System')}</td>
             </tr>
-          `).join('');
+          `;
+          }).join('');
         } catch (err) {
           tbody.innerHTML = `<tr><td colspan="8" class="err" style="padding:20px">${esc(err.message)}</td></tr>`;
         }

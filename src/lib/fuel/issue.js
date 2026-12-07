@@ -277,10 +277,12 @@ function recordIssue({
             INSERT INTO meter_readings (asset_id, reading, meter_type, reading_date, recorded_by, source, notes)
             VALUES (?, ?, ?, ?, ?, 'FUEL_ISSUE', ?)
           `, assetId, mVal, effMeterType, dateStr.slice(0, 10), actorId, `Fuel Issue ${issueNo} (${vol}L)`);
-          run(`
-            UPDATE assets SET current_hours = CASE WHEN current_hours IS NULL OR current_hours < ? THEN ? ELSE current_hours END
-             WHERE id = ?
-          `, mVal, mVal, assetId);
+          require('../asset_meters').syncAssetMeterSnapshot(null, {
+            assetId,
+            value: mVal,
+            unit: null,
+            dateStr: typeof issueDate !== 'undefined' ? issueDate : null,
+          });
         } catch (_) {}
       }
     }

@@ -15,6 +15,7 @@ const categories = require('../lib/categories');
 const stores = require('../lib/stores');
 const scope = require('../lib/scope');
 const stock = require('../lib/stock');
+const siteAttribution = require('../lib/site_attribution');
 
 const router = express.Router();
 
@@ -172,16 +173,24 @@ router.post('/items/:id/adjust', requireCap('general.stock.adjust'), asyncHandle
   const txnPrice = explicitPrice != null ? explicitPrice : ((kind === 'issue' || jobId) && item.unit_cost != null ? item.unit_cost : null);
   const assetId = toInt(b.asset_id) || (job ? job.asset_id : null);
 
+  const txnDate = b.txn_date || new Date().toISOString().slice(0, 10);
+  const genSiteAttr = siteAttribution.resolveSiteAtDate(assetId, txnDate, {
+    explicitProjectId: toInt(b.project_id),
+    jobCardId: jobId,
+  });
+
   const out = tx(() => {
     const storeId = stores.forEntry(req.user, jobId, b.txn_date);   // Stage 4: the store of whoever wrote it down
     const t = run(
-      `INSERT INTO general_item_txns (store_item_id, txn_type, qty, balance_after, unit_price, asset_id, job_id, ref, txn_date, store_id)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO general_item_txns (store_item_id, txn_type, qty, balance_after, unit_price, asset_id, project_id, project_id_source, job_id, ref, txn_date, store_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       id, kind, signed, balanceAfter,
       txnPrice,
       assetId || null,
+      genSiteAttr.project_id,
+      genSiteAttr.project_id_source,
       jobId || null,
-      b.reason || b.ref || null, b.txn_date || new Date().toISOString().slice(0, 10),
+      b.reason || b.ref || null, txnDate,
       storeId
     ).lastInsertRowid;
     run(`UPDATE store_items SET balance = ? WHERE id = ?`, balanceAfter, id);

@@ -495,17 +495,26 @@ function getInternalCostsForAsset(w1AssetId, { month = null } = {}) {
  * (or lifetime when `month` is null, e.g., Cost Teardown).
  * Returns Map<w1AssetId, { count, billed_total, verified_count, verified_total, pending_count, pending_total, excluded_count }>.
  */
-function getFleetHydraulicCostMap(month = null) {
+function getFleetHydraulicCostMap(month = null, opts = {}) {
   const map = new Map();
   const hdb = hConn._db;
   if (!hasCol(hdb, 'Machines', 'W1AssetID')) return map;
 
   const hasRecon = hasCol(hdb, 'Invoices', 'W1CostStatus');
+  const hasSuperseded = hasCol(hdb, 'Invoices', 'SupersededBy');
+  const hasW1Project = hasCol(hdb, 'Invoices', 'W1ProjectID');
   const params = [];
-  let monthSql = '';
+  let extraSql = '';
+  if (hasSuperseded) extraSql += ' AND i.SupersededBy IS NULL';
   if (month && /^\d{4}-\d{2}$/.test(month)) {
-    monthSql = ' AND substr(i.InvoiceDate, 1, 7) = ?';
+    extraSql += ' AND substr(i.InvoiceDate, 1, 7) = ?';
     params.push(month);
+  }
+  const projectId = opts && opts.projectId != null && opts.projectId !== '' ? Number(opts.projectId) : null;
+  if (projectId != null) {
+    if (!Number.isInteger(projectId) || projectId <= 0 || !hasW1Project) return map;
+    extraSql += ' AND i.W1ProjectID = ?';
+    params.push(projectId);
   }
 
   const rows = hdb.prepare(`
@@ -519,7 +528,7 @@ function getFleetHydraulicCostMap(month = null) {
      WHERE m.W1AssetID IS NOT NULL
        AND COALESCE(i.IsInternal, 0) = 1
        AND UPPER(i.Status) = 'FINALIZED'
-       ${monthSql}
+       ${extraSql}
   `).all(...params);
 
   for (const r of rows) {
@@ -553,6 +562,324 @@ function getFleetHydraulicCostMap(month = null) {
     }
   }
   return map;
+}
+
+/**
+ * Resolve finalized internal Hydraulic invoices where MachineID is NULL
+ * by matching BilledToName against WorkshopOne assets / aliases, creating or
+ * reusing the linked Hydraulic Machine record. Non-destructive (only sets
+ * MachineID when currently NULL; never mutates amounts or creates W1 assets).
+ */
+function backfillUnlinkedInternalInvoices({ dryRun = false, actor = 'system-auto' } = {}) {
+  const hdb = hConn._db;
+  if (!hdb || !hasCol(hdb, 'Machines', 'W1AssetID')) {
+    return { skipped: true, reason: 'Migration 0019 not yet applied' };
+  }
+  const hasSuperseded = hasCol(hdb, 'Invoices', 'SupersededBy');
+  const { byNorm, byAlias } = loadW1AssetIndex();
+
+  const rows = hdb.prepare(`
+    SELECT InvoiceID, InvoiceNo, BilledToName
+      FROM Invoices
+     WHERE COALESCE(IsInternal, 0) = 1
+       AND UPPER(COALESCE(Status, '')) = 'FINALIZED'
+       ${hasSuperseded ? 'AND SupersededBy IS NULL' : ''}
+       AND MachineID IS NULL
+       AND BilledToName IS NOT NULL
+       AND TRIM(BilledToName) <> ''
+  `).all();
+
+  const stats = { scanned: rows.length, linked: 0, unmatched: 0, matchedInvoices: [], unmatchedNames: [] };
+  const updInv = hdb.prepare('UPDATE Invoices SET MachineID = ? WHERE InvoiceID = ? AND MachineID IS NULL');
+
+  for (const r of rows) {
+    const raw = String(r.BilledToName || '').trim();
+    if (!raw || /^internal\s*\/?\s*own\s*fleet$/i.test(raw) || SHOP_OVERHEAD_RE.test(raw)) {
+      stats.unmatched++;
+      stats.unmatchedNames.push(raw);
+      continue;
+    }
+    const candidates = [raw, raw.replace(/^M-/i, ''), raw.split(/[\s(/]+/)[0]];
+    let hit = null;
+    for (const c of candidates) {
+      const k = normCode(c);
+      if (!k || k.length < 3) continue;
+      hit = byNorm.get(k) || byAlias.get(k) || null;
+      if (hit) break;
+    }
+    if (!hit) {
+      stats.unmatched++;
+      stats.unmatchedNames.push(raw);
+      continue;
+    }
+    if (!dryRun) {
+      const { machine } = ensureHydraulicMachineForAsset(hit.id, actor);
+      if (machine && machine.MachineID) {
+        updInv.run(machine.MachineID, r.InvoiceID);
+      }
+    }
+    stats.linked++;
+    stats.matchedInvoices.push({ invoiceId: r.InvoiceID, invoiceNo: r.InvoiceNo, billedTo: raw, assetId: hit.id, assetCode: hit.code });
+  }
+  return stats;
+}
+
+/**
+ * Date-range, yearly, monthly, or lifetime internal Hydraulic Hose Shop cost
+ * extractor for Cost Teardown & Final Reports.
+ *
+ * Returns integer-cent amounts for every finalized internal non-superseded invoice,
+ * resolving W1AssetID via Machines.W1AssetID (with live BilledToName fallback when
+ * MachineID is still NULL) and separating Shop Overhead / Unlinked bills so company
+ * totals reconcile to the exact cent.
+ *
+ * basisMode:
+ *   - 'effective'     (default): Verified basis when reviewed; fallback to our_cost or billed (per pendingBasis) when PENDING_REVIEW; 0 when EXCLUDE_DUPLICATE / SHOP_OVERHEAD.
+ *   - 'verified_only' : Only INCLUDE_OUR_COST / INCLUDE_BILLED count in effective_cents.
+ *   - 'billed'        : GrandTotal for all non-excluded vehicle bills.
+ *   - 'our_cost'      : OurCostTotal (fallback GrandTotal) for all non-excluded vehicle bills.
+ */
+function getHydraulicCostsForRange({
+  fromDate = null,
+  toDate = null,
+  year = null,
+  month = null,
+  assetId = null,
+  projectId = null,
+  basisMode = 'effective',
+  pendingBasis = 'billed',
+  includeItems = false,
+} = {}) {
+  const empty = {
+    invoices: [],
+    totals: {
+      count: 0,
+      linked_count: 0,
+      unlinked_count: 0,
+      overhead_count: 0,
+      billed_cents: 0,
+      our_cost_cents: 0,
+      effective_cents: 0,
+      verified_cents: 0,
+      pending_cents: 0,
+      excluded_cents: 0,
+      overhead_cents: 0,
+      unlinked_cents: 0,
+      market_savings_cents: 0,
+      verified_count: 0,
+      pending_count: 0,
+      excluded_count: 0,
+    },
+  };
+  const hdb = hConn._db;
+  if (!hdb) return empty;
+  const hasInv = hdb.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'Invoices'").get();
+  if (!hasInv) return empty;
+
+  const hasLinks = hasCol(hdb, 'Machines', 'W1AssetID');
+  const hasRecon = hasCol(hdb, 'Invoices', 'W1CostStatus');
+  const hasSuperseded = hasCol(hdb, 'Invoices', 'SupersededBy');
+  const hasWarranty = hasCol(hdb, 'Invoices', 'IsWarranty');
+  const hasW1Job = hasCol(hdb, 'Invoices', 'W1JobCardID');
+  const hasW1Project = hasCol(hdb, 'Invoices', 'W1ProjectID');
+
+  const clauses = ["COALESCE(i.IsInternal, 0) = 1", "UPPER(COALESCE(i.Status, '')) = 'FINALIZED'"];
+  const params = [];
+  if (hasSuperseded) clauses.push('i.SupersededBy IS NULL');
+
+  if (projectId != null && projectId !== '') {
+    const pid = Number(projectId);
+    if (!Number.isInteger(pid) || pid <= 0 || !hasW1Project) return empty;
+    clauses.push('i.W1ProjectID = ?');
+    params.push(pid);
+  }
+
+  if (month && /^\d{4}-\d{2}$/.test(String(month))) {
+    clauses.push('substr(i.InvoiceDate, 1, 7) = ?');
+    params.push(String(month));
+  } else if (year && /^\d{4}$/.test(String(year))) {
+    clauses.push('substr(i.InvoiceDate, 1, 4) = ?');
+    params.push(String(year));
+  }
+  if (fromDate && /^\d{4}-\d{2}-\d{2}$/.test(String(fromDate))) {
+    clauses.push('substr(i.InvoiceDate, 1, 10) >= ?');
+    params.push(String(fromDate));
+  }
+  if (toDate && /^\d{4}-\d{2}-\d{2}$/.test(String(toDate))) {
+    clauses.push('substr(i.InvoiceDate, 1, 10) <= ?');
+    params.push(String(toDate));
+  }
+
+  const rows = hdb.prepare(`
+    SELECT i.InvoiceID, i.InvoiceNo,
+           substr(i.InvoiceDate, 1, 10) AS InvoiceDate,
+           substr(i.InvoiceDate, 1, 7) AS MonthKey,
+           substr(i.InvoiceDate, 1, 4) AS YearKey,
+           i.BilledToName, i.SubTotal, i.GrandTotal, i.Status,
+           ${hasW1Job ? 'i.W1JobCardID,' : 'NULL AS W1JobCardID,'}
+           ${hasW1Project ? 'i.W1ProjectID, i.W1ProjectSource,' : 'NULL AS W1ProjectID, NULL AS W1ProjectSource,'}
+           ${hasWarranty ? 'COALESCE(i.IsWarranty, 0) AS IsWarranty,' : '0 AS IsWarranty,'}
+           ${hasRecon ? "COALESCE(i.W1CostStatus, 'PENDING_REVIEW') AS W1CostStatus, i.W1CostBasisAmount, i.W1CostReviewedBy, i.W1CostReviewNote," : "'PENDING_REVIEW' AS W1CostStatus, NULL AS W1CostBasisAmount, NULL AS W1CostReviewedBy, NULL AS W1CostReviewNote,"}
+           m.MachineID, m.Code AS MachineCode, m.Name AS MachineName,
+           ${hasLinks ? 'm.W1AssetID, m.LinkStatus,' : 'NULL AS W1AssetID, NULL AS LinkStatus,'}
+           COALESCE((SELECT SUM(COALESCE(ii.UnitCostAtBilling, 0) * COALESCE(ii.Qty, 0)) FROM InvoiceItems ii WHERE ii.InvoiceID = i.InvoiceID), 0) AS OurCostTotal,
+           COALESCE((SELECT SUM(COALESCE(ii.MarketBillRate, ii.Rate, 0) * COALESCE(ii.Qty, 0)) FROM InvoiceItems ii WHERE ii.InvoiceID = i.InvoiceID), 0) AS OutsideMarketTotal,
+           (SELECT COUNT(*) FROM InvoiceItems ii WHERE ii.InvoiceID = i.InvoiceID) AS LineCount
+      FROM Invoices i
+      LEFT JOIN Machines m ON m.MachineID = i.MachineID
+     WHERE ${clauses.join(' AND ')}
+     ORDER BY i.InvoiceDate DESC, i.InvoiceID DESC
+  `).all(...params);
+
+  // Lazy-load W1 asset index only if any row is unlinked and needs live BilledToName fallback
+  let w1Index = null;
+  const resolveFallbackAssetId = (billedTo) => {
+    const raw = String(billedTo || '').trim();
+    if (!raw || /^internal\s*\/?\s*own\s*fleet$/i.test(raw) || SHOP_OVERHEAD_RE.test(raw)) return null;
+    if (!w1Index) w1Index = loadW1AssetIndex();
+    for (const c of [raw, raw.replace(/^M-/i, ''), raw.split(/[\s(/]+/)[0]]) {
+      const k = normCode(c);
+      if (!k || k.length < 3) continue;
+      const hit = w1Index.byNorm.get(k) || w1Index.byAlias.get(k);
+      if (hit) return hit.id;
+    }
+    return null;
+  };
+
+  const toCents = (n) => Math.round((Number(n) || 0) * 100);
+  const targetAid = assetId != null ? Number(assetId) : null;
+
+  let itemsByInvId = null;
+  if (includeItems && rows.length) {
+    itemsByInvId = new Map();
+    const invIds = rows.map((r) => r.InvoiceID);
+    const marks = invIds.map(() => '?').join(',');
+    const itemRows = hdb.prepare(`
+      SELECT InvoiceItemID, InvoiceID, ItemDescription, Unit, Length, Qty, Rate, Amount,
+             UnitCostAtBilling, OurBillRate, MarketBillRate
+        FROM InvoiceItems
+       WHERE InvoiceID IN (${marks})
+       ORDER BY InvoiceItemID ASC
+    `).all(...invIds);
+    for (const it of itemRows) {
+      if (!itemsByInvId.has(it.InvoiceID)) itemsByInvId.set(it.InvoiceID, []);
+      itemsByInvId.get(it.InvoiceID).push({
+        id: it.InvoiceItemID,
+        description: it.ItemDescription,
+        unit: it.Unit,
+        length: Number(it.Length || 0),
+        qty: Number(it.Qty || 0),
+        rate: money.round2(it.Rate || 0),
+        amount: money.round2(it.Amount || 0),
+        unit_cost: money.round2(it.UnitCostAtBilling || 0),
+        our_cost: money.round2((Number(it.UnitCostAtBilling || 0)) * (Number(it.Qty || 0))),
+      });
+    }
+  }
+
+  const normalized = [];
+  const totals = { ...empty.totals };
+
+  for (const r of rows) {
+    const isOverhead = r.LinkStatus === 'shop_overhead' || r.W1CostStatus === 'SHOP_OVERHEAD' || SHOP_OVERHEAD_RE.test(`${r.MachineName || ''} ${r.BilledToName || ''}`);
+    const resolvedAssetId = r.W1AssetID != null
+      ? Number(r.W1AssetID)
+      : (isOverhead ? null : resolveFallbackAssetId(r.BilledToName));
+
+    if (targetAid != null && resolvedAssetId !== targetAid) continue;
+
+    const billedCents = toCents(r.GrandTotal);
+    const ourCostRawCents = toCents(r.OurCostTotal);
+    const ourCostCents = ourCostRawCents > 0 ? ourCostRawCents : billedCents;
+    const outsideMarketCents = toCents(r.OutsideMarketTotal);
+    const savingsCents = Math.max(0, outsideMarketCents - billedCents);
+
+    const effectiveStatus = isOverhead && r.W1CostStatus === 'PENDING_REVIEW'
+      ? 'SHOP_OVERHEAD'
+      : (r.W1CostStatus || 'PENDING_REVIEW');
+
+    let verifiedCents = 0;
+    let pendingCents = 0;
+    let excludedCents = 0;
+    let effectiveCents = 0;
+
+    if (effectiveStatus === 'INCLUDE_OUR_COST' || effectiveStatus === 'INCLUDE_BILLED') {
+      const basisCents = r.W1CostBasisAmount != null
+        ? toCents(r.W1CostBasisAmount)
+        : (effectiveStatus === 'INCLUDE_OUR_COST' ? ourCostCents : billedCents);
+      verifiedCents = basisCents;
+      if (basisMode === 'billed') effectiveCents = billedCents;
+      else if (basisMode === 'our_cost') effectiveCents = ourCostCents;
+      else effectiveCents = basisCents;
+      totals.verified_count++;
+    } else if (effectiveStatus === 'EXCLUDE_DUPLICATE' || effectiveStatus === 'SHOP_OVERHEAD') {
+      excludedCents = billedCents;
+      effectiveCents = 0;
+      if (effectiveStatus === 'SHOP_OVERHEAD') {
+        totals.overhead_count++;
+        totals.overhead_cents += billedCents;
+      } else {
+        totals.excluded_count++;
+      }
+    } else {
+      const pendingFallbackCents = pendingBasis === 'our_cost' ? ourCostCents : billedCents;
+      pendingCents = billedCents;
+      if (basisMode === 'verified_only') effectiveCents = 0;
+      else if (basisMode === 'our_cost') effectiveCents = ourCostCents;
+      else if (basisMode === 'billed') effectiveCents = billedCents;
+      else effectiveCents = resolvedAssetId != null ? pendingFallbackCents : 0;
+      totals.pending_count++;
+    }
+
+    totals.count++;
+    if (resolvedAssetId != null) {
+      totals.linked_count++;
+    } else if (!isOverhead) {
+      totals.unlinked_count++;
+      totals.unlinked_cents += billedCents;
+    }
+    totals.billed_cents += billedCents;
+    totals.our_cost_cents += ourCostCents;
+    totals.effective_cents += effectiveCents;
+    totals.verified_cents += verifiedCents;
+    totals.pending_cents += pendingCents;
+    totals.excluded_cents += excludedCents;
+    totals.market_savings_cents += savingsCents;
+
+    const entry = {
+      invoice_id: r.InvoiceID,
+      invoice_no: r.InvoiceNo,
+      invoice_date: r.InvoiceDate,
+      month: r.MonthKey,
+      year: Number(r.YearKey) || null,
+      asset_id: resolvedAssetId,
+      project_id: r.W1ProjectID != null ? Number(r.W1ProjectID) : null,
+      project_id_source: r.W1ProjectSource || null,
+      machine_id: r.MachineID || null,
+      machine_code: r.MachineCode || null,
+      machine_name: r.MachineName || r.BilledToName || null,
+      billed_to: r.BilledToName || null,
+      w1_job_card_id: r.W1JobCardID || null,
+      cost_status: effectiveStatus,
+      is_shop_overhead: isOverhead,
+      is_warranty: Boolean(r.IsWarranty),
+      line_count: Number(r.LineCount || 0),
+      billed_cents: billedCents,
+      our_cost_cents: ourCostCents,
+      verified_cents: verifiedCents,
+      pending_cents: pendingCents,
+      excluded_cents: excludedCents,
+      effective_cents: effectiveCents,
+      market_savings_cents: savingsCents,
+      review_note: r.W1CostReviewNote || null,
+    };
+    if (itemsByInvId) {
+      entry.items = itemsByInvId.get(r.InvoiceID) || [];
+    }
+    normalized.push(entry);
+  }
+
+  return { invoices: normalized, totals };
 }
 
 /**
@@ -1395,12 +1722,14 @@ router.post('/api/workers/sync-from-w1', (req, res) => {
 module.exports = {
   router,
   autoSyncMachineLinks,
+  backfillUnlinkedInternalInvoices,
   ensureHydraulicMachineForAsset,
   syncWorkersFromW1Mechanics,
   getMachineLinksReport,
   getHydraulicWorkForJobCard,
   getInternalCostsForAsset,
   getFleetHydraulicCostMap,
+  getHydraulicCostsForRange,
   getW1VehicleCostReconciliation,
   setInvoiceCostReconciliation,
   bulkApproveCleanInvoices,

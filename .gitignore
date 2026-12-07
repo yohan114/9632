@@ -5,7 +5,8 @@ logs/
 scratch/
 
 # Local database + backups (data is seeded/migrated, never committed)
-data/
+/data/
+src/hydraulic/data/
 backups/
 
 # Uploaded evidence photos

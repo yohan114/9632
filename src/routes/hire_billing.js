@@ -25,6 +25,7 @@ const v2Engine = require('../lib/fuel/v2_engine');
 const fuelIssue = require('../lib/fuel/issue');
 const audit = require('../lib/audit');
 const identity = require('../lib/fleet_identity');
+const siteAttribution = require('../lib/site_attribution');
 
 const ALLOWED_ALLOC_BASES = new Set([
   'DRY_WITH_DRIVER', 'DRY', 'WET', 'FULLY_WET', 'FUEL_ONLY', 'BILLED_DIRECT', 'FREE_OF_CHARGE',
@@ -684,7 +685,24 @@ router.put('/costing-options', requireAuth, requireCap('hire.rates.manage', 'cos
 // ---------------------------------------------------------------------------
 
 router.get('/bills', requireAuth, requireCap('hire.billing.view', 'costing.view'), asyncHandler(async (req, res) => {
-  const { year, month, periodKey, status, projectId, assetCode, search, limit = 150, offset = 0 } = req.query;
+  const { year, month, periodKey, status, assetCode, search, limit = 150, offset = 0 } = req.query;
+  const siteFilter = siteAttribution.parseStrictProjectFilter(req.query);
+  if (siteFilter.invalid) {
+    return res.json({
+      total: 0,
+      bills: [],
+      summaryBySiteMonth: [],
+      overallSummary: {
+        totalBills: 0, totalCount: 0, sitesCount: 0,
+        rentalCents: 0, breakdownDeductCents: 0, fuelCents: 0,
+        grandTotalCents: 0, paidCents: 0, balanceCents: 0,
+      },
+      periodLocks: periodLocks.listPeriodLocks(),
+      limit: Number(limit),
+      offset: Number(offset),
+      filterInvalid: true,
+    });
+  }
 
   const conditions = [];
   const params = [];
@@ -706,9 +724,9 @@ router.get('/bills', requireAuth, requireCap('hire.billing.view', 'costing.view'
     conditions.push('b.status = ?');
     params.push(String(status).toUpperCase());
   }
-  if (projectId && String(projectId).toUpperCase() !== 'ALL') {
+  if (siteFilter.specified && siteFilter.projectId) {
     conditions.push('b.project_id = ?');
-    params.push(Number(projectId));
+    params.push(siteFilter.projectId);
   }
   if (assetCode) {
     conditions.push('UPPER(b.asset_code) LIKE UPPER(?)');
@@ -827,7 +845,7 @@ router.get('/bills/site-preview', requireAuth, requireCap('hire.billing.view', '
     : (req.query.year && req.query.monthNum
       ? `${Number(req.query.year)}-${String(Number(req.query.monthNum)).padStart(2, '0')}`
       : curYm);
-  const projectId = req.query.projectId || 'ALL';
+  const projectId = req.query.projectId || req.query.project_id || 'ALL';
   const allowOpenBreakdownDeduction = req.query.allowOpenBreakdownDeduction === '1' || req.query.allowOpenBreakdownDeduction === 'true';
   const refreshDrafts = req.query.refreshDrafts === '1' || req.query.refreshDrafts === 'true';
   const includeZeroFuel = req.query.includeZeroFuel === '1' || req.query.includeZeroFuel === 'true';
@@ -842,14 +860,35 @@ function resolveSiteSummaryQuery(src = {}) {
     : (src.year && src.monthNum
       ? `${Number(src.year)}-${String(Number(src.monthNum)).padStart(2, '0')}`
       : curYm);
-  let rawProj = src.projectId != null ? String(src.projectId).trim() : (src.site ? String(src.site).trim() : 'ALL');
-  let siteId = src.siteId ? Number(src.siteId) : undefined;
+
+  const rawProjInput = src.projectId ?? src.project_id ?? src.site ?? null;
+  const rawSiteInput = src.siteId ?? src.site_id ?? null;
+  let rawProj = rawProjInput != null && String(rawProjInput).trim() !== '' ? String(rawProjInput).trim() : '';
+  let siteId = rawSiteInput != null && String(rawSiteInput).trim() !== '' ? Number(rawSiteInput) : undefined;
+  if (siteId !== undefined && (!Number.isInteger(siteId) || siteId <= 0)) {
+    return { month, projectId: null, siteId: null, isAll: false, invalid: true, options: {}, summaries: [], summary: null };
+  }
   if (/^site:(\d+)$/i.test(rawProj)) {
     siteId = Number(rawProj.split(':')[1]);
     rawProj = '';
   }
-  const projectId = rawProj || 'ALL';
-  const isAll = !siteId && projectId.toUpperCase() === 'ALL';
+
+  let isAll = false;
+  let projectId = 'ALL';
+  if (!siteId && (!rawProj || rawProj.toUpperCase() === 'ALL')) {
+    isAll = true;
+    projectId = 'ALL';
+  } else if (!siteId) {
+    const sf = siteAttribution.parseStrictProjectFilter({ project_id: rawProj });
+    if (sf.invalid) {
+      return { month, projectId: null, siteId: null, isAll: false, invalid: true, options: {}, summaries: [], summary: null };
+    }
+    projectId = String(sf.projectId);
+    if (sf.subSiteId) siteId = sf.subSiteId;
+  } else {
+    projectId = rawProj || 'ALL';
+  }
+
   const options = {
     siteId,
     basisMode: src.basisMode || src.basis || 'SUMMARY_WET',
@@ -864,7 +903,7 @@ function resolveSiteSummaryQuery(src = {}) {
   const summaries = isAll
     ? siteSummary.buildAllSiteSummaries(month, options)
     : [siteSummary.buildSiteSummary(projectId, month, options)];
-  return { month, projectId, siteId, isAll, options, summaries, summary: summaries[0] || null };
+  return { month, projectId, siteId, isAll, invalid: false, options, summaries, summary: summaries[0] || null };
 }
 
 router.get('/bills/site-summary', requireAuth, requireCap('hire.billing.view', 'hire.rates.view', 'costing.view'), asyncHandler(async (req, res) => {
@@ -2462,16 +2501,33 @@ router.post('/rates', requireAuth, requireCap('hire.rates.manage', 'costing.mana
   const effMinBillHours = (minBillHours != null && minBillHours !== '' && Number(minBillHours) > 0)
     ? Number(minBillHours)
     : resolveDefaultMinUnits(normBasis);
-  const rateId = id || (resolvedAssetId ? `rate-asset-${resolvedAssetId}` : `rate-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`);
+  let rateId = id || null;
+  if (!rateId && resolvedAssetId) {
+    const existingForAsset = get('SELECT id FROM fleet_rental_rates WHERE asset_id = ? ORDER BY updated_at DESC, id ASC LIMIT 1', resolvedAssetId);
+    rateId = existingForAsset ? existingForAsset.id : `rate-asset-${resolvedAssetId}`;
+  } else if (!rateId) {
+    rateId = `rate-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
+  }
+
+  const parseOptCents = (v) => (v != null && v !== '' && Number.isFinite(Number(v)) ? Math.round(Number(v)) : null);
 
   const econVal = econDisplay != null && econDisplay !== '' ? v2Engine.fromDisplayRate(Number(econDisplay), basis) : null;
   const typVal = typDisplay != null && typDisplay !== '' ? v2Engine.fromDisplayRate(Number(typDisplay), basis) : null;
   const heavyVal = heavyDisplay != null && heavyDisplay !== '' ? v2Engine.fromDisplayRate(Number(heavyDisplay), basis) : null;
 
-  const dryC = dryRateCents != null ? Math.round(Number(dryRateCents)) : (portDdCents != null ? Math.round(Number(portDdCents)) : null);
-  const wetC = wetRateCents != null ? Math.round(Number(wetRateCents)) : (portDwCents != null ? Math.round(Number(portDwCents)) : null);
-  const fwC = fullyWetRateCents != null ? Math.round(Number(fullyWetRateCents)) : null;
-  const baseC = rateCents != null ? Math.round(Number(rateCents)) : (dryC != null ? dryC : 0);
+  const dryC = parseOptCents(dryRateCents) ?? parseOptCents(portDdCents);
+  const wetC = parseOptCents(wetRateCents) ?? parseOptCents(portDwCents);
+  const fwC = parseOptCents(fullyWetRateCents);
+  const baseC = parseOptCents(rateCents) ?? (dryC != null ? dryC : 0);
+
+  if ((dryC != null && dryC < 0) || (wetC != null && wetC < 0) || (fwC != null && fwC < 0)) {
+    return res.status(400).json({ error: 'Rate amounts cannot be negative' });
+  }
+
+  // Ensure a FLEET asset does not keep stale duplicate rate rows when saved via POST /rates
+  if (resolvedAssetId && normEqType !== 'PORTABLE') {
+    run('DELETE FROM fleet_rental_rates WHERE asset_id = ? AND id != ?', resolvedAssetId, rateId);
+  }
 
   const hrD = normBasis === 'HOURLY' ? dryC : null;
   const hrW = normBasis === 'HOURLY' ? wetC : null;
@@ -2680,15 +2736,27 @@ router.get('/rates-unrated', requireAuth, requireCap('hire.rates.view', 'hire.bi
   const templates = [];
   for (const [, rows] of catBuckets.entries()) {
     const tupleCounts = new Map();
-    let bestRow = rows[0];
-    let bestScore = -1;
     for (const r of rows) {
       const tupleKey = `${r.dry_rate_cents || 0}|${r.wet_rate_cents || 0}|${r.fully_wet_rate_cents || 0}`;
-      const cnt = (tupleCounts.get(tupleKey) || 0) + 1;
-      tupleCounts.set(tupleKey, cnt);
-      if (cnt > bestScore) {
-        bestScore = cnt;
-        bestRow = r;
+      const prev = tupleCounts.get(tupleKey);
+      const hasDistinctFw = Number(r.wet_rate_cents || 0) > 0 && Number(r.fully_wet_rate_cents || 0) > Number(r.wet_rate_cents || 0);
+      tupleCounts.set(tupleKey, {
+        count: (prev ? prev.count : 0) + 1,
+        hasDistinctFw: (prev && prev.hasDistinctFw) || hasDistinctFw,
+        row: prev ? prev.row : r,
+      });
+    }
+    let bestRow = rows[0];
+    let bestDistinct = false;
+    let bestScore = -1;
+    for (const entry of tupleCounts.values()) {
+      if (
+        (entry.hasDistinctFw && !bestDistinct) ||
+        (entry.hasDistinctFw === bestDistinct && entry.count > bestScore)
+      ) {
+        bestDistinct = entry.hasDistinctFw;
+        bestScore = entry.count;
+        bestRow = entry.row;
       }
     }
     templates.push({

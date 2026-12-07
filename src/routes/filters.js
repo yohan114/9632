@@ -20,6 +20,7 @@ const { normF } = require('../lib/filter_no');
 const stores = require('../lib/stores');
 const scope = require('../lib/scope');
 const workshops = require('../lib/workshops');
+const siteAttribution = require('../lib/site_attribution');
 
 const forbid = (body) => { const e = new Error(body.error); e.status = 403; e.data = body; throw e; };
 // Improvement plan, Step 2: a service record is its workshop's, like a job card. Someone kept to
@@ -34,12 +35,30 @@ function serviceCard(user, jobNo) {
   return j;
 }
 
-// A service's live cost = priced filters (book × qty) + oils (line total) + labour + sundry.
-const COST_SQL = `(
-    (SELECT COALESCE(SUM(COALESCE(p.unit_price,0) * COALESCE(f.qty,1)),0)
-       FROM service_filters f LEFT JOIN filter_prices p ON p.filter_no_norm = f.filter_no_norm WHERE f.service_id = s.id)
-  + (SELECT COALESCE(SUM(COALESCE(o.price,0)),0) FROM service_oils o WHERE o.service_id = s.id)
-  + COALESCE(s.labour_charge,0) + COALESCE(s.sundry_amount,0))`;
+const SERVICE_TYPE_PRESETS = [
+  'Full Service',
+  'Oil & Filter',
+  'Hydraulic Service',
+  'Greasing & Wash',
+  '250 Hr PM',
+  '500 Hr PM',
+  '1000 Hr PM',
+  '2000 Hr PM',
+  '5,000 km',
+  '10,000 km',
+  '15,000 km',
+  '20,000 km',
+  'Other',
+];
+
+// Structured Service Cost SQL (aligned with Cost Teardown):
+//   Filters (line price, falling back to price book) + Oils (line total) + Parts/Consumables
+//   + Labour + Sundry + External Vendor Service Charge.
+const FILTERS_COST_SQL = `(SELECT COALESCE(SUM(COALESCE(NULLIF(f.price, 0), p.unit_price, 0) * COALESCE(f.qty, 1)), 0)
+  FROM service_filters f LEFT JOIN filter_prices p ON p.filter_no_norm = f.filter_no_norm WHERE f.service_id = s.id)`;
+const OILS_COST_SQL = `(SELECT COALESCE(SUM(COALESCE(o.price, 0)), 0) FROM service_oils o WHERE o.service_id = s.id)`;
+const PARTS_COST_SQL = `(SELECT COALESCE(SUM(COALESCE(sp.amount, COALESCE(sp.qty, 1) * COALESCE(sp.rate, 0))), 0) FROM service_parts sp WHERE sp.service_id = s.id)`;
+const COST_SQL = `(${FILTERS_COST_SQL} + ${OILS_COST_SQL} + ${PARTS_COST_SQL} + COALESCE(s.labour_charge, 0) + COALESCE(s.sundry_amount, 0) + COALESCE(s.external_service_charge, 0))`;
 
 // Record a filter number's use on the book: bump the usage count, fill/refresh its
 // price when one is supplied, and create the entry if the number is new (the auto-save).
@@ -63,11 +82,39 @@ function bookTouch(filterNo, category, price, by, countUse = true) {
 
 // ---- reference lists that drive the paper service form --------------------
 router.get('/reference', asyncHandler((_req, res) => {
+  const hasSections = !!get("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'fleet_sections'");
+  const sections = hasSections
+    ? all('SELECT id, code, name, sort_order FROM fleet_sections WHERE COALESCE(active, 1) = 1 ORDER BY sort_order, name')
+    : [];
+  const projects = all('SELECT id, code, name FROM projects ORDER BY name');
   res.json({
     oils: all('SELECT name, unit FROM oil_list ORDER BY sort_order, id'),
     filterCategories: all('SELECT name FROM filter_category_list ORDER BY sort_order, id').map((r) => r.name),
     oilTypes: all('SELECT code, unit_price FROM oil_type_prices ORDER BY code'),
+    serviceTypes: SERVICE_TYPE_PRESETS,
+    sections,
+    projects,
     labourRate: 20, sundryRate: 5,
+  });
+}));
+
+// Point-in-time site lookup for the Service entry form (auto-fills site for today or backdated dates).
+router.get('/resolve-site', asyncHandler((req, res) => {
+  const assetId = toInt(req.query.asset_id);
+  const date = clean(req.query.date || req.query.service_date) || new Date().toISOString().slice(0, 10);
+  if (!assetId) {
+    return res.json({ project_id: null, project_id_source: 'unassigned', project_name: null, project_code: null });
+  }
+  const attr = siteAttribution.resolveSiteAtDate(assetId, date, {
+    jobCardId: toInt(req.query.job_card_id) || null,
+    jobRequestId: toInt(req.query.job_request_id) || null,
+  });
+  const proj = attr.project_id ? get('SELECT id, code, name FROM projects WHERE id = ?', attr.project_id) : null;
+  res.json({
+    project_id: attr.project_id,
+    project_id_source: attr.project_id_source,
+    project_name: proj ? proj.name : null,
+    project_code: proj ? proj.code : null,
   });
 }));
 
@@ -157,16 +204,37 @@ function equivalentsHint(short) {
   return bits.length ? `Equivalents in stock — ${bits.join('; ')}.` : null;
 }
 
-function postOilIssue(oilName, oilType, liters, unitPrice, assetId, date, serviceId) {
+function hasStockLedgerServiceId() {
+  return all('PRAGMA table_info(stock_ledger)').some((c) => c.name === 'service_id');
+}
+
+function postOilIssue(oilName, oilType, liters, unitPrice, assetId, date, serviceId, siteAttr = null) {
   const pid = resolveProduct(oilName, oilType);
   if (!pid || !(liters > 0)) return false;
   const prev = currentBalance(pid);
-  // consumer_type='service' marks this as a stock-only movement: the COST is owned
-  // by the service record, so every oil-cost report excludes these to avoid double-counting.
-  return run(`INSERT INTO stock_ledger (product_id, kind, qty, balance_after, unit_price, asset_id, consumer, consumer_type, job_id, txn_date, note, store_id)
-       VALUES (?, 'issue', ?, ?, ?, ?, 'Service', 'service', NULL, ?, ?, ?)`,
-    pid, -Math.abs(liters), prev - Math.abs(liters), unitPrice || null, assetId || null,
-    date, oilNote(serviceId, oilName), serviceStore(serviceId)).lastInsertRowid;
+  const nextBal = prev - Math.abs(liters);
+  const projId = siteAttr && siteAttr.project_id ? siteAttr.project_id : null;
+  const projSrc = siteAttr && siteAttr.project_id_source ? siteAttr.project_id_source : null;
+  // consumer_type='service' + service_id marks this as a stock-only movement: the COST is owned
+  // by the service record, so every oil-cost / Cost Teardown report excludes these to avoid double-counting.
+  let lid;
+  if (hasStockLedgerServiceId()) {
+    lid = run(
+      `INSERT INTO stock_ledger (product_id, kind, qty, balance_after, unit_price, asset_id, project_id, project_id_source, consumer, consumer_type, job_id, service_id, txn_date, note, store_id)
+       VALUES (?, 'issue', ?, ?, ?, ?, ?, ?, 'Service', 'service', NULL, ?, ?, ?, ?)`,
+      pid, -Math.abs(liters), nextBal, unitPrice || null, assetId || null, projId, projSrc,
+      serviceId || null, date, oilNote(serviceId, oilName), serviceStore(serviceId)
+    ).lastInsertRowid;
+  } else {
+    lid = run(
+      `INSERT INTO stock_ledger (product_id, kind, qty, balance_after, unit_price, asset_id, project_id, consumer, consumer_type, job_id, txn_date, note, store_id)
+       VALUES (?, 'issue', ?, ?, ?, ?, ?, 'Service', 'service', NULL, ?, ?, ?)`,
+      pid, -Math.abs(liters), nextBal, unitPrice || null, assetId || null, projId,
+      date, oilNote(serviceId, oilName), serviceStore(serviceId)
+    ).lastInsertRowid;
+  }
+  run('UPDATE products SET stock_qty = ? WHERE id = ?', nextBal, pid);
+  return lid;
 }
 
 // What this service has actually taken off the shelf so far, per product, read from the
@@ -175,26 +243,51 @@ function postOilIssue(oilName, oilType, liters, unitPrice, assetId, date, servic
 function oilIssuedSoFar(serviceId) {
   const [exact, like] = OIL_NOTE_LIKE(serviceId);
   const m = new Map();
-  for (const r of all(
-    `SELECT product_id, SUM(-qty) AS liters FROM stock_ledger
-      WHERE consumer_type = 'service' AND (note = ? OR note LIKE ?)
-      GROUP BY product_id`, exact, like)) m.set(r.product_id, r.liters);
+  const rows = hasStockLedgerServiceId()
+    ? all(
+      `SELECT product_id, SUM(-qty) AS liters FROM stock_ledger
+        WHERE service_id = ? OR (consumer_type = 'service' AND (note = ? OR note LIKE ?))
+        GROUP BY product_id`, serviceId, exact, like
+    )
+    : all(
+      `SELECT product_id, SUM(-qty) AS liters FROM stock_ledger
+        WHERE consumer_type = 'service' AND (note = ? OR note LIKE ?)
+        GROUP BY product_id`, exact, like
+    );
+  for (const r of rows) m.set(r.product_id, r.liters);
   return m;
 }
 
 // Correct the shelf by the difference, never by rewriting history: balances here are a
 // running balance_after carried on each row, so voiding or deleting an old movement would
 // leave every later balance untouched and the stock silently wrong. A service that now uses
-// more oil issues the extra; one that uses less gives the difference back.
-function postOilDelta(pid, deltaLiters, unitPrice, assetId, date, serviceId, oilName) {
+// more oil issues the extra; one that uses less (or is voided/switched to external vendor) gives the difference back.
+function postOilDelta(pid, deltaLiters, unitPrice, assetId, date, serviceId, oilName, suffixOverride = null) {
   if (!pid || !deltaLiters) return false;
   const prev = currentBalance(pid);
-  const qty = -deltaLiters;                       // more used → negative movement
-  return run(`INSERT INTO stock_ledger (product_id, kind, qty, balance_after, unit_price, asset_id, consumer, consumer_type, job_id, txn_date, note, store_id)
+  const qty = -deltaLiters;                       // more used → negative movement; return → positive movement
+  const nextBal = prev + qty;
+  const suffix = suffixOverride || (deltaLiters > 0 ? 'edited — extra' : 'edited — returned');
+  let lid;
+  if (hasStockLedgerServiceId()) {
+    lid = run(
+      `INSERT INTO stock_ledger (product_id, kind, qty, balance_after, unit_price, asset_id, consumer, consumer_type, job_id, service_id, txn_date, note, store_id)
+       VALUES (?, ?, ?, ?, ?, ?, 'Service', 'service', NULL, ?, ?, ?, ?)`,
+      pid, deltaLiters > 0 ? 'issue' : 'adjustment', qty, nextBal, unitPrice || null,
+      assetId || null, serviceId || null, date,
+      `${oilNote(serviceId, oilName)} (${suffix})`, serviceStore(serviceId)
+    ).lastInsertRowid;
+  } else {
+    lid = run(
+      `INSERT INTO stock_ledger (product_id, kind, qty, balance_after, unit_price, asset_id, consumer, consumer_type, job_id, txn_date, note, store_id)
        VALUES (?, ?, ?, ?, ?, ?, 'Service', 'service', NULL, ?, ?, ?)`,
-    pid, deltaLiters > 0 ? 'issue' : 'adjustment', qty, prev + qty, unitPrice || null,
-    assetId || null, date,
-    oilNote(serviceId, oilName) + (deltaLiters > 0 ? ' (edited — extra)' : ' (edited — returned)'), serviceStore(serviceId)).lastInsertRowid;
+      pid, deltaLiters > 0 ? 'issue' : 'adjustment', qty, nextBal, unitPrice || null,
+      assetId || null, date,
+      `${oilNote(serviceId, oilName)} (${suffix})`, serviceStore(serviceId)
+    ).lastInsertRowid;
+  }
+  run('UPDATE products SET stock_qty = ? WHERE id = ?', nextBal, pid);
+  return lid;
 }
 
 // ---- stats ----------------------------------------------------------------
@@ -473,30 +566,111 @@ router.get('/pending-requests', asyncHandler((req, res) => {
 }));
 
 // ---- service records ------------------------------------------------------
+function removeServiceFilterStockMoves(serviceId) {
+  run(
+    `DELETE FROM stock_moves
+      WHERE source_table = 'service_filters'
+        AND source_id IN (SELECT id FROM service_filters WHERE service_id = ?)`,
+    serviceId
+  );
+}
+
+function normalizePerformedBy(v) {
+  const s = String(v || '').trim().toUpperCase();
+  return s === 'EXTERNAL_VENDOR' || s === 'EXTERNAL' || s === 'VENDOR'
+    ? 'EXTERNAL_VENDOR'
+    : 'INTERNAL_WORKSHOP';
+}
+
+function normalizeLabourMode(v) {
+  const s = String(v || '').trim().toUpperCase();
+  return s === 'FIXED' || s === 'FLAT' ? 'FIXED' : 'PERCENT';
+}
+
+function normalizeMeterUnit(v) {
+  const s = String(v || '').trim().toUpperCase();
+  if (s === 'KM' || s === 'KMS') return 'KM';
+  if (s === 'HRS' || s === 'HR' || s === 'HOURS') return 'HRS';
+  return null;
+}
+
 router.get('/services', asyncHandler((req, res) => {
   const clauses = [];
   const params = [];
+
+  if (req.query.include_voided !== '1') {
+    clauses.push("COALESCE(s.status, 'ACTIVE') <> 'VOIDED'");
+  }
+  if (req.query.asset_id) {
+    const aid = toInt(req.query.asset_id);
+    if (aid) { clauses.push('s.asset_id = ?'); params.push(aid); }
+  }
+  if (req.query.section_id) {
+    const sid = toInt(req.query.section_id);
+    if (sid) { clauses.push('a.section_id = ?'); params.push(sid); }
+  }
+  const siteFilter = siteAttribution.parseStrictProjectFilter(req.query);
+  if (siteFilter.invalid) {
+    if (req.query.with_summary === '1') {
+      return res.json({
+        items: [],
+        summary: {
+          total_count: 0, internal_count: 0, external_count: 0,
+          oils_cost: 0, filters_cost: 0, parts_cost: 0, labour_cost: 0,
+          sundry_cost: 0, external_cost: 0, total_service_cost: 0,
+        },
+        years: [],
+      });
+    }
+    return res.json([]);
+  }
+  if (siteFilter.specified && siteFilter.projectId) {
+    clauses.push('s.project_id = ?');
+    params.push(siteFilter.projectId);
+  }
+  if (req.query.performed_by_type) {
+    clauses.push("COALESCE(s.performed_by_type, 'INTERNAL_WORKSHOP') = ?");
+    params.push(normalizePerformedBy(req.query.performed_by_type));
+  }
+  if (req.query.service_type && String(req.query.service_type).trim()) {
+    clauses.push('LOWER(TRIM(COALESCE(s.service_type, \'\'))) LIKE ?');
+    params.push('%' + String(req.query.service_type).trim().toLowerCase() + '%');
+  }
+  if (req.query.year && /^\d{4}$/.test(String(req.query.year).trim())) {
+    const yr = String(req.query.year).trim();
+    if (req.query.month && /^\d{1,2}$/.test(String(req.query.month).trim())) {
+      const mo = String(Number(req.query.month)).padStart(2, '0');
+      clauses.push('substr(s.service_date, 1, 7) = ?');
+      params.push(`${yr}-${mo}`);
+    } else {
+      clauses.push('substr(s.service_date, 1, 4) = ?');
+      params.push(yr);
+    }
+  } else {
+    if (req.query.from && /^\d{4}-\d{2}-\d{2}$/.test(String(req.query.from).trim())) {
+      clauses.push('substr(s.service_date, 1, 10) >= ?');
+      params.push(String(req.query.from).trim());
+    }
+    if (req.query.to && /^\d{4}-\d{2}-\d{2}$/.test(String(req.query.to).trim())) {
+      clauses.push('substr(s.service_date, 1, 10) <= ?');
+      params.push(String(req.query.to).trim());
+    }
+  }
+
   // A machine answers to several names — the code we file it under, its registration, its E&C
-  // number, and whatever the paperwork called it that day. Matching only the free-text label
-  // and the code meant the registration found FEWER services than the E&C number for the very
-  // same vehicle (ZA-2964 found 5 of its 7; LN-8278 found 13 of 16), because 145 services
-  // carry a label that does not contain the registration. Resolve the ASSET and every one of
+  // number, and whatever the paperwork called it that day. Resolve the ASSET and every one of
   // its services comes back, whichever name was typed — the same rule the job-card search uses.
   if (req.query.q && String(req.query.q).trim()) {
     const raw = String(req.query.q).trim();
-    // % and _ are LIKE's own wildcards. Left unescaped, typing a single "%" matched every
-    // service — the search appeared to ignore what was typed and list the lot.
     const esc = raw.replace(/[\\%_]/g, (ch) => '\\' + ch);
     const like = '%' + esc + '%';
     const normq = raw.replace(/[^a-z0-9]/gi, '').toUpperCase();
     const L = (col) => `${col} LIKE ? ESCAPE '\\'`;
     const ors = [L('s.vehicle_label'), L('a.code'), L('a.registration'), L('a.ec_code'),
-      L('s.site_location'), L('s.service_type'), L('s.job_no')];
-    params.push(like, like, like, like, like, like, like);
+      L('s.site_location'), L('s.service_type'), L('s.job_no'), L('s.invoice_no'), L('s.vendor_name')];
+    params.push(like, like, like, like, like, like, like, like, like);
     if (normq) {
       const normLike = '%' + normq + '%';
-      // "LO 5981", "lo-5981" and "LO5981" are one vehicle — and that has to hold for the
-      // registration and the E&C number too, not just the code we happen to file it under.
       const bare = (col) => `REPLACE(REPLACE(REPLACE(UPPER(COALESCE(${col},'')),'-',''),' ',''),'/','')`;
       ors.push(L('a.code_norm'));
       params.push(normLike);
@@ -510,35 +684,172 @@ router.get('/services', asyncHandler((req, res) => {
     }
     clauses.push('(' + ors.join(' OR ') + ')');
   }
-  // Step 2 & Site Workshops: readFilter permits viewing across workshops if capability held;
-  // req.query.mine=1 or req.query.mine_only=1 restricts to user's own workshop.
   const own = (req.query.mine === '1' || req.query.mine_only === '1')
     ? scope.filter(req.user, 's.workshop_id')
     : scope.readFilter(req.user, 's.workshop_id', 'service');
   if (own.sql) { clauses.push(own.sql); params.push(...own.params); }
   const where = clauses.length ? 'WHERE ' + clauses.join(' AND ') : '';
+  const hasSections = !!get("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'fleet_sections'");
+  const secJoin = hasSections ? 'LEFT JOIN fleet_sections fs ON fs.id = a.section_id' : '';
+  const secCols = hasSections
+    ? 'a.section_id, fs.code AS section_code, fs.name AS section_name,'
+    : 'NULL AS section_id, NULL AS section_code, NULL AS section_name,';
+  const lim = Math.min(Math.max(toInt(req.query.limit, 300), 1), 2000);
+
   const rows = all(
-    `SELECT s.id, s.vehicle_label, s.service_date, s.service_type, s.site_location, s.grand_total,
-            s.labour_charge, s.outside_estimate, s.meter_reading, s.next_service_meter, s.job_no,
-            s.repair_details, s.upkeeping, s.workshop_id, s.job_request_id,
+    `SELECT s.id, s.asset_id, s.vehicle_label, s.service_date, s.service_type, s.site_location,
+            s.project_id, s.project_id_source, p.name AS project_name, p.code AS project_code,
+            s.parts_subtotal, s.labour_charge, s.sundry_amount, s.grand_total,
+            s.outside_estimate, s.meter_reading, s.meter_unit, s.next_service_meter, s.next_service_date,
+            s.job_no, s.invoice_no, s.performed_by_type, s.vendor_name, s.labour_mode,
+            COALESCE(s.external_service_charge, 0) AS external_service_charge,
+            s.repair_details, s.notes, s.upkeeping, s.workshop_id, s.job_request_id, s.job_card_id,
+            COALESCE(s.status, 'ACTIVE') AS status, s.voided_at, s.void_reason,
             (SELECT jr_no FROM job_requests WHERE id = s.job_request_id) AS jr_no,
+            (SELECT jc.job_no FROM job_cards jc WHERE jc.id = s.job_card_id) AS linked_job_no,
             (SELECT w.code FROM workshops w WHERE w.id = s.workshop_id) AS workshop_code,
             a.code AS asset_code, a.registration AS asset_reg, a.ec_code AS asset_ec,
+            ${secCols}
             (SELECT COUNT(*) FROM service_filters f WHERE f.service_id = s.id) AS filter_count,
-            -- Only NUMBERED lines can ever be priced. A blank-number line is a cleaned
-            -- filter logged against a category, so it must not count as "needs a price".
+            (SELECT COUNT(*) FROM service_oils o WHERE o.service_id = s.id) AS oil_count,
             (SELECT COUNT(*) FROM service_filters f LEFT JOIN filter_prices p ON p.filter_no_norm = f.filter_no_norm
-               WHERE f.service_id = s.id AND COALESCE(p.unit_price, 0) = 0
+               WHERE f.service_id = s.id AND COALESCE(NULLIF(f.price, 0), p.unit_price, 0) = 0
                  AND f.filter_no IS NOT NULL AND TRIM(f.filter_no) <> '') AS missing_count,
+            ${OILS_COST_SQL} AS oils_cost,
+            ${FILTERS_COST_SQL} AS filters_cost,
+            ${PARTS_COST_SQL} AS parts_cost,
             ${COST_SQL} AS computed_cost
-       FROM service_jobs s LEFT JOIN assets a ON a.id = s.asset_id
-       ${where} ORDER BY s.service_date DESC, s.id DESC LIMIT ${toInt(req.query.limit, 300)}`,
+       FROM service_jobs s
+       LEFT JOIN assets a ON a.id = s.asset_id
+       LEFT JOIN projects p ON p.id = s.project_id
+       ${secJoin}
+       ${where}
+      ORDER BY s.service_date DESC, s.id DESC
+      LIMIT ${lim}`,
     ...params
   );
+
   for (const r of rows) {
     r.read_only = scope.isReadOnly(req.user, r.workshop_id);
+    const comp = Math.round((Number(r.computed_cost) || 0) * 100) / 100;
+    const gt = Math.round((Number(r.grand_total) || 0) * 100) / 100;
+    r.total_service_cost = comp > 0 ? comp : gt;
   }
+
+  if (req.query.with_summary === '1') {
+    const agg = get(
+      `SELECT COUNT(*) AS total_count,
+              SUM(CASE WHEN COALESCE(s.performed_by_type, 'INTERNAL_WORKSHOP') = 'EXTERNAL_VENDOR' THEN 1 ELSE 0 END) AS external_count,
+              SUM(CASE WHEN COALESCE(s.performed_by_type, 'INTERNAL_WORKSHOP') <> 'EXTERNAL_VENDOR' THEN 1 ELSE 0 END) AS internal_count,
+              ROUND(SUM(${OILS_COST_SQL}), 2) AS oils_cost,
+              ROUND(SUM(${FILTERS_COST_SQL}), 2) AS filters_cost,
+              ROUND(SUM(${PARTS_COST_SQL}), 2) AS parts_cost,
+              ROUND(SUM(COALESCE(s.labour_charge, 0)), 2) AS labour_cost,
+              ROUND(SUM(COALESCE(s.sundry_amount, 0)), 2) AS sundry_cost,
+              ROUND(SUM(COALESCE(s.external_service_charge, 0)), 2) AS external_cost,
+              ROUND(SUM(CASE WHEN (${COST_SQL}) > 0 THEN (${COST_SQL}) ELSE COALESCE(s.grand_total, 0) END), 2) AS total_service_cost
+         FROM service_jobs s
+         LEFT JOIN assets a ON a.id = s.asset_id
+         ${secJoin}
+         ${where}`,
+      ...params
+    ) || {};
+    const years = all(`
+      SELECT DISTINCT CAST(substr(service_date, 1, 4) AS INTEGER) AS y
+        FROM service_jobs
+       WHERE service_date IS NOT NULL
+         AND CAST(substr(service_date, 1, 4) AS INTEGER) BETWEEN 2020 AND 2035
+       ORDER BY y DESC
+    `).map((r) => r.y);
+    return res.json({
+      items: rows,
+      summary: {
+        total_count: Number(agg.total_count) || 0,
+        internal_count: Number(agg.internal_count) || 0,
+        external_count: Number(agg.external_count) || 0,
+        oils_cost: Number(agg.oils_cost) || 0,
+        filters_cost: Number(agg.filters_cost) || 0,
+        parts_cost: Number(agg.parts_cost) || 0,
+        labour_cost: Number(agg.labour_cost) || 0,
+        sundry_cost: Number(agg.sundry_cost) || 0,
+        external_cost: Number(agg.external_cost) || 0,
+        total_service_cost: Number(agg.total_service_cost) || 0,
+      },
+      years,
+    });
+  }
+
   res.json(rows);
+}));
+
+// Double-counting & duplicate pre-save advisory check:
+// Checks ±2 days for existing service records, unlinked direct oil/filter store issues,
+// and ±5 days for service-type job cards on the same vehicle so staff can link instead of double-counting.
+router.get('/services/overlap-check', asyncHandler((req, res) => {
+  const assetId = toInt(req.query.asset_id);
+  const serviceDate = clean(req.query.service_date);
+  const excludeId = toInt(req.query.exclude_service_id) || 0;
+  if (!assetId || !serviceDate || !/^\d{4}-\d{2}-\d{2}$/.test(serviceDate)) {
+    return res.json({ has_warnings: false, duplicate_services: [], direct_oil_issues: [], direct_filter_issues: [], service_job_cards: [] });
+  }
+
+  const duplicateServices = all(
+    `SELECT id, service_date, service_type, job_no, invoice_no, performed_by_type, grand_total
+       FROM service_jobs
+      WHERE asset_id = ? AND id <> ? AND COALESCE(status, 'ACTIVE') <> 'VOIDED'
+        AND ABS(julianday(substr(service_date, 1, 10)) - julianday(?)) <= 2
+      ORDER BY service_date DESC`,
+    assetId, excludeId, serviceDate
+  );
+
+  const hasSlSvcId = hasStockLedgerServiceId();
+  const directOilIssues = all(
+    `SELECT sl.id, substr(sl.txn_date, 1, 10) AS txn_date, pr.name AS product_name,
+            ABS(COALESCE(sl.qty, 0)) AS qty, COALESCE(sl.unit_price, pr.unit_price, 0) AS unit_price,
+            ROUND(ABS(COALESCE(sl.qty, 0)) * COALESCE(sl.unit_price, pr.unit_price, 0), 2) AS total_cost,
+            sl.note
+       FROM stock_ledger sl
+       JOIN products pr ON pr.id = sl.product_id
+      WHERE sl.asset_id = ? AND sl.kind = 'issue' AND sl.job_id IS NULL
+        AND COALESCE(sl.voided, 0) = 0
+        AND COALESCE(sl.consumer_type, '') <> 'service'
+        AND COALESCE(sl.note, '') NOT LIKE 'Service record #%'
+        ${hasSlSvcId ? 'AND sl.service_id IS NULL' : ''}
+        AND ABS(julianday(substr(sl.txn_date, 1, 10)) - julianday(?)) <= 2
+      ORDER BY sl.txn_date DESC`,
+    assetId, serviceDate
+  );
+
+  const directFilterIssues = all(
+    `SELECT id, substr(issue_date, 1, 10) AS issue_date, min_no, category, description, qty, unit_price,
+            ROUND(COALESCE(qty, 0) * COALESCE(unit_price, 0), 2) AS total_cost
+       FROM issues
+      WHERE asset_id = ? AND job_id IS NULL AND service_id IS NULL AND COALESCE(voided, 0) = 0
+        AND (source_table IS NULL OR source_table NOT IN ('stock_ledger', 'general_item_txns'))
+        AND (LOWER(COALESCE(category, '')) LIKE '%filter%' OR LOWER(COALESCE(category, '')) LIKE '%lubric%' OR LOWER(COALESCE(category, '')) LIKE '%oil%')
+        AND ABS(julianday(substr(issue_date, 1, 10)) - julianday(?)) <= 2
+      ORDER BY issue_date DESC`,
+    assetId, serviceDate
+  );
+
+  const serviceJobCards = all(
+    `SELECT id, job_no, type, status, description,
+            substr(COALESCE(NULLIF(TRIM(completed_at), ''), NULLIF(TRIM(requested_at), ''), created_at), 1, 10) AS eff_date,
+            COALESCE(total_cost, 0) AS total_cost
+       FROM job_cards
+      WHERE asset_id = ? AND type = 'service' AND COALESCE(status, '') <> 'REJECTED'
+        AND ABS(julianday(substr(COALESCE(NULLIF(TRIM(completed_at), ''), NULLIF(TRIM(requested_at), ''), created_at), 1, 10)) - julianday(?)) <= 5
+      ORDER BY id DESC`,
+    assetId, serviceDate
+  );
+
+  res.json({
+    has_warnings: Boolean(duplicateServices.length || directOilIssues.length || directFilterIssues.length || serviceJobCards.length),
+    duplicate_services: duplicateServices,
+    direct_oil_issues: directOilIssues,
+    direct_filter_issues: directFilterIssues,
+    service_job_cards: serviceJobCards,
+  });
 }));
 
 // Read a service payload the same way whichever verb sent it, so a record cannot come out
@@ -551,22 +862,63 @@ function readServicePayload(b, user) {
     assetId = r.assetId;
     if (!vehicleLabel) vehicleLabel = clean(b.asset);
   }
+  const performedByType = normalizePerformedBy(b.performed_by_type);
+  const vendorName = performedByType === 'EXTERNAL_VENDOR' ? clean(b.vendor_name) : clean(b.vendor_name);
+  const invoiceNo = clean(b.invoice_no);
+  const meterUnit = normalizeMeterUnit(b.meter_unit);
+  const nextServiceDate = clean(b.next_service_date);
+  const notes = clean(b.notes);
+  const jobCardId = toInt(b.job_card_id) || null;
+  const projectId = toInt(b.project_id ?? b.projectId) || null;
+
   const filters = (Array.isArray(b.filters) ? b.filters : []).filter((f) => clean(f.filter_no));
   const oils = (Array.isArray(b.oils) ? b.oils : []).filter((o) => clean(o.oil_name) && (toNum(o.qty, 0) > 0 || toNum(o.price, 0) > 0));
   const parts = (Array.isArray(b.parts) ? b.parts : []).filter((p) => clean(p.description));
-  const labourRate = toNum(b.labour_rate, 20);
-  const sundryRate = toNum(b.sundry_rate, 5);
-  // Parts subtotal = filter lines (unit × qty) + oil lines (line total) + other costs.
+
+  const labourMode = normalizeLabourMode(b.labour_mode);
+  const labourRate = b.labour_rate !== undefined && b.labour_rate !== '' ? toNum(b.labour_rate, 0) : (performedByType === 'EXTERNAL_VENDOR' ? 0 : 20);
+  const sundryRate = b.sundry_rate !== undefined && b.sundry_rate !== '' ? toNum(b.sundry_rate, 0) : (performedByType === 'EXTERNAL_VENDOR' ? 0 : 5);
+  const externalServiceCharge = Math.max(0, Math.round(toNum(b.external_service_charge, 0) * 100) / 100);
+
+  // Parts subtotal = filter lines (unit × qty) + oil lines (line total) + other consumables/parts.
   const filterSub = filters.reduce((s, f) => s + toNum(f.price, 0) * toNum(f.qty, 1), 0);
   const oilSub = oils.reduce((s, o) => s + toNum(o.price, 0), 0);
   const partSub = parts.reduce((s, p) => s + (toNum(p.amount, 0) || toNum(p.rate, 0) * toNum(p.qty, 0)), 0);
   const partsSubtotal = Math.round((filterSub + oilSub + partSub) * 100) / 100;
-  const labourCharge = Math.round(partsSubtotal * labourRate) / 100;
-  const sundryAmount = Math.round(partsSubtotal * sundryRate) / 100;
+
+  let labourCharge;
+  let sundryAmount;
+  if (labourMode === 'FIXED') {
+    labourCharge = Math.max(0, Math.round(toNum(b.labour_charge, 0) * 100) / 100);
+    sundryAmount = Math.max(0, Math.round(toNum(b.sundry_amount, 0) * 100) / 100);
+  } else {
+    labourCharge = Math.round(partsSubtotal * labourRate) / 100;
+    sundryAmount = Math.round(partsSubtotal * sundryRate) / 100;
+  }
+
+  const grandTotal = Math.round((partsSubtotal + labourCharge + sundryAmount + externalServiceCharge) * 100) / 100;
   return {
-    assetId: assetId || null, vehicleLabel, filters, oils, parts, labourRate, sundryRate,
-    partsSubtotal, labourCharge, sundryAmount,
-    grandTotal: Math.round((partsSubtotal + labourCharge + sundryAmount) * 100) / 100,
+    assetId: assetId || null,
+    vehicleLabel,
+    performedByType,
+    vendorName,
+    invoiceNo,
+    meterUnit,
+    nextServiceDate,
+    notes,
+    jobCardId,
+    projectId,
+    filters,
+    oils,
+    parts,
+    labourMode,
+    labourRate,
+    sundryRate,
+    partsSubtotal,
+    labourCharge,
+    sundryAmount,
+    externalServiceCharge,
+    grandTotal,
     by: user ? (user.fullName || user.username) : null,
     date: clean(b.service_date) || new Date().toISOString().slice(0, 10),
   };
@@ -603,26 +955,55 @@ router.post('/services', asyncHandler((req, res) => {
     return res.status(403).json({ error: 'You cannot record a service in another workshop.' });
   }
   const p = readServicePayload(b, req.user);
-  const { assetId, vehicleLabel, oils, labourRate, sundryRate,
-    partsSubtotal, labourCharge, sundryAmount, grandTotal, date } = p;
+  if (!p.assetId && !p.vehicleLabel) {
+    return res.status(400).json({ error: 'Vehicle / machine is required' });
+  }
+  if (p.performedByType === 'EXTERNAL_VENDOR' && !p.vendorName) {
+    return res.status(400).json({ error: 'Vendor name is required when Performed By is External Vendor' });
+  }
+  const { assetId, vehicleLabel, oils, labourMode, labourRate, sundryRate,
+    partsSubtotal, labourCharge, sundryAmount, externalServiceCharge, grandTotal, date } = p;
+  const isExternal = p.performedByType === 'EXTERNAL_VENDOR';
+
   // Step 2: the service is its job card's workshop's — a card you may reach — else yours.
-  const card = serviceCard(req.user, clean(b.job_no));
+  const card = p.jobCardId
+    ? (() => {
+      const j = get('SELECT id, workshop_id FROM job_cards WHERE id = ?', p.jobCardId);
+      const no = j && scope.jobRefusal(req.user, j.id);
+      if (no) forbid(no);
+      return j;
+    })()
+    : serviceCard(req.user, clean(b.job_no));
+  const resolvedJobCardId = p.jobCardId || (card ? card.id : null);
 
   const out = tx(() => {
     const jrId = toInt(b.job_request_id) || null;
+    const siteAttr = siteAttribution.resolveSiteAtDate(assetId, date, {
+      explicitProjectId: p.projectId,
+      jobCardId: resolvedJobCardId,
+      jobRequestId: jrId,
+      siteText: clean(b.site_location),
+    });
+    const resolvedSiteText = clean(b.site_location)
+      || (siteAttr.project_id ? ((get('SELECT name FROM projects WHERE id = ?', siteAttr.project_id) || {}).name || null) : null);
     const info = run(
-      `INSERT INTO service_jobs (vehicle_label, asset_id, service_date, job_no, reg_id, model_no, meter_reading, next_service_meter,
-                                 service_type, site_location, repair_details, upkeeping, labour_rate, sundry_rate,
-                                 parts_subtotal, labour_charge, sundry_amount, grand_total, store_id, workshop_id, job_request_id)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      vehicleLabel, assetId || null, date, clean(b.job_no), clean(b.reg_id), clean(b.model_no),
-      clean(b.meter_reading), clean(b.next_service_meter), clean(b.service_type), clean(b.site_location),
-      clean(b.repair_details), clean(b.upkeeping), labourRate, sundryRate,
-      partsSubtotal, labourCharge, sundryAmount, grandTotal,
-      // Stage 4: the store its filters and oil come out of — its job card's workshop's, else yours.
+      `INSERT INTO service_jobs (
+         vehicle_label, asset_id, project_id, project_id_source, service_date, job_no, invoice_no, reg_id, model_no,
+         meter_reading, meter_unit, next_service_meter, next_service_date,
+         service_type, site_location, performed_by_type, vendor_name,
+         repair_details, notes, upkeeping, labour_mode, labour_rate, sundry_rate,
+         parts_subtotal, labour_charge, sundry_amount, external_service_charge, grand_total,
+         store_id, workshop_id, job_request_id, job_card_id, status, updated_at
+       )
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', datetime('now'))`,
+      vehicleLabel, assetId || null, siteAttr.project_id, siteAttr.project_id_source, date, clean(b.job_no), p.invoiceNo, clean(b.reg_id), clean(b.model_no),
+      clean(b.meter_reading), p.meterUnit, clean(b.next_service_meter), p.nextServiceDate,
+      clean(b.service_type), resolvedSiteText, p.performedByType, p.vendorName,
+      clean(b.repair_details), p.notes, clean(b.upkeeping), labourMode, labourRate, sundryRate,
+      partsSubtotal, labourCharge, sundryAmount, externalServiceCharge, grandTotal,
       stores.forEntry(req.user, card ? card.id : null, date),
       b.workshop_id ? toInt(b.workshop_id) : (card ? card.workshop_id : workshops.homeOf(req.user)),
-      jrId
+      jrId, resolvedJobCardId
     );
     const sid = info.lastInsertRowid;
     if (jrId) {
@@ -637,56 +1018,108 @@ router.post('/services', asyncHandler((req, res) => {
       const liters = toNum(o.qty, 0);
       run(`INSERT INTO service_oils (service_id, oil_name, oil_type, action_type, qty, price)
            VALUES (?, ?, ?, ?, ?, ?)`, sid, on, clean(o.oil_type), clean(o.cv) || clean(o.action_type), liters, toNum(o.price, 0));
-      mustBeStockOil(store, on, clean(o.oil_type), liters);
-      // Issue the lubricant against this service (reduces oil stock, traceable to the service id).
-      const unit = liters > 0 ? toNum(o.price, 0) / liters : null;
-      const lid = postOilIssue(on, clean(o.oil_type), liters, unit, assetId, date, sid);
-      if (lid) { oilIssues++; ledger.push(lid); }
+      if (!isExternal) {
+        mustBeStockOil(store, on, clean(o.oil_type), liters);
+        // Issue the lubricant against this service (reduces oil stock, tagged consumer_type='service' + service_id).
+        const unit = liters > 0 ? toNum(o.price, 0) / liters : null;
+        const lid = postOilIssue(on, clean(o.oil_type), liters, unit, assetId, date, sid, siteAttr);
+        if (lid) { oilIssues++; ledger.push(lid); }
+      }
     }
-    // Stores plan, Part 3: the filters and the oil come off the store's shelf now — and, once the
-    // store's rule has started, only what is on it.
-    stockRule.check(stock.sync({ service_filters: filterLines, stock_ledger: ledger }), { hint: equivalentsHint });
+    // External Vendor services do NOT deduct our internal warehouse stock!
+    if (!isExternal) {
+      stockRule.check(stock.sync({ service_filters: filterLines, stock_ledger: ledger }), { hint: equivalentsHint });
+    }
     return { sid, oilIssues };
   });
-  audit.record({ userId: req.user && req.user.id, entity: 'service_job', entityId: out.sid, action: 'create', after: { asset_id: assetId, grand_total: grandTotal } });
-  res.status(201).json({ service: get('SELECT * FROM service_jobs WHERE id = ?', out.sid), oil_issues: out.oilIssues });
+  const svc = get('SELECT * FROM service_jobs WHERE id = ?', out.sid);
+  try {
+    if (svc && svc.asset_id && svc.meter_reading) {
+      require('../lib/asset_meters').syncFromText(null, {
+        assetId: svc.asset_id,
+        meterText: svc.meter_unit ? `${svc.meter_reading} ${svc.meter_unit}` : svc.meter_reading,
+        dateStr: svc.service_date || null,
+      });
+    }
+  } catch (_) {}
+  audit.record({
+    userId: req.user && req.user.id, entity: 'service_job', entityId: out.sid, action: 'create',
+    after: { asset_id: assetId, performed_by_type: p.performedByType, vendor_name: p.vendorName, grand_total: grandTotal },
+  });
+  res.status(201).json({ service: svc, oil_issues: out.oilIssues });
 }));
 
 // Edit a service that has already been recorded. The header, the oil / filter / other-cost
-// lines and the totals are all replaced from the form, exactly as if it were being entered
-// again — but the oil already taken off the shelf is settled by difference rather than
-// re-issued, so correcting a typo does not consume the stock twice.
+// lines and the totals are all replaced from the form — and oil/filter stock is settled by
+// exact delta (or fully returned if switched from Internal Workshop to External Vendor).
 router.put('/services/:id', asyncHandler((req, res) => {
   const id = toInt(req.params.id);
   const before = get('SELECT * FROM service_jobs WHERE id = ?', id);
   if (!before) return res.status(404).json({ error: 'Service not found' });
+  if (before.status === 'VOIDED') return res.status(409).json({ error: 'Cannot edit a voided service record' });
   mustReachService(req.user, id);
 
   const b = req.body;
-  // It stays its workshop's; a job card it now names must still be one you may reach.
-  serviceCard(req.user, clean(b.job_no));
   const p = readServicePayload(b, req.user);
-  // A vehicle is required to record a service, and an edit must not be able to strip it.
+  if (p.performedByType === 'EXTERNAL_VENDOR' && !p.vendorName) {
+    return res.status(400).json({ error: 'Vendor name is required when Performed By is External Vendor' });
+  }
+  const card = p.jobCardId
+    ? (() => {
+      const j = get('SELECT id, workshop_id FROM job_cards WHERE id = ?', p.jobCardId);
+      const no = j && scope.jobRefusal(req.user, j.id);
+      if (no) forbid(no);
+      return j;
+    })()
+    : serviceCard(req.user, clean(b.job_no));
+  const resolvedJobCardId = p.jobCardId !== null ? p.jobCardId : (card ? card.id : before.job_card_id || null);
+
   const assetId = p.assetId || before.asset_id || null;
   const vehicleLabel = p.vehicleLabel || before.vehicle_label || null;
+  const isExternal = p.performedByType === 'EXTERNAL_VENDOR';
 
-  // Filter numbers this service already used — re-saving them must not inflate the book's
-  // usage count, but a number added by the edit is a genuine new use.
+  const hasExplicitProjectField = b.project_id !== undefined || b.projectId !== undefined;
+  let editSiteAttr;
+  if (hasExplicitProjectField && p.projectId) {
+    editSiteAttr = { project_id: p.projectId, project_id_source: 'explicit' };
+  } else if (hasExplicitProjectField || assetId !== before.asset_id || p.date !== before.service_date || !before.project_id) {
+    editSiteAttr = siteAttribution.resolveSiteAtDate(assetId, p.date, {
+      explicitProjectId: p.projectId,
+      jobCardId: resolvedJobCardId,
+      jobRequestId: before.job_request_id || null,
+      siteText: clean(b.site_location),
+    });
+  } else {
+    editSiteAttr = { project_id: before.project_id, project_id_source: before.project_id_source || 'explicit' };
+  }
+  const editSiteText = clean(b.site_location)
+    || (editSiteAttr.project_id ? ((get('SELECT name FROM projects WHERE id = ?', editSiteAttr.project_id) || {}).name || null) : null);
+
   const alreadyCounted = new Set(all('SELECT filter_no_norm FROM service_filters WHERE service_id = ?', id)
     .map((r) => r.filter_no_norm).filter(Boolean));
 
   const out = tx(() => {
     const issued = oilIssuedSoFar(id);          // by product, from the ledger itself
 
-    run(`UPDATE service_jobs SET vehicle_label = ?, asset_id = ?, service_date = ?, job_no = ?, reg_id = ?,
-            model_no = ?, meter_reading = ?, next_service_meter = ?, service_type = ?, site_location = ?,
-            repair_details = ?, upkeeping = ?, labour_rate = ?, sundry_rate = ?,
-            parts_subtotal = ?, labour_charge = ?, sundry_amount = ?, grand_total = ?
+    // Remove old filter stock_moves BEFORE deleting service_filters (whose IDs are referenced by stock_moves.source_id)
+    removeServiceFilterStockMoves(id);
+
+    run(`UPDATE service_jobs SET
+            vehicle_label = ?, asset_id = ?, project_id = ?, project_id_source = ?, service_date = ?, job_no = ?, invoice_no = ?,
+            reg_id = ?, model_no = ?, meter_reading = ?, meter_unit = ?,
+            next_service_meter = ?, next_service_date = ?, service_type = ?, site_location = ?,
+            performed_by_type = ?, vendor_name = ?, repair_details = ?, notes = ?, upkeeping = ?,
+            labour_mode = ?, labour_rate = ?, sundry_rate = ?,
+            parts_subtotal = ?, labour_charge = ?, sundry_amount = ?, external_service_charge = ?,
+            grand_total = ?, job_card_id = ?, updated_at = datetime('now')
           WHERE id = ?`,
-      vehicleLabel, assetId, p.date, clean(b.job_no), clean(b.reg_id), clean(b.model_no),
-      clean(b.meter_reading), clean(b.next_service_meter), clean(b.service_type), clean(b.site_location),
-      clean(b.repair_details), clean(b.upkeeping), p.labourRate, p.sundryRate,
-      p.partsSubtotal, p.labourCharge, p.sundryAmount, p.grandTotal, id);
+      vehicleLabel, assetId, editSiteAttr.project_id, editSiteAttr.project_id_source, p.date, clean(b.job_no), p.invoiceNo,
+      clean(b.reg_id), clean(b.model_no), clean(b.meter_reading), p.meterUnit,
+      clean(b.next_service_meter), p.nextServiceDate, clean(b.service_type), editSiteText,
+      p.performedByType, p.vendorName, clean(b.repair_details), p.notes, clean(b.upkeeping),
+      p.labourMode, p.labourRate, p.sundryRate,
+      p.partsSubtotal, p.labourCharge, p.sundryAmount, p.externalServiceCharge,
+      p.grandTotal, resolvedJobCardId, id);
 
     run('DELETE FROM service_filters WHERE service_id = ?', id);
     run('DELETE FROM service_oils WHERE service_id = ?', id);
@@ -695,7 +1128,7 @@ router.put('/services/:id', asyncHandler((req, res) => {
     const store = before.store_id || serviceStore(id);
     const ledger = [];
 
-    // What the service says it uses now, per product.
+    // What the service wants off our internal shelf now, per product (EMPTY when External Vendor!)
     const wanted = new Map();
     const label = new Map();
     for (const o of p.oils) {
@@ -703,36 +1136,114 @@ router.put('/services/:id', asyncHandler((req, res) => {
       const liters = toNum(o.qty, 0);
       run(`INSERT INTO service_oils (service_id, oil_name, oil_type, action_type, qty, price)
            VALUES (?, ?, ?, ?, ?, ?)`, id, on, clean(o.oil_type), clean(o.cv) || clean(o.action_type), liters, toNum(o.price, 0));
-      mustBeStockOil(store, on, clean(o.oil_type), liters);
-      const pid = resolveProduct(on, clean(o.oil_type));
-      if (!pid || !(liters > 0)) continue;
-      wanted.set(pid, (wanted.get(pid) || 0) + liters);
-      if (!label.has(pid)) label.set(pid, { name: on, unit: liters > 0 ? toNum(o.price, 0) / liters : null });
+      if (!isExternal) {
+        mustBeStockOil(store, on, clean(o.oil_type), liters);
+        const pid = resolveProduct(on, clean(o.oil_type));
+        if (!pid || !(liters > 0)) continue;
+        wanted.set(pid, (wanted.get(pid) || 0) + liters);
+        if (!label.has(pid)) label.set(pid, { name: on, unit: liters > 0 ? toNum(o.price, 0) / liters : null });
+      }
     }
 
     let moves = 0;
     for (const pid of new Set([...issued.keys(), ...wanted.keys()])) {
       const delta = Math.round(((wanted.get(pid) || 0) - (issued.get(pid) || 0)) * 1000) / 1000;
       if (!delta) continue;
-      // An oil taken off the service entirely has no line left to name it, so the note falls
-      // back to the product — a give-back that said only "Service record #12" would be far
-      // harder to read in the lubricants ledger.
       const l = label.get(pid) || { name: (get('SELECT name FROM products WHERE id = ?', pid) || {}).name || null, unit: null };
-      const lid = postOilDelta(pid, delta, l.unit, assetId, p.date, id, l.name);
+      const suffix = isExternal && delta < 0 ? 'switched to external vendor — returned' : null;
+      const lid = postOilDelta(pid, delta, l.unit, assetId, p.date, id, l.name, suffix);
       if (lid) { moves++; ledger.push(lid); }
     }
-    // Only the difference moves (ST-D17): the old filter lines leave the shelf's record and the new
-    // ones go on, so a service saved again unchanged takes nothing and is never refused.
-    stockRule.check(stock.sync({ service_filters: filterLines, stock_ledger: ledger }), { hint: equivalentsHint });
+
+    if (isExternal) {
+      // Only sync oil returns (never re-deduct filters on external services!)
+      if (ledger.length) stock.sync({ stock_ledger: ledger });
+    } else {
+      stockRule.check(stock.sync({ service_filters: filterLines, stock_ledger: ledger }), { hint: equivalentsHint });
+    }
     return { moves };
   });
 
+  const svc = get('SELECT * FROM service_jobs WHERE id = ?', id);
+  try {
+    if (svc && svc.asset_id && svc.meter_reading) {
+      require('../lib/asset_meters').syncFromText(null, {
+        assetId: svc.asset_id,
+        meterText: svc.meter_unit ? `${svc.meter_reading} ${svc.meter_unit}` : svc.meter_reading,
+        dateStr: svc.service_date || null,
+      });
+    }
+  } catch (_) {}
   audit.record({
     userId: req.user && req.user.id, entity: 'service_job', entityId: id, action: 'update',
-    before: { asset_id: before.asset_id, service_date: before.service_date, grand_total: before.grand_total },
-    after: { asset_id: assetId, service_date: p.date, grand_total: p.grandTotal },
+    before: { asset_id: before.asset_id, service_date: before.service_date, performed_by_type: before.performed_by_type, grand_total: before.grand_total },
+    after: { asset_id: assetId, service_date: p.date, performed_by_type: p.performedByType, grand_total: p.grandTotal },
   });
-  res.json({ service: get('SELECT * FROM service_jobs WHERE id = ?', id), stock_moves: out.moves });
+  res.json({ service: svc, stock_moves: out.moves });
+}));
+
+// Void / Delete a service record safely:
+// Marks status='VOIDED', posts exact compensating return entries to stock_ledger for any issued
+// lubricants, removes filter stock_moves so shelf balances reconcile cleanly, and frees linked job_requests.
+router.delete('/services/:id', asyncHandler((req, res) => {
+  const id = toInt(req.params.id);
+  const before = get('SELECT * FROM service_jobs WHERE id = ?', id);
+  if (!before) return res.status(404).json({ error: 'Service not found' });
+  mustReachService(req.user, id);
+
+  if (before.status === 'VOIDED') {
+    return res.json({ ok: true, already_voided: true, service: before, reversed_oil_moves: 0 });
+  }
+
+  const reason = clean((req.body && req.body.reason) || req.query.reason) || 'Deleted by user';
+  const today = new Date().toISOString().slice(0, 10);
+
+  const out = tx(() => {
+    const issued = oilIssuedSoFar(id);
+    const ledger = [];
+    let reversedOilMoves = 0;
+
+    for (const [pid, liters] of issued.entries()) {
+      const rem = Math.round(Number(liters || 0) * 1000) / 1000;
+      if (Math.abs(rem) < 0.001) continue;
+      const prod = get('SELECT name FROM products WHERE id = ?', pid) || {};
+      const lid = postOilDelta(pid, -rem, null, before.asset_id, today, id, prod.name || 'Lubricant', 'voided — returned');
+      if (lid) { reversedOilMoves++; ledger.push(lid); }
+    }
+
+    removeServiceFilterStockMoves(id);
+    if (ledger.length) stock.sync({ stock_ledger: ledger });
+
+    run(
+      `UPDATE service_jobs
+          SET status = 'VOIDED',
+              voided_at = datetime('now'),
+              voided_by = ?,
+              void_reason = ?,
+              updated_at = datetime('now')
+        WHERE id = ?`,
+      req.user ? req.user.id : null, reason, id
+    );
+
+    // Release any job_request that pointed at this voided service so it can be fulfilled cleanly again
+    if (before.job_request_id) {
+      run('UPDATE job_requests SET service_id = NULL WHERE id = ? AND service_id = ?', before.job_request_id, id);
+    }
+
+    return { reversedOilMoves };
+  });
+
+  audit.record({
+    userId: req.user && req.user.id, entity: 'service_job', entityId: id, action: 'delete',
+    before: { asset_id: before.asset_id, service_date: before.service_date, grand_total: before.grand_total },
+    after: { status: 'VOIDED', void_reason: reason, reversed_oil_moves: out.reversedOilMoves },
+  });
+
+  res.json({
+    ok: true,
+    service: get('SELECT * FROM service_jobs WHERE id = ?', id),
+    reversed_oil_moves: out.reversedOilMoves,
+  });
 }));
 
 // ---- service & filter plan (4-Stage Selective Lifecycle) ---------------------
@@ -1283,13 +1794,31 @@ router.post('/service-plan/vehicle/:assetId/create-service-request', requireCap(
 router.get('/services/:id', asyncHandler((req, res) => {
   const id = toInt(req.params.id);
   mustReadService(req.user, id);
+  const hasSections = !!get("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'fleet_sections'");
+  const secJoin = hasSections ? 'LEFT JOIN fleet_sections fs ON fs.id = a.section_id' : '';
+  const secCols = hasSections
+    ? 'a.section_id, fs.code AS section_code, fs.name AS section_name,'
+    : 'NULL AS section_id, NULL AS section_code, NULL AS section_name,';
   const job = get(
     `SELECT s.*, a.code AS asset_code, a.registration AS asset_reg, a.ec_code AS asset_ec,
+            p.name AS project_name, p.code AS project_code,
+            ${secCols}
             (SELECT jr_no FROM job_requests WHERE id = s.job_request_id) AS jr_no,
+            (SELECT jc.job_no FROM job_cards jc WHERE jc.id = s.job_card_id) AS linked_job_no,
+            ${OILS_COST_SQL} AS oils_cost,
+            ${FILTERS_COST_SQL} AS filters_cost,
+            ${PARTS_COST_SQL} AS parts_cost,
             ${COST_SQL} AS computed_cost
-       FROM service_jobs s LEFT JOIN assets a ON a.id = s.asset_id WHERE s.id = ?`, id);
+       FROM service_jobs s
+       LEFT JOIN assets a ON a.id = s.asset_id
+       LEFT JOIN projects p ON p.id = s.project_id
+       ${secJoin}
+      WHERE s.id = ?`, id);
   if (!job) return res.status(404).json({ error: 'Service not found' });
   job.read_only = scope.isReadOnly(req.user, job.workshop_id);
+  const comp = Math.round((Number(job.computed_cost) || 0) * 100) / 100;
+  const gt = Math.round((Number(job.grand_total) || 0) * 100) / 100;
+  job.total_service_cost = comp > 0 ? comp : gt;
   // Each filter line carries the book price so missing ones surface here too.
   const filters = all(
     `SELECT f.id, f.filter_no, f.filter_no_norm, f.category, f.action_type, f.qty, f.price, f.required_no,
@@ -1398,29 +1927,37 @@ router.get('/services/:id/print.html', asyncHandler((req, res) => {
   const filRows = filters.map((f) => `<tr><td>${esc(f.category || '')}</td><td>${esc(f.filter_no || '')}</td><td class="num">${f.qty || ''}</td><td class="c">${esc(f.action_type || '')}</td><td class="num">${f.book ? m(f.book) : ''}</td></tr>`).join('') || '<tr><td colspan="5" class="c" style="color:#666">No filters recorded</td></tr>';
   const partRows = parts.map((p, i) => `<tr><td class="c">${i + 1}</td><td>${esc(p.description || '')}</td><td>${esc(p.unit || '')}</td><td class="num">${p.rate ? m(p.rate) : ''}</td><td class="num">${p.qty || ''}</td><td class="num">${m(p.amount)}</td></tr>`).join('');
   const grand = s.grand_total || 0;
+  const perfBy = s.performed_by_type === 'EXTERNAL_VENDOR'
+    ? `External Vendor${s.vendor_name ? ' — ' + s.vendor_name : ''}`
+    : 'Internal Workshop';
+  const meterStr = [s.meter_reading, s.meter_unit].filter(Boolean).join(' ');
+  const nextStr = [s.next_service_meter, s.next_service_date ? `Due ${d(s.next_service_date)}` : ''].filter(Boolean).join(' · ');
   const html = `<!doctype html><html><head><meta charset="utf-8"><title>Service ${esc(d(s.service_date))} — ${esc(veh)}</title>
 <style>
   @page { size: A4 portrait; margin: 10mm; } body { font-family: Arial, sans-serif; color:#000; font-size:11px; margin:0; }
   .sheet { border:1.5px solid #000; }
   .hd { text-align:center; font-weight:bold; padding:6px; border-bottom:1.5px solid #000; } .hd .co { font-size:15px; } .hd .ti { font-size:13px; }
-  .meta { display:grid; grid-template-columns:1fr 1fr; } .meta div { padding:3px 8px; border-bottom:1px solid #000; } .meta b { display:inline-block; min-width:96px; }
+  .meta { display:grid; grid-template-columns:1fr 1fr; } .meta div { padding:3px 8px; border-bottom:1px solid #000; } .meta b { display:inline-block; min-width:104px; }
   .meta div:nth-child(odd){ border-right:1px solid #000; }
   .cols { display:grid; grid-template-columns:1fr 1fr; } .cols > div:first-child { border-right:1.5px solid #000; }
   table { width:100%; border-collapse:collapse; } th,td { border:1px solid #000; padding:2px 5px; } th { background:#eee; font-size:10px; }
   td.c { text-align:center; } td.num { text-align:right; }
   .tot { display:flex; justify-content:flex-end; } .tot table { width:auto; } .tot td { border:none; padding:2px 10px; } .tot .g td { border-top:1.5px solid #000; font-weight:bold; }
-  .foot { padding:5px 8px; border-top:1.5px solid #000; } .rd { min-height:48px; }
+  .foot { padding:5px 8px; border-top:1.5px solid #000; } .rd { min-height:42px; }
+  .void-banner { background:#fee2e2; color:#991b1b; font-weight:bold; text-align:center; padding:4px; border-bottom:1.5px solid #991b1b; }
   button { padding:8px 14px; font-size:14px; margin:10px 0; cursor:pointer; } @media print { .noprint { display:none; } }
 </style></head><body>
 <button class="noprint" data-print>🖨 Print / Save as PDF</button><script src="/js/dom-actions.js"></script>
 <div class="sheet">
   <div class="hd"><div class="co">Edward and Christie (Pvt) Ltd</div><div class="ti">Vehicle / Machinery Service Details</div></div>
+  ${s.status === 'VOIDED' ? `<div class="void-banner">VOIDED SERVICE RECORD — ${esc(s.void_reason || 'Deleted')}</div>` : ''}
   <div class="meta">
-    <div><b>Date:</b> ${esc(d(s.service_date))}</div><div><b>Job/Service No.:</b> ${esc(s.job_no || '')}</div>
-    <div><b>Reg. ID:</b> ${esc(s.asset_reg || s.reg_id || '')}</div><div><b>Meter Reading:</b> ${esc(s.meter_reading || '')}</div>
-    <div><b>E&amp;C Code:</b> ${esc(s.asset_ec || '')}</div><div><b>Next Service at:</b> ${esc(s.next_service_meter || '')}</div>
-    <div><b>Model:</b> ${esc(s.model_no || '')}</div><div><b>Service Type:</b> ${esc(s.service_type || '')}</div>
-    <div><b>Vehicle:</b> ${esc(veh)}</div><div><b>Location (Site):</b> ${esc(s.site_location || '')}</div>
+    <div><b>Date:</b> ${esc(d(s.service_date))}</div><div><b>Job / Service No.:</b> ${esc(s.job_no || '')}</div>
+    <div><b>Reg. ID:</b> ${esc(s.asset_reg || s.reg_id || '')}</div><div><b>Invoice / Bill No.:</b> ${esc(s.invoice_no || '—')}</div>
+    <div><b>E&amp;C Code:</b> ${esc(s.asset_ec || '')}</div><div><b>Meter Reading:</b> ${esc(meterStr)}</div>
+    <div><b>Model:</b> ${esc(s.model_no || '')}</div><div><b>Next Service Due:</b> ${esc(nextStr || '—')}</div>
+    <div><b>Vehicle:</b> ${esc(veh)}</div><div><b>Service Type:</b> ${esc(s.service_type || '')}</div>
+    <div><b>Performed By:</b> ${esc(perfBy)}</div><div><b>Location (Site):</b> ${esc(s.site_location || '')}</div>
   </div>
   <div class="cols">
     <div><table><thead><tr><th>Oil Name</th><th>Type</th><th>C/V</th><th>Liters</th><th>Price</th></tr></thead><tbody>${oilRows}</tbody></table></div>
@@ -1428,13 +1965,15 @@ router.get('/services/:id/print.html', asyncHandler((req, res) => {
   </div>
   ${partRows ? `<table><thead><tr><th>No.</th><th>Description (Other Costs)</th><th>Unit</th><th>Rate</th><th>Qty</th><th>Amount</th></tr></thead><tbody>${partRows}</tbody></table>` : ''}
   <div class="tot"><table>
-    <tr><td>Parts Subtotal</td><td class="num">${m(s.parts_subtotal)}</td></tr>
-    <tr><td>Labour Charge (${s.labour_rate || 20}%)</td><td class="num">${m(s.labour_charge)}</td></tr>
-    <tr><td>Sundry (${s.sundry_rate || 5}%)</td><td class="num">${m(s.sundry_amount)}</td></tr>
+    <tr><td>Materials Subtotal (Oils + Filters + Consumables)</td><td class="num">${m(s.parts_subtotal)}</td></tr>
+    <tr><td>Labour Charge ${s.labour_mode === 'FIXED' ? '(Fixed)' : `(${s.labour_rate || 0}%)`}</td><td class="num">${m(s.labour_charge)}</td></tr>
+    ${Number(s.sundry_amount) > 0 ? `<tr><td>Sundry ${s.labour_mode === 'FIXED' ? '(Fixed)' : `(${s.sundry_rate || 0}%)`}</td><td class="num">${m(s.sundry_amount)}</td></tr>` : ''}
+    ${Number(s.external_service_charge) > 0 ? `<tr><td>External Vendor Service Charge</td><td class="num">${m(s.external_service_charge)}</td></tr>` : ''}
     <tr class="g"><td>Grand Total</td><td class="num">${m(grand)}</td></tr>
   </table></div>
   <div class="foot"><b>Up-keeping of Equipment/Vehicle:</b> ${esc(s.upkeeping || '')} &nbsp;&nbsp; (Good - G / Fair - F / Bad - B)
-    <div style="margin-top:4px"><b>Vehicle/Machinery Repair Details:</b></div><div class="rd">${esc(s.repair_details || '')}</div></div>
+    <div style="margin-top:4px"><b>Vehicle/Machinery Repair &amp; Service Details:</b></div><div class="rd">${esc(s.repair_details || '')}</div>
+    ${s.notes ? `<div style="margin-top:4px"><b>Notes:</b> ${esc(s.notes)}</div>` : ''}</div>
 </div>
 </body></html>`;
   res.setHeader('Content-Type', 'text/html; charset=utf-8');

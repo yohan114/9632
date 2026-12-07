@@ -131,8 +131,17 @@
       </button>`).join('');
   }
 
+  const MOBILE_ROUTE_ALIASES = {
+    'running-charts': 'runningcharts',
+    hire: 'hire-billing',
+    hydraulic: 'hydraulic-dashboard',
+    mechanicskpi: 'mechanics-kpi',
+  };
+
   function syncActive() {
-    const route = String(location.hash || '').replace(/^#\/?/, '').split('?')[0].split('/')[0] || 'dashboard';
+    const rawSeg = String(location.hash || '').replace(/^#\/*/, '').split('?')[0].split('/').filter(Boolean)[0] || 'dashboard';
+    const norm = rawSeg.toLowerCase();
+    const route = MOBILE_ROUTE_ALIASES[norm] || norm;
     const drawerEl = document.getElementById('nav');
     const drawerOpen = !!(drawerEl && drawerEl.classList.contains('open'));
     document.querySelectorAll('#mobile-bottom-nav .mobile-nav-item').forEach((el) => {
@@ -142,8 +151,8 @@
         el.classList.toggle('active', drawerOpen);
         return;
       }
-      const tabRoute = String(tab.hash || '').replace(/^#\//, '').split('?')[0];
-      el.classList.toggle('active', !drawerOpen && tabRoute === route);
+      const tabRoute = String(tab.hash || '').replace(/^#\/*/, '').split('?')[0].split('/').filter(Boolean)[0] || '';
+      el.classList.toggle('active', !drawerOpen && tabRoute.toLowerCase() === route);
     });
   }
 

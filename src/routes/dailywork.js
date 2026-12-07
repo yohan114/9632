@@ -21,6 +21,7 @@ const workshops = require('../lib/workshops');
 const scope = require('../lib/scope');
 const { isAdmin } = require('../lib/access_rules');
 const adminInterchange = require('../lib/admin_interchange');
+const siteAttribution = require('../lib/site_attribution');
 
 // Daily work on a card follows the same rule as the job card's own Daily Work section
 // (jobstate.checkAdd 'daily_work'): a CLOSED card needs "Change items on a CLOSED job card".
@@ -153,11 +154,13 @@ function autoVehicleJob(assetId, date, rawLabel, user = null) {
     return { id: mine.id, created: false };
   }
 
+  const autoSite = siteAttribution.resolveSiteAtDate(assetId, date);
   const id = run(
-    `INSERT INTO job_cards (job_no, asset_id, type, description, status, requested_by,
+    `INSERT INTO job_cards (job_no, asset_id, project_id, project_id_source, type, description, status, requested_by,
         requested_at, started_at, completed_at, closed_at, synthesized_no, legacy_ref, workshop_id)
-     VALUES (?, ?, 'repair', ?, 'CLOSED', 'system', ?, ?, ?, ?, 1, 'auto-container-labour', ?)`,
-    nextAutoJobNo(date), assetId, `Daily work for ${assetLabel(assetId, rawLabel)} (auto container)`,
+     VALUES (?, ?, ?, ?, 'repair', ?, 'CLOSED', 'system', ?, ?, ?, ?, 1, 'auto-container-labour', ?)`,
+    nextAutoJobNo(date), assetId, autoSite.project_id, autoSite.project_id_source,
+    `Daily work for ${assetLabel(assetId, rawLabel)} (auto container)`,
     date, date, date, date, ws
   ).lastInsertRowid;
   return { id, created: true };

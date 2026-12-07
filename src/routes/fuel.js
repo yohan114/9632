@@ -787,6 +787,30 @@ router.get(
   })
 );
 
+router.get(
+  '/cross-check/print.html',
+  requireAuth,
+  fuelScope.requireFuelAccess({
+    sections: ['fuel_transport', 'fuel_reports'],
+    level: 'view',
+    caps: ['fuel.transport.crosscheck', 'fuel.reports.view'],
+  }),
+  asyncHandler(async (req, res) => {
+    const scope = fuelScope.getFuelScope(req.user);
+    const report = transportRequests.getCrossCheckReport({
+      ...req.query,
+      projectId: scope.scoped ? null : req.query.projectId,
+      tankId: scope.scoped ? null : req.query.tankId,
+      allowedTankIds: scope.scoped ? scope.allowedTankIds : null,
+      scopedProjectId: scope.scoped ? scope.projectId : null,
+      limit: 1000,
+    });
+    const html = transportRequests.buildCrossCheckPrintHtml(report, req.query || {});
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.send(html);
+  })
+);
+
 // ---------------------------------------------------------------------------
 // 5. Site Fuel Operators Console & Site Fuel Overview
 // ---------------------------------------------------------------------------

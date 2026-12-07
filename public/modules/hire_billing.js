@@ -1860,7 +1860,8 @@
                       const tplOpts = templatesList.map((t) => {
                         const sel = typeLower && String(t.category || '').toLowerCase() === typeLower ? 'selected' : '';
                         const unitLbl = t.rate_basis === 'KM' ? 'Rs/km' : (t.rate_basis === 'DAILY' ? 'Rs/d' : 'Rs/hr');
-                        return `<option value="${esc(t.template_rate_id)}" ${sel}>${esc(t.category)} · ${esc(t.rate_basis)} (Dry Rs ${Math.round((t.dry_rate_cents || 0) / 100)} / Wet Rs ${Math.round((t.wet_rate_cents || 0) / 100)} ${unitLbl})</option>`;
+                        const fwPart = t.fully_wet_rate_cents ? ` / FW Rs ${Math.round(t.fully_wet_rate_cents / 100)}` : '';
+                        return `<option value="${esc(t.template_rate_id)}" ${sel}>${esc(t.category)} · ${esc(t.rate_basis)} (Dry Rs ${Math.round((t.dry_rate_cents || 0) / 100)} / Wet Rs ${Math.round((t.wet_rate_cents || 0) / 100)}${fwPart} ${unitLbl})</option>`;
                       }).join('');
                       return `
                         <tr>
@@ -2145,6 +2146,38 @@
       }
     }
 
+    function wireRateTierHint(modalEl, prefix) {
+      const wetInp = modalEl.querySelector(`#${prefix}_wet`);
+      const fwInp = modalEl.querySelector(`#${prefix}_fw`);
+      const warnEl = modalEl.querySelector(`#${prefix}_tier_warn`);
+      const refresh = () => {
+        if (!warnEl || !wetInp || !fwInp) return;
+        const wRaw = wetInp.value.trim();
+        const fwRaw = fwInp.value.trim();
+        const w = wRaw === '' ? null : Number(wRaw);
+        const fw = fwRaw === '' ? null : Number(fwRaw);
+        if (w != null && fw != null && w > 0 && fw > 0 && w > fw) {
+          warnEl.style.color = '#b45309';
+          warnEl.textContent = '⚠ Wet Rate (Dry + Operator) exceeds Fully Wet rate — confirm this matches the approved age-discounted rate card.';
+        } else if (w != null && fw != null && w > 0 && fw > 0 && w === fw) {
+          warnEl.style.color = '#b45309';
+          warnEl.textContent = '⚠ Wet Rate and Fully Wet are identical — enter the operator-only rate in Wet Rate if fuel is billed separately.';
+        } else {
+          warnEl.style.color = '';
+          warnEl.textContent = 'Dry = bare machine · Wet = with operator (fuel recharged) · Fully Wet = fuel + operator inclusive.';
+        }
+      };
+      if (wetInp) wetInp.addEventListener('input', refresh);
+      if (fwInp) fwInp.addEventListener('input', refresh);
+      refresh();
+      return refresh;
+    }
+
+    function readOptionalRsToCents(modalEl, selector) {
+      const raw = modalEl.querySelector(selector).value.trim();
+      return raw === '' ? null : Math.round(Number(raw) * 100);
+    }
+
     function openAddRateModal(defaultConsBasis, onDone, prefillAsset = null) {
       if (typeof defaultConsBasis === 'function') { onDone = defaultConsBasis; defaultConsBasis = 'hr'; }
       const initCons = defaultConsBasis === 'km' ? 'km' : 'hr';
@@ -2197,6 +2230,7 @@
                 <input type="number" id="ar_fw" class="input sm" placeholder="${initCons === 'km' ? '110' : '4150'}" style="width:100%">
               </div>
             </div>
+            <div id="ar_tier_warn" class="muted" style="font-size:11px;line-height:1.35">Dry = bare machine · Wet = with operator (fuel recharged) · Fully Wet = fuel + operator inclusive.</div>
             <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;align-items:center">
               <div>
                 <label id="ar_min_lbl" style="font-size:11px;font-weight:600">Min Monthly Units (25d · ${initCons === 'km' ? 'km' : 'hr'})</label>
@@ -2251,6 +2285,8 @@
         syncAddUnitLabels(true);
       });
 
+      wireRateTierHint(modalEl, 'ar');
+
       wireAssetPicker(qs('#add_rate_picker_wrap', modalEl));
       if (prefillAsset && prefillAsset.assetCode) {
         const inp = qs('#add_rate_picker_wrap input[name="asset"]', modalEl);
@@ -2264,6 +2300,12 @@
         e.preventDefault();
         const assetInp = qs('#add_rate_picker_wrap input[name="asset"]', modalEl);
         const assetIdInp = qs('#add_rate_picker_wrap input[name="asset_id"]', modalEl);
+        const dryVal = readOptionalRsToCents(modalEl, '#ar_dry');
+        const wetVal = readOptionalRsToCents(modalEl, '#ar_wet');
+        const fwVal = readOptionalRsToCents(modalEl, '#ar_fw');
+        if ((dryVal != null && dryVal < 0) || (wetVal != null && wetVal < 0) || (fwVal != null && fwVal < 0)) {
+          return notify('Rate amounts cannot be negative.');
+        }
         try {
           await api('/hire/rates', {
             method: 'POST',
@@ -2273,9 +2315,9 @@
               defaultBasis: modalEl.querySelector('#ar_def_basis').value,
               rateBasis: modalEl.querySelector('#ar_rate_basis').value,
               fuelConsBasis: modalEl.querySelector('#ar_cons_basis').value,
-              dryRateCents: Math.round(Number(modalEl.querySelector('#ar_dry').value || 0) * 100),
-              wetRateCents: modalEl.querySelector('#ar_wet').value ? Math.round(Number(modalEl.querySelector('#ar_wet').value) * 100) : null,
-              fullyWetRateCents: modalEl.querySelector('#ar_fw').value ? Math.round(Number(modalEl.querySelector('#ar_fw').value) * 100) : null,
+              dryRateCents: dryVal ?? 0,
+              wetRateCents: wetVal,
+              fullyWetRateCents: fwVal,
               minBillHours: Number(modalEl.querySelector('#ar_min_units').value) || 0,
               econDisplay: modalEl.querySelector('#ar_econ').value,
               typDisplay: modalEl.querySelector('#ar_typ').value,
@@ -2334,17 +2376,18 @@
             <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px">
               <div>
                 <label id="er_dry_lbl" style="font-size:11px;font-weight:600">Dry Rate (${rateSuffix0})</label>
-                <input type="number" id="er_dry" class="input sm" value="${Math.round((r.dry_rate_cents || r.rate_cents || 0) / 100)}" style="width:100%">
+                <input type="number" id="er_dry" class="input sm" value="${r.dry_rate_cents != null ? Math.round(r.dry_rate_cents / 100) : (r.rate_cents != null ? Math.round(r.rate_cents / 100) : '')}" style="width:100%">
               </div>
               <div>
                 <label id="er_wet_lbl" style="font-size:11px;font-weight:600">Wet Rate (${rateSuffix0})</label>
-                <input type="number" id="er_wet" class="input sm" value="${Math.round((r.wet_rate_cents || 0) / 100)}" style="width:100%">
+                <input type="number" id="er_wet" class="input sm" value="${r.wet_rate_cents != null && r.wet_rate_cents > 0 ? Math.round(r.wet_rate_cents / 100) : ''}" style="width:100%">
               </div>
               <div>
                 <label id="er_fw_lbl" style="font-size:11px;font-weight:600">Fully Wet (${rateSuffix0})</label>
-                <input type="number" id="er_fw" class="input sm" value="${Math.round((r.fully_wet_rate_cents || 0) / 100)}" style="width:100%">
+                <input type="number" id="er_fw" class="input sm" value="${r.fully_wet_rate_cents != null && r.fully_wet_rate_cents > 0 ? Math.round(r.fully_wet_rate_cents / 100) : ''}" style="width:100%">
               </div>
             </div>
+            <div id="er_tier_warn" class="muted" style="font-size:11px;line-height:1.35">Dry = bare machine · Wet = with operator (fuel recharged) · Fully Wet = fuel + operator inclusive.</div>
             <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;align-items:center">
               <div>
                 <label id="er_min_lbl" style="font-size:11px;font-weight:600">Min Monthly Units (25d · ${minUnit0})</label>
@@ -2397,15 +2440,18 @@
           }
           if (rb === 'KM' && r.km_dry_cents != null) {
             modalEl.querySelector('#er_dry').value = Math.round(r.km_dry_cents / 100);
-            modalEl.querySelector('#er_wet').value = Math.round((r.km_wet_cents || 0) / 100);
-            modalEl.querySelector('#er_fw').value = Math.round((r.km_fw_cents || 0) / 100);
+            modalEl.querySelector('#er_wet').value = r.km_wet_cents ? Math.round(r.km_wet_cents / 100) : '';
+            modalEl.querySelector('#er_fw').value = r.km_fw_cents ? Math.round(r.km_fw_cents / 100) : '';
           } else if (rb === 'HOURLY' && r.hr_dry_cents != null) {
             modalEl.querySelector('#er_dry').value = Math.round(r.hr_dry_cents / 100);
-            modalEl.querySelector('#er_wet').value = Math.round((r.hr_wet_cents || 0) / 100);
-            modalEl.querySelector('#er_fw').value = Math.round((r.hr_fw_cents || 0) / 100);
+            modalEl.querySelector('#er_wet').value = r.hr_wet_cents ? Math.round(r.hr_wet_cents / 100) : '';
+            modalEl.querySelector('#er_fw').value = r.hr_fw_cents ? Math.round(r.hr_fw_cents / 100) : '';
           }
+          refreshEditTierHint();
         }
       }
+
+      const refreshEditTierHint = wireRateTierHint(modalEl, 'er');
 
       modalEl.querySelector('#er_cons_basis').addEventListener('change', (e) => {
         modalEl.querySelector('#er_rate_basis').value = e.target.value === 'km' ? 'KM' : 'HOURLY';
@@ -2422,6 +2468,12 @@
 
       modalEl.querySelector('#form_edit_rate').onsubmit = async (e) => {
         e.preventDefault();
+        const dryVal = readOptionalRsToCents(modalEl, '#er_dry');
+        const wetVal = readOptionalRsToCents(modalEl, '#er_wet');
+        const fwVal = readOptionalRsToCents(modalEl, '#er_fw');
+        if ((dryVal != null && dryVal < 0) || (wetVal != null && wetVal < 0) || (fwVal != null && fwVal < 0)) {
+          return notify('Rate amounts cannot be negative.');
+        }
         try {
           await api('/hire/rates', {
             method: 'POST',
@@ -2431,10 +2483,10 @@
               categoryName: r.category,
               defaultBasis: modalEl.querySelector('#er_def_basis').value,
               rateBasis: modalEl.querySelector('#er_rate_basis').value,
-              rateCents: Math.round(Number(modalEl.querySelector('#er_dry').value) * 100),
-              dryRateCents: Math.round(Number(modalEl.querySelector('#er_dry').value) * 100),
-              wetRateCents: Math.round(Number(modalEl.querySelector('#er_wet').value) * 100),
-              fullyWetRateCents: Math.round(Number(modalEl.querySelector('#er_fw').value) * 100),
+              rateCents: dryVal,
+              dryRateCents: dryVal,
+              wetRateCents: wetVal,
+              fullyWetRateCents: fwVal,
               minBillHours: Number(modalEl.querySelector('#er_min_units').value) || 0,
               econDisplay: modalEl.querySelector('#er_econ').value,
               typDisplay: modalEl.querySelector('#er_typ').value,

@@ -154,7 +154,7 @@ test('2. Every NAV entry in public/app.js maps cleanly to the 9 domain groups', 
     'Reports & Hygiene',
     'Administration',
   ]);
-  assert.equal(NAV.length, 43, 'Expected all 43 primary routes registered in NAV');
+  assert.equal(NAV.length, 44, 'Expected all 44 primary routes registered in NAV');
 
   for (const entry of NAV) {
     const route = entry[0];
@@ -162,7 +162,7 @@ test('2. Every NAV entry in public/app.js maps cleanly to the 9 domain groups', 
     assert.ok(grp && NAV_GROUP_ORDER.includes(grp), `NAV route '${route}' missing valid group mapping (got: ${grp})`);
   }
 
-  for (const r of ['fuel', 'transport-fuel', 'fuel-readings', 'fuel-tanks', 'fuel-prices', 'fuel-reports', 'fuel-alerts']) {
+  for (const r of ['fuel', 'transport-fuel', 'fuel-readings', 'runningcharts', 'fuel-tanks', 'fuel-prices', 'fuel-reports', 'fuel-alerts']) {
     assert.equal(NAV_GROUP[r], 'Fuel Management', `${r} must be grouped under Fuel Management`);
   }
   for (const r of ['hydraulic-dashboard', 'hydraulic-invoices', 'hydraulic-jobs', 'hydraulic-inventory', 'hydraulic-profit', 'hydraulic-labour-bills', 'hydraulic-procurement', 'hydraulic-ledger']) {
@@ -422,4 +422,230 @@ test('4. Mobile CSS preserves drawer visibility and mobile-nav.js is dynamic & R
   assert.equal(pumpTabs[0].hash, '#/fuel?tab=site-console');
   assert.equal(pumpTabs[1].key, 'fuel-readings');
   assert.equal(pumpTabs[pumpTabs.length - 1].key, '__menu');
+});
+
+test('5. Router isolates async renders, defers boot() until DOMContentLoaded, normalizes hashes, and never silently falls back to Dashboard', async () => {
+  const root = path.join(__dirname, '..');
+  const html = fs.readFileSync(path.join(root, 'public', 'index.html'), 'utf8');
+  const appJs = fs.readFileSync(path.join(root, 'public', 'app.js'), 'utf8');
+
+  // 1. boot() must wait for DOMContentLoaded when document.readyState === 'loading'
+  //    so all 23+ module scripts loaded after /app.js register their routes before initial render.
+  assert.match(appJs, /if\s*\(\s*document\.readyState\s*===\s*'loading'\s*\)\s*\{[\s\S]*?DOMContentLoaded[\s\S]*?boot\(\)/,
+    'boot() must wait for DOMContentLoaded so later /modules/*.js routes register before first render');
+  assert.equal(/const fn = routes\[page\] \|\| routes\.dashboard/.test(appJs), false,
+    'Router must NOT silently fall back to routes.dashboard for unknown/unloaded routes');
+  assert.match(appJs, /if\s*\(\s*tab === 'onhand'\s*\)\s*tab = 'stock'/, 'routes.stores must map tab=onhand to stock');
+  assert.match(appJs, /if\s*\(\s*tab === 'transfers'\s*\)\s*tab = 'mtn'/, 'routes.stores must map tab=transfers to mtn');
+
+  // 2. Execute all index.html scripts in order with readyState='loading' and verify:
+  //    - boot() does NOT call /auth/me until DOMContentLoaded fires
+  //    - Every one of the 44 NAV entries has a function in window.routes
+  //    - Concurrent slow Dashboard render cannot overwrite a subsequently navigated target route
+  //    - Stale errors from an older route cannot overwrite the active target route
+  //    - Unknown routes display Page Not Found instead of Dashboard
+  const scripts = [...html.matchAll(/<script\s+src="([^"]+)"/g)].map((m) => m[1].split('?')[0]);
+
+  function makeNode(tag = 'div', id = '') {
+    const node = {
+      tagName: tag.toUpperCase(),
+      id,
+      className: '',
+      _html: '',
+      textContent: '',
+      value: '',
+      style: {},
+      dataset: {},
+      children: [],
+      parentElement: null,
+      attributes: {},
+      listeners: {},
+      classList: {
+        _s: new Set(),
+        add(...c) { c.forEach((x) => this._s.add(x)); },
+        remove(...c) { c.forEach((x) => this._s.delete(x)); },
+        toggle(c, f) { if (f === true) this._s.add(c); else if (f === false) this._s.delete(c); else if (this._s.has(c)) this._s.delete(c); else this._s.add(c); },
+        contains(c) { return this._s.has(c); },
+      },
+      get isConnected() {
+        let cur = this;
+        while (cur) {
+          if (cur === rootBody) return true;
+          cur = cur.parentElement;
+        }
+        return false;
+      },
+      get innerHTML() { return this._html; },
+      set innerHTML(v) { this._html = String(v == null ? '' : v); this.children = []; },
+      setAttribute(k, v) { this.attributes[k] = String(v); },
+      getAttribute(k) { return this.attributes[k] || ''; },
+      hasAttribute(k) { return k in this.attributes; },
+      addEventListener(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); },
+      removeEventListener() {},
+      appendChild(child) {
+        if (child.parentElement) child.parentElement.children = child.parentElement.children.filter((x) => x !== child);
+        child.parentElement = this;
+        this.children.push(child);
+        return child;
+      },
+      replaceChildren(...nodes) {
+        for (const old of this.children) old.parentElement = null;
+        this.children = [];
+        this._html = '';
+        for (const n of nodes) this.appendChild(n);
+      },
+      remove() {
+        if (this.parentElement) {
+          this.parentElement.children = this.parentElement.children.filter((x) => x !== this);
+          this.parentElement = null;
+        }
+      },
+      querySelector(sel) {
+        if (sel === '#content') return contentEl;
+        if (sel === '#app') return appEl;
+        return null;
+      },
+      querySelectorAll() { return []; },
+      closest() { return null; },
+      focus() {},
+      blur() {},
+      select() {},
+    };
+    return node;
+  }
+
+  const rootBody = makeNode('body');
+  const appEl = makeNode('div', 'app');
+  const contentEl = makeNode('main', 'content');
+  rootBody.appendChild(appEl);
+  appEl.appendChild(contentEl);
+
+  const docListeners = {};
+  let meFetchCount = 0;
+  const toasts = [];
+  const sb = {
+    console: { log() {}, warn() {}, error() {} },
+    setTimeout,
+    clearTimeout,
+    setInterval: () => 1,
+    clearInterval: () => {},
+    URL,
+    URLSearchParams,
+    Intl,
+    Date,
+    Math,
+    JSON,
+    Array,
+    Object,
+    String,
+    Number,
+    Boolean,
+    RegExp,
+    Map,
+    Set,
+    Promise,
+    Error,
+    CustomEvent: class CustomEvent { constructor(t, o) { this.type = t; this.detail = o && o.detail; } },
+    navigator: { serviceWorker: null, clipboard: {} },
+    location: { href: 'http://localhost:1949/#/runningcharts', origin: 'http://localhost:1949', protocol: 'http:', host: 'localhost:1949', pathname: '/', hash: '#/runningcharts', search: '', reload() {} },
+    history: { replaceState() {}, pushState() {}, back() {} },
+    localStorage: { _m: new Map(), getItem(k) { return this._m.has(k) ? this._m.get(k) : null; }, setItem(k, v) { this._m.set(k, String(v)); }, removeItem(k) { this._m.delete(k); } },
+    sessionStorage: { _m: new Map(), getItem(k) { return this._m.has(k) ? this._m.get(k) : null; }, setItem(k, v) { this._m.set(k, String(v)); }, removeItem(k) { this._m.delete(k); } },
+    fetch: async (url) => {
+      if (String(url).includes('/auth/me')) meFetchCount++;
+      return { ok: false, status: 401, statusText: 'Unauthorized', headers: { get: () => 'application/json' }, json: async () => ({ error: 'Auth required' }) };
+    },
+    document: {
+      readyState: 'loading',
+      body: rootBody,
+      head: makeNode('head'),
+      documentElement: makeNode('html'),
+      title: '',
+      addEventListener(ev, fn) { (docListeners[ev] = docListeners[ev] || []).push(fn); },
+      removeEventListener() {},
+      getElementById(id) { if (id === 'content') return contentEl; if (id === 'app') return appEl; return null; },
+      querySelector(sel) { if (sel === '#content') return contentEl; if (sel === '#app') return appEl; return null; },
+      querySelectorAll() { return []; },
+      createElement(tag) { return makeNode(tag); },
+    },
+    addEventListener() {},
+    removeEventListener() {},
+    dispatchEvent() {},
+  };
+  sb.window = sb;
+  sb.self = sb;
+  sb.globalThis = sb;
+  vm.createContext(sb);
+
+  for (const s of scripts) {
+    if (s.includes('chart.umd.min.js')) continue;
+    const code = fs.readFileSync(path.join(root, 'public', s.replace(/^\//, '')), 'utf8');
+    vm.runInContext(code, sb, { filename: s });
+  }
+
+  // boot() must NOT have fired before DOMContentLoaded
+  assert.equal(meFetchCount, 0, 'boot() must defer /auth/me until DOMContentLoaded so all modules register first');
+
+  // Every NAV entry has a route function registered
+  for (const entry of sb.window.NAV) {
+    assert.equal(typeof sb.window.routes[entry[0]], 'function', `NAV entry '${entry[0]}' must have a registered route handler`);
+  }
+
+  // Test parseHashRoute normalization
+  assert.equal(sb.window.parseHashRoute('#fuel').page, 'fuel');
+  assert.equal(sb.window.parseHashRoute('#//Fuel/').page, 'fuel');
+  assert.equal(sb.window.parseHashRoute('#/RunningCharts?month=2026-10').page, 'runningcharts');
+  assert.equal(sb.window.parseHashRoute('#/jobs/42').params[0], '42');
+  assert.equal(sb.window.parseHashRoute('#/').isEmpty, true);
+
+  // Test stale async Dashboard overwrite protection + stale error isolation + unknown route non-silent card
+  sb.window.WONav = { syncShell() {}, resetShell() {} };
+  sb.window.woShellBridge.setMe({ id: 1, username: 'admin', fullName: 'Admin', roles: ['admin'], permissions: {}, caps: [] });
+  sb.toast = (msg, kind) => { toasts.push({ msg, kind }); };
+
+  let resolveSlowDash;
+  let rejectSlowAttn;
+  sb.window.routes.dashboard = (c) => new Promise((res) => {
+    resolveSlowDash = () => {
+      c.innerHTML = '<h1>Dashboard</h1>';
+      res();
+    };
+  });
+  sb.window.routes.attention = () => new Promise((_, rej) => {
+    rejectSlowAttn = () => rej(new Error("Cannot set properties of null (setting 'onchange')"));
+  });
+  sb.window.routes.runningcharts = async (c) => {
+    c.innerHTML = '<h1>Running Charts Target</h1>';
+  };
+
+  // Start slow Dashboard render, immediately navigate to Running Charts before Dashboard resolves
+  sb.location.hash = '#/dashboard';
+  const pDash = sb.window.woShellBridge.render();
+  sb.location.hash = '#/runningcharts';
+  await sb.window.woShellBridge.render();
+  assert.equal(contentEl.children.length, 1);
+  assert.equal(contentEl.children[0].innerHTML, '<h1>Running Charts Target</h1>');
+
+  // Now slow Dashboard resolves late — must write only into detached old view, NEVER overwrite Running Charts!
+  resolveSlowDash();
+  await pDash;
+  assert.equal(contentEl.children[0].innerHTML, '<h1>Running Charts Target</h1>',
+    'Late-resolving Dashboard render must NOT overwrite active target view');
+
+  // Start slow Attention that rejects late after navigating to Running Charts — stale error must NOT overwrite!
+  sb.location.hash = '#/attention';
+  const pAttn = sb.window.woShellBridge.render();
+  sb.location.hash = '#/runningcharts';
+  await sb.window.woShellBridge.render();
+  rejectSlowAttn();
+  await pAttn;
+  assert.equal(contentEl.children[0].innerHTML, '<h1>Running Charts Target</h1>',
+    'Late-rejecting stale route must NOT overwrite active target view with an error');
+
+  // Unknown route must display Page Not Found (never Dashboard!)
+  sb.location.hash = '#/nonexistent-module-xyz';
+  await sb.window.woShellBridge.render();
+  assert.match(contentEl.children[0].innerHTML, /Page Not Found/, 'Unknown route must render non-silent Page Not Found');
+  assert.equal(/Dashboard/.test(contentEl.children[0].innerHTML), false, 'Unknown route must NOT silently render Dashboard');
+  assert.ok(toasts.some((t) => /nonexistent-module-xyz/.test(t.msg)), 'Unknown route should notify via toast');
 });

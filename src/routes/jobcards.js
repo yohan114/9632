@@ -1,6 +1,7 @@
 'use strict';
 
 const express = require('express');
+const multer = require('multer');
 const { get, all, run, tx } = require('../db');
 const { requireAuth, requireCap, hasCap } = require('../lib/auth');
 // The segregation-of-duties checks below exempt the admin. isAdmin() is the one admin test: routes
@@ -21,8 +22,52 @@ const scope = require('../lib/scope');
 const emitter = require('../lib/emitter');
 const standIn = require('../lib/stand_in');
 const adminInterchange = require('../lib/admin_interchange');
+const siteAttribution = require('../lib/site_attribution');
+const jobInspections = require('../lib/job_inspections');
 
 const router = express.Router();
+
+const INSPECTION_WRITE_CAPS = [
+  'jobs.dailywork',
+  'jobs.edit',
+  'jobs.start',
+  'jobs.complete',
+  'jobs.assign_workshop',
+  'jobs.create',
+  'jobs.parts',
+  'jobs.field',
+  'fabrication.open_card',
+];
+
+const inspectionUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: jobInspections.MAX_PHOTO_BYTES, files: 12 },
+});
+
+function parseInspectionMultipart(fieldName = 'photos') {
+  const handler = fieldName === 'photo'
+    ? inspectionUpload.single('photo')
+    : inspectionUpload.fields([
+        { name: 'photos', maxCount: 12 },
+        { name: 'photo', maxCount: 1 },
+      ]);
+  return (req, res, next) => {
+    const ct = String(req.headers['content-type'] || '').toLowerCase();
+    if (!ct.includes('multipart/form-data')) return next();
+    handler(req, res, (err) => {
+      if (!err) return next();
+      if (err.code === 'LIMIT_FILE_SIZE') {
+        return res.status(413).json({
+          error: `Image is too large. Maximum allowed size is ${Math.round(jobInspections.MAX_PHOTO_BYTES / (1024 * 1024))} MB per photo.`,
+        });
+      }
+      if (err.code === 'LIMIT_FILE_COUNT') {
+        return res.status(400).json({ error: 'Too many photos uploaded at once (maximum 12 per request).' });
+      }
+      return res.status(400).json({ error: err.message || 'Invalid multipart upload' });
+    });
+  };
+}
 
 // Stage 3 & Site Workshops: reading across workshops is permitted with jobs.view_other_workshops;
 // writing to another workshop's card is always refused.
@@ -304,18 +349,25 @@ router.post(
     const takeIn = (b.take_in === true || b.take_in === 1 || b.take_in === '1') && hasCap(req.user, 'jobs.assign_workshop');
 
     const no = jobNo(type);
+    const reqDateVal = jr.req_date || new Date().toISOString().slice(0, 10);
+    const jcSiteAttr = siteAttribution.resolveSiteAtDate(jr.asset_id, reqDateVal, {
+      explicitProjectId: toInt(b.project_id) || jr.project_id,
+      jobRequestId: jr.id,
+      siteText: b.site,
+    });
     const jobId = tx(() => {
       const info = run(
-        `INSERT INTO job_cards (job_no, ref, asset_id, project_id, site, type, severity, description,
+        `INSERT INTO job_cards (job_no, ref, asset_id, project_id, project_id_source, site, type, severity, description,
                                 status, requested_by, requested_by_user, requested_at,
                                 approved_transport_at, approved_ops_at, workshop_id, job_request_id, fabrication_kind, issue_store_location_id,
                                 work_target, category, drawing_ref, drawing_path, drawing_filename, cost_centre, quantity_or_size, deliver_to,
                                 driver_name, contact_no, meter_reading)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         no,
         b.ref || null,
         jr.asset_id,
-        jr.project_id,
+        jcSiteAttr.project_id,
+        jcSiteAttr.project_id_source,
         b.site || null,
         type,
         jr.severity === 'major' || jr.severity === 'minor' ? jr.severity : null,
@@ -323,7 +375,7 @@ router.post(
         takeIn ? 'IN_WORKSHOP' : 'APPROVED_OPERATIONS',
         jr.requested_by,
         jr.requested_by_user,
-        jr.req_date || new Date().toISOString().slice(0, 10),
+        reqDateVal,
         jr.certified_at,
         jr.approved_at,
         workshopId,
@@ -685,6 +737,10 @@ router.get(
         `SELECT r.*, u.username AS reopened_by_name FROM job_reopens r
            LEFT JOIN users u ON u.id = r.reopened_by
           WHERE r.job_id = ? ORDER BY r.id DESC`, id),
+      inspections: jobInspections.getJobInspectionData(id, {
+        job,
+        readOnly: job.read_only || (!isAdmin(req.user) && !hasCap(req.user, ...INSPECTION_WRITE_CAPS)),
+      }),
     });
   })
 );
@@ -1723,6 +1779,215 @@ router.get(
     const job = get('SELECT * FROM job_cards WHERE id = ?', id);
     if (!job) return res.status(404).json({ error: 'Job not found' });
     res.json({ cost: costing.reconciledCost(id), readiness: costing.closureReadiness(id) });
+  })
+);
+
+// ---- section-wise photo inspections (Before Work & After Work) ------------
+
+router.get(
+  '/:id/inspections',
+  requireAuth,
+  asyncHandler((req, res) => {
+    const id = toInt(req.params.id);
+    const job = loadJob(id);
+    if (!job) return res.status(404).json({ error: 'Job not found' });
+    const readOnly = scope.isReadOnly(req.user, job.workshop_id)
+      || (!isAdmin(req.user) && !hasCap(req.user, ...INSPECTION_WRITE_CAPS));
+    const data = jobInspections.getJobInspectionData(id, { job, readOnly });
+    res.json(data);
+  })
+);
+
+router.post(
+  '/:id/inspections/:stage/:section/photos',
+  requireAuth,
+  requireCap(...INSPECTION_WRITE_CAPS),
+  mustOwn,
+  parseInspectionMultipart('photos'),
+  asyncHandler((req, res) => {
+    const id = toInt(req.params.id);
+    const { stage, section } = req.params;
+    const b = req.body || {};
+
+    const multipartFiles = [];
+    if (req.file) multipartFiles.push(req.file);
+    if (req.files && Array.isArray(req.files.photos)) multipartFiles.push(...req.files.photos);
+    if (req.files && Array.isArray(req.files.photo)) multipartFiles.push(...req.files.photo);
+
+    const saved = [];
+    if (multipartFiles.length) {
+      const captions = Array.isArray(b.captions) ? b.captions : null;
+      multipartFiles.forEach((f, idx) => {
+        const cap = captions ? captions[idx] : (b.caption || '');
+        const p = jobInspections.saveInspectionPhoto({
+          jobCardId: id,
+          stage,
+          section,
+          buffer: f.buffer,
+          filename: f.originalname,
+          mimeType: f.mimetype,
+          caption: cap,
+          userId: req.user.id,
+        });
+        saved.push(p);
+      });
+    } else if (Array.isArray(b.photos) && b.photos.length) {
+      for (const item of b.photos) {
+        if (!item) continue;
+        const p = jobInspections.saveInspectionPhoto({
+          jobCardId: id,
+          stage,
+          section,
+          dataUrl: item.dataUrl || item.data_url || item.image || item.photo,
+          filename: item.filename || item.file_name || 'inspection.jpg',
+          mimeType: item.mimeType || item.mime_type || '',
+          caption: item.caption || b.caption || '',
+          userId: req.user.id,
+        });
+        saved.push(p);
+      }
+    } else if (b.dataUrl || b.data_url || b.image || b.photo) {
+      const p = jobInspections.saveInspectionPhoto({
+        jobCardId: id,
+        stage,
+        section,
+        dataUrl: b.dataUrl || b.data_url || b.image || b.photo,
+        filename: b.filename || b.file_name || 'inspection.jpg',
+        mimeType: b.mimeType || b.mime_type || '',
+        caption: b.caption || '',
+        userId: req.user.id,
+      });
+      saved.push(p);
+    } else {
+      return res.status(400).json({ error: 'Please select or capture at least one photo.' });
+    }
+
+    audit.record({
+      userId: req.user.id,
+      entity: 'job_card_inspection',
+      entityId: id,
+      action: 'upload_photo',
+      after: { stage: String(stage).toUpperCase(), section: String(section).toUpperCase(), count: saved.length },
+    });
+    emitter.emit('job_updated', { job_id: id, action: 'inspection_photo_uploaded', stage, section });
+    const job = loadJob(id);
+    const inspections = jobInspections.getJobInspectionData(id, { job, readOnly: false });
+    res.status(201).json({ ok: true, photos: saved, photo: saved[0], inspections });
+  })
+);
+
+router.put(
+  '/:id/inspections/:stage/:section/notes',
+  requireAuth,
+  requireCap(...INSPECTION_WRITE_CAPS),
+  mustOwn,
+  asyncHandler((req, res) => {
+    const id = toInt(req.params.id);
+    const { stage, section } = req.params;
+    const notes = (req.body && (req.body.notes ?? req.body.remarks)) || '';
+    const record = jobInspections.saveSectionNotes({
+      jobCardId: id,
+      stage,
+      section,
+      notes,
+      userId: req.user.id,
+    });
+    audit.record({
+      userId: req.user.id,
+      entity: 'job_card_inspection',
+      entityId: id,
+      action: 'save_notes',
+      after: { stage: record.stage, section: record.section },
+    });
+    emitter.emit('job_updated', { job_id: id, action: 'inspection_notes_updated', stage: record.stage, section: record.section });
+    const job = loadJob(id);
+    const inspections = jobInspections.getJobInspectionData(id, { job, readOnly: false });
+    res.json({ ok: true, record, inspections });
+  })
+);
+
+router.patch(
+  '/:id/inspections/photos/:photoId',
+  requireAuth,
+  requireCap(...INSPECTION_WRITE_CAPS),
+  mustOwn,
+  asyncHandler((req, res) => {
+    const id = toInt(req.params.id);
+    const photoId = toInt(req.params.photoId);
+    const caption = (req.body && req.body.caption) || '';
+    const photo = jobInspections.updatePhotoCaption({ jobCardId: id, photoId, caption });
+    audit.record({
+      userId: req.user.id,
+      entity: 'job_card_inspection_photo',
+      entityId: photoId,
+      action: 'update_caption',
+      after: { job_card_id: id, caption: photo.caption },
+    });
+    res.json({ ok: true, photo });
+  })
+);
+
+router.post(
+  '/:id/inspections/photos/:photoId/retake',
+  requireAuth,
+  requireCap(...INSPECTION_WRITE_CAPS),
+  mustOwn,
+  parseInspectionMultipart('photo'),
+  asyncHandler((req, res) => {
+    const id = toInt(req.params.id);
+    const photoId = toInt(req.params.photoId);
+    const b = req.body || {};
+    const f = req.file || (req.files && ((req.files.photo && req.files.photo[0]) || (req.files.photos && req.files.photos[0]))) || null;
+
+    if (!f && !(b.dataUrl || b.data_url || b.image || b.photo)) {
+      return res.status(400).json({ error: 'Please capture or choose a replacement photo.' });
+    }
+
+    const updated = jobInspections.retakeInspectionPhoto({
+      jobCardId: id,
+      photoId,
+      buffer: f ? f.buffer : null,
+      dataUrl: f ? null : (b.dataUrl || b.data_url || b.image || b.photo),
+      filename: f ? f.originalname : (b.filename || b.file_name || 'retake.jpg'),
+      mimeType: f ? f.mimetype : (b.mimeType || b.mime_type || ''),
+      caption: b.caption !== undefined ? b.caption : undefined,
+      userId: req.user.id,
+    });
+
+    audit.record({
+      userId: req.user.id,
+      entity: 'job_card_inspection_photo',
+      entityId: photoId,
+      action: 'retake_photo',
+      after: { job_card_id: id, stage: updated.stage, section: updated.section },
+    });
+    emitter.emit('job_updated', { job_id: id, action: 'inspection_photo_retaken', photo_id: photoId });
+    const job = loadJob(id);
+    const inspections = jobInspections.getJobInspectionData(id, { job, readOnly: false });
+    res.json({ ok: true, photo: updated, inspections });
+  })
+);
+
+router.delete(
+  '/:id/inspections/photos/:photoId',
+  requireAuth,
+  requireCap(...INSPECTION_WRITE_CAPS),
+  mustOwn,
+  asyncHandler((req, res) => {
+    const id = toInt(req.params.id);
+    const photoId = toInt(req.params.photoId);
+    const out = jobInspections.deleteInspectionPhoto({ jobCardId: id, photoId });
+    audit.record({
+      userId: req.user.id,
+      entity: 'job_card_inspection_photo',
+      entityId: photoId,
+      action: 'delete_photo',
+      after: { job_card_id: id, stage: out.stage, section: out.section },
+    });
+    emitter.emit('job_updated', { job_id: id, action: 'inspection_photo_deleted', photo_id: photoId });
+    const job = loadJob(id);
+    const inspections = jobInspections.getJobInspectionData(id, { job, readOnly: false });
+    res.json({ ...out, inspections });
   })
 );
 

@@ -15,13 +15,13 @@ const router = express.Router();
 const MUTABLE = [
   'registration', 'ec_code', 'brand', 'type', 'model_no', 'capacity', 'yom',
   'serial_no', 'chassis_no', 'engine_no', 'asset_class', 'ownership', 'home_project_id',
-  'current_project_id', 'status', 'running_hours', 'meter_type', 'current_hours', 'notes', 'in_register',
+  'current_project_id', 'status', 'running_hours', 'running_km', 'meter_type', 'current_hours', 'notes', 'in_register',
 ];
 
 // Columns that must hold a number or nothing. An HTML <select>/<input> that the user left
 // alone posts "" — storing that in a project FK fails the foreign key ("no project 0"), and
 // in a number column it silently becomes text. "" means "not set", so it becomes NULL.
-const NUMERIC = new Set(['home_project_id', 'current_project_id', 'running_hours', 'current_hours', 'legacy_fleet_id', 'in_register']);
+const NUMERIC = new Set(['home_project_id', 'current_project_id', 'running_hours', 'running_km', 'current_hours', 'legacy_fleet_id', 'in_register']);
 const cleanValue = (col, v) => {
   if (v === '' || v === null || v === undefined) return null;
   if (!NUMERIC.has(col)) return v;

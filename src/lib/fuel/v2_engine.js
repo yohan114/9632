@@ -135,7 +135,14 @@ function checkMeterReading({
      LIMIT 1
   `, asset.id, targetDate.slice(0, 10));
 
-  const previous = prevIssue || prevLog || null;
+  const previous = (() => {
+    if (!prevIssue) return prevLog || null;
+    if (!prevLog) return prevIssue;
+    const issueDay = String(prevIssue.reading_date || prevIssue.date || '').slice(0, 10);
+    const logDay = String(prevLog.reading_date || prevLog.date || '').slice(0, 10);
+    if (issueDay !== logDay) return logDay > issueDay ? prevLog : prevIssue;
+    return Number(prevLog.value || 0) >= Number(prevIssue.value || 0) ? prevLog : prevIssue;
+  })();
   const rawReading = meterReading !== undefined ? meterReading : (meter_reading !== undefined ? meter_reading : (meter !== undefined ? meter : reading));
   const val = rawReading != null && rawReading !== '' ? Number(rawReading) : null;
 

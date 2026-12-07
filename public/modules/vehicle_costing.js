@@ -19,10 +19,31 @@
 
   async function renderVehicleCosting(content) {
     const today = new Date().toISOString().slice(0, 7);
-    let selectedMonth = today;
+    const hashSp = new URLSearchParams((location.hash.split('?')[1]) || '');
+    let selectedMonth = hashSp.get('month') || today;
+    let selectedProjectId = hashSp.get('project_id') || hashSp.get('site_id') || '';
     let currentTab = 'fleet-summary';
     let fleetSummaryData = null;
     let selectedVehicleId = null;
+
+    let siteList = [];
+    try {
+      const meta = await api('/reports/teardown/periods');
+      if (meta && Array.isArray(meta.projects)) siteList = meta.projects;
+    } catch (_) {}
+    if (!siteList.length) {
+      try {
+        const ps = await api('/projects');
+        if (Array.isArray(ps)) {
+          siteList = ps.map((p) => ({ id: p.id, code: p.code, name: p.name, current_vehicle_count: p.asset_count || 0 }));
+        }
+      } catch (_) {}
+    }
+    const siteOptsHtml = `<option value="">All Sites / Projects (${siteList.length})</option>` +
+      siteList.map((p) => {
+        const cur = Number(p.current_vehicle_count || 0);
+        return `<option value="${p.id}" ${String(p.id) === String(selectedProjectId) ? 'selected' : ''}>${esc(p.name)} (${cur === 0 ? '0 cur · Empty' : `${cur} cur`})</option>`;
+      }).join('');
 
     content.innerHTML = `
       <div class="crumb"><a href="#/dashboard">Dashboard</a> / <a href="#/master-dashboard">Master Cockpit</a> / Vehicle Final Costing</div>
@@ -32,6 +53,8 @@
           <p class="muted" style="margin:4px 0 0 0">Authoritative combined costing: Hiring Revenue, Workshop Repairs, Diesel Burn, and Driver/Other Expenses</p>
         </div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <label style="font-size:12px;font-weight:600">Site:</label>
+          <select id="costing_filter_project" class="input sm" style="max-width:225px">${siteOptsHtml}</select>
           <label style="font-size:12px;font-weight:600">Month:</label>
           <input type="month" id="costing_filter_month" class="input sm" value="${selectedMonth}" style="width:140px">
           <button class="btn sm" id="btn_sync_hire_to_costing" style="background:#059669;color:#fff;border-color:#059669">⚡ Sync from Hire Rate Cards</button>
@@ -81,6 +104,12 @@
       selectedMonth = e.target.value;
       renderCurrentTab();
     };
+    if (qs('#costing_filter_project')) {
+      qs('#costing_filter_project').onchange = (e) => {
+        selectedProjectId = e.target.value;
+        renderCurrentTab();
+      };
+    }
     qs('#btn_refresh_costing').onclick = () => renderCurrentTab();
     if (qs('#btn_sync_hire_to_costing')) {
       qs('#btn_sync_hire_to_costing').onclick = async () => {
@@ -118,13 +147,43 @@
 
     // --- Tab 1: Fleet Summary ---
     async function renderFleetSummaryTab(container) {
-      const res = await api(`/vehicle-costing/fleet-summary?month=${selectedMonth}`);
+      const qStr = new URLSearchParams({ month: selectedMonth });
+      if (selectedProjectId) qStr.set('project_id', selectedProjectId);
+      const res = await api(`/vehicle-costing/fleet-summary?${qStr.toString()}`);
       fleetSummaryData = res;
 
       const totals = res.totals || {};
       const vehicles = res.vehicles || [];
+      const hasSiteFilter = Boolean(res.project_id);
+      const curSiteCnt = Number(res.current_assets_count || 0);
+      const histSiteCnt = Number(res.transferred_out_assets_count || 0);
+      const [selYr, selMo] = String(selectedMonth || '').split('-');
+
+      let siteBannerHtml = '';
+      if (hasSiteFilter) {
+        const tdHref = `#/teardown?group_by=project&project_id=${res.project_id}&mode=month&year=${selYr || ''}&month=${Number(selMo) || 1}`;
+        let bCls = '';
+        let bMsg = `<b>📍 Site Scope: ${esc(res.project_name || 'Site #' + res.project_id)}</b> · <span class="ct-site-badge current">📍 Current: ${curSiteCnt}</span>${histSiteCnt > 0 ? ` <span class="ct-site-badge transferred">↗ Transferred Out: ${histSiteCnt}</span>` : ''} <span class="muted">Strict transaction-level attribution</span>`;
+        if (curSiteCnt === 0 && histSiteCnt > 0) {
+          bCls = 'amber';
+          bMsg = `<span class="ct-site-badge empty" style="margin-right:6px">Empty Site Today (0 Current)</span><b>${esc(res.project_name || 'Site #' + res.project_id)}</b> — Displaying historical costs/revenue from <b>${histSiteCnt}</b> Transferred-Out vehicle${histSiteCnt === 1 ? '' : 's'} for ${esc(selectedMonth)}.`;
+        } else if (vehicles.length === 0) {
+          bCls = 'slate';
+          bMsg = `<b>📍 ${esc(res.project_name || 'Site #' + res.project_id)}</b> — Zero vehicles or transactions recorded for ${esc(selectedMonth)} (explicit Rs 0.00 totals).`;
+        }
+        siteBannerHtml = `
+          <div class="ct-site-banner ${bCls}">
+            <div>${bMsg}</div>
+            <div class="ct-site-banner-actions">
+              <a class="btn sm" href="${tdHref}">📊 Open in Cost Teardown →</a>
+              <button type="button" class="btn sm" id="vc_site_clear">× All Sites</button>
+            </div>
+          </div>
+        `;
+      }
 
       container.innerHTML = `
+        ${siteBannerHtml}
         <!-- KPI Cards -->
         <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(200px, 1fr));gap:12px;margin-bottom:16px">
           <div class="card" style="padding:14px;border-left:4px solid var(--primary,#0066ff)">
@@ -132,8 +191,9 @@
             <div style="font-size:20px;font-weight:800;margin-top:4px;color:var(--primary,#0066ff)">${moneyC(totals.total_hiring_revenue || 0)}</div>
           </div>
           <div class="card" style="padding:14px;border-left:4px solid var(--cost-amber,#b45309)">
-            <div class="muted" style="font-size:11px;font-weight:600">WORKSHOP REPAIRS</div>
+            <div class="muted" style="font-size:11px;font-weight:600">WORKSHOP REPAIRS &amp; SERVICE</div>
             <div style="font-size:20px;font-weight:800;margin-top:4px;color:var(--cost-amber,#b45309)">${moneyC(totals.total_repair_cost || 0)}</div>
+            ${(totals.total_service_cost || 0) > 0 ? `<div class="muted" style="font-size:10.5px;margin-top:2px">Incl. Service: <b class="ct-svc">${moneyC(totals.total_service_cost)}</b></div>` : ''}
           </div>
           <div class="card" style="padding:14px;border-left:4px solid var(--cost-diesel,#4f46e5)">
             <div class="muted" style="font-size:11px;font-weight:600">DIESEL COST (${num(totals.total_diesel_litres || 0)} L)</div>
@@ -157,7 +217,7 @@
         <!-- Filter and Search -->
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;gap:10px;flex-wrap:wrap">
           <input type="text" id="costing_search_input" class="input sm" placeholder="Search vehicle code, reg no, category..." style="width:280px">
-          <div class="muted" style="font-size:12px">${vehicles.length} active fleet vehicles with operational data</div>
+          <div class="muted" style="font-size:12px">${vehicles.length} vehicle${vehicles.length === 1 ? '' : 's'}${hasSiteFilter ? ` at ${esc(res.project_name || 'selected site')} (${curSiteCnt} cur · ${histSiteCnt} hist)` : ' in fleet summary'}</div>
         </div>
 
         <!-- Table -->
@@ -167,9 +227,9 @@
               <tr>
                 <th>Asset Code</th>
                 <th>Registration</th>
-                <th>Category</th>
+                <th>Category / Site Status</th>
                 <th style="text-align:right">Revenue</th>
-                <th style="text-align:right">Repair Cost</th>
+                <th style="text-align:right">Repair / Service</th>
                 <th style="text-align:right">BD / Avail</th>
                 <th style="text-align:right">Lost Hire</th>
                 <th style="text-align:right">Diesel (L)</th>
@@ -180,19 +240,28 @@
               </tr>
             </thead>
             <tbody>
-              ${vehicles.slice(0, 150).map(v => {
+              ${vehicles.length ? vehicles.slice(0, 150).map(v => {
                 const profit = v.net_profit || 0;
                 const profitColor = profit > 0 ? 'var(--cost-pos,#047857)' : (profit < 0 ? 'var(--cost-neg,#dc2626)' : 'inherit');
                 const vId = v.id || v.asset_id;
                 const bdDays = v.breakdown_days || 0;
                 const availPct = v.availability_percent != null ? v.availability_percent : 100;
+                let siteStatusSub = '';
+                if (hasSiteFilter) {
+                  siteStatusSub = v.is_transferred_out
+                    ? `<div style="margin-top:2px"><span class="ct-site-badge transferred">↗ Transferred Out</span> <span class="muted" style="font-size:10.5px">Now: ${esc(v.current_project_name || 'Unassigned')}</span></div>`
+                    : `<div style="margin-top:2px"><span class="ct-site-badge current">📍 Current</span></div>`;
+                }
                 return `
-                  <tr>
+                  <tr class="${v.is_transferred_out ? 'ct-transferred-row' : ''}">
                     <td><b>${esc(v.code || '-')}</b></td>
                     <td>${esc(v.registration || '-')}</td>
-                    <td class="muted">${esc(v.category || '-')}</td>
+                    <td class="muted">${esc(v.category || '-')}${siteStatusSub}</td>
                     <td style="text-align:right;color:var(--primary,#0066ff)">${money(v.hiring_revenue || 0)}</td>
-                    <td style="text-align:right;color:var(--cost-amber,#b45309)">${money(v.repair_cost || 0)}</td>
+                    <td style="text-align:right;color:var(--cost-amber,#b45309)">
+                      ${money(v.repair_cost || 0)}
+                      ${(v.service_cost || 0) > 0 ? `<div style="font-size:10.5px" class="ct-svc">Svc ${money(v.service_cost)}</div>` : ''}
+                    </td>
                     <td style="text-align:right;white-space:nowrap">${bdDays > 0 ? `<span class="badge red" style="font-size:10.5px">${bdDays}d · ${availPct}%</span>` : `<span class="muted">${availPct}%</span>`}</td>
                     <td style="text-align:right;color:${v.lost_hire_revenue > 0 ? '#dc2626' : 'var(--muted)'}">${money(v.lost_hire_revenue || 0)}</td>
                     <td style="text-align:right">${num(v.diesel_litres || 0)}</td>
@@ -204,11 +273,20 @@
                     </td>
                   </tr>
                 `;
-              }).join('')}
+              }).join('') : `<tr><td colspan="12" class="ct-empty-state">${hasSiteFilter ? `No vehicles with recorded transactions at <b>${esc(res.project_name || 'this site')}</b> for ${esc(selectedMonth)}.` : 'No vehicle costing data recorded for this month.'}</td></tr>`}
             </tbody>
           </table>
         </div>
       `;
+
+      const vcClear = qs('#vc_site_clear', container);
+      if (vcClear) {
+        vcClear.onclick = () => {
+          selectedProjectId = '';
+          if (qs('#costing_filter_project')) qs('#costing_filter_project').value = '';
+          renderCurrentTab();
+        };
+      }
 
       // Wire search filter
       qs('#costing_search_input').oninput = (e) => {

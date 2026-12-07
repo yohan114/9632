@@ -712,7 +712,8 @@ function wireLiveUpdates() {
       render();
     }, 300);
   };
-  const curRoute = () => location.hash.replace('#/', '').split('?')[0].split('/')[0] || 'dashboard';
+  const curRoute = () => (String(location.hash || '').replace(/^#\/*/, '').split('?')[0].split('/').filter(Boolean)[0] || 'dashboard').toLowerCase();
+  let _liveConnectedOnce = false;
   LiveERP.on('data_changed', (p) => {
     if (p && ['asset', 'asset_alias', 'mechanic', 'product'].includes(p.entity)) {
       clearRefCache();
@@ -723,7 +724,11 @@ function wireLiveUpdates() {
   LiveERP.on('maintenance_alert', (d) => {
     showMaintenanceBanner(d);
   });
-  LiveERP.on('connect', () => { if (ME) refresh(); }); // reconnect catch-up — never leave a stale view
+  // Only auto-refresh on reconnect after a drop; the initial connect happens right after boot/login already rendered.
+  LiveERP.on('connect', () => {
+    if (_liveConnectedOnce && ME) refresh();
+    _liveConnectedOnce = true;
+  });
 }
 
 function showMaintenanceBanner(d) {
@@ -1147,6 +1152,7 @@ const NAV = [
   ['stores', '📦', 'Stores'],
   ['fuel-tanks', '🛢️', 'Fuel Tanks & Bowsers'],
   ['fuel-readings', '⏱️', 'Daily Pump Readings'],
+  ['runningcharts', '📈', 'Running Charts'],
   ['fuel-prices', '🏷️', 'Fuel Prices & Tariffs'],
   ['tools', '🧰', 'Tools & Toolboxes'],
   ['serviceplan', '🗓️', 'Service & Filter Plan'],
@@ -1175,7 +1181,7 @@ const NAV = [
 // Which permission module governs each nav item's visibility (dashboard always on).
 const NAV_MODULE = {
   'master-dashboard': 'master_dashboard',
-  'transport-fuel': 'fuel_transport', fuel: 'fuel', 'fuel-tanks': 'fuel_tanks', 'fuel-readings': 'fuel_readings', 'fuel-prices': 'fuel_prices', 'fuel-reports': 'fuel_reports', 'fuel-alerts': 'fuel_alerts',
+  'transport-fuel': 'fuel_transport', fuel: 'fuel', 'fuel-tanks': 'fuel_tanks', 'fuel-readings': 'fuel_readings', runningcharts: 'running_charts', 'running-charts': 'running_charts', 'fuel-prices': 'fuel_prices', 'fuel-reports': 'fuel_reports', 'fuel-alerts': 'fuel_alerts',
   'hydraulic-dashboard': 'hydraulic', 'hydraulic-invoices': 'hydraulic_billing', 'hydraulic-jobs': 'hydraulic_jobs', 'hydraulic-inventory': 'hydraulic_inventory', 'hydraulic-profit': 'hydraulic_jobs', 'hydraulic-labour-bills': 'hydraulic_labour_bills', 'hydraulic-procurement': 'hydraulic_procurement', 'hydraulic-ledger': 'hydraulic_ledger',
   'vehicle-costing': 'costing', 'hire-billing': 'hire', 'fleet-profitability': 'finance',
   assets: 'assets', vehicledocuments: 'vehicle_docs', jobs: 'jobs', jobrequests: 'jobrequests', field: 'field', operations: 'operations', dailywork: 'dailywork', 'mechanics-kpi': 'dailywork', services: 'filters', lubecapacities: 'lubricants',
@@ -1197,6 +1203,7 @@ function navVisible(n) {
   if (n[0] === 'fuel') return isAdmin() || (canView('fuel') && canDo('fuel.view', 'fuel.console.view', 'fuel.issue'));
   if (n[0] === 'fuel-tanks') return isAdmin() || (canView('fuel_tanks') && canDo('fuel.tanks.view', 'fuel.tanks.manage'));
   if (n[0] === 'fuel-readings') return isAdmin() || (canView('fuel_readings') && canDo('fuel.readings.view', 'fuel.readings.record'));
+  if (n[0] === 'runningcharts' || n[0] === 'running-charts') return isAdmin() || (canView('running_charts') && canDo('running_charts.view'));
   if (n[0] === 'fuel-prices') return isAdmin() || (canView('fuel_prices') && canDo('fuel.prices.view', 'fuel.prices.manage'));
   if (n[0] === 'fuel-reports') return isAdmin() || (canView('fuel_reports') && canDo('fuel.reports.view'));
   if (n[0] === 'fuel-alerts') return isAdmin() || (canView('fuel_alerts') && canDo('fuel.alerts.view'));
@@ -1244,7 +1251,7 @@ const NAV_GROUP_ORDER = [
 const NAV_GROUP = {
   'master-dashboard': 'Overview', dashboard: 'Overview', attention: 'Overview', progress: 'Overview',
   jobs: 'Workshop & Maintenance', jobrequests: 'Workshop & Maintenance', field: 'Workshop & Maintenance', operations: 'Workshop & Maintenance', dailywork: 'Workshop & Maintenance', 'mechanics-kpi': 'Workshop & Maintenance', mechanicskpi: 'Workshop & Maintenance', jobreview: 'Workshop & Maintenance', serviceplan: 'Workshop & Maintenance', services: 'Workshop & Maintenance', lubecapacities: 'Workshop & Maintenance',
-  fuel: 'Fuel Management', 'transport-fuel': 'Fuel Management', 'fuel-readings': 'Fuel Management', 'fuel-tanks': 'Fuel Management', 'fuel-prices': 'Fuel Management', 'fuel-reports': 'Fuel Management', 'fuel-alerts': 'Fuel Management',
+  fuel: 'Fuel Management', 'transport-fuel': 'Fuel Management', 'fuel-readings': 'Fuel Management', runningcharts: 'Fuel Management', 'running-charts': 'Fuel Management', 'fuel-tanks': 'Fuel Management', 'fuel-prices': 'Fuel Management', 'fuel-reports': 'Fuel Management', 'fuel-alerts': 'Fuel Management',
   'hydraulic-dashboard': 'Hydraulic Hose Shop', 'hydraulic-invoices': 'Hydraulic Hose Shop', 'hydraulic-jobs': 'Hydraulic Hose Shop', 'hydraulic-inventory': 'Hydraulic Hose Shop', 'hydraulic-profit': 'Hydraulic Hose Shop', 'hydraulic-labour-bills': 'Hydraulic Hose Shop', 'hydraulic-procurement': 'Hydraulic Hose Shop', 'hydraulic-ledger': 'Hydraulic Hose Shop', hydraulic: 'Hydraulic Hose Shop',
   stores: 'Stores & Procurement', tools: 'Stores & Procurement', stocktake: 'Stores & Procurement', stockcockpit: 'Stores & Procurement', generalstock: 'Stores & Procurement', oil: 'Stores & Procurement', batteries: 'Stores & Procurement', filters: 'Stores & Procurement', filterstock: 'Stores & Procurement', stockissues: 'Stores & Procurement', matreq: 'Stores & Procurement', purchasing: 'Stores & Procurement', tbrequests: 'Stores & Procurement', tyrebattery: 'Stores & Procurement',
   assets: 'Fleet & Master Data', vehicledocuments: 'Fleet & Master Data', projects: 'Fleet & Master Data', labour: 'Fleet & Master Data',
@@ -1633,10 +1640,10 @@ function changePasswordModal() {
 
 function renderShell(routeOverride, rawHashOverride, detailPartsOverride) {
   const rawHash = rawHashOverride || location.hash || '';
-  const parts = rawHash.replace('#/', '').split('?')[0].split('/');
-  const route = routeOverride || parts[0] || 'dashboard';
+  const parsed = parseHashRoute(rawHash);
+  const route = routeOverride || parsed.page || 'dashboard';
   if (window.WONav && typeof window.WONav.syncShell === 'function') {
-    window.WONav.syncShell(route, rawHash, detailPartsOverride || parts.slice(1));
+    window.WONav.syncShell(route, rawHash, detailPartsOverride || parsed.params);
     return;
   }
   const link = (n, i) => `<a href="${n[4] || '#/' + n[0]}" class="${!n[4] && route === n[0] ? 'active' : ''}"><span class="ico">${n[1]}</span>${n[2]}</a>`;
@@ -2082,6 +2089,34 @@ if (typeof window !== 'undefined') {
 
 // ---------------------------------------------------------------- router
 const routes = window.routes = window.routes || {};
+const ROUTE_ALIAS_TO_NAV = {
+  'running-charts': 'runningcharts',
+  hire: 'hire-billing',
+  hydraulic: 'hydraulic-dashboard',
+  mechanicskpi: 'mechanics-kpi',
+};
+let _renderSeq = 0;
+let _activeViewEl = null;
+let _activeRoutePage = null;
+
+function parseHashRoute(rawHash) {
+  const raw = String(rawHash || '');
+  const pathOnly = raw.replace(/^#/, '').split('?')[0].trim();
+  const parts = pathOnly.replace(/^\/+|\/+$/g, '').split('/').filter(Boolean);
+  const rawPage = parts[0] || '';
+  return {
+    page: rawPage ? rawPage.toLowerCase() : 'dashboard',
+    rawPage,
+    params: parts.slice(1),
+    isEmpty: !parts.length,
+  };
+}
+if (typeof window !== 'undefined') {
+  window.parseHashRoute = parseHashRoute;
+  window.woRenderSeq = () => _renderSeq;
+  window.woIsCurrentRender = (seq) => seq === _renderSeq;
+}
+
 async function render() {
   if (!ME) return;
   if (isScreenLocked) {
@@ -2091,28 +2126,58 @@ async function render() {
   _pendingLiveRefresh = false;
   clearTimeout(_deferredLiveTimer);
   qsa('.modal-bg').forEach((el) => { if (el.dataset.persistent !== '1') el.remove(); });
-  if (!location.hash || location.hash === '#' || location.hash === '#/') {
+  const rawHash = location.hash;
+  const parsed = parseHashRoute(rawHash);
+  if (!rawHash || parsed.isEmpty) {
     location.hash = defaultHomeHash();
     return;
   }
-  const rawHash = location.hash;
-  const parts = rawHash.replace('#/', '').split('?')[0].split('/');
-  const page = parts[0] || 'dashboard';
+  const page = parsed.page;
+  const canonicalPage = ROUTE_ALIAS_TO_NAV[page] || page;
+  const params = parsed.params;
   if (!page.startsWith('hydraulic') && typeof window.unmountHydraulicView === 'function') {
     window.unmountHydraulicView();
   }
-  renderShell(page, rawHash, parts.slice(1));
+  const seq = ++_renderSeq;
+  renderShell(canonicalPage, rawHash, params);
   const content = qs('#content');
+  if (!content) return;
+
+  // Give each route render an isolated view container inside #content so an older, slower async
+  // route (e.g., Dashboard / Master Cockpit / Needs Attention) can never overwrite or crash the
+  // newly navigated screen. Preserve #wo-hyd-root across hydraulic-to-hydraulic sub-navigation.
+  const keepHydraulicMount = page.startsWith('hydraulic')
+    && _activeRoutePage && _activeRoutePage.startsWith('hydraulic')
+    && _activeViewEl && _activeViewEl.isConnected
+    && qs('#wo-hyd-root', _activeViewEl);
+
+  let viewEl;
+  if (keepHydraulicMount) {
+    viewEl = _activeViewEl;
+    viewEl.dataset.route = canonicalPage;
+    viewEl.dataset.renderSeq = String(seq);
+  } else {
+    viewEl = document.createElement('div');
+    viewEl.className = 'wo-route-view';
+    viewEl.style.minWidth = '0';
+    viewEl.dataset.route = canonicalPage;
+    viewEl.dataset.renderSeq = String(seq);
+    viewEl.innerHTML = '<div class="card muted" style="padding:24px;text-align:center">Loading…</div>';
+    if (typeof content.replaceChildren === 'function') content.replaceChildren(viewEl);
+    else { content.innerHTML = ''; content.appendChild(viewEl); }
+    _activeViewEl = viewEl;
+  }
+  _activeRoutePage = page;
 
   // Enforce route-level visibility guard so typing an unauthorized #/route directly cannot leak views
-  const navEntry = NAV.find((x) => x[0] === page);
+  const navEntry = NAV.find((x) => x[0] === canonicalPage);
   if (navEntry && !navVisible(navEntry)) {
     const home = defaultHomeHash();
-    if (page === 'dashboard' && home !== '#/dashboard') {
+    if (canonicalPage === 'dashboard' && home !== '#/dashboard') {
       location.hash = home;
       return;
     }
-    content.innerHTML = `<div class="card" style="max-width:560px;margin:28px auto;padding:24px;text-align:center">
+    viewEl.innerHTML = `<div class="card" style="max-width:560px;margin:28px auto;padding:24px;text-align:center">
       <div style="font-size:32px;margin-bottom:8px">🔒</div>
       <h2 style="margin:0 0 8px">Access Restricted</h2>
       <p class="muted" style="margin:0 0 16px">Your account does not have permission to open <b>${esc(navEntry[2])}</b>.</p>
@@ -2121,12 +2186,25 @@ async function render() {
     return;
   }
 
-  const fn = routes[page] || routes.dashboard;
+  const fn = routes[page] || (canonicalPage !== page ? routes[canonicalPage] : null);
+  if (typeof fn !== 'function') {
+    const home = defaultHomeHash();
+    console.warn(`[WorkshopOne router] Unregistered route "${page}" (hash: ${rawHash})`);
+    viewEl.innerHTML = `<div class="card" style="max-width:560px;margin:28px auto;padding:24px;text-align:center">
+      <div style="font-size:32px;margin-bottom:8px">🧭</div>
+      <h2 style="margin:0 0 8px">Page Not Found</h2>
+      <p class="muted" style="margin:0 0 16px">The requested view <code>${esc(page)}</code> is not registered or failed to load.</p>
+      <a class="btn primary" href="${esc(home)}">Go to My Workspace</a>
+    </div>`;
+    if (typeof toast === 'function') toast(`Route "${page}" not found`, 'err');
+    return;
+  }
   try {
-    await fn(content, parts.slice(1));
+    await fn(viewEl, params);
   } catch (e) {
+    if (seq !== _renderSeq || !viewEl.isConnected) return;
     // Stage 3: a record of another workshop is not an error, just not yours to open.
-    content.innerHTML = e.data && e.data.other_workshop
+    viewEl.innerHTML = e.data && e.data.other_workshop
       ? `<div class="card"><p><b>${esc(e.message)}</b></p><p class="muted">Each workshop sees its own work. Ask head office if you need it.</p><a class="btn sm" href="#" data-back>← Back</a></div>`
       : `<div class="card"><p class="err">Error: ${esc(e.message)}</p></div>`;
   }
@@ -2170,13 +2248,15 @@ routes.dashboard = async (c) => {
 // What is waiting to be bought, and how much of it is theirs. Refreshes itself: the dashboard is
 // in LIVE_AGG_ROUTES, so an MRN approved anywhere in the building lands here without a reload.
 async function dashPurchasing(c) {
+  const seq = _renderSeq;
   c.innerHTML = pageHeader('Purchasing', 'What has been approved and still has to be bought.')
     + '<div id="dp" class="muted">Loading…</div>';
   let counts; let d;
   try {
     counts = await api('/purchasing/counts');
     d = await api('/purchasing/queue?tab=to_buy&limit=12');
-  } catch (e) { qs('#dp', c).innerHTML = `<div class="card err">${esc(e.message)}</div>`; return; }
+  } catch (e) { if (seq !== _renderSeq || !c.isConnected) return; qs('#dp', c).innerHTML = `<div class="card err">${esc(e.message)}</div>`; return; }
+  if (seq !== _renderSeq || !c.isConnected) return;
 
   const mine = d.channels.map((s) => (s === 'head_office' ? 'Head Office' : 'Local Purchase')).join(' + ') || 'none yet';
   qs('#dp', c).innerHTML = `
@@ -2526,11 +2606,13 @@ function renderOnHoldWatchboard(oh) {
 }
 
 async function dashMain(c) {
+  const seq = _renderSeq;
   const [d, mc, wm, vdocSum] = await Promise.all([
     api('/reports/dashboard'), canView('reports') ? api('/reports/monthly') : null,
     api('/dashboard/workflow-monitor').catch(() => null),
     api('/vehicle-documents/compliance-summary').catch(() => null),
   ]);
+  if (seq !== _renderSeq || !c.isConnected) return;
   const na = d.needs_attention || {};
   const naTotal = Object.values(na).reduce((a, b) => a + (b || 0), 0);
   const statusRows = d.jobs_by_status.map((s) => `<tr><td>${statusBadge(s.status)}</td><td class="num">${s.count}</td></tr>`);
@@ -2776,17 +2858,20 @@ async function dashMain(c) {
       <div><div class="muted" style="font-size:12px">Top 5 cost vehicles</div><div style="position:relative;height:220px"><canvas id="dc-top5"></canvas></div></div>
     </div><div id="dc-charts-msg" class="muted" style="display:none;padding:8px"></div></div>`);
   S.push(`<div class="card section"><h3 style="margin-top:0">Recent Activity</h3><div id="dc-feed" class="muted">Loading…</div></div>`);
+  if (seq !== _renderSeq || !c.isConnected) return;
   c.innerHTML = S.join('\n');
-  dashRenderOverview();
+  dashRenderOverview(c, seq);
 }
 
 // Charts + activity feed for the dashboard (additive; isolated so a failure never
 // breaks the rest of the page). Powered by /api/dashboard/overview.
 let _dcCharts = {};
-async function dashRenderOverview() {
+async function dashRenderOverview(c, seq) {
   let o;
-  try { o = await api('/dashboard/overview'); } catch (e) { const f = qs('#dc-feed'); if (f) f.innerHTML = '<span class="muted">Overview unavailable</span>'; return; }
-  const feed = qs('#dc-feed');
+  const root = c || document;
+  try { o = await api('/dashboard/overview'); } catch (e) { if ((seq != null && seq !== _renderSeq) || (c && !c.isConnected)) return; const f = qs('#dc-feed', root); if (f) f.innerHTML = '<span class="muted">Overview unavailable</span>'; return; }
+  if ((seq != null && seq !== _renderSeq) || (c && !c.isConnected)) return;
+  const feed = qs('#dc-feed', root);
   if (feed) {
     const acts = o.recent_activity || [];
     feed.innerHTML = acts.length ? acts.map((a) => {
@@ -2795,14 +2880,15 @@ async function dashRenderOverview() {
       return `<div class="cost-line"><span>${ENTITY_ICON[a.entity] || '•'} <b style="text-transform:capitalize">${esc(desc)}</b> <span class="muted">· ${esc(who)}</span></span><span class="muted">${esc(timeAgo(a.created_at))}</span></div>`;
     }).join('') : '<span class="muted">No recent activity</span>';
   }
-  if (!qs('#dc-trend')) return; // reports-gated section absent
+  if (!qs('#dc-trend', root)) return; // reports-gated section absent
   loadChartJs((ok) => {
-    if (!ok) { const m = qs('#dc-charts-msg'); if (m) { m.textContent = 'Charts unavailable (offline).'; m.style.display = ''; } return; }
+    if ((seq != null && seq !== _renderSeq) || (c && !c.isConnected)) return;
+    if (!ok) { const m = qs('#dc-charts-msg', root); if (m) { m.textContent = 'Charts unavailable (offline).'; m.style.display = ''; } return; }
     Object.values(_dcCharts).forEach((ch) => { try { ch.destroy(); } catch (e) { /* detached */ } });
     _dcCharts = {};
     const tr = o.monthly_cost_trend || [];
-    if (qs('#dc-trend') && tr.length) {
-      _dcCharts.trend = new Chart(qs('#dc-trend').getContext('2d'), {
+    if (qs('#dc-trend', root) && tr.length) {
+      _dcCharts.trend = new Chart(qs('#dc-trend', root).getContext('2d'), {
         type: 'bar',
         // Step 2b: one workshop's own figures carry its services (filters are in them) as a bar of their own.
         data: { labels: tr.map((t) => t.month), datasets: [['Parts', 'parts_cost', '#1d5a73'], ['Oil', 'oil_cost', '#f2a900'], ['Filters', 'filter_cost', '#3c7d5a'], ['Labour', 'labour_cost', '#6a7379']]
@@ -2814,16 +2900,16 @@ async function dashRenderOverview() {
     }
     const js = o.job_status_breakdown || [];
     const JC = { REQUESTED: '#f2a900', WORK_COMPLETE: '#3c7d5a', CLOSED: '#6a7379', REJECTED: '#c4392d' };
-    if (qs('#dc-jobs') && js.length) {
-      _dcCharts.jobs = new Chart(qs('#dc-jobs').getContext('2d'), {
+    if (qs('#dc-jobs', root) && js.length) {
+      _dcCharts.jobs = new Chart(qs('#dc-jobs', root).getContext('2d'), {
         type: 'doughnut',
         data: { labels: js.map((b) => b.status), datasets: [{ data: js.map((b) => b.count), backgroundColor: js.map((b) => JC[b.status] || '#1d5a73') }] },
         options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { position: 'bottom', labels: { boxWidth: 12, font: { size: 10 } } } } },
       });
     }
     const t5 = o.top_5_cost_vehicles || [];
-    if (qs('#dc-top5') && t5.length) {
-      _dcCharts.top5 = new Chart(qs('#dc-top5').getContext('2d'), {
+    if (qs('#dc-top5', root) && t5.length) {
+      _dcCharts.top5 = new Chart(qs('#dc-top5', root).getContext('2d'), {
         type: 'bar',
         data: { labels: t5.map((v) => idLabel(v) || v.code || ('#' + v.asset_id)), datasets: [{ data: t5.map((v) => Number(v.total_cost) || 0), backgroundColor: '#1d5a73' }] },
         options: { indexAxis: 'y', responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } }, scales: { x: { beginAtZero: true, ticks: { callback: (v) => moneyC(v) } } } },
@@ -2834,7 +2920,9 @@ async function dashRenderOverview() {
 
 // Drill 1: which vehicles cost the most in a given month.
 async function dashMonthAssets(c, month) {
+  const seq = _renderSeq;
   const data = await api('/reports/monthly/' + month + '/assets');
+  if (seq !== _renderSeq || !c.isConnected) return;
   const rows = data.assets.map((a) => `<tr style="cursor:pointer" data-nav="#/dashboard?month=${month}&asset=${a.asset_id}">
     <td>${a.asset_code ? `<span class="stamp">${esc(a.asset_code)}</span>` : '—'}</td>
     <td class="num">${money(a.labour)}</td>
@@ -2849,7 +2937,9 @@ async function dashMonthAssets(c, month) {
 
 // Drill 2: one vehicle's cost for that month, with the line items.
 async function dashVehicleMonth(c, month, assetId) {
+  const seq = _renderSeq;
   const d = await api('/reports/monthly/' + month + '/asset/' + assetId);
+  if (seq !== _renderSeq || !c.isConnected) return;
   const lbl = (idLabel(d) || '(vehicle)');
   const matRows = d.material_lines.map((m) => `<tr>
     <td>${esc((m.delivery_date || '').slice(0, 10))}</td><td>${esc(m.description || '')}</td>
@@ -3018,6 +3108,8 @@ async function assetDetail(c, id) {
           <span><b>Serial:</b> <code>${esc(a.asset.serial_no || '—')}</code></span>
           <span><b>Current Site:</b> 📍 ${esc(a.place && a.place.key ? a.place.label : (a.current_project ? a.current_project.name : 'no project'))}</span>
           <span><b>Hours:</b> ${num(a.asset.running_hours || 0)} hrs</span>
+          ${a.asset.running_km ? `<span><b>Odometer:</b> ${num(a.asset.running_km)} km</span>` : ''}
+          ${a.asset.current_hours ? `<span><b>Latest Meter:</b> ${num(a.asset.current_hours)}</span>` : ''}
         </div>
       </div>
       <div style="display:flex;gap:6px;flex-wrap:wrap">
@@ -3498,7 +3590,8 @@ async function editAssetModal(asset) {
   modal('Edit ' + asset.code, `
     <div class="row">${field('Brand', 'brand', { value: asset.brand })}${field('Type', 'type', { value: asset.type })}</div>
     <div class="row">${field('Status', 'status', { type: 'select', value: asset.status, options: ['active', 'idle', 'under_repair', 'decommissioned'].map((v) => ({ value: v, label: v })) })}${field('Current Project', 'current_project_id', { type: 'select', value: asset.current_project_id, options: popts })}</div>
-    <div class="row">${field('Running Hours', 'running_hours', { type: 'number', value: asset.running_hours })}${field('Registration', 'registration', { value: asset.registration })}</div>
+    <div class="row">${field('Running Hours', 'running_hours', { type: 'number', value: asset.running_hours })}${field('Odometer (KM)', 'running_km', { type: 'number', value: asset.running_km })}</div>
+    <div class="row">${field('Registration', 'registration', { value: asset.registration })}${field('Meter Type', 'meter_type', { value: asset.meter_type })}</div>
     <div style="margin-top:14px;text-align:right"><button class="primary" id="save">Save</button></div>`, (body, close) => {
     qs('#save', body).onclick = async () => {
       try { await api('/assets/' + asset.id, { method: 'PATCH', body: formData(body) }); toast('Saved'); close(); render(); }
@@ -5505,6 +5598,7 @@ routes.labour = async (c) => {
     api('/mechanics/unassigned').catch(() => []),
     api('/workshops').catch(() => ({ workshops: [] })),
   ]);
+  if (!c.isConnected) return;
   const mechs = mechsData || [];
   const unassigned = unassignedData || [];
   const workshops = (wsData && wsData.workshops) || [];
@@ -7064,6 +7158,7 @@ async function jobDetail(c, id) {
           ${statusBadge(job.status)}
           <span class="badge ${job.type === 'service' ? 'blue' : (job.type === 'fabrication' ? 'violet' : '')}">${esc(job.type)}</span>${job.fabrication_kind ? ` <span class="badge" title="Kind">${esc(job.fabrication_kind)}</span>` : ''}
           ${job.severity ? `<span class="badge red">${esc(job.severity)}</span>` : ''}
+          ${window.renderJobInspectionHeroBadges ? window.renderJobInspectionHeroBadges(j.inspections) : ''}
         </div>
         <div class="equipment-hero-meta">
           <span><b>Project / Site:</b> ${esc(job.project_name || 'Central')}</span>
@@ -7099,6 +7194,7 @@ async function jobDetail(c, id) {
     ${(j.handovers || []).map((h) => `<p class="muted" style="font-size:13px;margin:4px 0">🔀 Sent from <b>${esc(h.from_name || '—')}</b> to <b>${esc(h.to_name || '—')}</b> on ${esc(String(h.moved_at || '').slice(0, 10))}${h.moved_by ? ` by ${esc(h.moved_by)}` : ''} — ${esc(h.reason)}</p>`).join('')}
     ${fieldPanel}
     ${attendedPanel(j.attended, job)}
+    ${window.renderJobInspectionsSectionHtml ? window.renderJobInspectionsSectionHtml(job, j.inspections) : ''}
     ${j.continues ? `<p class="muted" style="font-size:13px">↪ Continues ${linkJob(j.continues)} — the vehicle's earlier job, partly closed.</p>` : ''}
     ${isPartial ? `<div class="card section" style="border-left:4px solid var(--violet)">
       <b>◐ Partly closed ${esc(String(job.partial_closed_at || '').slice(0, 10))}</b>${job.partial_note ? ` — ${esc(job.partial_note)}` : ''}
@@ -7277,6 +7373,7 @@ async function jobDetail(c, id) {
   };
   wireOutsourcingSection(c, { repairJobId: job.id, asset: job, jobNo: job.job_no, site: job.project_name, onRefresh: () => jobDetail(c, id) });
   if (window.wireHydraulicJobSection) window.wireHydraulicJobSection(c, job, j.hydraulicWork, () => jobDetail(c, id));
+  if (window.wireJobInspectionsSection) window.wireJobInspectionsSection(c, job, j.inspections, () => jobDetail(c, id));
   if (qs('#editjob')) qs('#editjob').onclick = () => editJobModal(job, render);
   qsa('[data-jc-prio]', c).forEach((b) => {
     b.onclick = () => adjustPriorityModal(b.dataset.jcPrio, b.dataset.prioVal, b.dataset.prioNote, render);
@@ -8700,6 +8797,8 @@ routes.stores = async (c, parts = []) => {
   if (tab === 'pipeline' || tab === 'search') tab = 'lines';
   if (tab === 'paperwork') tab = sp.get('sub') || 'mrn';
   if (tab === 'movements') tab = sp.get('sub') || 'issues';
+  if (tab === 'onhand') tab = 'stock';
+  if (tab === 'transfers') tab = 'mtn';
   const GROUPS = {
     flow: { label: '🔄 REQUESTS → ISSUE',
       subs: [['lines', '📋 Items'], ['mrn', 'Requests (MRN)'], ['grn', 'Receipts (GRN)'], ['issues', 'Issues'], ['workspace', '⚡ Receive & price many'], ['discrepancies', '⚠️ Short Deliveries'], ['trace', '🔍 Universal Trace'], ['rebalance', '⚖️ Rebalance & ROP']] },
@@ -8720,7 +8819,7 @@ routes.stores = async (c, parts = []) => {
     .map(([s, l]) => `<button class="sm ${s === tab ? 'primary' : ''}" data-nav="#/stores?tab=${owner}&sub=${s}">${l}</button>`).join('')}</div>` : '';
 
   c.innerHTML = pageHeader('Stores') + primaryBar + subBar + '<div id="storebody" class="muted">Loading…</div>';
-  const body = qs('#storebody');
+  const body = qs('#storebody', c);
   if (tab === 'cockpit') {
     return storesCockpit(body, sp);
   } else if (tab === 'monitor') {
@@ -17656,18 +17755,95 @@ async function renderPriceBook(c) {
   await load();
 }
 
+function openVoidServiceModal(serviceId, label, onDone) {
+  modal('Delete / Void Service Record', `
+    <p>Are you sure you want to delete/void <b>${esc(label || ('Service #' + serviceId))}</b>?</p>
+    <p class="muted" style="font-size:12px">
+      This marks the service as <b>VOIDED</b>, removes it from Cost Teardown &amp; active reports, and automatically returns any internally issued lubricants &amp; filters back to store stock.
+    </p>
+    ${field('Reason for deletion / voiding *', 'reason', { placeholder: 'e.g. Duplicate entry / wrong vehicle / cancelled' })}
+    <div style="margin-top:14px;display:flex;justify-content:flex-end;gap:8px">
+      <button type="button" class="btn sm" id="svcVoidCancel">Cancel</button>
+      <button type="button" class="btn sm danger" id="svcVoidConfirm">🗑️ Confirm Delete / Void</button>
+    </div>`, (body, close) => {
+    qs('#svcVoidCancel', body).onclick = close;
+    qs('#svcVoidConfirm', body).onclick = async () => {
+      const reason = (qs('[name=reason]', body).value || '').trim();
+      if (!reason) return toast('Please enter a reason', 'err');
+      const btn = qs('#svcVoidConfirm', body);
+      btn.disabled = true;
+      try {
+        const r = await api(`/filters/services/${serviceId}`, { method: 'DELETE', body: { reason } });
+        const oilMsg = r.reversed_oil_moves ? ` · ${r.reversed_oil_moves} oil stock return(s) posted` : '';
+        toast(`Service voided${oilMsg}`);
+        close();
+        if (onDone) onDone(r);
+      } catch (err) {
+        toast(err.message || 'Delete failed', 'err');
+        btn.disabled = false;
+      }
+    };
+  });
+}
+
 async function renderServiceRecords(c) {
   const editable = canEdit('filters');
+  const MONTH_NAMES_SVC = ['', 'January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+  const refData = await api('/filters/reference').catch(() => ({ sections: [], projects: [], serviceTypes: [] }));
+  const sections = refData.sections || [];
+  const projects = refData.projects || [];
+  const svcTypePresets = refData.serviceTypes || [];
+
   c.innerHTML = `
-    <div class="toolbar" style="gap:8px;flex-wrap:wrap">
-      ${editable ? '<button class="primary" id="nsvc">+ New Service</button>' : ''}
-      <input id="sq" type="search" placeholder="Search vehicle / site / type…" style="max-width:240px">
-      <select id="vselect" style="max-width:220px;background:#fff;border:1px solid var(--border);border-radius:4px;padding:4px 8px;font-size:13px">
-        <option value="">— Quick Vehicle History —</option>
-      </select>
-      <button type="button" class="btn sm" id="btn-toggle-all" title="Expand or collapse all service details on screen">▼ Expand All</button>
-      <div class="spacer"></div>
-      <span class="muted" id="scount"></span>
+    <div id="svc-kpi-strip" class="grid section" style="grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;margin-bottom:12px">
+      <div class="card stat"><span class="n" id="sk-cnt">—</span><span class="l">Services (Internal / Ext)</span></div>
+      <div class="card stat"><span class="n" id="sk-oil">—</span><span class="l">Oils &amp; Lubricants</span></div>
+      <div class="card stat"><span class="n" id="sk-fil">—</span><span class="l">Filters</span></div>
+      <div class="card stat"><span class="n" id="sk-lab">—</span><span class="l">Labour, External &amp; Sundry</span></div>
+      <div class="card stat" style="border-left:3px solid var(--primary,#2563eb)"><span class="n" id="sk-tot">—</span><span class="l">Total Service Cost</span></div>
+    </div>
+
+    <div class="card" style="padding:12px 14px;margin-bottom:12px">
+      <div class="toolbar" style="gap:8px;flex-wrap:wrap;margin:0 0 8px">
+        ${editable ? '<button type="button" class="primary" id="nsvc">+ New Service</button>' : ''}
+        <input id="sq" type="search" placeholder="Search vehicle, job #, invoice #, vendor, site…" style="min-width:220px;flex:1;max-width:300px">
+        <select id="ssec" style="max-width:190px">
+          <option value="">All Fleet Sections</option>
+          ${sections.map((s) => `<option value="${s.id}">${esc(s.name)} (${esc(s.code)})</option>`).join('')}
+        </select>
+        <select id="sproj" style="max-width:205px">
+          <option value="">All Sites / Projects</option>
+          ${projects.map((p) => `<option value="${p.id}">${esc(p.name)}${p.code ? ` [${esc(p.code)}]` : ''}</option>`).join('')}
+        </select>
+        <select id="vselect" style="max-width:210px">
+          <option value="">All Vehicles</option>
+        </select>
+        <select id="syear" style="max-width:110px">
+          <option value="">All Years</option>
+        </select>
+        <select id="smonth" style="max-width:130px" disabled>
+          <option value="">All Months</option>
+          ${Array.from({ length: 12 }, (_, i) => i + 1).map((m) => `<option value="${m}">${MONTH_NAMES_SVC[m]}</option>`).join('')}
+        </select>
+      </div>
+      <div class="toolbar" style="gap:8px;flex-wrap:wrap;margin:0">
+        <select id="sperf" style="max-width:170px">
+          <option value="">Performed By: All</option>
+          <option value="INTERNAL_WORKSHOP">Internal Workshop</option>
+          <option value="EXTERNAL_VENDOR">External Vendor</option>
+        </select>
+        <select id="stype" style="max-width:165px">
+          <option value="">All Service Types</option>
+          ${svcTypePresets.map((t) => `<option value="${esc(t)}">${esc(t)}</option>`).join('')}
+        </select>
+        <label style="display:flex;align-items:center;gap:5px;font-size:12px;margin:0;width:auto;cursor:pointer">
+          <input type="checkbox" id="sshowvoid" style="width:auto;margin:0"> Show voided
+        </label>
+        <button type="button" class="btn sm" id="sclear" style="display:none">✕ Clear Filters</button>
+        <button type="button" class="btn sm" id="btn-toggle-all" title="Expand or collapse all service details on screen">▼ Expand All</button>
+        <div class="spacer"></div>
+        <span class="muted" id="scount" style="font-size:12px"></span>
+      </div>
     </div>
     <div id="stable"><div class="muted">Loading…</div></div>`;
 
@@ -17714,36 +17890,26 @@ async function renderServiceRecords(c) {
     console.warn('Could not load pending service requests:', err);
   }
 
-  // Populate vehicle selector dropdown for 1-click vehicle history
+  // Populate vehicle selector dropdown by asset_id for exact vehicle filtering
   try {
     const assets = await api('/assets?limit=10000');
     if (Array.isArray(assets) && assets.length && qs('#vselect', c)) {
       const items = assets
         .map((a) => {
-          const val = (a.code || a.registration || a.ec_code || '').trim();
-          const label = [a.code, a.registration || a.ec_code].filter(Boolean).join(' · ') || val;
-          return { val, label };
+          const label = [a.code, a.registration && a.registration !== a.code ? a.registration : null, a.ec_code && a.ec_code !== a.code && a.ec_code !== a.registration ? a.ec_code : null].filter(Boolean).join(' · ');
+          return { id: a.id, label: label || `#${a.id}` };
         })
-        .filter((x) => x.val && x.label);
-      const seen = new Set();
-      const unique = [];
-      for (const it of items) {
-        if (!seen.has(it.val.toUpperCase())) {
-          seen.add(it.val.toUpperCase());
-          unique.push(it);
-        }
-      }
-      unique.sort((a, b) => a.label.localeCompare(b.label));
-      qs('#vselect', c).innerHTML = '<option value="">— Quick Vehicle History —</option>' +
-        unique.map((o) => `<option value="${esc(o.val)}">${esc(o.label)}</option>`).join('');
+        .sort((a, b) => a.label.localeCompare(b.label));
+      qs('#vselect', c).innerHTML = '<option value="">All Vehicles</option>' +
+        items.map((o) => `<option value="${o.id}">${esc(o.label)}</option>`).join('');
     }
   } catch (e) {
     console.warn('Could not populate vehicle dropdown:', e && e.message);
   }
 
-  // In-memory cache for loaded service details (instant re-open with 0ms delay)
   const svcCache = new Map();
   let allExpanded = false;
+  let yearsPopulated = false;
 
   const buildServiceHistoryHtml = (s, d) => {
     const filters = d.filters || [];
@@ -17752,18 +17918,25 @@ async function renderServiceRecords(c) {
     const svc = d.service || s;
     const upk = { Good: 'green', Fair: 'amber', Bad: 'red' }[svc.upkeeping] || '';
     const vehLabel = esc(idLabel(svc) || svc.vehicle_label || 'Vehicle');
+    const isExt = svc.performed_by_type === 'EXTERNAL_VENDOR';
+    const isVoid = svc.status === 'VOIDED';
+    const meterText = [svc.meter_reading, svc.meter_unit].filter(Boolean).join(' ');
+    const nextDueText = [svc.next_service_meter, svc.next_service_date ? `Date: ${String(svc.next_service_date).slice(0, 10)}` : ''].filter(Boolean).join(' · ');
 
     const filtersHtml = filters.length ? `
       <table class="table sm" style="margin:0;width:100%;font-size:12px">
         <thead><tr><th>Filter #</th><th>Category</th><th class="num">Qty</th><th>Action</th><th class="num">Price</th></tr></thead>
         <tbody>
-          ${filters.map((f) => `<tr${f.book_price > 0 ? '' : ' style="background:rgba(224,168,0,.08)"'}>
-            <td><b>${esc(f.filter_no || '—')}</b></td>
-            <td>${esc(f.category || '—')}</td>
-            <td class="num">${num(f.qty)}</td>
-            <td><span class="badge ${f.action_type === 'Cleaned' ? 'blue' : 'green'}">${esc(f.action_type || 'Replaced')}</span></td>
-            <td class="num">${f.book_price > 0 ? money(f.book_price) : (f.price > 0 ? money(f.price) : '<span class="badge amber">no price</span>')}</td>
-          </tr>`).join('')}
+          ${filters.map((f) => {
+            const pVal = Number(f.price) > 0 ? Number(f.price) : Number(f.book_price) || 0;
+            return `<tr${pVal > 0 ? '' : ' style="background:rgba(224,168,0,.08)"'}>
+              <td><b>${esc(f.filter_no || '—')}</b></td>
+              <td>${esc(f.category || '—')}</td>
+              <td class="num">${num(f.qty)}</td>
+              <td><span class="badge ${f.action_type === 'Cleaned' ? 'blue' : 'green'}">${esc(f.action_type || 'Replaced')}</span></td>
+              <td class="num">${pVal > 0 ? money(pVal) : '<span class="badge amber">no price</span>'}</td>
+            </tr>`;
+          }).join('')}
         </tbody>
       </table>` : '<p class="muted" style="margin:4px 0;font-size:12px">No filters recorded on this service.</p>';
 
@@ -17782,7 +17955,7 @@ async function renderServiceRecords(c) {
 
     const partsHtml = parts.length ? `
       <div style="margin-top:8px">
-        <div class="muted" style="font-size:11px;font-weight:700;text-transform:uppercase;margin-bottom:4px">Other Spares / Costs</div>
+        <div class="muted" style="font-size:11px;font-weight:700;text-transform:uppercase;margin-bottom:4px">Consumables / Additional Parts</div>
         <table class="table sm" style="margin:0;width:100%;font-size:12px">
           <thead><tr><th>Item</th><th class="num">Qty</th><th class="num">Amount</th></tr></thead>
           <tbody>
@@ -17793,58 +17966,53 @@ async function renderServiceRecords(c) {
 
     return `
       <div class="svc-quick-panel" style="padding:14px 18px;background:var(--card-bg, #fff);border:1px solid #c7d2e0;border-radius:6px;margin:6px 8px 12px;box-shadow:0 3px 10px rgba(0,0,0,0.06)">
-        <!-- Top info bar -->
+        ${isVoid ? `<div style="background:#fee2e2;color:#991b1b;padding:6px 10px;border-radius:5px;font-size:12px;font-weight:700;margin-bottom:10px">VOIDED SERVICE RECORD — ${esc(svc.void_reason || 'Deleted')}</div>` : ''}
         <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap;padding-bottom:10px;border-bottom:1px solid var(--border)">
-          <div><span class="muted" style="font-size:10px;font-weight:700;text-transform:uppercase;display:block">Vehicle</span><b>${vehLabel}</b></div>
+          <div><span class="muted" style="font-size:10px;font-weight:700;text-transform:uppercase;display:block">Vehicle</span><b>${vehLabel}</b>${svc.section_name ? ` <span class="badge" style="font-size:10px">${esc(svc.section_name)}</span>` : ''}</div>
           <div><span class="muted" style="font-size:10px;font-weight:700;text-transform:uppercase;display:block">Service Date</span>${esc((svc.service_date || '').slice(0, 10))}</div>
-          ${svc.job_no ? `<div><span class="muted" style="font-size:10px;font-weight:700;text-transform:uppercase;display:block">Job Card</span><span class="badge blue">#${esc(svc.job_no)}</span></div>` : ''}
+          ${(svc.project_name || svc.site_location) ? `<div><span class="muted" style="font-size:10px;font-weight:700;text-transform:uppercase;display:block">Attributed Site</span><span class="badge">${esc(svc.project_name || svc.site_location)}</span></div>` : ''}
+          <div><span class="muted" style="font-size:10px;font-weight:700;text-transform:uppercase;display:block">Performed By</span><span class="badge ${isExt ? 'amber' : 'blue'}">${isExt ? `External: ${esc(svc.vendor_name || 'Vendor')}` : 'Internal Workshop'}</span></div>
+          ${svc.job_no ? `<div><span class="muted" style="font-size:10px;font-weight:700;text-transform:uppercase;display:block">Job / Ref No</span><span class="badge blue">${esc(svc.job_no)}</span></div>` : ''}
+          ${svc.invoice_no ? `<div><span class="muted" style="font-size:10px;font-weight:700;text-transform:uppercase;display:block">Invoice No</span><span class="badge">${esc(svc.invoice_no)}</span></div>` : ''}
           ${svc.service_type ? `<div><span class="muted" style="font-size:10px;font-weight:700;text-transform:uppercase;display:block">Service Type</span>${esc(svc.service_type)}</div>` : ''}
-          ${svc.site_location ? `<div><span class="muted" style="font-size:10px;font-weight:700;text-transform:uppercase;display:block">Location / Site</span>${esc(svc.site_location)}</div>` : ''}
-          ${svc.meter_reading ? `<div><span class="muted" style="font-size:10px;font-weight:700;text-transform:uppercase;display:block">Meter Reading</span><span class="badge green">⏱️ ${esc(svc.meter_reading)}</span></div>` : ''}
-          ${svc.next_service_meter ? `<div><span class="muted" style="font-size:10px;font-weight:700;text-transform:uppercase;display:block">Next Service Due</span><span class="badge">⏩ ${esc(svc.next_service_meter)}</span></div>` : ''}
+          ${meterText ? `<div><span class="muted" style="font-size:10px;font-weight:700;text-transform:uppercase;display:block">Meter Reading</span><span class="badge green">⏱️ ${esc(meterText)}</span></div>` : ''}
+          ${nextDueText ? `<div><span class="muted" style="font-size:10px;font-weight:700;text-transform:uppercase;display:block">Next Service Due</span><span class="badge">⏩ ${esc(nextDueText)}</span></div>` : ''}
           ${svc.upkeeping ? `<div><span class="muted" style="font-size:10px;font-weight:700;text-transform:uppercase;display:block">Condition</span><span class="badge ${upk}">${esc(svc.upkeeping)}</span></div>` : ''}
           <div style="margin-left:auto;text-align:right">
-            <span class="muted" style="font-size:10px;font-weight:700;text-transform:uppercase;display:block">Total Computed Cost</span>
-            <span style="font-weight:700;font-size:15px;color:var(--text, #111)">${money(svc.computed_cost || svc.grand_total)}</span>
+            <span class="muted" style="font-size:10px;font-weight:700;text-transform:uppercase;display:block">Total Service Cost</span>
+            <span style="font-weight:700;font-size:15px;color:var(--text, #111)">${money(svc.total_service_cost || svc.computed_cost || svc.grand_total)}</span>
           </div>
         </div>
 
-        <!-- Details Grid -->
-        <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(280px, 1fr));gap:14px;margin-top:10px">
-          <!-- Filters Column -->
+        <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(260px, 1fr));gap:14px;margin-top:10px">
           <div style="background:#fafbfc;border:1px solid var(--border);border-radius:6px;padding:8px 10px">
-            <div style="font-weight:700;font-size:12px;color:var(--text);margin-bottom:6px">
-              🧰 Filters Fitted / Serviced (${filters.length})
-            </div>
-            ${filtersHtml}
-          </div>
-
-          <!-- Oils Column -->
-          <div style="background:#fafbfc;border:1px solid var(--border);border-radius:6px;padding:8px 10px">
-            <div style="font-weight:700;font-size:12px;color:var(--text);margin-bottom:6px">
-              🛢️ Oils & Lubricants (${oils.length})
-            </div>
+            <div style="font-weight:700;font-size:12px;color:var(--text);margin-bottom:6px">🛢️ Oils &amp; Lubricants (${oils.length}) · ${money(svc.oils_cost || 0)}</div>
             ${oilsHtml}
           </div>
-
-          <!-- Notes & Spares -->
-          ${(svc.repair_details || parts.length) ? `
           <div style="background:#fafbfc;border:1px solid var(--border);border-radius:6px;padding:8px 10px">
-            <div style="font-weight:700;font-size:12px;color:var(--text);margin-bottom:6px">
-              📝 Repair Notes & Additional Spares
+            <div style="font-weight:700;font-size:12px;color:var(--text);margin-bottom:6px">🧰 Filters (${filters.length}) · ${money(svc.filters_cost || 0)}</div>
+            ${filtersHtml}
+          </div>
+          <div style="background:#fafbfc;border:1px solid var(--border);border-radius:6px;padding:8px 10px">
+            <div style="font-weight:700;font-size:12px;color:var(--text);margin-bottom:6px">💵 Labour, External &amp; Notes</div>
+            <div style="font-size:12px;display:grid;grid-template-columns:1fr auto;gap:3px 10px;margin-bottom:6px">
+              <span class="muted">Labour (${svc.labour_mode === 'FIXED' ? 'Fixed' : `${num(svc.labour_rate)}%`}):</span><b>${money(svc.labour_charge)}</b>
+              ${Number(svc.sundry_amount) > 0 ? `<span class="muted">Sundry:</span><b>${money(svc.sundry_amount)}</b>` : ''}
+              ${Number(svc.external_service_charge) > 0 ? `<span class="muted">External Vendor Charge:</span><b>${money(svc.external_service_charge)}</b>` : ''}
             </div>
             ${svc.repair_details ? `<div style="font-size:12px;white-space:pre-wrap;background:#fff;border:1px solid var(--border);border-radius:4px;padding:6px 8px;margin-bottom:6px">${esc(svc.repair_details)}</div>` : ''}
+            ${svc.notes ? `<div style="font-size:11.5px;color:var(--text-muted);background:#fff;border:1px dashed var(--border);border-radius:4px;padding:5px 8px">${esc(svc.notes)}</div>` : ''}
             ${partsHtml}
-          </div>` : ''}
+          </div>
         </div>
 
-        <!-- Action Toolbar -->
-        <div style="display:flex;align-items:center;gap:8px;margin-top:12px;padding-top:8px;border-top:1px solid var(--border)">
-          <a class="btn sm primary" href="#/services/${s.id}" title="Open the full service details and attachments">📄 Full View →</a>
-          <a class="btn sm" href="/api/filters/services/${s.id}/print.html" target="_blank" title="Print this service sheet">🖨️ Print Sheet</a>
-          ${editable ? `<a class="btn sm" href="#/services/${s.id}/edit" title="Edit this service record">✏️ Edit Service</a>` : ''}
+        <div style="display:flex;align-items:center;gap:8px;margin-top:12px;padding-top:8px;border-top:1px solid var(--border);flex-wrap:wrap">
+          <a class="btn sm primary" href="#/services/${s.id}">📄 Full View →</a>
+          <a class="btn sm" href="/api/filters/services/${s.id}/print.html" target="_blank">🖨️ Print Sheet</a>
+          ${editable && !isVoid ? `<a class="btn sm" href="#/services/${s.id}/edit">✏️ Edit Service</a>` : ''}
+          ${editable && !isVoid ? `<button type="button" class="btn sm danger svc-del-btn" data-id="${s.id}" data-lbl="${esc(idLabel(svc) || svc.vehicle_label || ('#' + s.id))}">🗑️ Delete / Void</button>` : ''}
           <div style="margin-left:auto">
-            <button type="button" class="btn sm ghost svc-close-btn" data-id="${s.id}">▲ Close History</button>
+            <button type="button" class="btn sm ghost svc-close-btn" data-id="${s.id}">▲ Close</button>
           </div>
         </div>
       </div>
@@ -17854,26 +18022,26 @@ async function renderServiceRecords(c) {
   const toggleRow = async (tr, id, forceOpen) => {
     const existing = tr.nextElementSibling && tr.nextElementSibling.classList.contains('svc-detail-tr') ? tr.nextElementSibling : null;
     const btn = qs('.svc-expand-toggle', tr);
-    const colCount = editable ? 11 : 10;
+    const colCount = tr.cells.length || 13;
 
     if (existing && forceOpen !== true) {
       existing.remove();
       tr.classList.remove('svc-open-parent');
       tr.style.background = '';
-      if (btn) { btn.innerHTML = '▶'; btn.title = 'View simple history'; }
+      if (btn) { btn.innerHTML = '▶'; btn.title = 'View details'; }
       return;
     }
 
     if (!existing && forceOpen !== false) {
       tr.classList.add('svc-open-parent');
       tr.style.background = 'rgba(46, 120, 210, 0.05)';
-      if (btn) { btn.innerHTML = '▼'; btn.title = 'Hide simple history'; }
+      if (btn) { btn.innerHTML = '▼'; btn.title = 'Hide details'; }
 
       const detailTr = document.createElement('tr');
       detailTr.className = 'svc-detail-tr';
       detailTr.dataset.for = String(id);
       detailTr.innerHTML = `<td colspan="${colCount}" style="padding:0;background:var(--bg-subtle, #f6f8fa);border-top:none;border-bottom:2px solid #0969da">
-        <div class="svc-detail-box" style="padding:12px;text-align:center"><span class="muted">Loading service history…</span></div>
+        <div class="svc-detail-box" style="padding:12px;text-align:center"><span class="muted">Loading service details…</span></div>
       </td>`;
       detailTr.onclick = (e) => e.stopPropagation();
       tr.parentNode.insertBefore(detailTr, tr.nextSibling);
@@ -17889,6 +18057,11 @@ async function renderServiceRecords(c) {
         box.outerHTML = buildServiceHistoryHtml(s, data);
         const closeBtn = qs(`.svc-close-btn[data-id="${id}"]`, detailTr);
         if (closeBtn) closeBtn.onclick = (e) => { e.stopPropagation(); toggleRow(tr, id, false); };
+        const delBtn = qs(`.svc-del-btn[data-id="${id}"]`, detailTr);
+        if (delBtn) delBtn.onclick = (e) => {
+          e.stopPropagation();
+          openVoidServiceModal(delBtn.dataset.id, delBtn.dataset.lbl, () => { svcCache.delete(id); load(); });
+        };
       } catch (err) {
         box.innerHTML = `<div style="padding:10px;color:var(--err,#cf222e)">Failed to load service details: ${esc(err.message)}</div>`;
       }
@@ -17896,49 +18069,111 @@ async function renderServiceRecords(c) {
   };
 
   const load = async () => {
+    const p = new URLSearchParams();
+    p.set('with_summary', '1');
     const q = qs('#sq', c).value.trim();
+    const secId = qs('#ssec', c).value;
+    const projId = qs('#sproj', c) ? qs('#sproj', c).value : '';
+    const assetId = qs('#vselect', c).value;
+    const year = qs('#syear', c).value;
+    const month = qs('#smonth', c).value;
+    const perf = qs('#sperf', c).value;
+    const stype = qs('#stype', c).value;
+    const showVoid = qs('#sshowvoid', c).checked;
     const CAP = 500;
-    const list = await api('/filters/services?' + (q ? 'q=' + encodeURIComponent(q) + '&' : '') + 'limit=' + CAP);
+
+    if (q) p.set('q', q);
+    if (secId) p.set('section_id', secId);
+    if (projId) p.set('project_id', projId);
+    if (assetId) p.set('asset_id', assetId);
+    if (year) p.set('year', year);
+    if (year && month) p.set('month', month);
+    if (perf) p.set('performed_by_type', perf);
+    if (stype) p.set('service_type', stype);
+    if (showVoid) p.set('include_voided', '1');
+    p.set('limit', String(CAP));
+
+    const hasFilters = Boolean(q || secId || projId || assetId || year || month || perf || stype || showVoid);
+    qs('#sclear', c).style.display = hasFilters ? '' : 'none';
+
+    const resp = await api('/filters/services?' + p.toString());
+    const list = Array.isArray(resp) ? resp : (resp.items || []);
+    const sum = (!Array.isArray(resp) && resp.summary) || {};
+    const availYears = (!Array.isArray(resp) && resp.years) || [];
+
+    if (!yearsPopulated && availYears.length) {
+      yearsPopulated = true;
+      const ySel = qs('#syear', c);
+      const curY = ySel.value;
+      ySel.innerHTML = '<option value="">All Years</option>' +
+        availYears.map((y) => `<option value="${y}">${y}</option>`).join('');
+      if (curY) ySel.value = curY;
+    }
+
+    qs('#sk-cnt', c).textContent = `${num(sum.total_count || list.length)} (${num(sum.internal_count || 0)} / ${num(sum.external_count || 0)})`;
+    qs('#sk-oil', c).textContent = money(sum.oils_cost || 0);
+    qs('#sk-fil', c).textContent = money(sum.filters_cost || 0);
+    qs('#sk-lab', c).textContent = money((Number(sum.labour_cost) || 0) + (Number(sum.external_cost) || 0) + (Number(sum.sundry_cost) || 0));
+    qs('#sk-tot', c).textContent = money(sum.total_service_cost || 0);
+
     window._lastServicesList = list;
-    // Step 2: whose service each one is, once there is more than one workshop.
     const multi = wsMulti();
-    qs('#scount', c).textContent = `${list.length} service${list.length === 1 ? '' : 's'}`
-      + (list.length >= CAP ? ` — showing the newest ${CAP}, search a vehicle to narrow it` : '');
+    qs('#scount', c).textContent = `${list.length} of ${num(sum.total_count || list.length)} service${(sum.total_count || list.length) === 1 ? '' : 's'}`
+      + (list.length >= CAP ? ` (showing newest ${CAP}; filter by Year/Section/Vehicle to narrow)` : '');
 
     qs('#stable', c).innerHTML = tableWrap(
       [
-        { label: '▾', width: '38px' },
-        { label: 'Date', width: '92px' },
-      ].concat(multi ? [{ label: 'Workshop', width: '72px' }] : [], [
-        { label: 'Vehicle', cls: 'desc-col' },
-        { label: 'Type', cls: 'desc-col', width: '90px' },
-        { label: 'Site', cls: 'desc-col' },
-        { label: 'Filters', num: true, width: '58px' },
-        { label: 'Missing', num: true, width: '64px' },
-        { label: 'Labor', num: true, width: '100px' },
-        { label: 'Cost', num: true, width: '112px' },
-        { label: 'Outside Labor Value', num: true, width: '118px' },
-      ]).concat(editable ? [{ label: '', width: '52px' }] : []),
-      list.map((s) => `<tr data-svc="${s.id}" style="cursor:pointer" title="Click row to view simple history">
-        <td style="text-align:center"><button type="button" class="btn sm ghost svc-expand-toggle" data-id="${s.id}" title="View simple history" style="padding:1px 6px;font-size:11px;font-weight:700">▶</button></td>
-        <td>${esc((s.service_date || '').slice(0, 10))}</td>
-        ${multi ? `<td>${esc(s.workshop_code || '')}</td>` : ''}
-        <td class="desc-col"><b>${esc(idLabel(s) || s.vehicle_label || '—')}</b></td>
-        <td class="desc-col">${esc(s.service_type || '')}</td>
-        <td class="desc-col">${esc(s.site_location || '')}</td>
-        <td class="num">${num(s.filter_count)}</td>
-        <td class="num">${s.missing_count > 0 ? `<span class="badge amber">${num(s.missing_count)}</span>` : '<span class="badge green">0</span>'}</td>
-        <td class="num">${money(s.labour_charge)}</td>
-        <td class="num">${money(s.computed_cost)}</td>
-        <td class="num"><input type="number" min="0" step="0.01" class="svc-out" data-id="${s.id}" value="${!s.outside_estimate ? '' : s.outside_estimate}" placeholder="—" style="width:100%;max-width:110px;box-sizing:border-box;text-align:right" ${editable ? '' : 'disabled'}></td>
-        ${editable ? `<td><a class="btn sm svc-edit" href="#/services/${s.id}/edit" title="Edit this service">✏️</a></td>` : ''}</tr>`),
+        { label: '▾', width: '34px' },
+        { label: 'Date', width: '90px' },
+      ].concat(multi ? [{ label: 'WS', width: '56px' }] : [], [
+        { label: 'Vehicle & Section', cls: 'desc-col' },
+        { label: 'Service Type', cls: 'desc-col', width: '112px' },
+        { label: 'Performed By', width: '124px' },
+        { label: 'Ref / Meter', width: '115px' },
+        { label: 'Oils', num: true, width: '92px' },
+        { label: 'Filters', num: true, width: '92px' },
+        { label: 'Lab / Ext', num: true, width: '96px' },
+        { label: 'Total Cost', num: true, width: '108px' },
+        { label: 'Outside Val', num: true, width: '96px' },
+      ]).concat(editable ? [{ label: 'Actions', width: '78px' }] : []),
+      list.map((s) => {
+        const isExt = s.performed_by_type === 'EXTERNAL_VENDOR';
+        const isVoid = s.status === 'VOIDED';
+        const labExt = (Number(s.labour_charge) || 0) + (Number(s.sundry_amount) || 0) + (Number(s.external_service_charge) || 0);
+        const refParts = [s.invoice_no || s.job_no, [s.meter_reading, s.meter_unit].filter(Boolean).join(' ')].filter(Boolean);
+        return `<tr data-svc="${s.id}" style="cursor:pointer;${isVoid ? 'opacity:0.55;text-decoration:line-through;' : ''}" title="Click row to expand service breakdown">
+          <td style="text-align:center"><button type="button" class="btn sm ghost svc-expand-toggle" data-id="${s.id}" style="padding:1px 6px;font-size:11px;font-weight:700">▶</button></td>
+          <td>${esc((s.service_date || '').slice(0, 10))}</td>
+          ${multi ? `<td>${esc(s.workshop_code || '')}</td>` : ''}
+          <td class="desc-col">
+            <b>${esc(idLabel(s) || s.vehicle_label || '—')}</b>
+            ${isVoid ? ' <span class="badge red" style="font-size:10px">VOIDED</span>' : ''}
+            ${(() => {
+              const siteDisp = s.project_name || s.site_location || '';
+              const metaBits = [s.section_name, siteDisp ? `📍 ${siteDisp}` : ''].filter(Boolean);
+              return metaBits.length ? `<div class="muted" style="font-size:11px">${esc(metaBits.join(' · '))}</div>` : '';
+            })()}
+          </td>
+          <td class="desc-col">${esc(s.service_type || '—')}</td>
+          <td>${isExt
+            ? `<span class="badge amber" style="font-size:11px" title="${esc(s.vendor_name || 'External Vendor')}">Ext: ${esc((s.vendor_name || 'Vendor').slice(0, 16))}</span>`
+            : '<span class="badge blue" style="font-size:11px">Internal</span>'}</td>
+          <td style="font-size:11.5px">${refParts.length ? refParts.map((x) => `<div>${esc(x)}</div>`).join('') : '<span class="muted">—</span>'}</td>
+          <td class="num">${money(s.oils_cost || 0)}</td>
+          <td class="num">${money(s.filters_cost || 0)}${s.missing_count > 0 ? `<div style="font-size:10px"><span class="badge amber">${num(s.missing_count)} unpriced</span></div>` : ''}</td>
+          <td class="num">${money(labExt)}</td>
+          <td class="num"><b>${money(s.total_service_cost || s.computed_cost)}</b></td>
+          <td class="num"><input type="number" min="0" step="0.01" class="svc-out" data-id="${s.id}" value="${!s.outside_estimate ? '' : s.outside_estimate}" placeholder="—" style="width:100%;max-width:92px;box-sizing:border-box;text-align:right" ${editable && !isVoid ? '' : 'disabled'}></td>
+          ${editable ? `<td style="white-space:nowrap">${!isVoid
+            ? `<a class="btn sm svc-edit" href="#/services/${s.id}/edit" title="Edit">✏️</a> <button type="button" class="btn sm danger svc-del-row" data-id="${s.id}" data-lbl="${esc(idLabel(s) || s.vehicle_label || ('#' + s.id))}" title="Delete / Void">🗑️</button>`
+            : '<span class="muted" style="font-size:11px">Voided</span>'}</td>` : ''}
+        </tr>`;
+      }),
       { scroll: true, fit: true, noHScroll: true });
 
-    // Wire row click to toggle simple history dropdown
     qsa('tr[data-svc]', c).forEach((tr) => {
       tr.onclick = () => toggleRow(tr, tr.dataset.svc);
     });
-    // The outside-value box saves in place — clicks inside it must not toggle dropdown
     qsa('.svc-out', c).forEach((inp) => {
       inp.onclick = (e) => e.stopPropagation();
       inp.onchange = async (e) => {
@@ -17949,9 +18184,13 @@ async function renderServiceRecords(c) {
         } catch (err) { toast(err.message, 'err'); }
       };
     });
-    // The edit pencil must not toggle dropdown
     qsa('.svc-edit', c).forEach((a) => { a.onclick = (e) => e.stopPropagation(); });
-    // Expand toggle button inside row
+    qsa('.svc-del-row', c).forEach((btn) => {
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        openVoidServiceModal(btn.dataset.id, btn.dataset.lbl, () => { svcCache.delete(btn.dataset.id); load(); });
+      };
+    });
     qsa('.svc-expand-toggle', c).forEach((btn) => {
       btn.onclick = (e) => {
         e.stopPropagation();
@@ -17963,18 +18202,33 @@ async function renderServiceRecords(c) {
 
   if (qs('#nsvc', c)) qs('#nsvc', c).onclick = () => { location.hash = '#/services/new'; };
   let deb;
-  qs('#sq', c).oninput = () => {
-    if (qs('#vselect', c)) qs('#vselect', c).value = '';
-    clearTimeout(deb);
-    deb = setTimeout(load, 250);
+  qs('#sq', c).oninput = () => { clearTimeout(deb); deb = setTimeout(load, 250); };
+  qs('#ssec', c).onchange = load;
+  if (qs('#sproj', c)) qs('#sproj', c).onchange = load;
+  qs('#vselect', c).onchange = load;
+  qs('#syear', c).onchange = () => {
+    const hasY = Boolean(qs('#syear', c).value);
+    qs('#smonth', c).disabled = !hasY;
+    if (!hasY) qs('#smonth', c).value = '';
+    load();
   };
-  if (qs('#vselect', c)) {
-    qs('#vselect', c).onchange = () => {
-      const val = qs('#vselect', c).value;
-      qs('#sq', c).value = val;
-      load();
-    };
-  }
+  qs('#smonth', c).onchange = load;
+  qs('#sperf', c).onchange = load;
+  qs('#stype', c).onchange = load;
+  qs('#sshowvoid', c).onchange = load;
+  qs('#sclear', c).onclick = () => {
+    qs('#sq', c).value = '';
+    qs('#ssec', c).value = '';
+    if (qs('#sproj', c)) qs('#sproj', c).value = '';
+    qs('#vselect', c).value = '';
+    qs('#syear', c).value = '';
+    qs('#smonth', c).value = '';
+    qs('#smonth', c).disabled = true;
+    qs('#sperf', c).value = '';
+    qs('#stype', c).value = '';
+    qs('#sshowvoid', c).checked = false;
+    load();
+  };
   if (qs('#btn-toggle-all', c)) {
     qs('#btn-toggle-all', c).onclick = async () => {
       allExpanded = !allExpanded;
@@ -18329,7 +18583,9 @@ async function renderNewServiceForm(c, existing) {
   const today = new Date().toISOString().slice(0, 10);
   const urlSp = new URLSearchParams(location.hash.split('?')[1] || '');
   const jrIdParam = urlSp.get('job_request_id') || urlSp.get('jr');
+  const assetIdParam = urlSp.get('asset_id');
   let loadedJr = null;
+  let loadedAsset = null;
   if (!edit && jrIdParam) {
     try {
       const jrd = await api('/job-requests/' + jrIdParam);
@@ -18338,7 +18594,16 @@ async function renderNewServiceForm(c, existing) {
       console.warn('Could not load job request for service form:', e);
     }
   }
+  if (!edit && !loadedJr && assetIdParam) {
+    try {
+      const ad = await api('/assets/' + assetIdParam);
+      loadedAsset = ad && ad.asset ? ad.asset : null;
+    } catch (e) {
+      console.warn('Could not preload asset for service form:', e);
+    }
+  }
   const ref = await api('/filters/reference');
+  const svcTypePresets = ref.serviceTypes || ['Full Service', 'Oil & Filter', 'Hydraulic Service', 'Greasing & Wash', '250 Hr PM', '500 Hr PM', '1000 Hr PM', '5,000 km', '10,000 km', 'Other'];
   const oilTypeOpts = '<option value="">—</option>' + ref.oilTypes.map((t) => `<option value="${esc(t.code)}" data-price="${t.unit_price}">${esc(t.code)}</option>`).join('');
   const oilRows = ref.oils.map((o) => `<tr>
       <td>${esc(o.name)}<input type="hidden" class="o_name" value="${esc(o.name)}"></td>
@@ -18353,37 +18618,79 @@ async function renderNewServiceForm(c, existing) {
       <td><input type="number" class="f_qty" value="1" style="width:48px"></td>
       <td><select class="f_xe" style="width:52px"><option value=""></option><option>X</option><option>E</option></select></td>
       <td><input type="number" class="f_price" style="width:96px"></td></tr>`).join('');
+  const initPerfBy = (edit && edit.performed_by_type) || 'INTERNAL_WORKSHOP';
+  const initLabMode = (edit && edit.labour_mode) || 'PERCENT';
   const back = edit ? `<a href="#/services/${edit.id}">← Back to the record</a>` : '<a href="#/services">← Service Records</a>';
-  c.innerHTML = `${pageHeader('Vehicle / Machinery Service Details', back)}
+
+  c.innerHTML = `${pageHeader(edit ? 'Edit Vehicle / Machinery Service' : 'Record Vehicle / Machinery Service', back)}
     ${loadedJr ? `<div class="card" style="border-left:4px solid #16a34a;background:#f0fdf4;margin-bottom:12px;padding:10px 14px">
       <span class="badge green">Fulfilling Job Request ${esc(loadedJr.jr_no)}</span>
       <b style="margin-left:6px">${esc(loadedJr.asset_reg || loadedJr.asset_code || '')}</b> · ${esc(loadedJr.service_type || 'Scheduled Service')}
       ${loadedJr.meter_reading ? ' · Meter: <b>' + esc(loadedJr.meter_reading) + '</b>' : ''}
     </div>` : ''}
     <input type="hidden" name="job_request_id" value="${esc(loadedJr ? loadedJr.id : (edit ? edit.job_request_id || '' : ''))}">
+    <input type="hidden" name="job_card_id" value="${esc(edit && edit.job_card_id ? edit.job_card_id : '')}">
+    <div id="svc_overlap_box"></div>
     <div class="card">
       <div class="mrnsec">
-        <div class="mrnsec-h">Which machine</div>
+        <div class="mrnsec-h">1. Vehicle &amp; Section</div>
         <div class="fgrid">
           <div class="fld" style="grid-column:span 2">${assetPickerHtml('Vehicle / Machine * — type a code and pick it')}</div>
-          <div class="fld">${field('Date', 'service_date', { type: 'date', value: edit ? String(edit.service_date || '').slice(0, 10) : today })}</div>
+          <div class="fld">${field('Service Date *', 'service_date', { type: 'date', value: edit ? String(edit.service_date || '').slice(0, 10) : today })}</div>
         </div>
         <div class="fgrid" style="margin-top:10px">
           <div class="fld">${field('Reg. ID', 'reg_id')}</div>
           <div class="fld">${field('E&C Code', 'ec_code_disp')}</div>
           <div class="fld">${field('Model', 'model_no')}</div>
+          <div class="fld"><label>Fleet Section</label><div id="svc_sec_badge" style="padding:7px 2px;font-size:13px"><span class="muted">— auto-linked from vehicle —</span></div></div>
         </div>
-        <p class="muted" style="font-size:11.5px;margin:6px 0 0">Reg. ID, E&amp;C code and model fill in by themselves once you pick the machine.</p>
       </div>
       <div class="mrnsec" style="margin-bottom:0">
-        <div class="mrnsec-h">This service</div>
+        <div class="mrnsec-h">2. Service Details, Meter &amp; Performer</div>
         <div class="fgrid">
-          <div class="fld">${field('Job / Service No.', 'job_no')}</div>
-          <div class="fld">${field('Service Type', 'service_type', { placeholder: 'e.g. 5000 Hrs' })}</div>
-          <div class="fld">${field('Meter Reading', 'meter_reading')}</div>
-          <div class="fld">${field('Next Service at', 'next_service_meter')}</div>
-          <div class="fld">${field('Location (Site)', 'site_location')}</div>
+          <div class="fld">
+            <label>Service Type</label>
+            <input type="text" name="service_type" list="svc_type_presets" placeholder="e.g. Full Service, 500 Hr PM, Oil &amp; Filter">
+            <datalist id="svc_type_presets">
+              ${svcTypePresets.map((t) => `<option value="${esc(t)}"></option>`).join('')}
+            </datalist>
+          </div>
+          <div class="fld">
+            <label>Performed By *</label>
+            <select name="performed_by_type" id="svc_perf_by">
+              <option value="INTERNAL_WORKSHOP" ${initPerfBy !== 'EXTERNAL_VENDOR' ? 'selected' : ''}>Internal Workshop</option>
+              <option value="EXTERNAL_VENDOR" ${initPerfBy === 'EXTERNAL_VENDOR' ? 'selected' : ''}>External Vendor / Service Station</option>
+            </select>
+          </div>
+          <div class="fld" id="svc_vendor_wrap" style="${initPerfBy === 'EXTERNAL_VENDOR' ? '' : 'display:none'}">
+            ${field('External Vendor Name *', 'vendor_name', { placeholder: 'e.g. Toyota Lanka / Associated Motorways' })}
+          </div>
+          <div class="fld">${field('Job / Service No.', 'job_no', { placeholder: 'e.g. 2026/12/S/010' })}</div>
+          <div class="fld">${field('Invoice / Bill No.', 'invoice_no', { placeholder: 'Vendor or workshop invoice #' })}</div>
+          <div class="fld">${field('Current Meter Reading', 'meter_reading', { placeholder: 'e.g. 125000 or 2500' })}</div>
+          <div class="fld">
+            <label>Meter Unit</label>
+            <select name="meter_unit">
+              <option value="">— Auto / None —</option>
+              <option value="KM">KM (Kilometers)</option>
+              <option value="HRS">HRS (Engine Hours)</option>
+            </select>
+          </div>
+          <div class="fld">${field('Next Service Due (Meter)', 'next_service_meter', { placeholder: 'e.g. 130000 km or 3000 hrs' })}</div>
+          <div class="fld">${field('Next Service Due (Date)', 'next_service_date', { type: 'date' })}</div>
+          <div class="fld">
+            <label for="svc_project_id">Site / Project (Costing Attribution)</label>
+            <select name="project_id" id="svc_project_id">
+              <option value="">— Auto-detect from vehicle site —</option>
+              ${(ref.projects || []).map((p) => `<option value="${p.id}">${esc(p.name)}${p.code ? ` [${esc(p.code)}]` : ''}</option>`).join('')}
+            </select>
+            <div id="svc_site_hint" class="muted" style="font-size:11px;margin-top:2px">Auto-fills from vehicle's active site on Service Date (editable for backdated entries)</div>
+          </div>
+          <div class="fld">${field('Location / Yard Notes', 'site_location', { placeholder: 'Optional sub-location or bay' })}</div>
           <div class="fld">${field('Up-keeping', 'upkeeping', { type: 'select', options: [{ value: '', label: '—' }, { value: 'Good', label: 'Good (G)' }, { value: 'Fair', label: 'Fair (F)' }, { value: 'Bad', label: 'Bad (B)' }] })}</div>
+        </div>
+        <div id="svc_ext_notice" style="display:${initPerfBy === 'EXTERNAL_VENDOR' ? 'block' : 'none'};margin-top:10px;padding:8px 12px;border-radius:6px;background:rgba(217,119,6,0.1);border:1px solid rgba(217,119,6,0.35);font-size:12px;color:#92400e">
+          <b>External Vendor Service:</b> Internal workshop oil &amp; filter warehouse stock will <b>NOT</b> be deducted. Enter vendor-billed oils, filters, consumables, and/or external service charge below.
         </div>
       </div>
     </div>
@@ -18394,7 +18701,7 @@ async function renderNewServiceForm(c, existing) {
           <label class="muted" style="font-size:11.5px;display:flex;align-items:center;gap:4px">
             <input type="checkbox" id="oilOnlyUsed" style="width:auto;margin:0"> only filled</label>
         </div>
-        <div class="table-wrap scroll"><table><thead><tr><th>Oil Name</th><th>Type</th><th>C/V</th><th>Liters</th><th>Price</th></tr></thead>
+        <div class="table-wrap scroll"><table><thead><tr><th>Oil Name</th><th>Type</th><th>C/V</th><th>Liters</th><th>Price (Line Total)</th></tr></thead>
           <tbody id="oilBody">${oilRows}</tbody></table></div>
         <p class="muted" style="font-size:11.5px;margin:6px 0 0" id="oilCount"></p><p class="muted stk-note" style="font-size:11.5px;margin:4px 0 0"></p></div>
       <div class="card"><div class="toolbar" style="margin:0 0 8px">
@@ -18403,28 +18710,58 @@ async function renderNewServiceForm(c, existing) {
           <label class="muted" style="font-size:11.5px;display:flex;align-items:center;gap:4px">
             <input type="checkbox" id="filOnlyUsed" style="width:auto;margin:0"> only filled</label>
         </div>
-        <div class="table-wrap scroll"><table><thead><tr><th>Filter</th><th>Filter No.</th><th>Qty</th><th>X/E</th><th>Price</th></tr></thead>
+        <div class="table-wrap scroll"><table><thead><tr><th>Filter</th><th>Filter No.</th><th>Qty</th><th>X/E</th><th>Unit Price</th></tr></thead>
           <tbody id="filterBody">${filterRows}</tbody></table></div>
         <p class="muted" style="font-size:11.5px;margin:6px 0 0" id="filCount">Type a filter number in the box to search — picking one fills its price.</p><p class="muted stk-note" style="font-size:11.5px;margin:4px 0 0"></p></div>
     </div>
-    <div class="card"><div class="toolbar" style="margin:0 0 8px"><h3 style="margin:0">Other Costs (parts, consumables)</h3><div class="spacer"></div><button type="button" class="sm" id="addpart">+ line</button></div>
+    <div class="card"><div class="toolbar" style="margin:0 0 8px"><h3 style="margin:0">Consumables &amp; Other Service Items</h3><div class="spacer"></div><button type="button" class="sm" id="addpart">+ line</button></div>
       <div class="table-wrap"><table><thead><tr><th>Description</th><th>Unit</th><th>Rate</th><th>Qty</th><th>Amount</th></tr></thead><tbody id="partBody"></tbody></table></div></div>
     ${edit ? renderOutsourcingServiceSectionHtml(edit, (existing && existing.outsourcingRequests) || []) : ''}
-    <div class="grid" style="grid-template-columns:2fr 1fr;align-items:start">
-      <div class="card"><h3 style="margin-top:0">Repair / Service Details</h3>${field('', 'repair_details', { type: 'textarea' })}</div>
-      <div class="card"><h3 style="margin-top:0">Totals</h3>
-        <div class="cost-line"><span>Parts Subtotal</span><span id="t_parts">Rs 0.00</span></div>
-        <div class="cost-line"><span>Labour Charge (<input type="number" id="labourRate" value="${ref.labourRate}" style="width:48px">%)</span><span id="t_labour">Rs 0.00</span></div>
-        <div class="cost-line"><span>Sundry (<input type="number" id="sundryRate" value="${ref.sundryRate}" style="width:44px">%)</span><span id="t_sundry">Rs 0.00</span></div>
-        <div class="cost-line total"><span><b>Grand Total</b></span><span id="t_grand"><b>Rs 0.00</b></span></div>
-        <div style="margin-top:12px;text-align:right"><a class="btn sm" href="${edit ? '#/services/' + edit.id : '#/services'}">Cancel</a> <button class="primary" id="saveService">${edit ? 'Save Changes' : 'Create Service'}</button></div>
+    <div class="grid" style="grid-template-columns:1.5fr 1fr;align-items:start">
+      <div class="card">
+        <h3 style="margin-top:0">Work Done &amp; Notes</h3>
+        ${field('Service / Repair Details', 'repair_details', { type: 'textarea', placeholder: 'Work carried out during service (e.g. engine oil & filter change, greasing, belt check)...' })}
+        <div style="margin-top:8px">${field('Notes / Remarks (optional)', 'notes', { type: 'textarea', placeholder: 'Additional notes, warranty info, or follow-up observations...' })}</div>
+      </div>
+      <div class="card"><h3 style="margin-top:0">Service Cost Summary</h3>
+        <div class="cost-line"><span class="muted">Oils / Lubricants</span><span id="t_oils">Rs 0.00</span></div>
+        <div class="cost-line"><span class="muted">Filters</span><span id="t_filters">Rs 0.00</span></div>
+        <div class="cost-line"><span class="muted">Consumables / Parts</span><span id="t_other_parts">Rs 0.00</span></div>
+        <div class="cost-line" style="border-top:1px solid var(--border);padding-top:5px"><span><b>Materials Subtotal</b></span><span id="t_parts"><b>Rs 0.00</b></span></div>
+
+        <div style="margin:8px 0 4px;display:flex;align-items:center;justify-content:space-between;gap:6px">
+          <span class="muted" style="font-size:11.5px;font-weight:700">Labour &amp; Sundry Mode</span>
+          <select id="svc_lab_mode" style="width:auto;font-size:12px;padding:3px 6px">
+            <option value="PERCENT" ${initLabMode !== 'FIXED' ? 'selected' : ''}>% of Materials</option>
+            <option value="FIXED" ${initLabMode === 'FIXED' ? 'selected' : ''}>Fixed Amount (Rs)</option>
+          </select>
+        </div>
+
+        <div id="svc_lab_pct_box" style="${initLabMode === 'FIXED' ? 'display:none' : ''}">
+          <div class="cost-line"><span>Labour Charge (<input type="number" id="labourRate" value="${ref.labourRate}" style="width:48px" step="0.5">%)</span><span id="t_labour">Rs 0.00</span></div>
+          <div class="cost-line"><span>Sundry (<input type="number" id="sundryRate" value="${ref.sundryRate}" style="width:44px" step="0.5">%)</span><span id="t_sundry">Rs 0.00</span></div>
+        </div>
+        <div id="svc_lab_fix_box" style="${initLabMode === 'FIXED' ? '' : 'display:none'}">
+          <div class="cost-line"><span>Fixed Labour (Rs)</span><input type="number" id="fixedLabour" min="0" step="0.01" value="0" style="width:110px;text-align:right"></div>
+          <div class="cost-line"><span>Fixed Sundry (Rs)</span><input type="number" id="fixedSundry" min="0" step="0.01" value="0" style="width:110px;text-align:right"></div>
+        </div>
+        <div class="cost-line" style="margin-top:4px">
+          <span>External / Vendor Charge (Rs)</span>
+          <input type="number" id="extCharge" min="0" step="0.01" value="0" style="width:110px;text-align:right">
+        </div>
+        <div class="cost-line total" style="margin-top:6px"><span><b>Total Service Cost</b></span><span id="t_grand"><b>Rs 0.00</b></span></div>
+        <div style="margin-top:12px;text-align:right"><a class="btn sm" href="${edit ? '#/services/' + edit.id : '#/services'}">Cancel</a> <button type="button" class="primary" id="saveService">${edit ? 'Save Changes' : 'Create Service'}</button></div>
       </div>
     </div>`;
 
-  // ---- editing: put the record back into the form it was written on -------
-  // Oils and filters are laid out one row per stocked oil / per filter category, which is the
-  // paper sheet's shape — so a service that used two filters of one category, or an oil no
-  // longer on the list, needs a row adding for the surplus rather than quietly losing it.
+  const setSectionBadge = (name, code) => {
+    const el = qs('#svc_sec_badge', c);
+    if (!el) return;
+    el.innerHTML = name
+      ? `<span class="badge blue">${esc(name)}${code ? ' (' + esc(code) + ')' : ''}</span>`
+      : '<span class="muted">Unassigned Section</span>';
+  };
+
   if (loadedJr) {
     qs('.apick-input', c).value = idLabel(loadedJr) || loadedJr.asset_reg || loadedJr.asset_code || '';
     qs('input[name=asset_id]', c).value = loadedJr.asset_id || '';
@@ -18433,21 +18770,46 @@ async function renderNewServiceForm(c, existing) {
     if (loadedJr.description) qs('[name=repair_details]', c).value = loadedJr.description;
     if (loadedJr.asset_reg) qs('[name=reg_id]', c).value = loadedJr.asset_reg;
     if (loadedJr.asset_ec) qs('[name=ec_code_disp]', c).value = loadedJr.asset_ec;
+  } else if (loadedAsset) {
+    qs('.apick-input', c).value = idLabel(loadedAsset) || loadedAsset.code || '';
+    qs('input[name=asset_id]', c).value = loadedAsset.id || '';
+    qs('[name=reg_id]', c).value = loadedAsset.registration || '';
+    qs('[name=ec_code_disp]', c).value = loadedAsset.ec_code || '';
+    qs('[name=model_no]', c).value = loadedAsset.model_no || '';
+    if (loadedAsset.section_id) {
+      const sec = (ref.sections || []).find((x) => Number(x.id) === Number(loadedAsset.section_id));
+      if (sec) setSectionBadge(sec.name, sec.code);
+    }
   }
   if (edit) {
     for (const [name, val] of [
       ['reg_id', edit.reg_id], ['ec_code_disp', edit.asset_ec], ['model_no', edit.model_no],
-      ['job_no', edit.job_no], ['service_type', edit.service_type], ['meter_reading', edit.meter_reading],
-      ['next_service_meter', edit.next_service_meter], ['site_location', edit.site_location],
-      ['upkeeping', edit.upkeeping], ['repair_details', edit.repair_details],
+      ['job_no', edit.job_no], ['invoice_no', edit.invoice_no], ['service_type', edit.service_type],
+      ['meter_reading', edit.meter_reading], ['meter_unit', edit.meter_unit],
+      ['next_service_meter', edit.next_service_meter], ['next_service_date', edit.next_service_date ? String(edit.next_service_date).slice(0, 10) : ''],
+      ['site_location', edit.site_location], ['vendor_name', edit.vendor_name],
+      ['upkeeping', edit.upkeeping], ['repair_details', edit.repair_details], ['notes', edit.notes],
     ]) { const el = qs(`[name=${name}]`, c); if (el) el.value = val == null ? '' : val; }
     qs('.apick-input', c).value = idLabel(edit) || edit.vehicle_label || '';
     qs('input[name=asset_id]', c).value = edit.asset_id || '';
+    if (edit.project_id && qs('#svc_project_id', c)) {
+      qs('#svc_project_id', c).value = String(edit.project_id);
+      const hintEl = qs('#svc_site_hint', c);
+      if (hintEl) {
+        const srcTxt = edit.project_id_source === 'manual' ? 'Manual override' : (edit.project_id_source || 'recorded snapshot');
+        hintEl.textContent = `Attributed site (${srcTxt}) — editable if backdated`;
+      }
+    }
+    if (edit.section_name) setSectionBadge(edit.section_name, edit.section_code);
     if (edit.labour_rate != null) qs('#labourRate', c).value = edit.labour_rate;
     if (edit.sundry_rate != null) qs('#sundryRate', c).value = edit.sundry_rate;
+    if (edit.labour_mode === 'FIXED') {
+      qs('#fixedLabour', c).value = edit.labour_charge || 0;
+      qs('#fixedSundry', c).value = edit.sundry_amount || 0;
+    }
+    qs('#extCharge', c).value = edit.external_service_charge || 0;
 
     const N = (s) => String(s || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
-    // Claim the first free row whose label matches; otherwise append one.
     const claim = (bodyId, matchCls, wantedName, buildRow) => {
       const tbody = qs('#' + bodyId, c);
       const free = [...tbody.rows].find((tr) => {
@@ -18486,8 +18848,6 @@ async function renderNewServiceForm(c, existing) {
       if (f.required_no) { tr.dataset.required = f.required_no; qs('.f_note', tr).textContent = 'equivalent of ' + f.required_no; }
       qs('.f_qty', tr).value = f.qty == null ? 1 : f.qty;
       qs('.f_xe', tr).value = f.action_type || '';
-      // The line's own price is what this service was charged; the book price is the
-      // fallback for a line recorded before the number was priced.
       qs('.f_price', tr).value = f.price != null && f.price > 0 ? f.price : (f.book_price == null ? '' : f.book_price);
     }
     qsa('#oilBody tr, #filterBody tr', c).forEach((tr) => delete tr.dataset.taken);
@@ -18495,10 +18855,127 @@ async function renderNewServiceForm(c, existing) {
 
   wireAssetPicker(c);
 
-  // Stores plan, Part 3: the oil and the filters come off the store's stock (the service's own
-  // store; for a new one, its job card's workshop's, else yours). Show what that store holds, and
-  // whether its "must be in stock" rule has started — the save refuses what is not there.
+  // Historical / Point-in-Time Site Auto-Fill (editable for backdated entries)
+  let siteManuallyOverridden = Boolean(edit && edit.project_id);
+  const renderSiteHint = (msg, showRedetect = false) => {
+    const hintEl = qs('#svc_site_hint', c);
+    if (!hintEl) return;
+    hintEl.innerHTML = `${esc(msg)}${showRedetect ? ' <button type="button" class="btn sm ghost" id="svc_site_redetect" style="padding:0 5px;font-size:10.5px">↺ Re-detect</button>' : ''}`;
+    const rd = qs('#svc_site_redetect', hintEl);
+    if (rd) {
+      rd.onclick = () => {
+        siteManuallyOverridden = false;
+        resolveServiceSite({ force: true });
+      };
+    }
+  };
+
+  const resolveServiceSite = async ({ force = false } = {}) => {
+    if (siteManuallyOverridden && !force) return;
+    const aid = qs('input[name=asset_id]', c).value;
+    const dt = qs('[name=service_date]', c).value;
+    const sel = qs('#svc_project_id', c);
+    if (!sel || !aid) return;
+    try {
+      const qp = new URLSearchParams({ asset_id: aid });
+      if (dt) qp.set('date', dt);
+      const jcid = qs('input[name=job_card_id]', c) && qs('input[name=job_card_id]', c).value;
+      const jrid = qs('input[name=job_request_id]', c) && qs('input[name=job_request_id]', c).value;
+      if (jcid) qp.set('job_card_id', jcid);
+      if (jrid) qp.set('job_request_id', jrid);
+      const r = await api('/filters/resolve-site?' + qp.toString());
+      if (r && r.project_id) {
+        sel.value = String(r.project_id);
+        const locInp = qs('[name=site_location]', c);
+        if (locInp && (!locInp.value.trim() || locInp.dataset.autoSite === '1')) {
+          locInp.value = r.project_name || '';
+          locInp.dataset.autoSite = '1';
+        }
+        const srcMap = {
+          assignment_history: `Auto-filled from site assignment history for ${dt || 'selected date'}`,
+          deployment_history: `Auto-filled from site deployment history for ${dt || 'selected date'}`,
+          job_card: 'Auto-filled from linked Job Card site',
+          job_request: 'Auto-filled from linked Job Request site',
+          asset_current: 'Auto-filled from vehicle\'s current site assignment',
+        };
+        renderSiteHint(srcMap[r.project_id_source] || `Auto-filled (${r.project_id_source || 'site history'})`, false);
+      } else {
+        sel.value = '';
+        renderSiteHint('No active site found for this vehicle on selected date — select manually if needed', false);
+      }
+    } catch (_) {
+      /* ignore lookup error */
+    }
+  };
+
+  const siteSelEl = qs('#svc_project_id', c);
+  if (siteSelEl) {
+    siteSelEl.onchange = () => {
+      siteManuallyOverridden = true;
+      const opt = siteSelEl.selectedOptions[0];
+      const locInp = qs('[name=site_location]', c);
+      if (locInp && siteSelEl.value && (!locInp.value.trim() || locInp.dataset.autoSite === '1')) {
+        locInp.value = opt ? opt.textContent.replace(/\s*\[[^\]]+\]\s*$/, '').trim() : '';
+        locInp.dataset.autoSite = '1';
+      }
+      renderSiteHint(siteSelEl.value ? 'Manual site override (saved to transaction site snapshot)' : 'Cleared — server will auto-resolve on save', true);
+    };
+  }
+  const locInputEl = qs('[name=site_location]', c);
+  if (locInputEl) {
+    locInputEl.addEventListener('input', () => { delete locInputEl.dataset.autoSite; });
+  }
+
+  // Double-Counting & Overlap Advisory Checker (runs automatically on vehicle/date selection)
+  const checkOverlaps = async () => {
+    const aid = qs('input[name=asset_id]', c).value;
+    const dt = qs('[name=service_date]', c).value;
+    const box = qs('#svc_overlap_box', c);
+    if (!box || !aid || !dt) { if (box) box.innerHTML = ''; return; }
+    try {
+      const p = new URLSearchParams({ asset_id: aid, service_date: dt });
+      if (edit) p.set('exclude_service_id', String(edit.id));
+      const ov = await api('/filters/services/overlap-check?' + p.toString());
+      if (!ov || !ov.has_warnings) { box.innerHTML = ''; return; }
+      const lines = [];
+      if (ov.duplicate_services && ov.duplicate_services.length) {
+        lines.push(`<div><b>Duplicate Service Check:</b> ${ov.duplicate_services.length} other service record(s) already exist within &plusmn;2 days (${ov.duplicate_services.map((x) => `<a href="#/services/${x.id}">#${x.id} on ${esc(String(x.service_date).slice(0, 10))} (${money(x.grand_total)})</a>`).join(', ')}).</div>`);
+      }
+      if (ov.direct_oil_issues && ov.direct_oil_issues.length) {
+        lines.push(`<div><b>Direct Oil Issue Nearby:</b> ${ov.direct_oil_issues.length} non-service oil issue(s) totalling <b>${money(ov.direct_oil_issues.reduce((a, x) => a + (Number(x.total_cost) || 0), 0))}</b> within &plusmn;2 days — verify you are not re-entering the same oil here.</div>`);
+      }
+      if (ov.direct_filter_issues && ov.direct_filter_issues.length) {
+        lines.push(`<div><b>Direct Store Issue Nearby:</b> ${ov.direct_filter_issues.length} direct filter/lubricant store issue(s) within &plusmn;2 days on this vehicle.</div>`);
+      }
+      if (ov.service_job_cards && ov.service_job_cards.length) {
+        const curLink = qs('input[name=job_card_id]', c).value;
+        lines.push(`<div><b>Service Job Card Detected (&plusmn;5 days):</b> ${ov.service_job_cards.map((jc) => {
+          const isLinked = String(curLink) === String(jc.id);
+          return `<span><b>${esc(jc.job_no)}</b> (${esc(jc.eff_date)}, ${money(jc.total_cost)}) ${isLinked
+            ? '<span class="badge green">Linked — no double-count</span>'
+            : `<button type="button" class="btn sm svc-link-jc" data-jcid="${jc.id}" data-jcno="${esc(jc.job_no)}">🔗 Link to prevent double-count</button>`}</span>`;
+        }).join(' · ')}</div>`);
+      }
+      box.innerHTML = `
+        <div class="card" style="border-left:4px solid #d97706;background:rgba(217,119,6,0.08);padding:10px 14px;margin-bottom:12px;font-size:12.5px">
+          <div style="font-weight:700;color:#92400e;margin-bottom:4px">⚠️ Double-Counting &amp; Overlap Advisory</div>
+          ${lines.join('')}
+        </div>`;
+      qsa('.svc-link-jc', box).forEach((b) => {
+        b.onclick = () => {
+          qs('input[name=job_card_id]', c).value = b.dataset.jcid;
+          if (!qs('[name=job_no]', c).value.trim()) qs('[name=job_no]', c).value = b.dataset.jcno;
+          toast(`Linked to Job Card ${b.dataset.jcno} — Cost Teardown will not double-count`);
+          checkOverlaps();
+        };
+      });
+    } catch (_) {
+      box.innerHTML = '';
+    }
+  };
+
   let STK = null;
+  const isExternalMode = () => qs('#svc_perf_by', c).value === 'EXTERNAL_VENDOR';
   const stkQuery = (extra = {}) => {
     const p = new URLSearchParams(extra);
     if (edit) p.set('service_id', edit.id);
@@ -18507,16 +18984,17 @@ async function renderNewServiceForm(c, existing) {
     return p.toString();
   };
   const oilStock = (tr) => {
-    if (!STK) return null;
+    if (!STK || isExternalMode()) return null;
     const type = qs('.o_type', tr).value, name = qs('.o_name', tr).value;
     return (type && STK.types[type]) || STK.names[name] || null;
   };
   const paintOil = (tr) => {
     const el = qs('.o_stock', tr);
     if (!el) return;
+    el.style.color = '';
+    if (isExternalMode()) { el.textContent = 'vendor-supplied'; return; }
     const lit = Number(qs('.o_lit', tr).value) || 0;
     const p = oilStock(tr);
-    el.style.color = '';
     if (!STK) { el.textContent = ''; return; }
     if (!p) {
       el.textContent = lit > 0 && STK.rule.oil ? 'not in the oil book — choose the type' : '';
@@ -18530,19 +19008,29 @@ async function renderNewServiceForm(c, existing) {
     try { STK = await api('/filters/stock-context?' + stkQuery()); } catch (e) { STK = null; }
     qsa('#oilBody tr', c).forEach(paintOil);
     const notes = qsa('.stk-note', c);
+    if (isExternalMode()) {
+      if (notes[0]) notes[0].textContent = 'External Vendor mode — internal oil stock is NOT deducted.';
+      if (notes[1]) notes[1].textContent = 'External Vendor mode — internal filter stock is NOT deducted.';
+      return;
+    }
     const say = (rule) => (!STK || !STK.store ? ''
       : `From ${STK.store.name} stock. ` + (rule ? `Must be in stock (since ${rule}).` : 'Not blocked yet: this starts after the store\'s first full stock take.'));
     if (notes[0]) notes[0].textContent = say(STK && STK.rule.oil);
     if (notes[1]) notes[1].textContent = say(STK && STK.rule.filter);
   };
   let stkDeb;
-  for (const n of ['job_no', 'service_date']) qs(`[name=${n}]`, c).addEventListener('change', () => { clearTimeout(stkDeb); stkDeb = setTimeout(loadStock, 200); });
+  for (const n of ['job_no', 'service_date']) {
+    qs(`[name=${n}]`, c).addEventListener('change', () => {
+      clearTimeout(stkDeb);
+      stkDeb = setTimeout(loadStock, 200);
+      if (n === 'service_date') {
+        checkOverlaps();
+        resolveServiceSite();
+      }
+    });
+  }
   loadStock();
 
-  // Both lists show every oil and every filter category the workshop stocks, because any of
-  // them might be part of this service. That is a lot to read past when you only need two or
-  // three, so each list gets a find box and a "only filled" toggle to collapse it down to the
-  // lines actually being recorded.
   const listFilter = (bodyId, findId, onlyId, countId, noun) => {
     const tbody = qs('#' + bodyId, c), find = qs('#' + findId, c);
     const only = qs('#' + onlyId, c), count = qs('#' + countId, c);
@@ -18564,34 +19052,88 @@ async function renderNewServiceForm(c, existing) {
     };
     find.oninput = apply;
     only.onchange = apply;
-    // Re-count as the user types into the rows, so "only filled" stays honest.
     tbody.addEventListener('input', () => { if (only.checked || count.textContent) apply(); });
     apply();
   };
   listFilter('oilBody', 'oilFind', 'oilOnlyUsed', 'oilCount', 'oils');
   listFilter('filterBody', 'filFind', 'filOnlyUsed', 'filCount', 'filters');
 
-  // Fill Reg/E&C/Model when a vehicle is picked.
+  // Fill Reg/E&C/Model/Section and check overlaps when a vehicle is picked.
   c.addEventListener('mousedown', (e) => {
     const it = e.target.closest && e.target.closest('.apick-item');
     if (it && it.dataset.id) setTimeout(async () => {
-      try { const a = (await api('/assets/' + it.dataset.id)).asset; if (a) { qs('[name=reg_id]', c).value = a.registration || ''; qs('[name=ec_code_disp]', c).value = a.ec_code || ''; qs('[name=model_no]', c).value = a.model_no || ''; } } catch (err) { /* ignore */ }
+      try {
+        const a = (await api('/assets/' + it.dataset.id)).asset;
+        if (a) {
+          qs('[name=reg_id]', c).value = a.registration || '';
+          qs('[name=ec_code_disp]', c).value = a.ec_code || '';
+          qs('[name=model_no]', c).value = a.model_no || '';
+          if (a.meter_type && !qs('[name=meter_unit]', c).value) {
+            qs('[name=meter_unit]', c).value = String(a.meter_type).toUpperCase().includes('HR') ? 'HRS' : 'KM';
+          }
+          const sec = (ref.sections || []).find((x) => Number(x.id) === Number(a.section_id));
+          setSectionBadge(sec ? sec.name : null, sec ? sec.code : null);
+        }
+      } catch (err) { /* ignore */ }
+      checkOverlaps();
+      resolveServiceSite();
     }, 80);
   }, true);
+
   const money0 = (n) => 'Rs ' + (Number(n) || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   const recalc = () => {
-    let sub = 0;
-    qsa('#oilBody tr', c).forEach((tr) => { sub += Number(qs('.o_price', tr).value) || 0; });
-    qsa('#filterBody tr', c).forEach((tr) => { sub += (Number(qs('.f_price', tr).value) || 0) * (Number(qs('.f_qty', tr).value) || 1); });
-    qsa('#partBody tr', c).forEach((tr) => { sub += Number(qs('.p_amount', tr).value) || 0; });
-    const lr = Number(qs('#labourRate', c).value) || 0, sr = Number(qs('#sundryRate', c).value) || 0;
-    const lab = sub * lr / 100, sun = sub * sr / 100;
-    qs('#t_parts', c).textContent = money0(sub);
+    let oilsSub = 0, filSub = 0, partsSub = 0;
+    qsa('#oilBody tr', c).forEach((tr) => { oilsSub += Number(qs('.o_price', tr).value) || 0; });
+    qsa('#filterBody tr', c).forEach((tr) => { filSub += (Number(qs('.f_price', tr).value) || 0) * (Number(qs('.f_qty', tr).value) || 1); });
+    qsa('#partBody tr', c).forEach((tr) => { partsSub += Number(qs('.p_amount', tr).value) || 0; });
+    const matSub = oilsSub + filSub + partsSub;
+    const mode = qs('#svc_lab_mode', c).value;
+    let lab = 0, sun = 0;
+    if (mode === 'FIXED') {
+      lab = Number(qs('#fixedLabour', c).value) || 0;
+      sun = Number(qs('#fixedSundry', c).value) || 0;
+    } else {
+      const lr = Number(qs('#labourRate', c).value) || 0;
+      const sr = Number(qs('#sundryRate', c).value) || 0;
+      lab = matSub * lr / 100;
+      sun = matSub * sr / 100;
+    }
+    const ext = Number(qs('#extCharge', c).value) || 0;
+    qs('#t_oils', c).textContent = money0(oilsSub);
+    qs('#t_filters', c).textContent = money0(filSub);
+    qs('#t_other_parts', c).textContent = money0(partsSub);
+    qs('#t_parts', c).innerHTML = '<b>' + money0(matSub) + '</b>';
     qs('#t_labour', c).textContent = money0(lab);
     qs('#t_sundry', c).textContent = money0(sun);
-    qs('#t_grand', c).innerHTML = '<b>' + money0(sub + lab + sun) + '</b>';
+    qs('#t_grand', c).innerHTML = '<b>' + money0(matSub + lab + sun + ext) + '</b>';
   };
-  // Oil rows: type auto-fills unit price; liters × unit price → line price.
+
+  qs('#svc_perf_by', c).onchange = () => {
+    const ext = isExternalMode();
+    qs('#svc_vendor_wrap', c).style.display = ext ? '' : 'none';
+    qs('#svc_ext_notice', c).style.display = ext ? 'block' : 'none';
+    if (!edit) {
+      if (ext) {
+        qs('#svc_lab_mode', c).value = 'FIXED';
+        qs('#svc_lab_pct_box', c).style.display = 'none';
+        qs('#svc_lab_fix_box', c).style.display = '';
+      } else {
+        qs('#svc_lab_mode', c).value = 'PERCENT';
+        qs('#svc_lab_pct_box', c).style.display = '';
+        qs('#svc_lab_fix_box', c).style.display = 'none';
+      }
+    }
+    loadStock();
+    recalc();
+  };
+
+  qs('#svc_lab_mode', c).onchange = () => {
+    const isFixed = qs('#svc_lab_mode', c).value === 'FIXED';
+    qs('#svc_lab_pct_box', c).style.display = isFixed ? 'none' : '';
+    qs('#svc_lab_fix_box', c).style.display = isFixed ? '' : 'none';
+    recalc();
+  };
+
   qsa('#oilBody tr', c).forEach((tr) => {
     const typeSel = qs('.o_type', tr), lit = qs('.o_lit', tr), price = qs('.o_price', tr);
     const fill = () => { const up = Number(typeSel.selectedOptions[0] && typeSel.selectedOptions[0].dataset.price) || 0; if (up && lit.value) price.value = Math.round(up * Number(lit.value) * 100) / 100; recalc(); };
@@ -18599,9 +19141,7 @@ async function renderNewServiceForm(c, existing) {
     typeSel.addEventListener('change', () => paintOil(tr));
     lit.addEventListener('input', () => paintOil(tr));
   });
-  // Filter rows: type a number → suggestions from the price book / catalogue / cross-refs.
-  // Picking one fills the number AND its price; ↑/↓ + Enter work, and leaving the box still
-  // falls back to the exact-match book price for a number typed in full.
+
   qsa('#filterBody tr', c).forEach((tr) => {
     const noIn = qs('.f_no', tr), price = qs('.f_price', tr), menu = qs('.f_menu', tr);
     let items = [], active = -1, deb;
@@ -18612,12 +19152,11 @@ async function renderNewServiceForm(c, existing) {
       const it = items[i]; if (!it) return;
       noIn.value = it.filter_no;
       if (it.unit_price != null) price.value = it.unit_price;
-      // An equivalent fitted in place of the vehicle's own number keeps both (ST-D15).
       if (it.equivalent_of) { tr.dataset.required = it.equivalent_of; note.textContent = `equivalent of ${it.equivalent_of} · ${num(it.in_stock)} in stock`; }
-      else { delete tr.dataset.required; note.textContent = it.in_stock != null ? `${num(it.in_stock)} in stock` : ''; }
+      else { delete tr.dataset.required; note.textContent = it.in_stock != null && !isExternalMode() ? `${num(it.in_stock)} in stock` : ''; }
       close(); recalc(); price.focus();
     };
-    const stockBadge = (it) => (it.in_stock == null ? ''
+    const stockBadge = (it) => (it.in_stock == null || isExternalMode() ? ''
       : it.in_stock > 0 ? ` <span class="badge green">${num(it.in_stock)} in stock</span>`
         : ` <span class="badge ${STK && STK.rule.filter ? 'red' : 'amber'}">none in stock</span>`);
     const paint = () => {
@@ -18632,17 +19171,12 @@ async function renderNewServiceForm(c, existing) {
       });
       menu.style.display = items.length ? 'block' : 'none';
     };
-    // Search from the first character. With the box empty it lists this row's own filter
-    // category (click into "Engine Oil Filter" and you see the engine oil filters we stock).
     const rowCat = (qs('.f_cat', tr) || {}).value || '';
-    // Part 3: with what the service's store holds of each, and — when the number asked for is not
-    // on the shelf — the equivalents that are.
     const search = async () => {
       const q = noIn.value.trim();
       try {
         const r = await api('/filters/stock-search?' + stkQuery({ q, category: rowCat, limit: 20 }));
         items = r.items.concat(r.equivalents.map((e) => ({ ...e, equivalent_of: q })));
-        // An equivalent in stock comes first when the number asked for has none.
         if (r.equivalents.length) items.sort((a, b) => (b.in_stock > 0) - (a.in_stock > 0));
       } catch (e) { items = []; }
       active = items.length ? 0 : -1;
@@ -18665,6 +19199,7 @@ async function renderNewServiceForm(c, existing) {
     };
     price.oninput = recalc; qs('.f_qty', tr).oninput = recalc;
   });
+
   const addPart = (v) => {
     const tr = document.createElement('tr');
     tr.innerHTML = `<td><input type="text" class="p_desc" style="width:100%"></td><td><input type="text" class="p_unit" style="width:60px"></td><td><input type="number" class="p_rate" style="width:80px"></td><td><input type="number" class="p_qty" style="width:56px"></td><td><input type="number" class="p_amount" style="width:96px"></td>`;
@@ -18683,22 +19218,53 @@ async function renderNewServiceForm(c, existing) {
   };
   qs('#addpart', c).onclick = () => addPart();
   if (edit && existing.parts.length) existing.parts.forEach(addPart);
-  addPart();   // always one blank line ready at the bottom
-  qs('#labourRate', c).oninput = recalc; qs('#sundryRate', c).oninput = recalc;
+  addPart();
+  qs('#labourRate', c).oninput = recalc;
+  qs('#sundryRate', c).oninput = recalc;
+  qs('#fixedLabour', c).oninput = recalc;
+  qs('#fixedSundry', c).oninput = recalc;
+  qs('#extCharge', c).oninput = recalc;
+
   qs('#saveService', c).onclick = async () => {
     const assetInput = qs('.apick-input', c), assetId = qs('input[name=asset_id]', c).value;
     if (!assetInput.value && !assetId) return toast('Pick the vehicle / machine', 'err');
+    const perfBy = qs('#svc_perf_by', c).value;
+    const vendorName = (qs('[name=vendor_name]', c).value || '').trim();
+    if (perfBy === 'EXTERNAL_VENDOR' && !vendorName) return toast('Enter the External Vendor name', 'err');
+
     const oils = qsa('#oilBody tr', c).map((tr) => ({ oil_name: qs('.o_name', tr).value, oil_type: qs('.o_type', tr).value, cv: qs('.o_cv', tr).value, qty: qs('.o_lit', tr).value, price: qs('.o_price', tr).value })).filter((o) => Number(o.qty) > 0 || Number(o.price) > 0);
     const filters = qsa('#filterBody tr', c).map((tr) => ({ category: qs('.f_cat', tr).value, filter_no: qs('.f_no', tr).value.trim(), required_no: tr.dataset.required || '', qty: qs('.f_qty', tr).value, xe: qs('.f_xe', tr).value, price: qs('.f_price', tr).value })).filter((f) => f.filter_no);
     const parts = qsa('#partBody tr', c).map((tr) => ({ description: qs('.p_desc', tr).value.trim(), unit: qs('.p_unit', tr).value, rate: qs('.p_rate', tr).value, qty: qs('.p_qty', tr).value, amount: qs('.p_amount', tr).value })).filter((p) => p.description);
+
+    const labMode = qs('#svc_lab_mode', c).value;
     const payload = {
-      asset: assetInput.value, asset_id: assetId, service_date: qs('[name=service_date]', c).value,
-      job_no: qs('[name=job_no]', c).value, reg_id: qs('[name=reg_id]', c).value, model_no: qs('[name=model_no]', c).value,
-      meter_reading: qs('[name=meter_reading]', c).value, next_service_meter: qs('[name=next_service_meter]', c).value,
-      service_type: qs('[name=service_type]', c).value, site_location: qs('[name=site_location]', c).value,
-      upkeeping: qs('[name=upkeeping]', c).value, repair_details: qs('[name=repair_details]', c).value,
-      labour_rate: qs('#labourRate', c).value, sundry_rate: qs('#sundryRate', c).value,
+      asset: assetInput.value,
+      asset_id: assetId,
+      service_date: qs('[name=service_date]', c).value,
+      job_no: qs('[name=job_no]', c).value,
+      invoice_no: qs('[name=invoice_no]', c).value,
+      reg_id: qs('[name=reg_id]', c).value,
+      model_no: qs('[name=model_no]', c).value,
+      meter_reading: qs('[name=meter_reading]', c).value,
+      meter_unit: qs('[name=meter_unit]', c).value,
+      next_service_meter: qs('[name=next_service_meter]', c).value,
+      next_service_date: qs('[name=next_service_date]', c).value,
+      service_type: qs('[name=service_type]', c).value,
+      project_id: qs('#svc_project_id', c) && qs('#svc_project_id', c).value ? Number(qs('#svc_project_id', c).value) : null,
+      site_location: qs('[name=site_location]', c).value,
+      performed_by_type: perfBy,
+      vendor_name: vendorName,
+      upkeeping: qs('[name=upkeeping]', c).value,
+      repair_details: qs('[name=repair_details]', c).value,
+      notes: qs('[name=notes]', c).value,
+      labour_mode: labMode,
+      labour_rate: qs('#labourRate', c).value,
+      sundry_rate: qs('#sundryRate', c).value,
+      labour_charge: labMode === 'FIXED' ? qs('#fixedLabour', c).value : undefined,
+      sundry_amount: labMode === 'FIXED' ? qs('#fixedSundry', c).value : undefined,
+      external_service_charge: qs('#extCharge', c).value,
       job_request_id: qs('input[name=job_request_id]', c) ? qs('input[name=job_request_id]', c).value : (edit ? edit.job_request_id : null),
+      job_card_id: qs('input[name=job_card_id]', c) ? qs('input[name=job_card_id]', c).value : (edit ? edit.job_card_id : null),
       oils, filters, parts,
     };
     const btn = qs('#saveService', c);
@@ -18706,9 +19272,7 @@ async function renderNewServiceForm(c, existing) {
     try {
       if (edit) {
         const r = await api('/filters/services/' + edit.id, { method: 'PUT', body: payload });
-        // The shelf is settled by difference, so say plainly whether anything moved — an edit
-        // that only fixed a date must not look like it consumed oil again.
-        toast('Service updated' + (r.stock_moves ? ' · ' + r.stock_moves + ' oil correction(s) posted to Lubricants' : ''));
+        toast('Service updated' + (r.stock_moves ? ' · ' + r.stock_moves + ' oil stock adjustment(s) posted' : ''));
         location.hash = '#/services/' + edit.id;
       } else {
         const r = await api('/filters/services', { method: 'POST', body: payload });
@@ -18718,6 +19282,10 @@ async function renderNewServiceForm(c, existing) {
     } catch (e) { toast(e.message, 'err'); btn.disabled = false; }
   };
   recalc();
+  if (qs('input[name=asset_id]', c).value) {
+    checkOverlaps();
+    if (!edit) resolveServiceSite();
+  }
 }
 
 async function serviceDetail(c, id) {
@@ -18726,46 +19294,79 @@ async function serviceDetail(c, id) {
   const editable = canEdit('filters');
   const cats = await api('/filters/categories').catch(() => []);
   const upk = { Good: 'green', Fair: 'amber', Bad: 'red' }[s.upkeeping] || '';
+  const isExt = s.performed_by_type === 'EXTERNAL_VENDOR';
+  const isVoid = s.status === 'VOIDED';
+  const meterStr = [s.meter_reading, s.meter_unit].filter(Boolean).join(' ');
+  const nextStr = [s.next_service_meter, s.next_service_date ? `Date ${String(s.next_service_date).slice(0, 10)}` : ''].filter(Boolean).join(' · ');
+
   c.innerHTML = `${pageHeader('Vehicle / Machinery Service Details', '<a href="#/services">← Service Records</a>')}
+    ${isVoid ? `<div class="card" style="border-left:4px solid #dc2626;background:#fef2f2;color:#991b1b;padding:10px 14px;margin-bottom:12px">
+      <b>VOIDED SERVICE RECORD</b> — ${esc(s.void_reason || 'Deleted')}${s.voided_at ? ' (' + esc(String(s.voided_at).slice(0, 16)) + ')' : ''}. Excluded from Cost Teardown &amp; active reports.
+    </div>` : ''}
     <div class="toolbar"><a class="btn sm" href="#/services">← Service Records</a><div class="spacer"></div>
+      <span class="badge ${isExt ? 'amber' : 'blue'}">${isExt ? `External: ${esc(s.vendor_name || 'Vendor')}` : 'Internal Workshop'}</span>
+      ${s.section_name ? `<span class="badge">${esc(s.section_name)}</span>` : ''}
+      ${s.project_name ? `<a class="badge" href="#/teardown?group_by=project&project_id=${s.project_id}" title="View this site in Cost Teardown">📍 ${esc(s.project_name)}</a>` : (s.site_location ? `<span class="badge">📍 ${esc(s.site_location)}</span>` : '')}
       ${s.upkeeping ? `<span class="badge ${upk}">Up-keeping: ${esc(s.upkeeping)}</span>` : ''}
-      <span class="badge amber">Cost ${money(s.computed_cost)}</span>
-      ${editable ? `<a class="btn sm primary" href="#/services/${s.id}/edit">✏️ Edit</a>` : ''}
+      <span class="badge amber">Total ${money(s.total_service_cost || s.computed_cost || s.grand_total)}</span>
+      ${editable && !isVoid ? `<a class="btn sm primary" href="#/services/${s.id}/edit">✏️ Edit</a>` : ''}
+      ${editable && !isVoid ? `<button type="button" class="btn sm danger" id="svcDetailDelete">🗑️ Delete / Void</button>` : ''}
       <a class="btn sm" href="/api/filters/services/${s.id}/print.html" target="_blank">🖨 Print</a></div>
     <div class="card"><h3 style="margin-top:0">${esc(idLabel(s) || s.vehicle_label || 'Vehicle')}</h3>
-      <p class="muted">${esc((s.service_date || '').slice(0, 10))}${s.jr_no ? ' · Request <a href="#/jobrequests/' + s.job_request_id + '"><b>' + esc(s.jr_no) + '</b></a>' : ''}${s.job_no ? ' · Job ' + esc(s.job_no) : ''}${s.service_type ? ' · type ' + esc(s.service_type) : ''}${s.site_location ? ' · ' + esc(s.site_location) : ''}${s.meter_reading ? ' · meter ' + esc(s.meter_reading) : ''}${s.next_service_meter ? ' · next ' + esc(s.next_service_meter) : ''}</p>
-      ${s.repair_details ? `<div style="white-space:pre-wrap;border:1px solid var(--border);border-radius:6px;padding:8px">${esc(s.repair_details)}</div>` : ''}</div>
+      <p class="muted">
+        <b>Date:</b> ${esc((s.service_date || '').slice(0, 10))}
+        ${s.jr_no ? ' · Request <a href="#/jobrequests/' + s.job_request_id + '"><b>' + esc(s.jr_no) + '</b></a>' : ''}
+        ${s.linked_job_no ? ' · Linked Job <span class="badge green">' + esc(s.linked_job_no) + '</span>' : (s.job_no ? ' · Job ' + esc(s.job_no) : '')}
+        ${s.invoice_no ? ' · Invoice <b>' + esc(s.invoice_no) + '</b>' : ''}
+        ${s.service_type ? ' · Type <b>' + esc(s.service_type) + '</b>' : ''}
+        ${s.site_location ? ' · Site ' + esc(s.site_location) : ''}
+        ${meterStr ? ' · Meter <b>' + esc(meterStr) + '</b>' : ''}
+        ${nextStr ? ' · Next Due: <b>' + esc(nextStr) + '</b>' : ''}
+      </p>
+      ${s.repair_details ? `<div style="white-space:pre-wrap;border:1px solid var(--border);border-radius:6px;padding:8px;margin-bottom:6px">${esc(s.repair_details)}</div>` : ''}
+      ${s.notes ? `<div class="muted" style="white-space:pre-wrap;border:1px dashed var(--border);border-radius:6px;padding:7px;font-size:12.5px"><b>Notes:</b> ${esc(s.notes)}</div>` : ''}
+    </div>
     <div class="grid" style="grid-template-columns:1fr 1fr;align-items:start">
-      <div class="card"><h3 style="margin-top:0">Oils / Lubricants <span class="muted" style="font-weight:400">(${d.oils.length})</span></h3>
+      <div class="card"><h3 style="margin-top:0">Oils / Lubricants <span class="muted" style="font-weight:400">(${d.oils.length} · ${money(s.oils_cost || 0)})</span></h3>
         ${d.oils.length ? tableWrap([{ label: 'Oil' }, { label: 'Type' }, { label: 'C/V' }, { label: 'Liters', num: true }, { label: 'Price', num: true }],
     d.oils.map((o) => `<tr><td>${esc(o.oil_name || '')}</td><td>${esc(o.oil_type || '')}</td><td>${esc(o.action_type || '')}</td><td class="num">${num(o.qty)}</td><td class="num">${o.price > 0 ? money(o.price) : '—'}</td></tr>`), { scroll: true }) : '<p class="muted">None.</p>'}</div>
-      <div class="card"><h3 style="margin-top:0">Filters <span class="muted" style="font-weight:400">(${d.filters.length})</span></h3>
+      <div class="card"><h3 style="margin-top:0">Filters <span class="muted" style="font-weight:400">(${d.filters.length} · ${money(s.filters_cost || 0)})</span></h3>
         ${d.filters.length ? tableWrap([{ label: 'Filter No' }, { label: 'Category' }, { label: 'Qty', num: true }, { label: 'X/E' }, { label: 'Price', num: true }].concat(editable ? [{ label: '' }] : []),
-      d.filters.map((f) => `<tr${(f.book_price > 0) ? '' : ' style="background:rgba(224,168,0,.06)"'}>
+      d.filters.map((f) => {
+        const effP = Number(f.price) > 0 ? Number(f.price) : Number(f.book_price) || 0;
+        return `<tr${effP > 0 ? '' : ' style="background:rgba(224,168,0,.06)"'}>
             <td><b>${esc(f.filter_no || '')}</b>${f.required_no ? `<div class="muted" style="font-size:11px">equivalent of ${esc(f.required_no)}</div>` : ''}</td><td>${esc(f.category || '')}</td><td class="num">${num(f.qty)}</td><td>${esc(f.action_type || '')}</td>
-            <td class="num">${f.book_price > 0 ? money(f.book_price) : '<span class="badge amber">no price</span>'}</td>
-            ${editable ? `<td class="num"><button class="sm ${f.book_price > 0 ? '' : 'primary'}" data-price="${esc(f.filter_no || '')}" data-cat="${esc(f.category || '')}" data-val="${f.book_price == null ? '' : f.book_price}">${f.book_price > 0 ? 'Edit' : 'Add price'}</button></td>` : ''}
-          </tr>`), { scroll: true }) : '<p class="muted">None.</p>'}</div>
+            <td class="num">${effP > 0 ? money(effP) : '<span class="badge amber">no price</span>'}</td>
+            ${editable ? `<td class="num"><button type="button" class="sm ${f.book_price > 0 ? '' : 'primary'}" data-price="${esc(f.filter_no || '')}" data-cat="${esc(f.category || '')}" data-val="${f.book_price == null ? '' : f.book_price}">${f.book_price > 0 ? 'Edit' : 'Add price'}</button></td>` : ''}
+          </tr>`;
+      }), { scroll: true }) : '<p class="muted">None.</p>'}</div>
     </div>
     <div class="card"><div class="toolbar" style="margin:0 0 8px">
         <h3 style="margin:0">Service Sheet / Documents <span class="muted" style="font-weight:400">(${(d.attachments || []).length})</span></h3>
         <div class="spacer"></div>
-        ${editable ? '<button class="sm primary" id="attachBtn">📎 Attach PDF</button><input type="file" id="attachFile" accept="application/pdf,.pdf" multiple style="display:none">' : ''}
+        ${editable ? '<button type="button" class="sm primary" id="attachBtn">📎 Attach PDF</button><input type="file" id="attachFile" accept="application/pdf,.pdf" multiple style="display:none">' : ''}
       </div>
       <div id="attachList"></div></div>
     ${renderOutsourcingServiceSectionHtml(s, d.outsourcingRequests || [])}
-    ${(d.parts && d.parts.length) ? `<div class="card"><h3 style="margin-top:0">Other Costs</h3>
+    ${(d.parts && d.parts.length) ? `<div class="card"><h3 style="margin-top:0">Consumables &amp; Other Service Costs</h3>
       ${tableWrap([{ label: 'Description' }, { label: 'Unit' }, { label: 'Rate', num: true }, { label: 'Qty', num: true }, { label: 'Amount', num: true }],
         d.parts.map((p) => `<tr><td>${esc(p.description || '')}</td><td>${esc(p.unit || '')}</td><td class="num">${money(p.rate)}</td><td class="num">${num(p.qty)}</td><td class="num">${money(p.amount)}</td></tr>`))}</div>` : ''}
     <div class="grid" style="grid-template-columns:2fr 1fr;align-items:start">
       <div></div>
-      <div class="card"><h3 style="margin-top:0">Totals</h3>
-        <div class="cost-line"><span>Parts Subtotal</span><span>${money(s.parts_subtotal)}</span></div>
-        <div class="cost-line"><span>Labour Charge (${num(s.labour_rate)}%)</span><span>${money(s.labour_charge)}</span></div>
-        <div class="cost-line"><span>Sundry (${num(s.sundry_rate)}%)</span><span>${money(s.sundry_amount)}</span></div>
-        <div class="cost-line total"><span><b>Grand Total</b></span><span><b>${money(s.grand_total || s.computed_cost)}</b></span></div>
+      <div class="card"><h3 style="margin-top:0">Cost Totals</h3>
+        <div class="cost-line"><span>Oils &amp; Lubricants</span><span>${money(s.oils_cost || 0)}</span></div>
+        <div class="cost-line"><span>Filters</span><span>${money(s.filters_cost || 0)}</span></div>
+        ${Number(s.parts_cost) > 0 ? `<div class="cost-line"><span>Consumables / Parts</span><span>${money(s.parts_cost)}</span></div>` : ''}
+        <div class="cost-line"><span>Labour Charge ${s.labour_mode === 'FIXED' ? '(Fixed)' : `(${num(s.labour_rate)}%)`}</span><span>${money(s.labour_charge)}</span></div>
+        ${Number(s.sundry_amount) > 0 ? `<div class="cost-line"><span>Sundry ${s.labour_mode === 'FIXED' ? '(Fixed)' : `(${num(s.sundry_rate)}%)`}</span><span>${money(s.sundry_amount)}</span></div>` : ''}
+        ${Number(s.external_service_charge) > 0 ? `<div class="cost-line"><span>External Vendor Charge</span><span>${money(s.external_service_charge)}</span></div>` : ''}
+        <div class="cost-line total"><span><b>Total Service Cost</b></span><span><b>${money(s.total_service_cost || s.grand_total || s.computed_cost)}</b></span></div>
       </div>
     </div>`;
+  const delBtn = qs('#svcDetailDelete', c);
+  if (delBtn) {
+    delBtn.onclick = () => openVoidServiceModal(s.id, idLabel(s) || s.vehicle_label || ('#' + s.id), () => serviceDetail(c, id));
+  }
   wireOutsourcingSection(c, { serviceRecordId: s.id, asset: s, jobNo: s.job_no || s.jr_no, site: s.site_location, onRefresh: () => serviceDetail(c, id) });
   qsa('[data-price]', c).forEach((b) => b.onclick = () => filterPriceModal(b.dataset.price, b.dataset.cat, b.dataset.val, cats, () => serviceDetail(c, id)));
 
@@ -18947,18 +19548,77 @@ routes.projects = async (c, params) => {
       api('/projects/' + params[0] + '/sites').catch(() => []),
     ]);
     const canManage = canDo('projects.manage');
+    const scs = p.site_cost_summary || null;
+    const histAssets = p.historical_assets || [];
+    const curAssets = p.assets || [];
+    const teardownSiteHref = `#/teardown?group_by=project&project_id=${p.project.id}&mode=year`;
     const hdrActions = [
+      `<a class="btn sm primary" href="${teardownSiteHref}">📊 View in Cost Teardown →</a>`,
       canManage ? '<button class="sm" id="editpr">✎ Edit Project</button>' : '',
       '<a href="#/projects">← Projects</a>',
     ].filter(Boolean).join(' ');
+    const isEmptyWithHistory = curAssets.length === 0 && histAssets.length > 0;
     c.innerHTML = `${pageHeader(p.project.name, hdrActions)}
       <p class="muted">${p.project.code ? `Code <b>${esc(p.project.code)}</b> · ` : ''}${p.project.location ? `Location <b>${esc(p.project.location)}</b> · ` : ''}Status ${p.project.active === 0 ? '<span class="badge red">Inactive</span>' : '<span class="badge green">Active</span>'}</p>
+      ${isEmptyWithHistory ? `
+        <div class="ct-site-banner amber">
+          <div>
+            <span class="ct-site-badge empty" style="margin-right:6px">Empty Site Today (0 Current)</span>
+            <b>${esc(p.project.name)}</b> currently has <b>0</b> assigned vehicles, but retains historical transaction-level costs/revenue from <b>${histAssets.length}</b> Transferred-Out vehicle${histAssets.length === 1 ? '' : 's'}.
+          </div>
+          <div class="ct-site-banner-actions">
+            <a class="btn sm primary" href="${teardownSiteHref}">📊 Inspect Historical Teardown →</a>
+          </div>
+        </div>
+      ` : ''}
       <div class="grid section">
-        <div class="card"><h3>Cost Roll-up</h3>
-          ${['labour', 'material', 'oil', 'general', 'external'].map((k) => `<div class="cost-line"><span>${k}</span><span>${money(p.cost[k])}</span></div>`).join('')}
-          <div class="cost-line total"><span>Total</span><span>${money(p.cost.total)}</span></div>
-          <a class="btn sm" style="margin-top:10px" href="/api/projects/${params[0]}/cost?format=xlsx">⬇ Monthly Excel</a></div>
-        <div class="card"><h3>Assets (${p.assets.length})</h3>${p.assets.map((a) => `<div class="cost-line"><a href="#/assets/${a.id}">${esc(a.code)}</a><span class="muted">${esc(a.type || '')}</span></div>`).join('') || '<span class="muted">none</span>'}</div>
+        ${scs ? `
+          <div class="card">
+            <h3 style="margin-top:0">Site Financial Summary (All-Time · Excl. Fuel)</h3>
+            <div class="cost-line"><span>Job Cards</span><span>${money(scs.job_cards_cost)}</span></div>
+            <div class="cost-line"><span>Direct Store Issues</span><span>${money(scs.direct_issues_cost)}</span></div>
+            <div class="cost-line"><span>Service Cost (Dedicated)</span><span class="ct-svc">${money(scs.service_cost)}</span></div>
+            <div class="cost-line"><span>Hydraulic Hose</span><span class="ct-hose">${money(scs.hose_cost)}</span></div>
+            <div class="cost-line"><span>Tyre &amp; Battery</span><span>${money(scs.tyre_battery_cost)}</span></div>
+            <div class="cost-line total"><span><b>Total Maintenance</b></span><span><b>${money(scs.total_maintenance_cost)}</b></span></div>
+            <div class="cost-line"><span>Hiring Revenue</span><span class="ct-rev"><b>${money(scs.hiring_revenue)}</b></span></div>
+            <div class="cost-line"><span><b>Net P/L (Excl. Fuel)</b></span><span class="${(scs.net_excl_fuel || 0) >= 0 ? 'ct-pos' : 'ct-neg'}"><b>${money(scs.net_excl_fuel)}</b></span></div>
+            <div class="ct-donut-fuel-sep" style="margin-top:8px">
+              <span>⛽ Separate Fuel (${num(scs.fuel_litres || 0)} L · Not Deducted)</span>
+              <span><b>${money(scs.fuel_cost_separate)}</b></span>
+            </div>
+            <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap">
+              <a class="btn sm primary" href="${teardownSiteHref}">📊 Full Site Cost Teardown</a>
+              <a class="btn sm" href="/api/projects/${params[0]}/cost?format=xlsx">⬇ Job-Card Excel</a>
+            </div>
+          </div>
+        ` : `
+          <div class="card"><h3>Cost Roll-up</h3>
+            ${['labour', 'material', 'oil', 'general', 'external'].map((k) => `<div class="cost-line"><span>${k}</span><span>${money(p.cost[k])}</span></div>`).join('')}
+            <div class="cost-line total"><span>Total</span><span>${money(p.cost.total)}</span></div>
+            <a class="btn sm" style="margin-top:10px" href="/api/projects/${params[0]}/cost?format=xlsx">⬇ Monthly Excel</a></div>
+        `}
+        <div class="card">
+          <h3 style="margin-top:0">Current Vehicles at Site (${curAssets.length})</h3>
+          <div style="max-height:280px;overflow-y:auto">
+            ${curAssets.map((a) => `<div class="cost-line"><span><a href="#/assets/${a.id}"><b>${esc(a.code)}</b></a> <span class="ct-site-badge current">Current</span></span><span class="muted">${esc(a.type || '')}</span></div>`).join('') || `<span class="muted">${histAssets.length ? '0 vehicles currently parked here (see Transferred-Out Vehicles).' : 'No vehicles assigned.'}</span>`}
+          </div>
+        </div>
+        <div class="card">
+          <h3 style="margin-top:0">Historical / Transferred-Out Vehicles (${histAssets.length})</h3>
+          <div style="max-height:280px;overflow-y:auto">
+            ${histAssets.map((a) => `
+              <div class="cost-line" style="align-items:flex-start;gap:8px">
+                <div>
+                  <a href="#/teardown?asset=${a.id}&project_id=${p.project.id}&mode=year" title="View this vehicle's historical costs at ${esc(p.project.name)}"><b>${esc(a.code)}</b></a>
+                  <span class="ct-site-badge transferred" style="margin-left:4px">↗ Transferred Out</span>
+                  <div class="muted" style="font-size:11px">Now at: <b>${esc(a.current_project_name || 'Unassigned')}</b>${a.type ? ` · ${esc(a.type)}` : ''}</div>
+                </div>
+                <a class="btn sm" href="#/teardown?asset=${a.id}&project_id=${p.project.id}&mode=year" style="white-space:nowrap">🔍 Costs</a>
+              </div>
+            `).join('') || '<span class="muted">No transferred-out vehicles with historical transactions at this site.</span>'}
+          </div>
+        </div>
         <div class="card"><div class="toolbar" style="margin:0 0 8px"><h3 style="margin:0">Project Sites (${sites.length})</h3><div class="spacer"></div>${canManage ? '<button class="sm" id="addsite">+ Add Site</button>' : ''}</div>
           ${sites.map((s) => `<div class="cost-line"><span>${esc(s.name)}</span><span class="muted">${esc(s.location || '')}</span></div>`).join('') || '<span class="muted">No sites added</span>'}
         </div>
@@ -21066,6 +21726,7 @@ routes.attention = async (c) => {
   const [due, anom, integ] = await Promise.all([
     api('/reports/service-due'), api('/reports/anomalies'), api('/reports/integrity'),
   ]);
+  if (!c.isConnected) return;
   const dueList = due.filter((s) => s.due);
   c.innerHTML = `${pageHeader('Needs Attention', 'Advisory only — the system flags, you decide. Nothing here is auto-corrected.')}
     <div class="card section"><h3>Service due / overdue (${dueList.length})</h3>
@@ -21119,15 +21780,20 @@ routes.progress = async (c) => {
     </div>
     <div id="pgbody"><div class="muted">Loading…</div></div>`;
   const load = async () => {
-    const dt = qs('#pgdate').value || today;
+    if (!c.isConnected) return;
+    const dt = (qs('#pgdate', c) && qs('#pgdate', c).value) || today;
     history.replaceState(null, '', '#/progress?date=' + dt);
-    qs('#pgprint').href = '/api/reports/daily-progress/print.html?date=' + encodeURIComponent(dt) + repWsQ();
-    qs('#pgjobs').href = '/api/reports/jobs-summary.html?from=' + encodeURIComponent(dt) + repWsQ();
+    if (qs('#pgprint', c)) qs('#pgprint', c).href = '/api/reports/daily-progress/print.html?date=' + encodeURIComponent(dt) + repWsQ();
+    if (qs('#pgjobs', c)) qs('#pgjobs', c).href = '/api/reports/jobs-summary.html?from=' + encodeURIComponent(dt) + repWsQ();
     // Step 2b: the ongoing-jobs list is the workshop picked above, like the day's report.
-    for (const id of ['#pgongx', '#pgong']) qs(id).href = qs(id).getAttribute('href').split('?')[0] + (REP_WS ? '?workshop_id=' + encodeURIComponent(REP_WS) : '');
+    for (const id of ['#pgongx', '#pgong']) {
+      const el = qs(id, c);
+      if (el) el.href = el.getAttribute('href').split('?')[0] + (REP_WS ? '?workshop_id=' + encodeURIComponent(REP_WS) : '');
+    }
     let rep;
     try { rep = await api('/reports/daily-progress?date=' + encodeURIComponent(dt) + repWsQ()); }
-    catch (e) { qs('#pgbody').innerHTML = `<div class="card err">${esc(e.message)}</div>`; return; }
+    catch (e) { if (!c.isConnected) return; qs('#pgbody', c).innerHTML = `<div class="card err">${esc(e.message)}</div>`; return; }
+    if (!c.isConnected) return;
     const t = rep.totals;
     const jobRows = rep.jobs.map((j) => `<tr>
         <td><a href="#/jobs/${j.job_id}">${esc(j.job_no)}</a></td>
@@ -23786,7 +24452,9 @@ function afterSignIn() {
   noteActivity();
   setupIdleLock();
   live('connect');   // the socket is refused until a session exists
-  location.hash = defaultHomeHash(); render();
+  const targetHome = defaultHomeHash();
+  if (location.hash === targetHome) render();
+  else location.hash = targetHome;
   if (ME.mustChangePassword) forceChangePassword();
   else if (ME.mfaSetupRequired) forceMfaSetup();
 }
@@ -24009,8 +24677,12 @@ async function boot() {
     try { if (ME && ME.username) localStorage.setItem('wo_last_user', ME.username); } catch {}
     live('connect');   // an existing session — open the live socket
     setupIdleLock();
-    if (!location.hash) location.hash = defaultHomeHash();
-    render();
+    const initParsed = parseHashRoute(location.hash);
+    if (!location.hash || initParsed.isEmpty) {
+      location.hash = defaultHomeHash();
+    } else {
+      render();
+    }
     if (ME.mustChangePassword) forceChangePassword();
     else if (ME.mfaSetupRequired) forceMfaSetup();
   } catch (e) {
@@ -24020,4 +24692,8 @@ async function boot() {
     renderLogin(e && e.status === 401 ? null : (e && e.message ? 'Server connection issue: ' + e.message : null));
   }
 }
-boot();
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', () => { boot(); }, { once: true });
+} else {
+  boot();
+}

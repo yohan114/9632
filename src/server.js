@@ -70,8 +70,10 @@ const isUploadRoute = (req) => {
     p.includes('/vehicle-documents') ||
     p.includes('/fleet/documents') ||
     p.includes('/signature') ||
+    p.includes('/inspections') ||
     p.startsWith('/api/hydraulic/inventory/import') ||
-    p.startsWith('/api/hydraulic/pricing/import')
+    p.startsWith('/api/hydraulic/pricing/import') ||
+    p.includes('/running-charts')
   );
 };
 
@@ -156,6 +158,20 @@ app.get('/uploads/*', requireAuth, asyncHandler(async (req, res) => {
   else if (normalized.startsWith('evidence/')) {
     if (!hasCap(user, 'jobs.view') && !hasCap(user, 'stores.view')) {
       return res.status(403).json({ error: 'Forbidden: Insufficient capability to view evidence photos' });
+    }
+  }
+  // 3b. Job Card Before/After Inspection photos
+  else if (normalized.startsWith('inspections/')) {
+    if (!hasCap(user, 'jobs.view') && !hasCap(user, 'fabrication.view')) {
+      return res.status(403).json({ error: 'Forbidden: Insufficient capability to view job card inspection photos' });
+    }
+    const jobMatch = normalized.match(/^inspections\/job_(\d+)\//);
+    if (jobMatch) {
+      const jobId = Number(jobMatch[1]);
+      const jobRow = get('SELECT workshop_id FROM job_cards WHERE id = ?', jobId);
+      if (jobRow && !require('./lib/scope').mayRead(user, jobRow.workshop_id, 'job')) {
+        return res.status(403).json({ error: 'Forbidden: Inspection photo belongs to a job card outside your workshop' });
+      }
     }
   }
   // 4. Outsourcing documents
@@ -432,6 +448,7 @@ app.use('/api/vehicle-costing', require('./routes/vehicle_costing'));
 // Meter Readings & Daily Telemetry
 app.use('/api/meters', require('./routes/meters'));
 app.use('/api/fuel/readings', require('./routes/meters'));
+app.use('/api/running-charts', require('./routes/running_charts'));
 
 // Fuel System compatibility aliases
 app.use('/api/tanks', require('./routes/fuel_tanks'));

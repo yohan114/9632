@@ -31,9 +31,11 @@ async function renderVdocCompliance(body, sp) {
   try {
     sum = await api('/vehicle-documents/compliance-summary');
   } catch (e) {
+    if (!body.isConnected) return;
     body.innerHTML = `<div class="card err">${esc(e.message)}</div>`;
     return;
   }
+  if (!body.isConnected) return;
 
   const kp = sum.kpis || {};
   const tb = sum.type_breakdown || {};
@@ -344,9 +346,11 @@ async function renderVdocUpcoming(body, sp) {
     upcoming = upRes;
     dash = dRes;
   } catch (e) {
+    if (!body.isConnected) return;
     body.innerHTML = `<div class="card err">${esc(e.message)}</div>`;
     return;
   }
+  if (!body.isConnected) return;
 
   const canRenew = canDo('vehicle_docs.renew');
   const dc = (dash && dash.counts) || {};
@@ -529,9 +533,11 @@ async function renderVdocTasks(body, sp) {
     if (stage) qParts.push('stage=' + encodeURIComponent(stage));
     tasks = await api('/vehicle-documents/tasks' + (qParts.length ? '?' + qParts.join('&') : ''));
   } catch (e) {
+    if (!body.isConnected) return;
     body.innerHTML = `<div class="card err">${esc(e.message)}</div>`;
     return;
   }
+  if (!body.isConnected) return;
 
   const STAGES = [
     { value: '', label: 'All Stages' },

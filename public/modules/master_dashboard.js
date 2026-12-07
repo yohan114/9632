@@ -240,28 +240,29 @@
       </div>
     `;
 
-    const cutoverBtn = qs('#btn_md_cutover_check');
+    const cutoverBtn = qs('#btn_md_cutover_check', content);
     if (cutoverBtn) {
       cutoverBtn.onclick = () => openCutoverParityModal(content);
     }
 
     try {
       const data = await api('/master-dashboard/summary');
-      qs('#md_fleet_count').textContent = `${data.fleet.active} / ${data.fleet.total}`;
-      qs('#md_open_jobs').textContent = `${data.fleet.openJobCards} Open Job Cards`;
+      if (!content.isConnected) return;
+      qs('#md_fleet_count', content).textContent = `${data.fleet.active} / ${data.fleet.total}`;
+      qs('#md_open_jobs', content).textContent = `${data.fleet.openJobCards} Open Job Cards`;
 
-      qs('#md_today_fuel').textContent = `${Number(data.fuel.todayLitres).toFixed(1)} L`;
-      qs('#md_today_cost').textContent = `Rs ${(Number(data.fuel.todayCostCents) / 100).toLocaleString()}`;
+      qs('#md_today_fuel', content).textContent = `${Number(data.fuel.todayLitres).toFixed(1)} L`;
+      qs('#md_today_cost', content).textContent = `Rs ${(Number(data.fuel.todayCostCents) / 100).toLocaleString()}`;
 
-      qs('#md_month_fuel').textContent = `${Number(data.fuel.monthLitres).toLocaleString()} L`;
-      qs('#md_month_cost').textContent = `Rs ${(Number(data.fuel.monthCostCents) / 100).toLocaleString()}`;
+      qs('#md_month_fuel', content).textContent = `${Number(data.fuel.monthLitres).toLocaleString()} L`;
+      qs('#md_month_cost', content).textContent = `Rs ${(Number(data.fuel.monthCostCents) / 100).toLocaleString()}`;
 
-      qs('#md_hire_revenue').textContent = `Rs ${(Number(data.billing.rentalRevenueCents) / 100).toLocaleString()}`;
-      qs('#md_bills_count').textContent = `${data.billing.finalBillsCount} Finalized Invoices`;
+      qs('#md_hire_revenue', content).textContent = `Rs ${(Number(data.billing.rentalRevenueCents) / 100).toLocaleString()}`;
+      qs('#md_bills_count', content).textContent = `${data.billing.finalBillsCount} Finalized Invoices`;
 
       // Low tank alerts
-      const alertsEl = qs('#md_alerts_area');
-      if (data.fuel.lowStockTanks && data.fuel.lowStockTanks.length) {
+      const alertsEl = qs('#md_alerts_area', content);
+      if (alertsEl && data.fuel.lowStockTanks && data.fuel.lowStockTanks.length) {
         alertsEl.innerHTML = `
           <div style="background:#fef2f2;border:1px solid #fecaca;border-left:4px solid #ef4444;color:#991b1b;padding:12px 16px;border-radius:8px;margin-bottom:16px;display:flex;justify-content:space-between;align-items:center">
             <div>
@@ -274,8 +275,9 @@
       }
 
       // Render top 5 storage tanks
-      const tanksEl = qs('#md_tank_list');
+      const tanksEl = qs('#md_tank_list', content);
       const { tanks } = await api('/fuel/tanks');
+      if (!content.isConnected) return;
       if (tanks && tanks.length) {
         tanksEl.innerHTML = tanks.slice(0, 5).map(t => {
           const cap = Number(t.capacity_litres) || 1;
@@ -299,7 +301,7 @@
       }
 
       // Render Hydraulic Hose Shop executive panel (only when server returned hydraulic KPIs)
-      const hydEl = qs('#md_hydraulic_panel');
+      const hydEl = qs('#md_hydraulic_panel', content);
       if (hydEl && data.hydraulic) {
         const hy = data.hydraulic;
         const fmtRs = (v) => `Rs ${Number(v || 0).toLocaleString('en-LK', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
@@ -352,7 +354,7 @@
       }
 
       // Render Data Completeness & Hygiene indicators
-      const healthEl = qs('#md_health_grid');
+      const healthEl = qs('#md_health_grid', content);
       if (healthEl && data.dataHealth) {
         const h = data.dataHealth;
         const staleDays = h.staleFuelTariffDays != null ? h.staleFuelTariffDays : null;
@@ -407,11 +409,12 @@
       }
 
       // Admin Backup Hygiene Bar
-      const backupEl = qs('#md_backup_bar');
+      const backupEl = qs('#md_backup_bar', content);
       if (backupEl && typeof isAdmin === 'function' && isAdmin()) {
         const renderBackupsBar = async () => {
           try {
             const b = await api('/master-dashboard/backups');
+            if (!content.isConnected) return;
             backupEl.style.display = 'flex';
             backupEl.style.justifyContent = 'space-between';
             backupEl.style.alignItems = 'center';
@@ -425,7 +428,7 @@
               </div>
               <button type="button" class="btn sm" id="btn_md_prune_backups">🧹 Prune Old Snapshots</button>
             `;
-            const pruneBtn = qs('#btn_md_prune_backups');
+            const pruneBtn = qs('#btn_md_prune_backups', content);
             if (pruneBtn) {
               pruneBtn.onclick = async () => {
                 pruneBtn.disabled = true;
@@ -450,6 +453,7 @@
       }
 
     } catch (err) {
+      if (!content.isConnected) return;
       console.warn('Error loading master dashboard summary:', err);
     }
   }
