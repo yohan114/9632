@@ -968,14 +968,26 @@ function syncItems() {
   return rep;
 }
 
-/** Search issuable items — by code, name or supplier part number. */
+/** Search issuable items — by unique part_number, OEM alias, code, or name. */
 function searchItems(q, section, limit = 25, store = null, opts = {}) {
   const t = String(q || '').trim();
+  const tNorm = t.toUpperCase().replace(/\s+/g, '');
   const like = '%' + t + '%';
+  const normLike = '%' + tNorm + '%';
   const where = ['si.active = 1'];
   const p = [];
   if (section && SECTIONS.includes(section)) { where.push('si.section = ?'); p.push(section); }
-  if (t) { where.push('(si.code LIKE ? OR si.name LIKE ? OR si.part_no LIKE ?)'); p.push(like, like, like); }
+  if (t) {
+    where.push(`(
+      si.part_number_norm LIKE ?
+      OR UPPER(COALESCE(si.part_number,'')) LIKE ?
+      OR UPPER(COALESCE(si.oem_part_numbers,'')) LIKE ?
+      OR UPPER(si.code) LIKE ?
+      OR UPPER(si.name) LIKE ?
+      OR UPPER(COALESCE(si.part_no,'')) LIKE ?
+    )`);
+    p.push(normLike, like.toUpperCase(), like.toUpperCase(), like.toUpperCase(), like.toUpperCase(), like.toUpperCase());
+  }
 
   let physId = opts.physical_store_id !== undefined ? opts.physical_store_id : opts.location_id;
   let stStore = store;
@@ -988,27 +1000,50 @@ function searchItems(q, section, limit = 25, store = null, opts = {}) {
     }
   }
 
+  const balJoin = physId != null
+    ? `LEFT JOIN stock_item_balances sb ON sb.stock_item_id = si.id AND sb.store_id = ${Number(physId)}`
+    : `LEFT JOIN (
+         SELECT stock_item_id,
+                ROUND(COALESCE(SUM(on_hand_qty), 0), 2) AS on_hand_qty,
+                ROUND(COALESCE(SUM(reserved_qty), 0), 2) AS reserved_qty,
+                MAX(baseline_date) AS baseline_date
+           FROM stock_item_balances
+          GROUP BY stock_item_id
+       ) sb ON sb.stock_item_id = si.id`;
+
   let inStore = '';
   const inParams = [];
   if (physId != null) {
     inStore = ' AND sm.physical_store_id = ?';
-    inParams.push(Number(physId), Number(physId));
+    inParams.push(Number(physId));
   } else if (stStore != null) {
     inStore = ' AND sm.store_id = ?';
-    inParams.push(Number(stStore), Number(stStore));
+    inParams.push(Number(stStore));
   }
 
   return all(
     `SELECT si.*,
-            ROUND(COALESCE((SELECT SUM(CASE WHEN sm.counts = 0 THEN 0
-                                            WHEN sm.kind IN ('in','opening','adjust') THEN sm.qty ELSE -sm.qty END)
-                              FROM stock_moves sm
-                             WHERE sm.section = si.section AND sm.item_key = si.item_key${inStore}), 0), 2) AS balance,
+            si.id AS stock_item_id,
+            ROUND(COALESCE(sb.on_hand_qty, si.on_hand_qty, 0), 2) AS on_hand_qty,
+            ROUND(COALESCE(sb.reserved_qty, si.reserved_qty, 0), 2) AS reserved_qty,
+            ROUND(MAX(0, COALESCE(sb.on_hand_qty, si.on_hand_qty, 0) - COALESCE(sb.reserved_qty, si.reserved_qty, 0)), 2) AS available_qty,
+            ROUND(COALESCE(sb.on_hand_qty, si.on_hand_qty, 0), 2) AS balance,
+            COALESCE(sb.baseline_date, si.baseline_at) AS effective_baseline_at,
             (SELECT MAX(sm.txn_date) FROM stock_moves sm WHERE sm.section = si.section AND sm.item_key = si.item_key${inStore}) AS last_move
        FROM stock_items si
+       ${balJoin}
       WHERE ${where.join(' AND ')}
-      ORDER BY (si.code = ?) DESC, balance DESC, si.name
-      LIMIT ${Number(limit) || 25}`, ...inParams, ...p, t.toUpperCase());
+      ORDER BY
+        CASE
+          WHEN si.part_number_norm = ? THEN 0
+          WHEN si.part_number_norm LIKE ? THEN 1
+          WHEN UPPER(si.code) = ? THEN 2
+          WHEN si.part_number IS NOT NULL THEN 3
+          ELSE 4
+        END,
+        available_qty DESC,
+        si.name COLLATE NOCASE ASC
+      LIMIT ${Number(limit) || 25}`, ...inParams, ...p, tNorm, `${tNorm}%`, t.toUpperCase());
 }
 
 /**
@@ -1038,6 +1073,13 @@ function receivedLines({ assetId, jobId, mrn, q, limit = 200, includeDone = fals
             date(NULLIF(g.delivery_date, '')) AS received_date,
             COALESCE(g.description, ml.description) AS description,
             g.received_part_no,
+            COALESCE(g.stock_item_id, ml.stock_item_id) AS stock_item_id,
+            COALESCE(g.part_number, ml.part_number, sk.part_number) AS part_number,
+            COALESCE(NULLIF(g.mapping_status,'LEGACY_UNMAPPED'), ml.mapping_status, 'LEGACY_UNMAPPED') AS mapping_status,
+            ml.non_stock_reason,
+            sk.name AS stock_item_name,
+            sk.on_hand_qty AS stock_on_hand,
+            sk.reserved_qty AS stock_reserved,
             ml.id                                   AS mrn_line_id,
             ml.category, ml.unit, ml.store_item_id,
             m.mrn_no, m.req_date, m.asset_id        AS mrn_asset_id,
@@ -1050,6 +1092,7 @@ function receivedLines({ assetId, jobId, mrn, q, limit = 200, includeDone = fals
        FROM grn g
        JOIN mrn_lines ml ON ml.id = g.mrn_line_id
        JOIN mrn m        ON m.id  = ml.mrn_id
+       LEFT JOIN stock_items sk ON sk.id = COALESCE(g.stock_item_id, ml.stock_item_id)
        LEFT JOIN job_parts jp ON jp.mrn_line_id = ml.id
        LEFT JOIN job_cards j  ON j.id = jp.job_id
        LEFT JOIN job_cards jc ON jc.id = COALESCE(m.job_id, jp.job_id)
@@ -1075,10 +1118,17 @@ function receivedLine(grnId) {
     `SELECT g.id AS grn_id, g.grn_no, g.qty, g.unit_price, g.store_id, g.physical_store_id,
             COALESCE(g.description, ml.description) AS description,
             g.received_part_no,
+            COALESCE(g.stock_item_id, ml.stock_item_id) AS stock_item_id,
+            COALESCE(g.part_number, ml.part_number, sk.part_number) AS part_number,
+            COALESCE(NULLIF(g.mapping_status,'LEGACY_UNMAPPED'), ml.mapping_status, 'LEGACY_UNMAPPED') AS mapping_status,
+            ml.non_stock_reason,
             date(NULLIF(g.delivery_date, '')) AS received_date,
             ml.id AS mrn_line_id, ml.category, ml.unit, ml.store_item_id,
             m.mrn_no, m.asset_id AS mrn_asset_id, m.job_id AS mrn_job_id
-       FROM grn g JOIN mrn_lines ml ON ml.id = g.mrn_line_id JOIN mrn m ON m.id = ml.mrn_id
+       FROM grn g
+       JOIN mrn_lines ml ON ml.id = g.mrn_line_id
+       JOIN mrn m ON m.id = ml.mrn_id
+       LEFT JOIN stock_items sk ON sk.id = COALESCE(g.stock_item_id, ml.stock_item_id)
       WHERE g.id = ?`, grnId);
   if (!r) return null;
   r.section = sectionOf(r.category);

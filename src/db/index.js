@@ -798,6 +798,7 @@ function migrate() {
   supplyRoutesAndPipeline();
   chainNumberAndShortDelivery();
   closureRulesAndUniversalTrace();
+  require('./migrations/unique_part_numbers').apply(db);
 
   // Seed the RBAC matrix once (safe to require here — db exports are already set).
   // Sections split off a shared switch start at that switch's level (access plan, Part 1) — before

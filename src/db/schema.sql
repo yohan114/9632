@@ -2034,3 +2034,55 @@ CREATE TABLE IF NOT EXISTS job_card_inspection_photos (
 
 CREATE INDEX IF NOT EXISTS idx_jci_job_stage ON job_card_inspections(job_card_id, stage);
 CREATE INDEX IF NOT EXISTS idx_jcip_job_stage_section ON job_card_inspection_photos(job_card_id, stage, section, created_at);
+
+-- ---------------------------------------------------------------------------
+-- Unique Part Numbers, Per-Store Live Balances & Immutable Stock Ledger
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS part_number_sequences (
+  prefix     TEXT PRIMARY KEY,
+  label      TEXT NOT NULL,
+  last_seq   INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS stock_item_balances (
+  stock_item_id INTEGER NOT NULL REFERENCES stock_items(id),
+  store_id      INTEGER NOT NULL,
+  on_hand_qty   REAL NOT NULL DEFAULT 0,
+  reserved_qty  REAL NOT NULL DEFAULT 0,
+  baseline_date TEXT,
+  updated_at    TEXT NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY (stock_item_id, store_id)
+);
+
+CREATE TABLE IF NOT EXISTS stock_transactions (
+  id              INTEGER PRIMARY KEY AUTOINCREMENT,
+  txn_no          TEXT NOT NULL UNIQUE,
+  stock_item_id   INTEGER NOT NULL REFERENCES stock_items(id),
+  part_number     TEXT NOT NULL,
+  store_id        INTEGER NOT NULL,
+  txn_type        TEXT NOT NULL CHECK(txn_type IN (
+                    'OPENING_BALANCE','GRN_IN','ISSUE_OUT','RETURN_IN',
+                    'ADJUSTMENT','TRANSFER_IN','TRANSFER_OUT'
+                  )),
+  qty_delta       REAL NOT NULL,
+  balance_before  REAL NOT NULL,
+  balance_after   REAL NOT NULL,
+  unit_cost       REAL,
+  total_value     REAL,
+  ref_type        TEXT,
+  ref_id          INTEGER,
+  ref_no          TEXT,
+  job_id          INTEGER,
+  asset_id        INTEGER,
+  recipient_name  TEXT,
+  notes           TEXT,
+  created_by      INTEGER,
+  created_by_name TEXT,
+  created_at      TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_stock_balances_store ON stock_item_balances(store_id, stock_item_id);
+CREATE INDEX IF NOT EXISTS idx_stx_item_date ON stock_transactions(stock_item_id, created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_stx_store_item ON stock_transactions(store_id, stock_item_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_stx_ref ON stock_transactions(ref_type, ref_id);

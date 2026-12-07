@@ -378,10 +378,26 @@ function renderMinDocumentHtml(minIdOrNo, { forPdf = false } = {}) {
 
   let items = [];
   if (note) {
-    items = all("SELECT i.*, COALESCE(i.unit, 'nos') as unit_label FROM issues i WHERE i.min_id = ? OR i.min_no = ? ORDER BY i.id", note.id, note.min_no);
+    items = all(
+      `SELECT i.*, COALESCE(i.unit, 'nos') as unit_label,
+              COALESCE(i.part_number, sk.part_number) AS resolved_part_number
+         FROM issues i
+         LEFT JOIN stock_items sk ON sk.id = i.stock_item_id
+        WHERE i.min_id = ? OR i.min_no = ?
+        ORDER BY i.id`,
+      note.id, note.min_no
+    );
   } else {
     // Fallback: If querying an individual issue that does not have a min_notes record yet
-    const single = get('SELECT i.*, a.code AS asset_code, a.registration AS asset_reg, j.job_no FROM issues i LEFT JOIN assets a ON a.id = i.asset_id LEFT JOIN job_cards j ON j.id = i.job_id WHERE i.id = ?', minIdOrNo);
+    const single = get(
+      `SELECT i.*, a.code AS asset_code, a.registration AS asset_reg, j.job_no,
+              COALESCE(i.part_number, sk.part_number) AS resolved_part_number
+         FROM issues i
+         LEFT JOIN stock_items sk ON sk.id = i.stock_item_id
+         LEFT JOIN assets a ON a.id = i.asset_id
+         LEFT JOIN job_cards j ON j.id = i.job_id
+        WHERE i.id = ?`, minIdOrNo
+    );
     if (!single) return null;
     note = {
       id: single.id,
@@ -393,26 +409,39 @@ function renderMinDocumentHtml(minIdOrNo, { forPdf = false } = {}) {
       purpose: single.purpose || ('Job Card ' + (single.job_no || '')),
       requested_by: single.issued_by || 'Storekeeper',
       approved_by: 'Workshop Foreman',
-      received_by: 'Mechanic / Fitter',
+      received_by: single.received_by || 'Mechanic / Fitter',
     };
     items = [{ ...single, unit_label: single.unit || 'nos' }];
   }
 
+  const recipientDisplay = note.received_by
+    || (items.find((x) => x && x.received_by) || {}).received_by
+    || '';
+
   const MIN_ROWS = 12;
   const rows = [];
   let totalValue = 0;
+  let hasAnyValue = false;
 
   for (let i = 0; i < Math.max(MIN_ROWS, items.length); i++) {
     const it = items[i];
-    const val = it && it.unit_price != null ? Number(it.qty || 0) * Number(it.unit_price) : null;
-    if (val != null) totalValue += val;
+    const unitPrice = it && it.unit_price != null ? Number(it.unit_price) : null;
+    const val = it && it.line_total != null
+      ? Number(it.line_total)
+      : (it && unitPrice != null ? Number(it.qty || 0) * unitPrice : null);
+    if (val != null) { totalValue += val; hasAnyValue = true; }
+    const pnLabel = !it ? ''
+      : (it.resolved_part_number || it.part_number
+        || (it.mapping_status === 'NON_STOCK' ? 'NON-STOCK' : '—'));
 
     rows.push(`
       <tr>
         <td class="c">${it ? (i + 1) : ''}</td>
+        <td class="c" style="font-family:monospace;font-size:10px;font-weight:700">${esc(pnLabel)}</td>
         <td>${esc(it ? it.description : '')}</td>
         <td class="c">${esc(it ? it.unit_label : '')}</td>
         <td class="num">${it && it.qty != null ? num(it.qty) : ''}</td>
+        <td class="num">${unitPrice != null ? money(unitPrice) : ''}</td>
         <td class="num">${val != null ? money(val) : ''}</td>
         <td>${esc(it ? (it.purpose || note.purpose || (note.job_no ? 'Job ' + note.job_no : '')) : '')}</td>
       </tr>`);
@@ -446,15 +475,19 @@ ${renderControls('min', note.id, forPdf)}
   </div>
 
   <div class="meta-strip">
-    <div class="meta-field" style="flex: 2.2">
-      <span class="meta-label">Project:</span>
+    <div class="meta-field" style="flex: 2.0">
+      <span class="meta-label">Project / Vehicle:</span>
       <span class="meta-dots"><b>${esc(projectDesc)}</b></span>
     </div>
-    <div class="meta-field" style="flex: 1.1">
+    <div class="meta-field" style="flex: 1.2">
+      <span class="meta-label">Received By:</span>
+      <span class="meta-dots"><b>${esc(recipientDisplay || '—')}</b></span>
+    </div>
+    <div class="meta-field" style="flex: 0.9">
       <span class="meta-label">Date:</span>
       <span class="meta-dots">${esc(d(note.issue_date))}</span>
     </div>
-    <div class="meta-field" style="flex: 1.1; justify-content: flex-end;">
+    <div class="meta-field" style="flex: 0.95; justify-content: flex-end;">
       <span class="meta-label">MIN No.:</span>
       <span class="meta-dots stamp-dots"><span class="stamp-no">${esc(minDisplayNo)}</span></span>
     </div>
@@ -463,16 +496,23 @@ ${renderControls('min', note.id, forPdf)}
   <table class="data-table">
     <thead>
       <tr>
-        <th style="width:45px">Item<br>No.</th>
+        <th style="width:36px">Item<br>No.</th>
+        <th style="width:88px">Part<br>Number</th>
         <th>Description</th>
-        <th style="width:55px">Unit</th>
-        <th style="width:65px">Qty.</th>
-        <th style="width:90px">Value<br>Rs.</th>
-        <th style="width:170px">Purpose/<br>Location</th>
+        <th style="width:45px">Unit</th>
+        <th style="width:52px">Qty.</th>
+        <th style="width:78px">Unit Price<br>Rs.</th>
+        <th style="width:88px">Total<br>Rs.</th>
+        <th style="width:140px">Purpose/<br>Location</th>
       </tr>
     </thead>
     <tbody>
       ${rows.join('')}
+      <tr style="background:#f8fafc;font-weight:700">
+        <td colspan="6" style="text-align:right;padding-right:8px">Grand Total (Rs.)</td>
+        <td class="num">${hasAnyValue ? money(totalValue) : '—'}</td>
+        <td></td>
+      </tr>
     </tbody>
   </table>
 
@@ -490,7 +530,7 @@ ${renderControls('min', note.id, forPdf)}
         <td class="lbl">Name</td>
         <td>${renderValueCell(note.requested_by)}</td>
         <td>${renderValueCell(note.approved_by)}</td>
-        <td>${renderValueCell(note.received_by)}</td>
+        <td>${renderValueCell(recipientDisplay)}</td>
       </tr>
       <tr>
         <td class="lbl">Designation</td>
@@ -532,13 +572,36 @@ function renderGrnDocumentHtml(grnIdentifier, { forPdf = false } = {}) {
   let lines = [];
 
   if (voucher) {
-    lines = all('SELECT g.*, m.mrn_no FROM grn g LEFT JOIN mrn m ON m.id = g.mrn_id WHERE g.voucher_id = ? OR g.grn_no = ? ORDER BY g.id', voucher.id, voucher.grn_no);
+    lines = all(
+      `SELECT g.*, m.mrn_no, COALESCE(g.part_number, sk.part_number, g.received_part_no) AS resolved_part_number
+         FROM grn g
+         LEFT JOIN mrn m ON m.id = g.mrn_id
+         LEFT JOIN stock_items sk ON sk.id = g.stock_item_id
+        WHERE g.voucher_id = ? OR g.grn_no = ?
+        ORDER BY g.id`,
+      voucher.id, voucher.grn_no
+    );
   } else {
     // Find matching grn lines by grn_no or id
-    const target = get('SELECT g.*, m.mrn_no FROM grn g LEFT JOIN mrn m ON m.id = g.mrn_id WHERE g.id = ? OR g.grn_no = ?', grnIdentifier, grnIdentifier);
+    const target = get(
+      `SELECT g.*, m.mrn_no, COALESCE(g.part_number, sk.part_number, g.received_part_no) AS resolved_part_number
+         FROM grn g
+         LEFT JOIN mrn m ON m.id = g.mrn_id
+         LEFT JOIN stock_items sk ON sk.id = g.stock_item_id
+        WHERE g.id = ? OR g.grn_no = ?`,
+      grnIdentifier, grnIdentifier
+    );
     if (!target) return null;
     const grnNo = target.grn_no || ('GRN-' + target.id);
-    lines = all('SELECT g.*, m.mrn_no FROM grn g LEFT JOIN mrn m ON m.id = g.mrn_id WHERE g.grn_no = ? ORDER BY g.id', grnNo);
+    lines = all(
+      `SELECT g.*, m.mrn_no, COALESCE(g.part_number, sk.part_number, g.received_part_no) AS resolved_part_number
+         FROM grn g
+         LEFT JOIN mrn m ON m.id = g.mrn_id
+         LEFT JOIN stock_items sk ON sk.id = g.stock_item_id
+        WHERE g.grn_no = ?
+        ORDER BY g.id`,
+      grnNo
+    );
     if (!lines.length) lines = [target];
 
     voucher = {
@@ -571,6 +634,7 @@ function renderGrnDocumentHtml(grnIdentifier, { forPdf = false } = {}) {
     rows.push(`
       <tr>
         <td class="c">${l ? (i + 1) : ''}</td>
+        <td class="c" style="font-family:monospace;font-size:10px;font-weight:700">${esc(l ? (l.resolved_part_number || l.part_number || '—') : '')}</td>
         <td>${esc(l ? l.description : '')}${l && l.mrn_no ? ` <span style="font-size:9.5px;color:#555">(MRN ${esc(l.mrn_no)})</span>` : ''}</td>
         <td class="c">${esc(l ? (l.unit || 'nos') : '')}</td>
         <td class="num">${price != null ? money(price) : ''}</td>
@@ -648,17 +712,23 @@ ${renderControls('grn', voucher.id, forPdf)}
   <table class="data-table">
     <thead>
       <tr>
-        <th style="width:40px">Item<br>No.</th>
+        <th style="width:36px">Item<br>No.</th>
+        <th style="width:86px">Part<br>Number</th>
         <th>Description</th>
-        <th style="width:45px">Unit</th>
-        <th style="width:80px">Unit<br>Price</th>
-        <th style="width:75px">Received<br>Qty.</th>
-        <th style="width:90px">Amount Rs.</th>
-        <th style="width:75px">Bin Card<br>Page No.</th>
+        <th style="width:42px">Unit</th>
+        <th style="width:76px">Unit<br>Price</th>
+        <th style="width:68px">Received<br>Qty.</th>
+        <th style="width:86px">Amount Rs.</th>
+        <th style="width:68px">Bin Card<br>Page No.</th>
       </tr>
     </thead>
     <tbody>
       ${rows.join('')}
+      <tr style="background:#f8fafc;font-weight:700">
+        <td colspan="6" style="text-align:right;padding-right:8px">Grand Total (Rs.)</td>
+        <td class="num">${totalAmount > 0 ? money(totalAmount) : '—'}</td>
+        <td></td>
+      </tr>
     </tbody>
   </table>
 
@@ -875,7 +945,17 @@ function renderMrnDocumentHtml(mrnId, { forPdf = false } = {}) {
     'FROM mrn m LEFT JOIN assets a ON a.id = m.asset_id LEFT JOIN projects p ON p.id = m.project_id LEFT JOIN job_cards j ON j.id = m.job_id WHERE m.id = ? OR m.mrn_no = ?', mrnId, mrnId);
   if (!mrn) return null;
 
-  const lines = all('SELECT * FROM mrn_lines WHERE mrn_id = ? ORDER BY id', mrn.id);
+  const lines = all(
+    `SELECT ml.*,
+            COALESCE(ml.part_number, sk.part_number) AS resolved_part_number,
+            COALESCE(ml.available_qty_at_request,
+                     CASE WHEN sk.id IS NOT NULL THEN ROUND(MAX(0, COALESCE(sk.on_hand_qty,0) - COALESCE(sk.reserved_qty,0)), 2) ELSE NULL END) AS resolved_available_qty
+       FROM mrn_lines ml
+       LEFT JOIN stock_items sk ON sk.id = ml.stock_item_id
+      WHERE ml.mrn_id = ?
+      ORDER BY ml.id`,
+    mrn.id
+  );
   const MIN_ROWS = 12;
   const rows = [];
 
@@ -884,14 +964,19 @@ function renderMrnDocumentHtml(mrnId, { forPdf = false } = {}) {
     const addedMark = (l && l.added_after_approval)
       ? ` <span style="font-size:9px;border:1px solid #333;padding:0 3px">ADDED AFTER APPROVAL${
         l.added_by ? ' — ' + esc(l.added_by) : ''}${l.added_at ? ', ' + esc(String(l.added_at).slice(0, 10)) : ''}</span>` : '';
+    const pnText = !l ? ''
+      : (l.resolved_part_number
+        || (l.mapping_status === 'PENDING_MAPPING' ? 'PENDING MAP'
+          : (l.mapping_status === 'NON_STOCK' ? 'NON-STOCK' : '—')));
 
     rows.push(`
       <tr>
         <td class="c">${l ? (i + 1) : ''}</td>
+        <td class="c" style="font-family:monospace;font-size:10px;font-weight:700">${esc(pnText)}</td>
         <td>${esc(l ? l.description : '')}${addedMark}</td>
         <td class="c">${esc(l ? (l.unit || 'nos') : '')}</td>
         <td class="num">${l && l.qty_received != null ? num(l.qty_received) : ''}</td>
-        <td class="num">${l && l.available_qty != null ? num(l.available_qty) : ''}</td>
+        <td class="num">${l && l.resolved_available_qty != null ? num(l.resolved_available_qty) : ''}</td>
         <td class="num">${l && l.qty != null ? num(l.qty) : ''}</td>
         <td class="c">${esc(l && l.required_date ? d(l.required_date) : (mrn.required_date ? d(mrn.required_date) : ''))}</td>
       </tr>`);
@@ -964,13 +1049,14 @@ ${renderControls('mrn', mrn.id, forPdf)}
   <table class="data-table">
     <thead>
       <tr>
-        <th style="width:40px">Item<br>No.</th>
+        <th style="width:36px">Item<br>No.</th>
+        <th style="width:88px">Part<br>Number</th>
         <th>Description</th>
-        <th style="width:45px">Unit</th>
-        <th style="width:85px">Received Qty.<br>(Cumulative)</th>
-        <th style="width:70px">Available<br>Qty.</th>
-        <th style="width:70px">Required<br>Qty.</th>
-        <th style="width:80px">Required<br>Date</th>
+        <th style="width:42px">Unit</th>
+        <th style="width:76px">Received Qty.<br>(Cumulative)</th>
+        <th style="width:68px">Available<br>Qty.</th>
+        <th style="width:68px">Required<br>Qty.</th>
+        <th style="width:76px">Required<br>Date</th>
       </tr>
     </thead>
     <tbody>

@@ -648,7 +648,10 @@ const qsa = (s, r = document) => [...r.querySelectorAll(s)];
 // it shows changes. audit.record broadcasts a generic 'data_changed' {entity,action,...}
 // for every mutation, so no view needs to wire its own listeners.
 const LIVE_ENTITY_ROUTES = {
-  store_item: ['generalstock', 'stores', 'stockissues', 'stockcockpit', 'stocktake'], issue: ['stockissues', 'stores', 'stockcockpit', 'stocktake'],
+  store_item: ['generalstock', 'stores', 'stockissues', 'stockcockpit', 'stocktake'],
+  stock_item: ['generalstock', 'stores', 'stockissues', 'stockcockpit', 'stocktake'],
+  opening_baseline: ['stores', 'stockcockpit', 'stocktake'],
+  issue: ['stockissues', 'stores', 'stockcockpit', 'stocktake'],
   count_session: ['stores'], store_count: ['stores'], store_reorder: ['stores'],
   item_category: ['stores', 'generalstock', 'stockissues', 'stocktake'],
   mrn: ['stores', 'matreq', 'purchasing', 'stockcockpit', 'stocktake'], mrn_lines: ['purchasing', 'stockcockpit', 'stocktake'], grn: ['stores', 'purchasing', 'stockcockpit', 'stocktake'], mtn: ['stores'], stock_count: ['oil', 'stocktake', 'stores'],
@@ -8814,11 +8817,18 @@ routes.stores = async (c, parts = []) => {
 
   const isOn = (t) => (owner ? t === owner : t === tab);
   const primaryBar = `<div class="toolbar" style="margin-bottom:4px">${PRIMARY
-    .map(([t, l]) => `<button class="sm ${isOn(t) ? 'primary' : ''}" data-nav="#/stores?tab=${t}">${l}</button>`).join('')}</div>`;
+    .map(([t, l]) => `<button class="sm ${isOn(t) ? 'primary' : ''}" data-nav="#/stores?tab=${t}">${l}</button>`).join('')}<div class="spacer"></div><span id="wo-unmapped-pill"></span></div>`;
   const subBar = owner ? `<div class="toolbar" style="margin:0 0 10px 0">${GROUPS[owner].subs
     .map(([s, l]) => `<button class="sm ${s === tab ? 'primary' : ''}" data-nav="#/stores?tab=${owner}&sub=${s}">${l}</button>`).join('')}</div>` : '';
 
   c.innerHTML = pageHeader('Stores') + primaryBar + subBar + '<div id="storebody" class="muted">Loading…</div>';
+  api('/stores/mrn/unmapped-queue?limit=1').then((uq) => {
+    const slot = qs('#wo-unmapped-pill', c);
+    if (!slot || !uq || !uq.counts || !uq.counts.total_actionable) return;
+    slot.innerHTML = `<button class="sm" id="wo-unmapped-btn" style="border-color:#d97706;color:#b45309;font-weight:700" title="Pending Mapping &amp; Awaiting-Issue Unmapped MRN Lines">⚠ Unmapped MRNs (${uq.counts.total_actionable})</button>`;
+    const btn = qs('#wo-unmapped-btn', slot);
+    if (btn && window.PartNumberUI) btn.onclick = () => PartNumberUI.openUnmappedMrnQueueModal(() => render());
+  }).catch(() => {});
   const body = qs('#storebody', c);
   if (tab === 'cockpit') {
     return storesCockpit(body, sp);
@@ -9069,7 +9079,7 @@ routes.stores = async (c, parts = []) => {
     body.innerHTML = `
       <div class="toolbar">
         ${canDo('stores.stock_issue') ? '<button class="primary" id="nis">+ New Issue</button>' : ''}
-        <input id="iq" type="search" placeholder="Search vehicle / item / issued by…" value="${esc(cur.q)}" style="max-width:260px">
+        <input id="iq" type="search" placeholder="Search part no. / vehicle / item / recipient / MIN…" value="${esc(cur.q)}" style="max-width:300px">
         <div class="spacer"></div><span class="muted" id="icount"></span>
       </div>
       <div class="pill-row" style="margin:0 0 10px;flex-wrap:wrap;gap:6px">
@@ -9118,7 +9128,7 @@ routes.stores = async (c, parts = []) => {
       const list = await api('/stores/issues?limit=500' + (q ? '&q=' + encodeURIComponent(q) : '') + (cur.step ? '&step=' + cur.step : ''));
       qs('#icount', body).textContent = `${list.length}${list.length === 500 ? '+' : ''} issue${list.length === 1 ? '' : 's'}`;
       qs('#itable', body).innerHTML = list.length ? tableWrap(
-        [{ label: 'MIN No' }, { label: 'Date' }, { label: 'Vehicle / Job' }, { label: 'Item description', cls: 'desc-col' }, { label: 'Qty & Price' }, { label: 'Progress' }, { label: 'Status' }, { label: 'Document' }, { label: 'Actions', num: true }],
+        [{ label: 'MIN No' }, { label: 'Date' }, { label: 'Part No.' }, { label: 'Vehicle / Job' }, { label: 'Item description', cls: 'desc-col' }, { label: 'Recipient' }, { label: 'Qty / Price / Total' }, { label: 'Progress' }, { label: 'Status' }, { label: 'Document' }, { label: 'Actions', num: true }],
         list.map((i) => {
           const minSt = i.min_status || 'issued';
           const minBadge = {
@@ -9143,15 +9153,19 @@ routes.stores = async (c, parts = []) => {
             minBtns += `<button class="sm" data-admin-issue-job="${i.id}" title="System Admin: reassign this store issue to another job card">⇄ Job</button> `;
           }
           minBtns += `<button class="sm" data-min-detail="${i.min_id || i.id}">Details</button>`;
+          const pnHtml = window.PartNumberUI ? PartNumberUI.pnBadge(i.part_number, i.mapping_status, i.stock_item_id) : esc(i.part_number || '—');
+          const lineTot = i.computed_total != null ? i.computed_total : (i.line_total != null ? i.line_total : (i.unit_price != null ? Number(i.qty || 0) * Number(i.unit_price) : null));
 
           return `<tr>
           <td><button class="sm" data-min-detail="${i.min_id || i.id}" title="View Note & Signoff Details" style="font-weight:bold;cursor:pointer;background:none;border:none;color:var(--primary);padding:0;text-decoration:underline">${esc(i.min_no || ('MIN-' + String(i.id).padStart(4, '0')))}</button></td>
-          <td>${esc((i.issue_date || '').slice(0, 10))}</td>
+          <td style="white-space:nowrap">${esc((i.issue_date || '').slice(0, 10))}</td>
+          <td style="white-space:nowrap">${pnHtml}</td>
           <td>${esc(i.asset_code || '—')}${i.job_no ? `<br><a href="#/jobs/${i.job_id}" style="font-size:11px">${esc(i.job_no)}</a>` : ''}</td>
           <td class="desc-col"><b>${esc(i.description)}</b>
-            <div class="muted" style="font-size:11px">${esc(i.category || '')}${i.sub_category ? ` › ${esc(i.sub_category)}` : ''} · by ${esc(i.issued_by || '')}</div></td>
-          <td><b>${num(i.qty)}</b>${i.returned > 0 ? ` <span class="badge blue" title="Brought back unused">${num(i.returned)} ret.</span>` : ''}
-            <div style="font-size:11px">${i.unit_price == null ? '—' : money(i.unit_price)}</div></td>
+            <div class="muted" style="font-size:11px">${esc(i.category || '')}${i.sub_category ? ` › ${esc(i.sub_category)}` : ''} · issued by ${esc(i.issued_by || '—')}</div></td>
+          <td><b>${esc(i.recipient_name || i.received_by || '—')}</b></td>
+          <td style="white-space:nowrap"><b>${num(i.qty)}</b>${i.returned > 0 ? ` <span class="badge blue" title="Brought back unused">${num(i.returned)} ret.</span>` : ''}
+            <div class="muted" style="font-size:11px">${i.unit_price == null ? '—' : money(i.unit_price) + ' ea'}${lineTot != null ? ` · <b>${money(lineTot)}</b>` : ''}</div></td>
           <td>
             ${docRoadBar(rd)}
             <span class="muted" style="font-size:11px">${esc(rd.label)}</span>
@@ -9164,6 +9178,7 @@ routes.stores = async (c, parts = []) => {
           <td class="num" style="white-space:nowrap">${minBtns}</td></tr>`;
         }), { scroll: true })
         : '<div class="card"><p class="muted">No Material Issue Notes match this view.</p></div>';
+      if (window.PartNumberUI) PartNumberUI.wireBinCardLinks(qs('#itable', body));
 
       qsa('[data-ret]', qs('#itable', body)).forEach((b) => { b.onclick = () => modal(`Return to store · ${b.dataset.desc}`, `
         ${field('Quantity brought back', 'qty', { type: 'number', value: b.dataset.left })}
@@ -10841,9 +10856,15 @@ async function storesLines(body, sp) {
     qsa('[data-iss]', body).forEach((b) => {
       b.onclick = () => {
         const r = byId.get(b.dataset.iss);
-        newIssueModal(load, { grn_id: r.shelf.grn_id, grn_no: r.shelf.grn_no, mrn_no: r.mrn_no, description: r.description, section: r.shelf.section,
+        newIssueModal(load, {
+          grn_id: r.shelf.grn_id, grn_no: r.shelf.grn_no, mrn_no: r.mrn_no, mrn_line_id: r.id,
+          stock_item_id: r.shelf.stock_item_id || r.stock_item_id || null,
+          part_number: r.shelf.part_number || r.part_number || null,
+          mapping_status: r.shelf.mapping_status || r.mapping_status || 'PENDING_MAPPING',
+          description: r.description, section: r.shelf.section,
           unit: r.shelf.unit, unit_price: r.shelf.unit_price, remaining: r.shelf.remaining, job_id: r.job_id, job_no: r.job_no,
-          asset_id: r.asset_id, asset_code: r.asset_reg || r.asset_code });
+          asset_id: r.asset_id, asset_code: r.asset_reg || r.asset_code,
+        });
       };
     });
   };
@@ -13732,8 +13753,19 @@ async function mrnDetail(body, id) {
 
     const photoCount = (l.photos && l.photos.length) || 0;
     const photoBtn = `<button class="sm" data-line-photo="${l.id}" data-desc="${esc(l.description || '')}" title="Photographic evidence (worn part / nameplate)">📷 ${photoCount > 0 ? photoCount : '+ Photo'}</button> `;
+    const linePn = l.live_part_number || l.part_number || null;
+    const lineMapSt = linePn ? 'MAPPED' : (l.mapping_status || 'LEGACY_UNMAPPED');
+    const pnCell = window.PartNumberUI ? PartNumberUI.pnBadge(linePn, lineMapSt, l.stock_item_id) : esc(linePn || '—');
+    const canMapLine = (canDo('stores.items.edit') || canDo('stores.issue') || canDo('stores.stock_issue') || canMrnEdit) && !l.is_cancelled && m.status !== 'closed';
+    const mapBtn = canMapLine && lineMapSt !== 'MAPPED'
+      ? `<button class="sm" data-map-mrnline="${l.id}" style="border-color:#d97706;color:#b45309" title="Map to Stock Part Number, Quick-Create SKU, or mark Direct / Non-Stock">🔗 Map Part No.</button> `
+      : '';
+    const availDisp = l.stock_item_id != null
+      ? `<span style="color:${Number(l.stock_available || 0) > 0 ? '#047857' : '#b45309'};font-weight:600">${num(l.stock_available || 0)}</span>`
+      : (l.available_qty_at_request != null ? num(l.available_qty_at_request) : '<span class="muted">—</span>');
 
     return `<tr>
+      <td style="white-space:nowrap">${pnCell}</td>
       <td>${esc(l.description || '')}${l.added_after_approval
         ? ` <span class="badge red" title="${esc('Added after this request was approved, by ' + (l.added_by || 'an admin') + (l.added_at ? ' on ' + l.added_at : '') + (l.added_reason ? ' — ' + l.added_reason : ''))}">added after approval</span>` : ''}
         ${l.is_cancelled ? `<br><small class="muted" style="color:var(--red, #dc2626)">✕ Cancelled: ${esc(l.cancellation_reason || 'Line cancelled')}</small>` : ''}
@@ -13742,6 +13774,7 @@ async function mrnDetail(body, id) {
         ${l.priority_note ? `<div style="font-size:11px;color:var(--amber);margin-top:2px"><b>Urgency Note:</b> ${esc(l.priority_note)}</div>` : ''}</td>
       <td>${esc(l.category || '')}</td>
       <td style="white-space:nowrap">${routeHtml}</td>
+      <td class="num">${availDisp}</td>
       <td class="num">${num(l.qty)} ${esc(l.unit || '')}</td>
       <td class="num">${appr != null ? num(appr) : '<span class="muted">—</span>'}</td>
       <td class="num">${num(l.qty_sent)}</td>
@@ -13750,6 +13783,7 @@ async function mrnDetail(body, id) {
       <td class="num">${remaining > 0 ? `<span class="badge amber">${num(remaining)}</span>` : '<span class="badge green">0</span>'}</td>
       <td>${stageBadge}</td>
       ${lineCol ? `<td class="num" style="white-space:nowrap">${
+        mapBtn +
         photoBtn +
         (l.is_cancelled ? '<span class="muted">Cancelled</span>' : (
           (remaining > 0 ? (canRx ? `<button class="sm primary" data-rx="${l.id}" data-desc="${esc(l.description || '')}" data-rem="${remaining}">Receive</button> ` : '') : '✓ ') +
@@ -13842,7 +13876,7 @@ async function mrnDetail(body, id) {
       ${astatus === 'approved' ? `<p class="muted" style="font-size:12px;margin:0 0 6px">Approved — the request is now the authority to spend, so it can no longer be changed.${
       // Telling an admin it cannot be changed, next to a button that changes it, would be a lie.
       adminAmend ? ' As an admin you may still add a forgotten item: the approval stands, and the item is marked as added after it.' : ''}</p>` : ''}
-      ${tableWrap([{ label: 'Item description' }, { label: 'Category' }, { label: 'Route' }, { label: 'Req', num: true }, { label: 'Appr', num: true }, { label: 'Sent', num: true }, { label: 'Recv', num: true }, { label: 'Issued', num: true }, { label: 'Remaining', num: true }, { label: 'Stage' }].concat(lineCol ? [{ label: '', num: true }] : []), lineRows, { scroll: true })}
+      ${tableWrap([{ label: 'Part No.' }, { label: 'Item description' }, { label: 'Category' }, { label: 'Route' }, { label: 'Avail.', num: true }, { label: 'Req', num: true }, { label: 'Appr', num: true }, { label: 'Sent', num: true }, { label: 'Recv', num: true }, { label: 'Issued', num: true }, { label: 'Remaining', num: true }, { label: 'Stage' }].concat(lineCol ? [{ label: '', num: true }] : []), lineRows, { scroll: true })}
     </div>
     <div class="card">
       <h3>Received records — GRN <span class="muted">(${d.grns.length})</span></h3>
@@ -13872,11 +13906,16 @@ async function mrnDetail(body, id) {
     qsa('[data-issue-grn]').forEach((btn) => btn.onclick = () => {
       const g = d.grns.find((x) => String(x.id) === btn.dataset.issueGrn);
       if (!g) return;
+      const parentLine = d.lines.find((l) => String(l.id) === String(g.mrn_line_id)) || {};
       newIssueModal(() => mrnDetail(body, id), {
         job_id: m.job_id,
         asset_id: m.asset_id,
         vehicle: idLabel(m),
         grn_id: g.id,
+        mrn_line_id: g.mrn_line_id || parentLine.id || null,
+        stock_item_id: g.stock_item_id || parentLine.stock_item_id || null,
+        part_number: g.part_number || parentLine.live_part_number || parentLine.part_number || null,
+        mapping_status: g.mapping_status || parentLine.mapping_status || 'PENDING_MAPPING',
         mrn_no: m.mrn_no,
         grn_no: g.grn_no,
         description: g.description,
@@ -13884,6 +13923,21 @@ async function mrnDetail(body, id) {
         unit_price: g.unit_price,
         section: sectionOf(g.description),
       });
+    });
+  }
+  if (window.PartNumberUI) {
+    PartNumberUI.wireBinCardLinks(body);
+    qsa('[data-map-mrnline]', body).forEach((b) => {
+      b.onclick = () => {
+        const ln = d.lines.find((x) => String(x.id) === b.dataset.mapMrnline);
+        if (!ln) return;
+        PartNumberUI.openMapToStockModal({
+          mrnLineId: ln.id,
+          description: ln.description,
+          unit: ln.unit,
+          onMapped: () => mrnDetail(body, id),
+        });
+      };
     });
   }
   const reload = () => mrnDetail(body, id);
@@ -14986,20 +15040,28 @@ function wireMrnTarget(root, idp, opts) {
   return () => ({ type: state.type, job_id: state.job_id, asset_id: hidden.value, asset: input ? input.value.trim() : '' });
 }
 
-// ---- one requested item: catalogue search, or a brand-new item -------------
+// ---- one requested item: searchable Stock Master selector with live Available Stock & PENDING_MAPPING fallback ---
 let _mrnLineSeq = 0;
 function mrnLineHtml(defSrc, defRoute) {
   const lid = 'mrnl' + (++_mrnLineSeq);
   const fld = (...args) => `<div class="fld">${field(...args)}</div>`;
   const routeVal = defRoute || (defSrc === 'local_purchase' ? 'local_purchase' : (defSrc === 'head_office' ? 'head_office' : 'main_store'));
   return `<div class="mrnline" data-lid="${lid}">
-    <div class="mrnline-h"><span class="mrnline-n"></span><button type="button" class="sm danger mrnline-x" title="Remove this item">✕</button></div>
+    <div class="mrnline-h">
+      <span class="mrnline-n"></span>
+      <span id="${lid}_pnbadge" style="margin-left:8px"><span class="badge amber">⏳ Pending Mapping</span></span>
+      <div class="spacer"></div>
+      <button type="button" class="sm danger mrnline-x" title="Remove this item">✕</button>
+    </div>
     <div style="position:relative">
-      <label>Item</label>
-      <input type="text" name="ldesc" id="${lid}_q" autocomplete="off" placeholder="Search the item catalogue, or type a new item…">
+      <label>Stock Item (Search by Part Number, Item Name, Category, or OEM code)</label>
+      <input type="text" name="ldesc" id="${lid}_q" autocomplete="off" placeholder="e.g. FLT-0012, C-1121, 15W40, Brake Pad… or type if Part No. unknown">
       <input type="hidden" name="litem">
-      <div id="${lid}_menu" style="position:absolute;z-index:60;left:0;right:0;top:100%;background:var(--surface);border:1px solid var(--border);border-radius:8px;box-shadow:var(--shadow);max-height:220px;overflow:auto;display:none"></div>
-      <div class="muted" id="${lid}_hint" style="font-size:11px;margin-top:2px">Pick one from the catalogue, or just type a new item.</div>
+      <input type="hidden" name="lstockid">
+      <input type="hidden" name="lpartno">
+      <input type="hidden" name="lmapstatus" value="PENDING_MAPPING">
+      <div id="${lid}_menu" style="position:absolute;z-index:60;left:0;right:0;top:100%;background:var(--surface);border:1px solid var(--border);border-radius:8px;box-shadow:var(--shadow);max-height:250px;overflow:auto;display:none"></div>
+      <div class="muted" id="${lid}_hint" style="font-size:11.5px;margin-top:3px">Pick from Stock Master to link its unique Part Number &amp; live Available Stock, or type freely to flag for storekeeper mapping.</div>
     </div>
     <div class="fgrid" style="margin-top:6px">
       ${fld('Qty', 'lqty', { type: 'number', value: 1 })}
@@ -15007,30 +15069,71 @@ function mrnLineHtml(defSrc, defRoute) {
       ${fld('Supply Route', 'lroute', { type: 'select', options: SUPPLY_ROUTE_OPTS, value: routeVal })}
       <div class="fld">${categoryPickerHtml({ label: 'Category', name: 'lcat' })}</div>
     </div>
-    <label style="display:flex;gap:8px;align-items:center;flex-direction:row;font-weight:400;margin-top:6px"><input type="checkbox" name="lnew" style="width:auto"> Add this as a new catalogue item</label>
+    <div style="display:flex;gap:14px;align-items:center;flex-wrap:wrap;margin-top:6px">
+      <label style="display:flex;gap:6px;align-items:center;flex-direction:row;font-weight:400;margin:0"><input type="checkbox" name="lnew" style="width:auto"> Add to catalogue if new</label>
+      <label style="display:flex;gap:6px;align-items:center;flex-direction:row;font-weight:400;margin:0"><input type="checkbox" name="lnonstock" style="width:auto"> Direct Purchase / Non-Stock</label>
+      <input type="text" name="lnonreason" placeholder="Reason for Non-Stock…" style="display:none;max-width:260px;padding:4px 8px;font-size:12px">
+    </div>
   </div>`;
 }
 function wireMrnLine(row) {
   const lid = row.dataset.lid;
   const input = qs('#' + lid + '_q', row), menu = qs('#' + lid + '_menu', row), hint = qs('#' + lid + '_hint', row);
-  const hItem = qs('input[name=litem]', row), unit = qs('input[name=lunit]', row), isNew = qs('input[name=lnew]', row);
+  const pnBadgeEl = qs('#' + lid + '_pnbadge', row);
+  const hItem = qs('input[name=litem]', row), hStockId = qs('input[name=lstockid]', row), hPartNo = qs('input[name=lpartno]', row), hMapSt = qs('input[name=lmapstatus]', row);
+  const unit = qs('input[name=lunit]', row), isNew = qs('input[name=lnew]', row);
+  const isNonStock = qs('input[name=lnonstock]', row), nonReason = qs('input[name=lnonreason]', row);
   wireCategoryPickers(row);
+
+  const syncBadge = () => {
+    if (isNonStock && isNonStock.checked) {
+      hMapSt.value = 'NON_STOCK';
+      hStockId.value = '';
+      hPartNo.value = '';
+      if (nonReason) nonReason.style.display = '';
+      pnBadgeEl.innerHTML = '<span class="badge blue">Non-Stock (Direct Purchase)</span>';
+      return;
+    }
+    if (nonReason) nonReason.style.display = 'none';
+    if (hStockId.value && hPartNo.value) {
+      hMapSt.value = 'MAPPED';
+      pnBadgeEl.innerHTML = `<span class="stamp" style="background:#ecfdf5;color:#065f46;border:1px solid #a7f3d0;font-family:monospace;font-weight:700">✓ ${esc(hPartNo.value)}</span>`;
+    } else {
+      hMapSt.value = 'PENDING_MAPPING';
+      pnBadgeEl.innerHTML = '<span class="badge amber">⏳ Pending Mapping</span>';
+    }
+  };
+  if (isNonStock) isNonStock.onchange = syncBadge;
+
   let deb;
   const close = () => { menu.style.display = 'none'; };
   input.oninput = () => {
-    hItem.value = ''; // typing invalidates a prior pick
-    hint.textContent = 'New item — tick the box below to add it to the catalogue.';
+    hItem.value = '';
+    hStockId.value = '';
+    hPartNo.value = '';
+    if (!isNonStock || !isNonStock.checked) {
+      hint.innerHTML = '<span style="color:#b45309">⏳ Part number not selected — will be flagged <b>PENDING_MAPPING</b> for the storekeeper before issue.</span>';
+    }
+    syncBadge();
     clearTimeout(deb);
     deb = setTimeout(async () => {
       const q = input.value.trim();
       if (q.length < 2) return close();
       let rows = [];
-      try { rows = await api('/stores/items/search?q=' + encodeURIComponent(q) + '&limit=12'); } catch (e) { return; }
+      try { rows = await api('/stores/items/search?q=' + encodeURIComponent(q) + '&limit=15'); } catch (e) { return; }
       menu.innerHTML = rows.length
-        ? rows.map((r) => `<div class="mrnpick" data-id="${r.id || ''}" data-lube="${r.is_lubricant ? 1 : ''}" data-name="${esc(r.name)}" data-unit="${esc(r.unit || 'nos')}" data-cat="${r.category_id || ''}" style="padding:7px 10px;cursor:pointer;border-bottom:1px solid var(--border)">
-            <b>${esc(r.name)}</b>${r.item_no ? ` <span class="stamp">${esc(r.item_no)}</span>` : ''}${r.is_lubricant ? ' <span class="badge blue">oil book</span>' : ''}
-            <div class="muted" style="font-size:11px">${esc(catPath(r) || '')}${r.part_numbers ? ' · ' + esc(String(r.part_numbers).slice(0, 40)) : ''}${r.req_count ? ' · requested ' + num(r.req_count) + '×' : ''}</div></div>`).join('')
-        : '<div class="muted" style="padding:8px 10px">No catalogue match — it will be requested as typed.</div>';
+        ? rows.map((r) => {
+            const avail = Number(r.available_qty || 0);
+            const availBadge = `<span class="badge ${avail > 0 ? 'green' : 'amber'}" style="font-size:10.5px">Avail: ${num(avail)} ${esc(r.unit || 'nos')}</span>`;
+            const pnTag = r.part_number
+              ? `<span class="stamp" style="background:#ecfdf5;color:#065f46;border:1px solid #a7f3d0;font-family:monospace;font-weight:700">${esc(r.part_number)}</span>`
+              : `<span class="badge amber" style="font-size:10px">No Part No.</span>`;
+            return `<div class="mrnpick" data-id="${r.store_item_id || ''}" data-skid="${r.stock_item_id || ''}" data-pn="${esc(r.part_number || '')}" data-avail="${avail}" data-onhand="${Number(r.on_hand_qty || 0)}" data-res="${Number(r.reserved_qty || 0)}" data-lube="${r.is_lubricant ? 1 : ''}" data-name="${esc(r.name)}" data-unit="${esc(r.unit || 'nos')}" data-cat="${r.category_id || ''}" style="padding:7px 10px;cursor:pointer;border-bottom:1px solid var(--border)">
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">${pnTag} <b>${esc(r.name)}</b> <span style="margin-left:auto">${availBadge}</span></div>
+              <div class="muted" style="font-size:11px;margin-top:2px">${esc(catPath(r) || r.category || r.section || '')}${r.oem_part_numbers ? ' · OEM: ' + esc(String(r.oem_part_numbers).slice(0, 48)) : ''} · On-Hand ${num(r.on_hand_qty || 0)} · Res ${num(r.reserved_qty || 0)}</div>
+            </div>`;
+          }).join('')
+        : '<div class="muted" style="padding:8px 10px">No Stock Master match — submit as <b>PENDING_MAPPING</b> so the storekeeper maps or creates a Part Number before issue.</div>';
       menu.style.display = 'block';
       qsa('.mrnpick', menu).forEach((it) => {
         it.onmousedown = (e) => {
@@ -15038,18 +15141,20 @@ function wireMrnLine(row) {
           clearTimeout(deb);
           input.value = it.dataset.name;
           hItem.value = it.dataset.id;
+          hStockId.value = it.dataset.skid;
+          hPartNo.value = it.dataset.pn;
+          if (isNonStock) isNonStock.checked = false;
           if (it.dataset.unit) unit.value = it.dataset.unit;
           if (it.dataset.cat) setCategoryPicker(row, it.dataset.cat);
-          // A lubricant's identity is its catalogue NAME — written exactly, it resolves to that
-          // product everywhere without anyone having to teach the system another spelling.
-          hint.textContent = it.dataset.lube
-            ? 'From the oil book — recorded against this exact lubricant, so it counts as oil stock.'
-            : 'Catalogue item — name, unit and category come from the catalogue.';
+          hint.innerHTML = it.dataset.pn
+            ? `<span style="color:#047857">✓ Linked to <b>${esc(it.dataset.pn)}</b> · Live Available Stock: <b>${num(it.dataset.avail)} ${esc(it.dataset.unit || 'nos')}</b> (On-Hand ${num(it.dataset.onhand)}, Reserved ${num(it.dataset.res)})</span>`
+            : `<span style="color:#b45309">⏳ Linked to stock item, but Part Number is unassigned — flagged <b>PENDING_MAPPING</b> until Part Number is assigned in Stock Master.</span>`;
           isNew.checked = false;
+          syncBadge();
           close();
         };
       });
-    }, 220);
+    }, 200);
   };
   input.onblur = () => setTimeout(close, 150);
 }
@@ -15121,7 +15226,7 @@ async function newMrnModal(opts = {}) {
     qs('#s', body).onclick = async () => {
       const d = formData(body);
       const val = (n) => qsa('[name=' + n + ']', body).map((e) => (e.type === 'checkbox' ? e.checked : e.value));
-      const descs = val('ldesc'), items = val('litem'), units = val('lunit');
+      const descs = val('ldesc'), items = val('litem'), stockIds = val('lstockid'), mapStatuses = val('lmapstatus'), nonReasons = val('lnonreason'), units = val('lunit');
       const qtys = val('lqty'), routes = val('lroute'), cats = val('lcat'), news = val('lnew');
       const t = getTarget();
       if (t.type === 'vehicle' && !t.asset_id && !t.asset) return toast('Pick the vehicle / machine this request is for', 'err');
@@ -15137,7 +15242,11 @@ async function newMrnModal(opts = {}) {
           const r = routes[i] || 'main_store';
           return {
             description: desc, unit: units[i] || 'nos', qty: qtys[i],
-            store_item_id: items[i] || undefined, create_item: news[i] || undefined,
+            store_item_id: items[i] || undefined,
+            stock_item_id: stockIds[i] || undefined,
+            mapping_status: mapStatuses[i] || undefined,
+            non_stock_reason: nonReasons[i] || undefined,
+            create_item: news[i] || undefined,
             supply_route: r,
             purchase_source: r === 'head_office' ? 'head_office' : (r === 'local_purchase' ? 'local_purchase' : undefined),
             category_id: cats[i] || undefined,
@@ -15227,6 +15336,11 @@ function newIssueModal(onDone, prefill) {
     const code = prefill.mrn_no ? 'MRN ' + prefill.mrn_no : (prefill.grn_no ? 'GRN ' + prefill.grn_no : 'GRN #' + prefill.grn_id);
     lines.push({
       grn_id: prefill.grn_id,
+      mrn_line_id: prefill.mrn_line_id || null,
+      stock_item_id: prefill.stock_item_id || null,
+      part_number: prefill.part_number || null,
+      mapping_status: prefill.part_number ? 'MAPPED' : (prefill.mapping_status || 'PENDING_MAPPING'),
+      non_stock_reason: prefill.non_stock_reason || '',
       id: 'grn' + prefill.grn_id,
       code,
       name: prefill.description,
@@ -15258,25 +15372,41 @@ function newIssueModal(onDone, prefill) {
       <div id="ni-recv" class="ni-recv"></div>
     </div>
 
-    <div class="istep" style="margin-top:14px"><span class="istep-n">3</span> Or pick from the catalogue — which section?</div>
+    <div class="istep" style="margin-top:14px"><span class="istep-n">3</span> Or pick from Stock Master — search by Part Number, Name, or OEM code</div>
     <div class="pill-row" id="ni-secs">
       ${ISSUE_SECTIONS.map((s) => `<button type="button" class="sm${s.key === '' ? ' primary' : ''}" data-sec="${s.key}">${esc(s.label)}</button>`).join('')}
     </div>
 
-    <input type="search" id="ni-q" autocomplete="off" placeholder="Item code, name, part number, or an MRN number — e.g. C-1121, grease, 141636…">
+    <input type="search" id="ni-q" autocomplete="off" placeholder="Part Number, OEM code, item name, or MRN — e.g. FLT-0001, C-1121, 15W40…">
     <div id="ni-res" class="ni-res"></div>
 
-    <div class="istep" style="margin-top:14px"><span class="istep-n">4</span> Issue these items</div>
+    <div class="istep" style="margin-top:14px"><span class="istep-n">4</span> Issue these items <span class="muted" style="font-weight:400;font-size:12px">(every stock line must be linked to a unique Part Number or marked Direct / Non-Stock)</span></div>
+    <div id="ni-gate-banner" style="display:none;margin-bottom:8px;padding:8px 12px;border-radius:8px;background:rgba(245,158,11,0.12);border:1px solid #d97706;color:#92400e;font-size:12.5px"></div>
     <div id="ni-lines"></div>
 
     <div class="row" style="margin-top:10px">
-      <div class="fld">${field('Issue date', 'issue_date', { type: 'date', value: today })}</div>
-      <div class="fld">${field('Issued by', 'issued_by')}</div>
+      <div class="fld">${field('Issue date *', 'issue_date', { type: 'date', value: today })}</div>
+      <div class="fld">
+        <label>Recipient Name (Item Getting Person) *</label>
+        <input type="text" name="received_by" id="ni-recipient" list="ni-mech-list" value="${esc((prefill && prefill.received_by) || '')}" placeholder="Name of mechanic / fitter receiving item" autocomplete="off">
+        <datalist id="ni-mech-list"></datalist>
+      </div>
+      <div class="fld">${field('Issued by (Storekeeper)', 'issued_by', { value: (ME && (ME.fullName || ME.username)) || '' })}</div>
     </div>
-    <div style="margin-top:12px;text-align:right"><button class="primary" id="s">Record issue</button></div>`,
+    <div style="margin-top:12px;display:flex;align-items:center;gap:8px;justify-content:flex-end">
+      <span id="ni-grand-total" style="margin-right:auto;font-size:13.5px;font-weight:700"></span>
+      <button class="primary" id="s">Record Issue</button>
+    </div>`,
     (body, close) => {
       const getJob = wireJobPicker(body, 'nis-job', prefill);
       wireAssetPicker(body);
+      // Populate mechanic autocomplete for Recipient Name (item getting person)
+      api('/mechanics').then((mechs) => {
+        const dl = qs('#ni-mech-list', body);
+        if (dl && Array.isArray(mechs)) {
+          dl.innerHTML = mechs.map((m) => `<option value="${esc(m.name || m.full_name || '')}">`).join('');
+        }
+      }).catch(() => {});
       if (prefill && prefill.asset_id) {
         const hVeh = qs('#ni-veh input[type=hidden]', body);
         const inVeh = qs('#ni-veh .apick-input', body);
@@ -15284,6 +15414,7 @@ function newIssueModal(onDone, prefill) {
         if (inVeh) inVeh.value = prefill.vehicle || prefill.asset_code || '';
       }
       const res = qs('#ni-res', body), lineBox = qs('#ni-lines', body), q = qs('#ni-q', body);
+      const gateBanner = qs('#ni-gate-banner', body), grandEl = qs('#ni-grand-total', body), saveBtn = qs('#s', body);
 
       // -- step 1 toggle
       const setMode = (m) => {
@@ -15297,49 +15428,201 @@ function newIssueModal(onDone, prefill) {
       qs('#ni-mveh', body).onclick = () => setMode('vehicle');
       if (mode === 'vehicle') setMode('vehicle');
 
-      // -- step 4 line list
+      // -- step 4 line list with Strict Part Number Gate & Live Totals
       const drawLines = () => {
         if (!lines.length) {
           lineBox.innerHTML = '<div class="muted" style="padding:10px 2px">No items yet — search above and click one to add it.</div>';
+          gateBanner.style.display = 'none';
+          grandEl.textContent = '';
+          saveBtn.disabled = false;
           return;
         }
+        let grandTotal = 0;
+        let hasPriced = false;
+        let unmappedCount = 0;
+        let shortBlockedCount = 0;
+
         lineBox.innerHTML = `<table class="ni-tab"><thead><tr>
-            <th>Code</th><th>Item</th><th>Section</th><th class="r">Available</th>
-            <th class="r">Qty</th><th class="r">Unit price</th><th>Note</th><th></th></tr></thead><tbody>
+            <th>Part No.</th><th>Item &amp; Status</th><th class="r">Available</th>
+            <th class="r">Qty</th><th class="r">Unit price</th><th class="r">Total</th><th>Note</th><th></th></tr></thead><tbody>
           ${lines.map((l, i) => {
-          const short = l.qty > l.balance;
-          return `<tr>
-              <td><b>${esc(l.code)}</b></td>
-              <td>${esc(l.name)}${l.part_no && l.part_no !== l.name ? ` <span class="muted">· ${esc(l.part_no)}</span>` : ''}${l.grn_id ? ' <span class="badge blue" style="font-size:10px">from store</span>' : ''}</td>
-              <td>${esc(SECTION_LABEL[l.section] || l.section)}</td>
-              <td class="r${short ? ' warn' : ''}">${num(l.balance)}${l.unit ? ' ' + esc(l.unit) : ''}</td>
-              <td class="r"><input type="number" step="0.01" min="0" class="ni-qty" data-i="${i}" value="${l.qty}" style="width:78px;text-align:right"></td>
-              <td class="r"><input type="number" step="0.01" min="0" class="ni-price" data-i="${i}" value="${l.unit_price == null ? '' : l.unit_price}" style="width:96px;text-align:right"></td>
-              <td><input type="text" class="ni-note" data-i="${i}" value="${esc(l.note || '')}" placeholder="optional" style="width:130px"></td>
+          const isNonStock = l.mapping_status === 'NON_STOCK';
+          const isMapped = !!(l.stock_item_id && l.part_number) && !isNonStock;
+          const needsMapping = !isMapped && !isNonStock;
+          if (needsMapping) unmappedCount++;
+          const effectiveAvail = l.grn_id ? Number(l.balance || 0) : Number(l.on_hand_qty != null ? l.on_hand_qty : (l.balance || 0));
+          const strictShort = isMapped && l.effective_baseline_at && Number(l.qty || 0) > effectiveAvail + 0.0001;
+          if (strictShort) shortBlockedCount++;
+          const softShort = isMapped && !strictShort && Number(l.qty || 0) > effectiveAvail + 0.0001;
+          const lTot = l.unit_price != null && l.unit_price !== '' ? Math.round(Number(l.qty || 0) * Number(l.unit_price) * 100) / 100 : null;
+          if (lTot != null) { grandTotal += lTot; hasPriced = true; }
+
+          const pnCell = isMapped
+            ? `<span class="stamp" style="background:#ecfdf5;color:#065f46;border:1px solid #a7f3d0;font-family:monospace;font-weight:700">${esc(l.part_number)}</span>`
+            : (isNonStock
+              ? `<span class="badge blue">NON-STOCK</span>`
+              : `<span class="badge amber">⏳ Unmapped</span>`);
+
+          return `<tr style="${needsMapping ? 'background:rgba(245,158,11,0.08)' : (strictShort ? 'background:rgba(220,38,38,0.08)' : '')}">
+              <td style="white-space:nowrap">${pnCell}</td>
+              <td><b>${esc(l.name)}</b>${l.grn_id ? ` <span class="badge blue" style="font-size:10px">${esc(l.code || 'from receipt')}</span>` : ''}
+                ${isNonStock ? `<div class="muted" style="font-size:11px">Direct/Non-Stock: ${esc(l.non_stock_reason || '')} <a href="#" class="ni-unmark-non" data-i="${i}">change</a></div>` : ''}
+                ${needsMapping ? `<div style="margin-top:4px;display:flex;gap:4px;flex-wrap:wrap">
+                  <button type="button" class="sm primary ni-map-line" data-i="${i}">🔗 Map Part No.</button>
+                  <button type="button" class="sm ni-qc-line" data-i="${i}">➕ Quick-Create Stock Item</button>
+                  <button type="button" class="sm ni-non-line" data-i="${i}">🧾 Direct / Non-Stock</button>
+                </div>` : ''}
+              </td>
+              <td class="r${strictShort || softShort ? ' warn' : ''}">${isNonStock ? '<span class="muted">N/A</span>' : `${num(effectiveAvail)}${l.unit ? ' ' + esc(l.unit) : ''}`}</td>
+              <td class="r"><input type="number" step="0.01" min="0" class="ni-qty" data-i="${i}" value="${l.qty}" style="width:74px;text-align:right"></td>
+              <td class="r"><input type="number" step="0.01" min="0" class="ni-price" data-i="${i}" value="${l.unit_price == null ? '' : l.unit_price}" style="width:88px;text-align:right"></td>
+              <td class="r" style="font-weight:600;white-space:nowrap">${lTot != null ? money(lTot) : '—'}</td>
+              <td><input type="text" class="ni-note" data-i="${i}" value="${esc(l.note || '')}" placeholder="optional" style="width:115px"></td>
               <td><button type="button" class="sm danger ni-del" data-i="${i}">✕</button></td>
-            </tr>${short ? `<tr class="ni-warn"><td colspan="8">⚠ ${esc(l.code)} — issuing ${num(l.qty)} but only ${num(l.balance)} ${l.grn_id ? 'left on that receipt' : 'on record'}. It will be recorded anyway.</td></tr>` : ''}`;
+            </tr>${strictShort ? `<tr class="ni-warn"><td colspan="8" style="color:var(--danger,#dc2626);font-weight:600">⛔ ${esc(l.part_number)} — Physical On-Hand is ${num(effectiveAvail)} ${esc(l.unit || 'nos')}. Cannot issue ${num(l.qty)} (negative stock blocked).</td></tr>` : (softShort ? `<tr class="ni-warn"><td colspan="8">⚠ ${esc(l.part_number || l.code)} — issuing ${num(l.qty)} with ${num(effectiveAvail)} currently on record (not baselined yet).</td></tr>` : '')}`;
         }).join('')}
         </tbody></table>`;
+
+        grandEl.textContent = hasPriced ? `Grand Total: ${money(grandTotal)}` : '';
+
+        if (unmappedCount > 0 || shortBlockedCount > 0) {
+          const msgs = [];
+          if (unmappedCount > 0) msgs.push(`<b>${unmappedCount} line${unmappedCount === 1 ? '' : 's'}</b> must be mapped to a unique Stock Part Number (or marked Direct / Non-Stock) before issuing.`);
+          if (shortBlockedCount > 0) msgs.push(`<b>${shortBlockedCount} line${shortBlockedCount === 1 ? '' : 's'}</b> exceed live On-Hand stock.`);
+          gateBanner.innerHTML = '⛔ ' + msgs.join(' ');
+          gateBanner.style.display = 'block';
+          saveBtn.disabled = true;
+        } else {
+          gateBanner.style.display = 'none';
+          saveBtn.disabled = false;
+        }
+
         qsa('.ni-qty', lineBox).forEach((el) => { el.onchange = () => { lines[+el.dataset.i].qty = Number(el.value) || 0; drawLines(); }; });
-        qsa('.ni-price', lineBox).forEach((el) => { el.onchange = () => { lines[+el.dataset.i].unit_price = el.value === '' ? null : Number(el.value); }; });
+        qsa('.ni-price', lineBox).forEach((el) => { el.onchange = () => { lines[+el.dataset.i].unit_price = el.value === '' ? null : Number(el.value); drawLines(); }; });
         qsa('.ni-note', lineBox).forEach((el) => { el.onchange = () => { lines[+el.dataset.i].note = el.value; }; });
         qsa('.ni-del', lineBox).forEach((el) => { el.onclick = () => { lines.splice(+el.dataset.i, 1); drawLines(); }; });
+
+        qsa('.ni-map-line', lineBox).forEach((el) => {
+          el.onclick = () => {
+            const idx = +el.dataset.i;
+            const l = lines[idx];
+            if (!window.PartNumberUI) return;
+            PartNumberUI.openMapToStockModal({
+              mrnLineId: l.mrn_line_id || null,
+              description: l.name,
+              unit: l.unit,
+              unitPrice: l.unit_price,
+              onMapped: (res) => {
+                if (res.mode === 'NON_STOCK') {
+                  l.mapping_status = 'NON_STOCK';
+                  l.non_stock_reason = res.non_stock_reason;
+                  l.stock_item_id = null;
+                  l.part_number = null;
+                } else if (res.stock_item) {
+                  l.mapping_status = 'MAPPED';
+                  l.stock_item_id = res.stock_item.stock_item_id || res.stock_item.id;
+                  l.part_number = res.stock_item.part_number;
+                  l.on_hand_qty = res.stock_item.on_hand_qty;
+                  l.effective_baseline_at = res.stock_item.baseline_at;
+                  if (l.unit_price == null && res.stock_item.unit_price) l.unit_price = res.stock_item.unit_price;
+                }
+                drawLines();
+              },
+            });
+          };
+        });
+        qsa('.ni-qc-line', lineBox).forEach((el) => {
+          el.onclick = () => {
+            const idx = +el.dataset.i;
+            const l = lines[idx];
+            if (!window.PartNumberUI) return;
+            PartNumberUI.openQuickCreateStockModal({
+              name: l.name,
+              unit: l.unit,
+              unit_price: l.unit_price,
+            }, async (created) => {
+              if (l.mrn_line_id) {
+                try {
+                  await api(`/stores/mrn/line/${l.mrn_line_id}/map-stock`, {
+                    method: 'POST',
+                    body: { stock_item_id: created.stock_item_id || created.id },
+                  });
+                } catch (_) {}
+              }
+              l.mapping_status = 'MAPPED';
+              l.stock_item_id = created.stock_item_id || created.id;
+              l.part_number = created.part_number;
+              l.on_hand_qty = created.on_hand_qty;
+              l.effective_baseline_at = created.baseline_at;
+              drawLines();
+            });
+          };
+        });
+        qsa('.ni-non-line', lineBox).forEach((el) => {
+          el.onclick = async () => {
+            const idx = +el.dataset.i;
+            const l = lines[idx];
+            const reason = prompt(`Reason for issuing "${l.name}" as Direct Purchase / Non-Stock (no inventory deduction):`);
+            if (!reason || !reason.trim()) return;
+            if (l.mrn_line_id) {
+              try {
+                await api(`/stores/mrn/line/${l.mrn_line_id}/map-stock`, {
+                  method: 'POST',
+                  body: { mapping_status: 'NON_STOCK', non_stock_reason: reason.trim() },
+                });
+              } catch (e) { toast(e.message, 'err'); return; }
+            }
+            l.mapping_status = 'NON_STOCK';
+            l.non_stock_reason = reason.trim();
+            l.stock_item_id = null;
+            l.part_number = null;
+            drawLines();
+          };
+        });
+        qsa('.ni-unmark-non', lineBox).forEach((el) => {
+          el.onclick = (e) => {
+            e.preventDefault();
+            const l = lines[+el.dataset.i];
+            l.mapping_status = 'PENDING_MAPPING';
+            l.non_stock_reason = '';
+            drawLines();
+          };
+        });
       };
       drawLines();
 
       const addLine = (it) => {
-        const dup = lines.find((l) => (it.grn_id ? l.grn_id === it.grn_id : (!l.grn_id && l.id === it.id)));
-        if (dup) { dup.qty = Math.round((dup.qty + 1) * 100) / 100; toast(dup.code + ' — qty is now ' + num(dup.qty)); }
-        else lines.push({ ...it, qty: 1, note: '' });
+        const dup = lines.find((l) => (it.grn_id ? l.grn_id === it.grn_id : (!l.grn_id && (l.stock_item_id || l.id) === (it.stock_item_id || it.id))));
+        if (dup) { dup.qty = Math.round((dup.qty + 1) * 100) / 100; toast((dup.part_number || dup.code) + ' — qty is now ' + num(dup.qty)); }
+        else {
+          lines.push({
+            ...it,
+            stock_item_id: it.stock_item_id || (it.grn_id ? null : it.id),
+            part_number: it.part_number || null,
+            mapping_status: it.part_number ? 'MAPPED' : (it.mapping_status || 'PENDING_MAPPING'),
+            qty: 1,
+            note: '',
+          });
+        }
         drawLines();
       };
 
-      // A received line, shaped like a catalogue line so the basket treats both the same.
-      // `balance` is what is LEFT on that receipt, not the section balance — the storekeeper
-      // is handing over this specific delivery, not drawing from general stock.
       const fromReceipt = (r) => ({
-        grn_id: r.grn_id, id: 'grn' + r.grn_id, code: 'MRN ' + r.mrn_no, name: r.description,
-        section: r.section, unit: r.unit, unit_price: r.unit_price, balance: r.remaining, part_no: null,
+        grn_id: r.grn_id,
+        mrn_line_id: r.mrn_line_id || null,
+        stock_item_id: r.stock_item_id || null,
+        part_number: r.part_number || null,
+        mapping_status: r.part_number ? 'MAPPED' : (r.mapping_status || 'PENDING_MAPPING'),
+        non_stock_reason: r.non_stock_reason || '',
+        id: 'grn' + r.grn_id,
+        code: 'MRN ' + r.mrn_no,
+        name: r.description,
+        section: r.section,
+        unit: r.unit,
+        unit_price: r.unit_price,
+        balance: r.remaining,
+        on_hand_qty: r.stock_on_hand != null ? r.stock_on_hand : r.remaining,
+        part_no: r.part_number || r.received_part_no || null,
       });
 
       // -- step 2: what is already in store for this vehicle
@@ -15378,6 +15661,7 @@ function newIssueModal(onDone, prefill) {
         }
         recvBox.innerHTML = rows.map((r, i) => `<div class="ni-hit${r.remaining <= 0 ? ' done' : ''}" data-i="${i}">
             <span class="ni-mrn">${esc(r.mrn_no || '')}</span>
+            ${r.part_number ? `<span class="stamp" style="background:#ecfdf5;color:#065f46;border:1px solid #a7f3d0;font-family:monospace;font-size:11px;font-weight:700">${esc(r.part_number)}</span> ` : '<span class="badge amber" style="font-size:10px">Unmapped</span> '}
             ${esc(r.description)}
             <span class="muted"> · ${esc(String(r.received_date || '').slice(0, 10))}${r.source ? ' · ' + esc(r.source) : ''}</span>
             <span class="ni-bal${r.remaining > 0 ? ' ok' : ''}">${r.remaining <= 0 ? 'all issued' : num(r.remaining) + ' of ' + num(r.qty) + ' left'}${r.unit_price != null ? ' · ' + money(r.unit_price) : ''}</span>
@@ -15423,9 +15707,10 @@ function newIssueModal(onDone, prefill) {
             <span class="ni-bal ok">${num(r.remaining)} of ${num(r.qty)} left${r.unit_price != null ? ' · ' + money(r.unit_price) : ''}</span>
           </div>`).join('');
         const itemHtml = items.map((r, i) => `<div class="ni-hit" data-i="${i}">
-            <b>${esc(r.code)}</b> ${esc(r.name)}${r.part_no && r.part_no !== r.name ? ` <span class="muted">· ${esc(r.part_no)}</span>` : ''}
+            ${r.part_number ? `<span class="stamp" style="background:#ecfdf5;color:#065f46;border:1px solid #a7f3d0;font-family:monospace;font-weight:700">${esc(r.part_number)}</span>` : '<span class="badge amber" style="font-size:10px">No Part No.</span>'}
+            <b>${esc(r.name)}</b>${r.oem_part_numbers ? ` <span class="muted">· OEM: ${esc(String(r.oem_part_numbers).slice(0, 35))}</span>` : ''}
             <span class="muted"> · ${esc(SECTION_LABEL[r.section] || r.section)}</span>
-            <span class="ni-bal${r.balance > 0 ? ' ok' : ''}">${num(r.balance)}${r.unit ? ' ' + esc(r.unit) : ''}</span>
+            <span class="ni-bal${Number(r.available_qty || 0) > 0 ? ' ok' : ''}">Avail: ${num(r.available_qty != null ? r.available_qty : r.balance)}${r.unit ? ' ' + esc(r.unit) : ''}</span>
           </div>`).join('');
         res.innerHTML = (recv.length ? `<div class="ni-grp">On MRN ${esc(term)} — in store</div>${recvHtml}` : '')
           + (items.length ? `${recv.length ? '<div class="ni-grp">Catalogue</div>' : ''}${itemHtml}` : '');
@@ -15444,7 +15729,12 @@ function newIssueModal(onDone, prefill) {
       // -- submit
       qs('#s', body).onclick = async () => {
         const d = formData(body);
-        const payload = { issue_date: d.issue_date, issued_by: d.issued_by };
+        const receivedBy = String(d.received_by || '').trim();
+        if (!receivedBy) {
+          qs('#ni-recipient', body)?.focus();
+          return toast('Enter Recipient Name (item getting person)', 'err');
+        }
+        const payload = { issue_date: d.issue_date, issued_by: d.issued_by, received_by: receivedBy };
         let where = '';
         if (mode === 'job') {
           const j = getJob();
@@ -15456,9 +15746,18 @@ function newIssueModal(onDone, prefill) {
         }
         const use = lines.filter((l) => l.qty > 0);
         if (!use.length) return toast('Add at least one item to issue', 'err');
-        payload.lines = use.map((l) => (l.grn_id
-          ? { grn_id: l.grn_id, qty: l.qty, unit_price: l.unit_price, note: l.note }
-          : { stock_item_id: l.id, qty: l.qty, unit_price: l.unit_price, note: l.note }));
+        payload.lines = use.map((l) => ({
+          grn_id: l.grn_id || undefined,
+          mrn_line_id: l.mrn_line_id || undefined,
+          stock_item_id: l.mapping_status === 'NON_STOCK' ? undefined : (l.stock_item_id || (!l.grn_id ? l.id : undefined)),
+          mapping_status: l.mapping_status || undefined,
+          non_stock_reason: l.non_stock_reason || undefined,
+          description: l.name,
+          unit: l.unit,
+          qty: l.qty,
+          unit_price: l.unit_price,
+          note: l.note,
+        }));
 
         const btn = qs('#s', body);
         btn.disabled = true;
@@ -23544,7 +23843,7 @@ async function stockPanel(host, section, opts = {}) {
 // Every kind of stock in one view — Parts & general, Lubricants, Filters, Tyres, Batteries — each
 // with its value, reorder level, last count and history (the shared stock panel above). Each kind
 // keeps its older book (catalogue, oil book, filter price book, battery register) one click away.
-const STOCK_KINDS = [['overview', '📊 Overview'], ['general', '🔩 Parts & general'], ['oil', '🛢️ Lubricants'],
+const STOCK_KINDS = [['overview', '📊 Overview'], ['partmaster', '🏷️ Part Number Master'], ['general', '🔩 Parts & general'], ['oil', '🛢️ Lubricants'],
   ['filter', '🧰 Filters'], ['tyre', '🛞 Tyres'], ['battery', '🔋 Batteries']];
 const KIND_LABEL = { all: 'All kinds', general: 'Parts & general', oil: 'Lubricants', filter: 'Filters', tyre: 'Tyres', battery: 'Batteries' };
 const STOCK_BOOKS = {
@@ -23582,6 +23881,7 @@ async function storesStock(body, sp) {
   qsa('[data-kind]', body).forEach((b) => { b.onclick = () => { location.hash = '#/stores?tab=stock' + (b.dataset.kind === 'overview' ? '' : '&kind=' + b.dataset.kind); }; });
   const host = qs('#stk-main', body);
   if (kind === 'overview') return stockOverview(host);
+  if (kind === 'partmaster' && window.PartNumberUI) return PartNumberUI.renderStockPartMaster(host, sp);
   if (sub && books.some(([k]) => k === sub)) {
     host.innerHTML = `<div class="toolbar" style="margin:0 0 8px"><a class="btn sm" href="#/stores?tab=stock&kind=${kind}">← ${esc(KIND_LABEL[kind])}: stock</a></div><div id="stk-book"></div>`;
     const bk = qs('#stk-book', host);
@@ -23614,6 +23914,16 @@ async function stockOverview(host) {
           <option value="all" ${store ? '' : 'selected'}>All stores</option>
           ${(d.stores || []).map((x) => `<option value="${x.id}" ${store && store.id === x.id ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select>`}
     </div>` : ''}
+    <div class="card" style="margin:0 0 10px;padding:10px 14px;display:flex;align-items:center;gap:10px;flex-wrap:wrap;border-left:4px solid var(--primary,#0f766e)">
+      <div>
+        <b>🏷️ Unique Part Number Master &amp; Live Bin Cards</b>
+        <div class="muted" style="font-size:12px">Assign unique category-prefix Part Numbers (<code>FLT-</code>, <code>LUB-</code>, <code>HYD-</code>, <code>ENG-</code>, <code>ELC-</code>, <code>CON-</code>), inspect immutable Bin Cards, and set Opening Stock Baselines.</div>
+      </div>
+      <div class="spacer"></div>
+      <a class="btn sm primary" href="#/stores?tab=stock&kind=partmaster">🏷️ Open Part Number Master</a>
+      <button class="sm" id="ov-open-baseline">📦 Opening Stock Audit</button>
+      <button class="sm" id="ov-open-unmapped">⚠ Unmapped MRN Queue</button>
+    </div>
     <p class="muted" style="margin:0 0 8px">All stock: <b>${money(total)}</b>${waiting ? ` · <a href="#/stores?tab=counts&status=open">${d.counts.counting} stock take(s) being counted, ${d.counts.submitted} waiting for head office</a>` : ''}</p>
     <div class="grid section">${STOCK_KINDS.map(([s]) => d.kinds.find((k) => k.section === s)).filter(Boolean).map((k) => `<a class="card stat" href="#/stores?tab=stock&kind=${k.section}" style="text-decoration:none">
         <span class="l" style="font-weight:600;color:inherit">${esc(KIND_LABEL[k.section])}</span>
@@ -23625,6 +23935,8 @@ async function stockOverview(host) {
     <h3 style="margin:14px 0 6px">Reorder &amp; restock</h3>
     <div id="ov-cockpit"></div>`;
   if (qs('#ov-store', host)) qs('#ov-store', host).onchange = (e) => { STOCK_STORE = e.target.value; stockOverview(host); };
+  if (qs('#ov-open-baseline', host) && window.PartNumberUI) qs('#ov-open-baseline', host).onclick = () => PartNumberUI.openOpeningBaselineModal(null, STOCK_STORE || null, () => stockOverview(host));
+  if (qs('#ov-open-unmapped', host) && window.PartNumberUI) qs('#ov-open-unmapped', host).onclick = () => PartNumberUI.openUnmappedMrnQueueModal(() => stockOverview(host));
   renderStockCockpitSection(qs('#ov-cockpit', host));
 }
 
