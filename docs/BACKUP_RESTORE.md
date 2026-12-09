@@ -1,6 +1,20 @@
-# SQLite Backup & Restore Guide
+# Database Backup & Restore Guide
 
-## Backup Mechanism
+## PostgreSQL Backup and Restore
+
+For PostgreSQL deployments, install the PostgreSQL client tools and set `DATABASE_URL`.
+
+```bash
+# Create a compressed, checksummed logical backup
+scripts/pg-backup-restore.sh backup
+
+# Restore into the configured PostgreSQL database (destructive)
+scripts/pg-backup-restore.sh restore backups/workshopone-<timestamp>.dump
+```
+
+Use `deploy/docker-compose.postgres.yml` for the pinned PostgreSQL 16 deployment.
+
+## SQLite Backup Mechanism
 
 WorkshopOne ERP's backup module (`src/lib/backup.js`) creates timestamped, non-destructive snapshots using SQLite's online `.backup()` API:
 

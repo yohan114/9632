@@ -1,5 +1,9 @@
 'use strict';
 
+if (process.env.DB_CLIENT === 'postgres' || process.env.DATABASE_URL) {
+  throw new Error('PostgreSQL runtime is not available through the legacy synchronous db API yet. Run npm run migrate and the cutover tool only; application runtime conversion is pending.');
+}
+
 const fs = require('fs');
 const path = require('path');
 const Database = require('better-sqlite3');

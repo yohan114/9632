@@ -68,6 +68,8 @@ const config = {
   port: int('PORT', 3000),
   host: process.env.HOST || '0.0.0.0', // bind all interfaces so the LAN can reach it
   dbPath: path.resolve(ROOT, process.env.DB_PATH || './data/workshopone_merged.db'),
+  dbClient: String(process.env.DB_CLIENT || (process.env.DATABASE_URL ? 'postgres' : 'sqlite')).toLowerCase(),
+  databaseUrl: process.env.DATABASE_URL || null,
   // NOT USED, and deliberately left saying so. A session token is 32 random bytes from
   // crypto.randomBytes stored server-side in `sessions` — nothing is signed, so there is no secret
   // to keep. The deployment notes used to tell you to change this before go-live, which sent you
