@@ -2,9 +2,6 @@ name: WorkshopOne CI
 
 on:
   push:
-    branches:
-      - main
-      - 'claude/**'
   pull_request:
 
 jobs:
@@ -36,3 +33,30 @@ jobs:
 
       - name: Run full test suite
         run: npm test
+
+  hydraulic-frontend:
+    name: Hydraulic Frontend Typecheck & Build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: hydraulic-frontend
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+          cache-dependency-path: hydraulic-frontend/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: TypeScript typecheck
+        run: npx tsc --noEmit
+
+      - name: Build frontend
+        run: npm run build
