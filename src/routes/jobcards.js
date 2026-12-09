@@ -23,6 +23,7 @@ const emitter = require('../lib/emitter');
 const standIn = require('../lib/stand_in');
 const adminInterchange = require('../lib/admin_interchange');
 const siteAttribution = require('../lib/site_attribution');
+const chainPipeline = require('../lib/chain_pipeline');
 const jobInspections = require('../lib/job_inspections');
 
 const router = express.Router();
@@ -750,6 +751,7 @@ router.get(
 router.post(
   '/:id/transition',
   requireAuth,
+  chainPipeline.idempotencyGuard('job_transition'),
   mustOwn,
   asyncHandler((req, res) => {
     const id = toInt(req.params.id);
@@ -859,7 +861,12 @@ router.post(
           break;
       }
 
-      run(`UPDATE job_cards SET ${sets.join(', ')} WHERE id = ?`, ...params, id);
+      const updated = run(`UPDATE job_cards SET ${sets.join(', ')} WHERE id = ? AND status = ?`, ...params, id, job.status);
+      if (updated.changes !== 1) {
+        const err = new Error('Job is already closed or its state changed; reload and try again.');
+        err.status = 409;
+        throw err;
+      }
 
       if (target === 'CLOSED') {
         costing.snapshotJobCost(id);

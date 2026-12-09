@@ -17,6 +17,7 @@ const { get, all, run, tx } = require('../db');
 const mechanics = require('./mechanics');
 const costing = require('./costing');
 const ExcelJS = require('exceljs');
+const money = require('./money');
 
 const DEFAULT_OVERHEADS = {
   electricity_cost: 60000.0,
@@ -55,7 +56,7 @@ function ensureOverheadsTable() {
 }
 
 function round2(v) {
-  return Math.round((Number(v) || 0) * 100) / 100;
+  return money.round(v);
 }
 
 function getDaysInMonth(year, month) {

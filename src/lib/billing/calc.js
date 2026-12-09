@@ -18,6 +18,7 @@
 const BILLING_MODES = ['hourly', 'perkm', 'perday', 'monthly', 'flat'];
 const RATE_BASES = ['fw', 'w', 'd']; // fw = Fully Wet, w = Wet, d = Dry / Dry with Driver
 const WORKING_DAYS_PER_MONTH = 25;
+const money = require('../money');
 
 function defaultMinUnitsForMode(mode, workingDays = WORKING_DAYS_PER_MONTH) {
   const m = normalizeUnitMode(mode);
@@ -84,7 +85,7 @@ function computeTotals(input) {
   const vatRate = input.vatRate !== undefined ? Number(input.vatRate) : 0;
 
   const billableUnits = Math.max(actual, minimum);
-  const rentalAmountCents = fuelOnly ? 0 : Math.round(billableUnits * rate);
+  const rentalAmountCents = fuelOnly ? 0 : money.applyFraction(Math.round(rate), billableUnits);
 
   // E&C supplies fuel whenever fuel is included/recharged (Fully Wet or Wet).
   // On Dry / Dry with Driver, the customer self-fuels, so fuel is not billed.
@@ -115,9 +116,9 @@ function computeTotals(input) {
 
   const netRentalAmountCents = Math.max(0, rentalAmountCents - breakdownDeductCents);
   const subtotalCents = Math.max(0, netRentalAmountCents + fuelChargedCents);
-  const ssclCents = Math.round(subtotalCents * ssclRate);
+  const ssclCents = money.applyFraction(subtotalCents, ssclRate);
   const preVatCents = subtotalCents + ssclCents;
-  const vatCents = Math.round(preVatCents * vatRate);
+  const vatCents = money.applyFraction(preVatCents, vatRate);
   const grandTotalCents = preVatCents + vatCents;
 
   return {
@@ -147,7 +148,7 @@ function calculateRentalBill(input) {
   const rate = Number(input.rateCents) || 0;
   const fuelLitres = Number(input.fuelLitres) || 0;
   const fuelPrice = Number(input.fuelPriceCents) || 34100;
-  const fuelCost = Math.round(fuelLitres * fuelPrice);
+  const fuelCost = money.applyFraction(Math.round(fuelPrice), fuelLitres);
   const ssclRate = input.ssclRate !== undefined ? Number(input.ssclRate) : 0.025;
   const vatRate = input.vatRate !== undefined ? Number(input.vatRate) : 0.18;
   const breakdownDays = Math.max(0, Number(input.breakdownDays) || 0);
@@ -213,7 +214,7 @@ function centsToLkr(cents) {
 
 /** Convert decimal Rupees to integer LKR cents */
 function lkrToCents(lkr) {
-  return Math.round((Number(lkr) || 0) * 100);
+  return money.toCents(lkr);
 }
 
 /** Human-readable unit label */

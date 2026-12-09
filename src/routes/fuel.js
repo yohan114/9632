@@ -18,6 +18,7 @@ const fuelStock = require('../lib/fuel/stock');
 const v2Engine = require('../lib/fuel/v2_engine');
 const transportRequests = require('../lib/fuel/transport_requests');
 const tankTransfers = require('../lib/fuel/tank_transfers');
+const chainPipeline = require('../lib/chain_pipeline');
 const fuelScope = require('../lib/fuel/scope');
 const ceypetcoSync = require('../lib/fuel/ceypetco_sync');
 const fuelReprice = require('../lib/fuel/reprice');
@@ -1012,6 +1013,7 @@ router.get(
 router.post(
   '/tank-transfers',
   requireAuth,
+  chainPipeline.idempotencyGuard('fuel_transfer_create'),
   fuelScope.requireFuelAccess({
     sections: ['fuel_transport', 'fuel', 'fuel_tanks'],
     level: 'add',
@@ -1034,6 +1036,7 @@ router.post(
 router.post(
   '/tank-transfers/:id/review',
   requireAuth,
+  chainPipeline.idempotencyGuard('fuel_transfer_review'),
   fuelScope.requireFuelAccess({
     sections: ['fuel_transport', 'fuel', 'fuel_tanks'],
     level: 'edit',
@@ -1056,6 +1059,7 @@ router.post(
 router.post(
   '/tank-transfers/:id/dispatch',
   requireAuth,
+  chainPipeline.idempotencyGuard('fuel_transfer_dispatch'),
   fuelScope.requireFuelAccess({
     sections: ['fuel', 'fuel_tanks', 'fuel_transport'],
     level: 'add',
@@ -1083,6 +1087,7 @@ router.post(
 router.post(
   '/tank-transfers/:id/receive',
   requireAuth,
+  chainPipeline.idempotencyGuard('fuel_transfer_receive'),
   fuelScope.requireFuelAccess({
     sections: ['fuel', 'fuel_tanks', 'fuel_transport'],
     level: 'add',
@@ -1110,6 +1115,7 @@ router.post(
 router.post(
   '/tank-transfers/:id/cancel',
   requireAuth,
+  chainPipeline.idempotencyGuard('fuel_transfer_cancel'),
   fuelScope.requireFuelAccess({
     sections: ['fuel_transport', 'fuel', 'fuel_tanks'],
     level: 'add',

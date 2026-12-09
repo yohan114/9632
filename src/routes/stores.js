@@ -645,6 +645,9 @@ router.post('/items/:id/txn', requireCap('stores.items.txn'), asyncHandler((req,
     const si = get('SELECT unit_cost FROM store_items WHERE id = ?', itemId);
     if (si && si.unit_cost != null && si.unit_cost > 0) txnPrice = si.unit_cost;
   }
+  if (b.txn_type === 'issue' && balanceAfter < 0 && !b.allow_negative_override) {
+    return res.status(409).json({ error: `Insufficient stock for ${item.name}. Available: ${prev}, requested: ${qtyMag}.` });
+  }
   const result = tx(() => {
     const storeId = stores.forEntry(req.user, toInt(b.job_id), b.txn_date);
     const info = run(
@@ -4181,13 +4184,7 @@ router.post('/stock-issue', requireCap('stores.stock_issue'), asyncHandler((req,
   let minNo = clean(b.min_no);
   if (!minNo) minNo = 'MIN-' + nextMinNo();
   const purposeText = clean(b.purpose) || landedOn || (jobId ? `Job Card ${jobId}` : 'Store Issue');
-  const minInfo = run(
-    `INSERT INTO min_notes (min_no, issue_date, asset_id, job_id, purpose, requested_by, approved_by, received_by, status)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    minNo, issueDate, assetId, jobId, purposeText,
-    issuedBy || req.user.fullName || req.user.username, 'Store Supervisor', clean(b.received_by) || issuedBy || req.user.fullName || 'Recipient', 'issued'
-  );
-  const minId = minInfo.lastInsertRowid;
+  let minId;
 
   const done = [];
   const warnings = [];
@@ -4301,6 +4298,14 @@ router.post('/stock-issue', requireCap('stores.stock_issue'), asyncHandler((req,
   };
 
   tx(() => {
+    const minInfo = run(
+      `INSERT INTO min_notes (min_no, issue_date, asset_id, job_id, purpose, requested_by, approved_by, received_by, status)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      minNo, issueDate, assetId, jobId, purposeText,
+      issuedBy || req.user.fullName || req.user.username, 'Store Supervisor', clean(b.received_by) || issuedBy || req.user.fullName || 'Recipient', 'issued'
+    );
+    minId = minInfo.lastInsertRowid;
+
     for (const ln of lines) {
       const qty = toNum(ln.qty, 0);
       if (!(qty > 0)) continue;

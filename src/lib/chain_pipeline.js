@@ -395,6 +395,8 @@ function idempotencyGuard(actionName = 'stores_op') {
     }
 
     const userId = req.user ? req.user.id : null;
+    // Keep only recent keys; expired entries must not permanently block a retried operation.
+    run("DELETE FROM idempotency_keys WHERE created_at < datetime('now', '-7 days')");
     const existing = get('SELECT * FROM idempotency_keys WHERE key = ?', key);
 
     if (existing) {
