@@ -2,3 +2,4 @@ export * from './auth';
 export * from './models';
 export * from './dashboard';
 export * from './jobcards';
+export * from './stores';

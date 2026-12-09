@@ -5,7 +5,7 @@ import type { HomeDashboardDto } from '@workshopone/shared-types';
 import { workshopRequest } from '../api/workshopClient';
 
 const lkr = new Intl.NumberFormat('en-LK', { style: 'currency', currency: 'LKR', maximumFractionDigits: 2 });
-const legacy = (hash: string) => `/#/${hash.replace(/^#?\/?/, '')}`;
+const legacy = (hash: string) => `/app/#/${hash.replace(/^#?\/?/, '')}`;
 
 function Card({ title, value, note, icon: Icon, href }: { title: string; value: string | number; note: string; icon: React.ComponentType<{ className?: string }>; href: string }) {
   return <a href={href} className="group rounded-2xl border border-slate-200 bg-white p-5 shadow-sm transition hover:-translate-y-0.5 hover:shadow-md dark:border-slate-700 dark:bg-slate-900">
