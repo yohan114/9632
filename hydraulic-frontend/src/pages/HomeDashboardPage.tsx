@@ -26,14 +26,14 @@ export const HomeDashboardPage: React.FC = () => {
   return <div className="space-y-8">
     <header><p className="text-sm font-semibold uppercase tracking-wide text-indigo-700 dark:text-indigo-300">WorkshopOne</p><h1 className="mt-1 text-3xl font-bold text-slate-950 dark:text-white">Home Dashboard</h1><p className="mt-2 text-slate-500 dark:text-slate-400">A read-only view of today’s work and items needing attention.</p></header>
     <section aria-label="Key indicators" className="grid gap-4 sm:grid-cols-2 xl:grid-cols-5">
-      <Card title="Open jobs" value={openJobs} note={statusLabels} icon={Wrench} href={legacy('jobs')} />
-      <Card title="Awaiting price" value={awaiting} note="Unpriced lines blocking job closure" icon={ClipboardList} href={legacy('jobs?tab=blockers')} />
+      <Card title="Open jobs" value={openJobs} note={statusLabels} icon={Wrench} href="/app#/jobs" />
+      <Card title="Awaiting price" value={awaiting} note="Unpriced lines blocking job closure" icon={ClipboardList} href="/app#/jobs" />
       <Card title="Low-stock lubricants" value={data.low_stock_oil.length} note="At or below reorder level" icon={Boxes} href={legacy('oil?tab=forecast')} />
       <Card title="Battery warranty alerts" value={data.batteries_warranty.length} note="Warranty ending within 60 days" icon={BatteryWarning} href={legacy('batteries')} />
       <Card title="This month’s project cost" value={lkr.format(costTotal)} note={`${data.month_cost_by_project.length} projects`} icon={AlertTriangle} href={legacy('reports')} />
     </section>
     <section className="grid gap-6 xl:grid-cols-2">
-      <div className="rounded-2xl border border-slate-200 bg-white p-5 dark:border-slate-700 dark:bg-slate-900"><div className="mb-4 flex items-center justify-between"><h2 className="text-lg font-semibold">Jobs by status</h2><a className="text-sm font-medium text-indigo-700 dark:text-indigo-300" href={legacy('jobs')}>Open jobs →</a></div>
+      <div className="rounded-2xl border border-slate-200 bg-white p-5 dark:border-slate-700 dark:bg-slate-900"><div className="mb-4 flex items-center justify-between"><h2 className="text-lg font-semibold">Jobs by status</h2><a className="text-sm font-medium text-indigo-700 dark:text-indigo-300" href="/app#/jobs">Open jobs →</a></div>
         {data.jobs_by_status.length ? <ul className="divide-y divide-slate-100 dark:divide-slate-800">{data.jobs_by_status.map((row) => <li key={row.status} className="flex justify-between py-3 text-sm"><span>{row.status.replace(/_/g, ' ')}</span><strong>{row.count}</strong></li>)}</ul> : <p className="text-sm text-slate-500">No job status data available for your permissions.</p>}
       </div>
       <div className="rounded-2xl border border-slate-200 bg-white p-5 dark:border-slate-700 dark:bg-slate-900"><div className="mb-4 flex items-center justify-between"><h2 className="text-lg font-semibold">Cost by project · this month</h2><a className="text-sm font-medium text-indigo-700 dark:text-indigo-300" href={legacy('reports')}>Reports →</a></div>

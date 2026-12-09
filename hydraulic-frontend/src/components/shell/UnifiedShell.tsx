@@ -3,6 +3,7 @@ import { Activity, AlertTriangle, Boxes, BriefcaseBusiness, ClipboardList, FileT
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { HomeDashboardPage } from '../../pages/HomeDashboardPage';
 import { NeedsAttentionPage } from '../../pages/NeedsAttentionPage';
+import { JobCardsPage } from '../../pages/JobCardsPage';
 import { UnifiedAuthProvider, useUnifiedAuth, type ShellRole } from './UnifiedAuthContext';
 
 const queryClient = new QueryClient({ defaultOptions: { queries: { retry: 1, refetchOnWindowFocus: false } } });
@@ -43,15 +44,15 @@ const ShellBody: React.FC = () => {
   useEffect(() => { document.documentElement.classList.toggle('dark', dark); localStorage.setItem('wo-theme', dark ? 'dark' : 'light'); }, [dark]);
   useEffect(() => { setDrawerOpen(false); }, [route]);
   useEffect(() => {
-    const isReactRoute = route === '' || route === 'dashboard' || route === 'attention';
-    if (!isReactRoute && route) window.location.replace(`/#/${route}${window.location.hash.includes('?') ? window.location.hash.slice(window.location.hash.indexOf('?')) : ''}`);
+    const isReactRoute = route === '' || route === 'dashboard' || route === 'attention' || route === 'jobs' || route === 'jobs/new' || /^jobs\/\d+$/.test(route);
+    if (!isReactRoute && route) window.location.replace(`/app/#/${route}${window.location.hash.includes('?') ? window.location.hash.slice(window.location.hash.indexOf('?')) : ''}`);
   }, [route]);
   useEffect(() => { const onKey = (event: KeyboardEvent) => { if (event.key === 'Escape') setDrawerOpen(false); }; window.addEventListener('keydown', onKey); return () => window.removeEventListener('keydown', onKey); }, []);
   if (loading) return <div className="grid min-h-screen place-items-center text-slate-500">Loading your WorkshopOne session…</div>;
   if (!me) return <main className="grid min-h-screen place-items-center bg-slate-100 p-5 dark:bg-slate-950"><section className="max-w-md rounded-2xl bg-white p-8 text-center shadow dark:bg-slate-900"><ShieldCheck className="mx-auto h-10 w-10 text-indigo-600"/><h1 className="mt-4 text-xl font-bold">WorkshopOne sign-in required</h1><p className="mt-2 text-sm text-slate-500">{error || 'Your shared session could not be read.'}</p><a className="mt-5 inline-block rounded-lg bg-indigo-600 px-4 py-2 text-white" href="/">Go to sign in</a></section></main>;
   const items = nav.filter((item) => item.roles.includes(role));
   const activeLabel = nav.find((item) => route === item.hash || route.startsWith(`${item.hash}/`))?.label || 'WorkshopOne';
-  const content = route === 'attention' ? <NeedsAttentionPage /> : <HomeDashboardPage />;
+  const content = route === 'attention' ? <NeedsAttentionPage /> : route === 'jobs' || route === 'jobs/new' || /^jobs\/\d+$/.test(route) ? <JobCardsPage route={route} /> : <HomeDashboardPage />;
   return <div className="min-h-screen bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
     {drawerOpen && <button aria-label="Close navigation" className="fixed inset-0 z-30 bg-slate-950/50 lg:hidden" onClick={() => setDrawerOpen(false)} />}
     <aside className={`fixed inset-y-0 left-0 z-40 flex w-72 flex-col border-r border-slate-200 bg-white transition-transform dark:border-slate-800 dark:bg-slate-900 lg:translate-x-0 ${drawerOpen ? 'translate-x-0' : '-translate-x-full'}`}>
