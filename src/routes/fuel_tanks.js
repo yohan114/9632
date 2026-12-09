@@ -15,6 +15,7 @@ const { requireAuth } = require('../lib/auth');
 const { asyncHandler } = require('../lib/http');
 const fuelStock = require('../lib/fuel/stock');
 const fuelScope = require('../lib/fuel/scope');
+const { idempotencyGuard } = require('../lib/chain_pipeline');
 const audit = require('../lib/audit');
 
 router.get(
@@ -93,6 +94,7 @@ router.post(
     level: 'add',
     caps: ['fuel.tanks.manage', 'fuel.tanks.dip'],
   }),
+  idempotencyGuard('fuel_dip_reconcile'),
   asyncHandler(async (req, res) => {
     const dip = get('SELECT * FROM fuel_tank_dips WHERE id = ?', String(req.params.dipId));
     if (!dip) return res.status(404).json({ error: 'Tank dip record not found' });
@@ -204,6 +206,7 @@ router.post(
   '/:id/dip',
   requireAuth,
   fuelScope.requireFuelAccess({ sections: 'fuel_tanks', level: 'add', caps: ['fuel.tanks.dip'] }),
+  idempotencyGuard('fuel_tank_dip'),
   asyncHandler(async (req, res) => {
     fuelScope.assertTankInScope(req.user, req.params.id, 'record a dip on this tank');
     const { dipLitres, note } = req.body;
@@ -238,6 +241,7 @@ router.post(
   '/:id/refill',
   requireAuth,
   fuelScope.requireFuelAccess({ sections: 'fuel_tanks', level: 'add', caps: ['fuel.tanks.refill'] }),
+  idempotencyGuard('fuel_tank_refill'),
   asyncHandler(async (req, res) => {
     const scope = fuelScope.assertTankInScope(req.user, req.params.id, 'add fuel delivery to this tank');
     const { litres, fuelType, supplier, invoiceNumber, costCents, deliveryDate, note } = req.body;

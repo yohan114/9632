@@ -123,6 +123,7 @@ router.post(
   '/issues',
   requireAuth,
   fuelScope.requireFuelAccess({ sections: 'fuel', level: 'add', caps: ['fuel.issue'] }),
+  chainPipeline.idempotencyGuard('fuel_issue_create'),
   asyncHandler(async (req, res) => {
     const actorId = req.user ? req.user.id : 1;
     const isAdmin = req.user && (req.user.roles || []).includes('admin');
@@ -257,6 +258,7 @@ router.post(
   '/corrections',
   requireAuth,
   fuelScope.requireFuelAccess({ sections: 'fuel', level: 'add', caps: ['fuel.correction.request', 'fuel.issue', 'fuel.correct'] }),
+  chainPipeline.idempotencyGuard('fuel_correction_create'),
   asyncHandler(async (req, res) => {
     const actorId = req.user ? req.user.id : 1;
     const isAdmin = req.user && (req.user.roles || []).includes('admin');
@@ -301,6 +303,7 @@ router.post(
   '/corrections/:id/review',
   requireAuth,
   fuelScope.requireFuelAccess({ sections: 'fuel', level: 'edit', caps: ['fuel.approve_correction', 'fuel.correct'] }),
+  chainPipeline.idempotencyGuard('fuel_correction_review'),
   asyncHandler(async (req, res) => {
     const actorId = req.user ? req.user.id : 1;
     const isAdmin = req.user && (req.user.roles || []).includes('admin');
@@ -1028,12 +1031,12 @@ router.post(
   '/tank-transfers',
   requireAuth,
   transferCreateValidation,
-  chainPipeline.idempotencyGuard('fuel_transfer_create'),
   fuelScope.requireFuelAccess({
     sections: ['fuel_transport', 'fuel', 'fuel_tanks'],
     level: 'add',
     caps: ['fuel.transport.request', 'fuel.request', 'fuel.transfer', 'fuel.tanks.refill', 'fuel.issue'],
   }),
+  chainPipeline.idempotencyGuard('fuel_transfer_create'),
   asyncHandler(async (req, res) => {
     const created = tankTransfers.createTransferRequest(req.body || {}, req.user);
     emitter.emit('fuel_tank_transfer_updated', {
@@ -1051,12 +1054,12 @@ router.post(
 router.post(
   '/tank-transfers/:id/review',
   requireAuth,
-  chainPipeline.idempotencyGuard('fuel_transfer_review'),
   fuelScope.requireFuelAccess({
     sections: ['fuel_transport', 'fuel', 'fuel_tanks'],
     level: 'edit',
     caps: ['fuel.approve_request', 'fuel.approve', 'fuel.tanks.manage', 'fuel.transfer'],
   }),
+  chainPipeline.idempotencyGuard('fuel_transfer_review'),
   asyncHandler(async (req, res) => {
     const updated = tankTransfers.reviewTransferRequest(req.params.id, req.body || {}, req.user);
     emitter.emit('fuel_tank_transfer_updated', {
@@ -1074,12 +1077,12 @@ router.post(
 router.post(
   '/tank-transfers/:id/dispatch',
   requireAuth,
-  chainPipeline.idempotencyGuard('fuel_transfer_dispatch'),
   fuelScope.requireFuelAccess({
     sections: ['fuel', 'fuel_tanks', 'fuel_transport'],
     level: 'add',
     caps: ['fuel.issue', 'fuel.transfer', 'fuel.tanks.refill', 'fuel.tanks.manage'],
   }),
+  chainPipeline.idempotencyGuard('fuel_transfer_dispatch'),
   asyncHandler(async (req, res) => {
     const updated = tankTransfers.dispatchTransfer(req.params.id, req.body || {}, req.user);
     emitter.emit('fuel_tank_transfer_updated', {
@@ -1102,12 +1105,12 @@ router.post(
 router.post(
   '/tank-transfers/:id/receive',
   requireAuth,
-  chainPipeline.idempotencyGuard('fuel_transfer_receive'),
   fuelScope.requireFuelAccess({
     sections: ['fuel', 'fuel_tanks', 'fuel_transport'],
     level: 'add',
     caps: ['fuel.tanks.refill', 'fuel.issue', 'fuel.transfer', 'fuel.tanks.manage'],
   }),
+  chainPipeline.idempotencyGuard('fuel_transfer_receive'),
   asyncHandler(async (req, res) => {
     const updated = tankTransfers.receiveTransfer(req.params.id, req.body || {}, req.user);
     emitter.emit('fuel_tank_transfer_updated', {
@@ -1130,12 +1133,12 @@ router.post(
 router.post(
   '/tank-transfers/:id/cancel',
   requireAuth,
-  chainPipeline.idempotencyGuard('fuel_transfer_cancel'),
   fuelScope.requireFuelAccess({
     sections: ['fuel_transport', 'fuel', 'fuel_tanks'],
     level: 'add',
     caps: ['fuel.transport.request', 'fuel.request', 'fuel.approve_request', 'fuel.approve', 'fuel.transfer', 'fuel.void', 'fuel.issue', 'fuel.tanks.refill'],
   }),
+  chainPipeline.idempotencyGuard('fuel_transfer_cancel'),
   asyncHandler(async (req, res) => {
     const updated = tankTransfers.cancelTransfer(req.params.id, req.body || {}, req.user);
     emitter.emit('fuel_tank_transfer_updated', {
