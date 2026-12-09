@@ -11,7 +11,7 @@ import { useUnifiedAuth } from '../components/shell/UnifiedAuthContext';
 const lkr = new Intl.NumberFormat('en-LK', { style: 'currency', currency: 'LKR', maximumFractionDigits: 2 });
 const statuses = ['REQUESTED', 'APPROVED_TRANSPORT', 'APPROVED_OPERATIONS', 'IN_WORKSHOP', 'IN_PROGRESS', 'WORK_COMPLETE', 'PARTIALLY_CLOSED', 'CLOSED', 'REJECTED'];
 const appHref = (route: string) => `/app/#/${route}`;
-const legacyHref = (route: string) => route.startsWith('stores') ? `/app/#/stores` : `/#/${route}`;
+const legacyHref = (route: string) => route.startsWith('stores') ? `/app/#/stores` : route.startsWith('oil') ? `/app/#/oil` : `/#/${route}`;
 const errText = (error: unknown) => error instanceof Error ? error.message : 'The request failed';
 
 export const JobCardsPage: React.FC<{ route: string }> = ({ route }) => {

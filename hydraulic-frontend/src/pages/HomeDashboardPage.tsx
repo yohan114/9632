@@ -28,7 +28,7 @@ export const HomeDashboardPage: React.FC = () => {
     <section aria-label="Key indicators" className="grid gap-4 sm:grid-cols-2 xl:grid-cols-5">
       <Card title="Open jobs" value={openJobs} note={statusLabels} icon={Wrench} href="/app#/jobs" />
       <Card title="Awaiting price" value={awaiting} note="Unpriced lines blocking job closure" icon={ClipboardList} href="/app#/jobs" />
-      <Card title="Low-stock lubricants" value={data.low_stock_oil.length} note="At or below reorder level" icon={Boxes} href={legacy('oil?tab=forecast')} />
+      <Card title="Low-stock lubricants" value={data.low_stock_oil.length} note="At or below reorder level" icon={Boxes} href={legacy('oil')} />
       <Card title="Battery warranty alerts" value={data.batteries_warranty.length} note="Warranty ending within 60 days" icon={BatteryWarning} href={legacy('batteries')} />
       <Card title="This month’s project cost" value={lkr.format(costTotal)} note={`${data.month_cost_by_project.length} projects`} icon={AlertTriangle} href={legacy('reports')} />
     </section>
