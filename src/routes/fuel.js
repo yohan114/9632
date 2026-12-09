@@ -285,6 +285,12 @@ router.post(
     } catch (_) {}
 
     res.status(201).json(created);
+    if (created && created.status === 'APPROVED') {
+      try {
+        emitter.emit('fuel_issue_updated', { action: 'corrected', id: created.fuel_issue_id });
+        emitter.emit('fuel_request_updated', { action: 'corrected', id: created.fuel_issue_id });
+      } catch (_) {}
+    }
   })
 );
 
@@ -322,6 +328,12 @@ router.post(
     } catch (_) {}
 
     res.json(updated);
+    if (updated && updated.status === 'APPROVED') {
+      try {
+        emitter.emit('fuel_issue_updated', { action: 'corrected', id: updated.fuel_issue_id });
+        emitter.emit('fuel_request_updated', { action: 'corrected', id: updated.fuel_issue_id });
+      } catch (_) {}
+    }
   })
 );
 
