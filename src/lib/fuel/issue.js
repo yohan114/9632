@@ -280,8 +280,8 @@ function recordIssue({
           require('../asset_meters').syncAssetMeterSnapshot(null, {
             assetId,
             value: mVal,
-            unit: null,
-            dateStr: typeof issueDate !== 'undefined' ? issueDate : null,
+            unit: effMeterType === 'KM' || effMeterType === 'HOURS' ? effMeterType : null,
+            dateStr: dateStr || null,
           });
         } catch (_) {}
       }
@@ -338,6 +338,158 @@ function recordIssue({
       cross_check_status: cc ? cc.crossCheckStatus : null,
     };
   });
+}
+
+function findLinkedMeterReadingRow(issue, oldMeterNum, oldDay) {
+  if (!issue || !issue.asset_id) return null;
+  if (issue.issue_no) {
+    const byNo = get(`
+      SELECT id, notes FROM meter_readings
+       WHERE asset_id = ? AND source = 'FUEL_ISSUE' AND notes LIKE ?
+       ORDER BY id DESC LIMIT 1
+    `, issue.asset_id, `Fuel Issue ${issue.issue_no}%`);
+    if (byNo) return byNo;
+  }
+  if (oldMeterNum != null && Number.isFinite(oldMeterNum) && oldMeterNum > 0 && oldDay) {
+    return get(`
+      SELECT id, notes FROM meter_readings
+       WHERE asset_id = ? AND source = 'FUEL_ISSUE'
+         AND substr(reading_date, 1, 10) = ?
+         AND ABS(reading - ?) < 0.05
+       ORDER BY id DESC LIMIT 1
+    `, issue.asset_id, oldDay, oldMeterNum) || null;
+  }
+  return null;
+}
+
+function findLinkedFuelMeterReadingRow(issue, oldMeterNum, oldDate, oldDay) {
+  if (!issue) return null;
+  const bySyntheticId = get('SELECT id FROM fuel_meter_readings WHERE id = ? LIMIT 1', `fmr-fi-${issue.id}`);
+  if (bySyntheticId) return bySyntheticId;
+  if (!issue.asset_id || oldMeterNum == null || !Number.isFinite(oldMeterNum) || oldMeterNum <= 0) return null;
+  if (oldDate) {
+    const exact = get(`
+      SELECT id FROM fuel_meter_readings
+       WHERE asset_id = ? AND source = 'FUEL_ISSUE'
+         AND reading_date = ?
+         AND ABS(meter_reading - ?) < 0.05
+       ORDER BY created_at DESC LIMIT 1
+    `, issue.asset_id, String(oldDate), oldMeterNum);
+    if (exact) return exact;
+  }
+  if (oldDay) {
+    return get(`
+      SELECT id FROM fuel_meter_readings
+       WHERE asset_id = ? AND source = 'FUEL_ISSUE'
+         AND substr(reading_date, 1, 10) = ?
+         AND ABS(meter_reading - ?) < 0.05
+       ORDER BY created_at DESC LIMIT 1
+    `, issue.asset_id, oldDay, oldMeterNum) || null;
+  }
+  return null;
+}
+
+function syncIssueMeterLedgers({
+  issue,
+  prevMeter = null,
+  prevDate = null,
+  nextMeter = null,
+  nextDate = null,
+  nextLitres = null,
+  actorId = 1,
+} = {}) {
+  if (!issue || !issue.asset_id) return;
+  const oldMeterNum = prevMeter != null && prevMeter !== '' ? Number(prevMeter) : (issue.meter_reading != null ? Number(issue.meter_reading) : null);
+  const newMeterNum = nextMeter != null && nextMeter !== '' ? Number(nextMeter) : null;
+  const oldDate = prevDate || issue.issue_date || null;
+  const newDate = nextDate || issue.issue_date || null;
+  const oldDay = oldDate ? String(oldDate).slice(0, 10) : null;
+  const newDay = newDate ? String(newDate).slice(0, 10) : oldDay;
+  const meterType = issue.meter_type || 'HOURS';
+  const effLitres = nextLitres != null ? Number(nextLitres) : Number(issue.litres || 0);
+  const noteStr = issue.issue_no ? `Fuel Issue ${issue.issue_no} (${effLitres}L)` : null;
+
+  // 1. Update or clean meter_readings (canonical ledger read by Meter Guard / recommend-calc)
+  try {
+    const mrRow = findLinkedMeterReadingRow(issue, oldMeterNum, oldDay);
+    if (mrRow) {
+      if (newMeterNum != null && Number.isFinite(newMeterNum) && newMeterNum > 0) {
+        run(`
+          UPDATE meter_readings
+             SET reading = ?,
+                 reading_date = ?,
+                 notes = COALESCE(?, notes)
+           WHERE id = ?
+        `, newMeterNum, newDay, noteStr, mrRow.id);
+      } else {
+        run('DELETE FROM meter_readings WHERE id = ?', mrRow.id);
+      }
+    } else if (newMeterNum != null && Number.isFinite(newMeterNum) && newMeterNum > 0) {
+      run(`
+        INSERT INTO meter_readings (asset_id, reading, meter_type, reading_date, recorded_by, source, notes)
+        VALUES (?, ?, ?, ?, ?, 'FUEL_ISSUE', ?)
+      `, issue.asset_id, newMeterNum, meterType, newDay, actorId, noteStr || 'Fuel Issue Correction');
+    }
+  } catch (_) {}
+
+  // 2. Update or clean fuel_meter_readings (prevents duplicate stale reading rows)
+  try {
+    const fmrRow = findLinkedFuelMeterReadingRow(issue, oldMeterNum, oldDate, oldDay);
+    if (fmrRow) {
+      if (newMeterNum != null && Number.isFinite(newMeterNum) && newMeterNum > 0) {
+        run(`
+          UPDATE fuel_meter_readings
+             SET meter_reading = ?,
+                 reading_date = ?
+           WHERE id = ?
+        `, newMeterNum, newDate || newDay, fmrRow.id);
+      } else {
+        run('DELETE FROM fuel_meter_readings WHERE id = ?', fmrRow.id);
+      }
+    } else if (newMeterNum != null && Number.isFinite(newMeterNum) && newMeterNum > 0) {
+      run(`
+        INSERT INTO fuel_meter_readings (id, asset_id, asset_code, meter_reading, meter_type, reading_date, source, recorded_by)
+        VALUES (?, ?, ?, ?, ?, ?, 'FUEL_ISSUE', ?)
+      `, `mr-corr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, issue.asset_id, issue.asset_code, newMeterNum, meterType, newDate || newDay, actorId);
+    }
+  } catch (_) {}
+
+  // 3. Recompute assets.running_km / running_hours / current_hours so downward edits are reflected
+  try {
+    require('../asset_meters').recomputeAssetMeterSnapshot(null, {
+      assetId: issue.asset_id,
+      unit: meterType === 'KM' || meterType === 'HOURS' ? meterType : null,
+      staleValue: oldMeterNum,
+    });
+  } catch (_) {}
+}
+
+function removeIssueMeterLedgers(issue) {
+  if (!issue || !issue.asset_id) return;
+  const oldMeterNum = issue.meter_reading != null && issue.meter_reading !== '' ? Number(issue.meter_reading) : null;
+  const oldDate = issue.issue_date || null;
+  const oldDay = oldDate ? String(oldDate).slice(0, 10) : null;
+  const meterType = issue.meter_type || 'HOURS';
+
+  try {
+    const mrRow = findLinkedMeterReadingRow(issue, oldMeterNum, oldDay);
+    if (mrRow) run('DELETE FROM meter_readings WHERE id = ?', mrRow.id);
+  } catch (_) {}
+
+  try {
+    const fmrRow = findLinkedFuelMeterReadingRow(issue, oldMeterNum, oldDate, oldDay);
+    if (fmrRow) run('DELETE FROM fuel_meter_readings WHERE id = ?', fmrRow.id);
+  } catch (_) {}
+
+  if (oldMeterNum != null && Number.isFinite(oldMeterNum) && oldMeterNum > 0) {
+    try {
+      require('../asset_meters').recomputeAssetMeterSnapshot(null, {
+        assetId: issue.asset_id,
+        unit: meterType === 'KM' || meterType === 'HOURS' ? meterType : null,
+        staleValue: oldMeterNum,
+      });
+    } catch (_) {}
+  }
 }
 
 function voidIssue(issueId, reason, actorId = 1) {
@@ -404,6 +556,11 @@ function voidIssue(issueId, reason, actorId = 1) {
        new Date().toISOString().slice(0, 10), dt.getFullYear(), dt.getMonth() + 1,
        -Math.abs(Number(issue.total_cost_cents)), -Math.abs(Number(issue.litres)),
        issueId, `FIN-FUEL-${issueId}`);
+
+    // 3b. Remove meter ledger entries recorded by this voided issue & recompute asset meter snapshot
+    if (issue.asset_id) {
+      removeIssueMeterLedgers(issue);
+    }
 
     // 4. Recompute vehicle_monthly_costs.fuel_cost after voiding
     if (issue.asset_id) {
@@ -583,4 +740,6 @@ module.exports = {
   recordIssue,
   voidIssue,
   listIssues,
+  syncIssueMeterLedgers,
+  removeIssueMeterLedgers,
 };

@@ -122,16 +122,16 @@ function checkMeterReading({
   const prevIssue = get(`
     SELECT meter_reading AS value, meter_reading AS reading, issue_date AS reading_date, issue_date AS date, 'FUEL_ISSUE' AS source
       FROM fuel_issues
-     WHERE asset_id = ? AND is_voided = 0 AND meter_reading > 0 AND issue_date <= ?
-     ORDER BY issue_date DESC, meter_reading DESC
+     WHERE asset_id = ? AND COALESCE(is_voided, 0) = 0 AND COALESCE(voided, 0) = 0 AND meter_reading > 0 AND issue_date <= ?
+     ORDER BY substr(issue_date, 1, 10) DESC, issue_date DESC, meter_reading DESC
      LIMIT 1
   `, asset.id, targetDate);
 
   const prevLog = get(`
     SELECT reading AS value, reading AS reading, reading_date, reading_date AS date, COALESCE(source, 'MANUAL') AS source
       FROM meter_readings
-     WHERE asset_id = ? AND reading > 0 AND reading_date <= ?
-     ORDER BY reading_date DESC, id DESC
+     WHERE asset_id = ? AND reading > 0 AND substr(reading_date, 1, 10) <= ?
+     ORDER BY substr(reading_date, 1, 10) DESC, id DESC
      LIMIT 1
   `, asset.id, targetDate.slice(0, 10));
 
@@ -498,27 +498,61 @@ function reviewCorrection(correctionId, { action, reviewNote }, actorId = 1) {
           fuelIssue.voidIssue(issue.id, `Approved Correction (${corr.id}): ${corr.reason}`, actorId);
         }
       } else {
+        const beforeMeter = issue.meter_reading != null ? Number(issue.meter_reading) : null;
         const newLitres = corr.after_litres != null ? Number(corr.after_litres) : Number(issue.litres);
-        const newMeter = corr.after_meter != null ? Number(corr.after_meter) : issue.meter_reading;
+        const newMeter = corr.after_meter != null ? Number(corr.after_meter) : beforeMeter;
         const newFuel = corr.new_fuel_kind || issue.fuel_type || 'AUTO_DIESEL';
-        const newDate = corr.new_issue_date || issue.issue_date;
+        const origDateStr = String(issue.issue_date || '');
+        const origDateDay = origDateStr.slice(0, 10);
+        const rawNewDate = corr.new_issue_date || issue.issue_date;
+        const newDate = (rawNewDate && String(rawNewDate).length === 10 && String(rawNewDate) === origDateDay && origDateStr.length > 10)
+          ? origDateStr
+          : rawNewDate;
         const unitPrice = Number(corr.after_price_cents || issue.fuel_price_cents || issue.price_per_litre_cents || 0)
           || fuelIssue.getCurrentPrice(newFuel, newDate);
         const newTotalCents = Math.round(newLitres * unitPrice);
+        const meterChanged = (newMeter != null ? Number(newMeter) : null) !== beforeMeter;
 
+        let fr = null;
+        let effReqMeter = null;
+        let effApproxKm = null;
+        let effRecLitres = null;
+        let effReqLitres = null;
         let cc = null;
         if (issue.fuel_request_id) {
-          const fr = get('SELECT * FROM fuel_requests WHERE id = ?', issue.fuel_request_id);
+          fr = get('SELECT * FROM fuel_requests WHERE id = ?', issue.fuel_request_id);
           if (fr) {
+            effReqMeter = fr.meter_reading;
+            effApproxKm = fr.approx_km;
+            effRecLitres = fr.recommended_litres;
+            effReqLitres = fr.requested_litres;
+
+            if (meterChanged && newMeter != null && Number.isFinite(newMeter) && newMeter > 0) {
+              effReqMeter = newMeter;
+              if (fr.prev_meter_reading != null && Number.isFinite(Number(fr.prev_meter_reading))) {
+                const delta = Math.round((newMeter - Number(fr.prev_meter_reading)) * 10) / 10;
+                effApproxKm = delta > 0 ? delta : 0;
+                if (fr.consumption_norm != null && Number(fr.consumption_norm) > 0) {
+                  effRecLitres = effApproxKm > 0
+                    ? Math.round(effApproxKm * Number(fr.consumption_norm) * 10) / 10
+                    : null;
+                }
+                if (fr.is_full_tank && !(fr.trip_total_fuel != null && Number(fr.trip_total_fuel) > 0)) {
+                  effReqLitres = effRecLitres != null && effRecLitres > 0 ? effRecLitres : 0;
+                }
+              }
+            }
+
             const transportRequests = require('./transport_requests');
             cc = transportRequests.computeCrossCheck({
               actualLitres: newLitres,
-              recommendedLitres: fr.recommended_litres,
-              tripTotalFuel: fr.trip_total_fuel,
-              requestedLitres: fr.requested_litres,
+              recommendedLitres: effRecLitres,
+              tripTotalFuel: fr.approved_litres || fr.trip_total_fuel,
+              requestedLitres: fr.approved_litres || effReqLitres,
               isFullTank: !!fr.is_full_tank,
               prevMeterReading: fr.prev_meter_reading,
-              issueMeterReading: newMeter != null ? newMeter : fr.meter_reading,
+              issueMeterReading: newMeter != null ? newMeter : effReqMeter,
+              meterFaulty: !!issue.meter_faulty,
             });
           }
         }
@@ -536,27 +570,35 @@ function reviewCorrection(correctionId, { action, reviewNote }, actorId = 1) {
                  total_cost_cents = ?,
                  cost_cents = ?,
                  total_price = ?,
-                 variance_litres = COALESCE(?, variance_litres),
-                 variance_pct = COALESCE(?, variance_pct),
-                 trip_variance_litres = COALESCE(?, trip_variance_litres),
-                 cross_check_status = COALESCE(?, cross_check_status),
+                 approx_km_snapshot = ?,
+                 recommended_litres_snapshot = ?,
+                 variance_litres = ?,
+                 variance_pct = ?,
+                 trip_variance_litres = ?,
+                 cross_check_status = ?,
                  updated_at = datetime('now')
            WHERE id = ?
         `, newLitres, newMeter, newFuel, newFuel, newDate,
            unitPrice, unitPrice, unitPrice / 100,
            newTotalCents, newTotalCents, newTotalCents / 100,
-           cc ? cc.varianceLitres : null,
-           cc ? cc.variancePct : null,
-           cc ? cc.tripVarianceLitres : null,
-           cc ? cc.crossCheckStatus : null,
+           fr ? effApproxKm : issue.approx_km_snapshot,
+           fr ? effRecLitres : issue.recommended_litres_snapshot,
+           cc ? cc.varianceLitres : issue.variance_litres,
+           cc ? cc.variancePct : issue.variance_pct,
+           cc ? cc.tripVarianceLitres : issue.trip_variance_litres,
+           cc ? cc.crossCheckStatus : issue.cross_check_status,
            issue.id);
 
-        if (issue.fuel_request_id) {
+        if (fr) {
           run(`
             UPDATE fuel_requests
-               SET actual_issued_litres = ?
+               SET actual_issued_litres = ?,
+                   meter_reading = ?,
+                   approx_km = ?,
+                   recommended_litres = ?,
+                   requested_litres = ?
              WHERE id = ? AND status = 'FULFILLED'
-          `, newLitres, issue.fuel_request_id);
+          `, newLitres, effReqMeter, effApproxKm, effRecLitres, effReqLitres, fr.id);
         }
 
         try {
@@ -577,12 +619,17 @@ function reviewCorrection(correctionId, { action, reviewNote }, actorId = 1) {
           else deductStock(tankId, Math.abs(delta));
         }
 
-        // Update meter reading if changed
-        if (newMeter && newMeter > 0 && issue.asset_id) {
-          run(`
-            INSERT INTO fuel_meter_readings (id, asset_id, asset_code, meter_reading, meter_type, reading_date, source, recorded_by)
-            VALUES (?, ?, ?, ?, ?, ?, 'FUEL_ISSUE', ?)
-          `, `mr-corr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, issue.asset_id, issue.asset_code, newMeter, issue.meter_type || 'HOURS', newDate, actorId);
+        // Sync meter_readings, fuel_meter_readings, and assets meter snapshot (handles downward edits cleanly)
+        if (issue.asset_id && (meterChanged || String(newDate) !== origDateStr || newLitres !== Number(issue.litres))) {
+          fuelIssue.syncIssueMeterLedgers({
+            issue,
+            prevMeter: beforeMeter,
+            prevDate: origDateStr,
+            nextMeter: newMeter,
+            nextDate: newDate,
+            nextLitres: newLitres,
+            actorId,
+          });
         }
 
         // Recompute monthly fuel cost for both old and new month buckets
