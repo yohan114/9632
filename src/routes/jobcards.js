@@ -25,6 +25,9 @@ const adminInterchange = require('../lib/admin_interchange');
 const siteAttribution = require('../lib/site_attribution');
 const chainPipeline = require('../lib/chain_pipeline');
 const jobInspections = require('../lib/job_inspections');
+const { validate, z } = require('../middleware/validate');
+const jobIdValidation = validate({ params: z.object({ id: z.coerce.number().int().positive() }) });
+const transitionValidation = validate({ params: z.object({ id: z.coerce.number().int().positive() }), body: z.object({ to: z.string().trim().min(1).max(40), reason: z.string().max(2000).optional() }).passthrough() });
 
 const router = express.Router();
 
@@ -281,6 +284,7 @@ router.post(
   '/',
   requireAuth,
   requireCap('jobs.create', 'fabrication.open_card'),
+  validate({ body: z.object({ job_request_id: z.coerce.number().int().positive().optional(), take_in: z.coerce.boolean().optional(), workshop_id: z.coerce.number().int().positive().optional() }).passthrough() }),
   asyncHandler((req, res) => {
     const b = req.body;
     const jrId = toInt(b.job_request_id);
@@ -441,7 +445,7 @@ router.get('/review/stuck', requireAuth, requireCap('jobs.triage'), asyncHandler
   res.json(require('../lib/job_review').listStuck({ workshopId: scope.reach(req.user) }));
 }));
 
-router.post('/review/apply', requireAuth, requireCap('jobs.triage'), asyncHandler((req, res) => {
+router.post('/review/apply', requireAuth, requireCap('jobs.triage'), validate({ body: z.object({ actions: z.array(z.object({ job_id: z.coerce.number().int().positive(), action: z.string().trim().min(1) }).passthrough()).min(1), reason: z.string().optional() }).passthrough() }), asyncHandler((req, res) => {
   for (const a of (Array.isArray(req.body.actions) ? req.body.actions : [])) {
     const no = scope.jobRefusal(req.user, toInt(a && a.job_id));
     if (no) return res.status(403).json(no);
@@ -479,7 +483,7 @@ router.get('/reopen-requests', requireAuth, requireCap('jobs.reopen'), asyncHand
   res.json(closeLib.pendingRequests({ excludeRequester: isAdmin(req.user) ? null : req.user.id, workshopId: scope.reach(req.user) }));
 }));
 
-router.post('/reopen-requests/:rid/:decision', requireAuth, requireCap('jobs.reopen'), asyncHandler((req, res) => {
+router.post('/reopen-requests/:rid/:decision', requireAuth, requireCap('jobs.reopen'), validate({ params: z.object({ rid: z.coerce.number().int().positive(), decision: z.enum(['approve', 'refuse']) }), body: z.object({ note: z.string().max(2000).optional() }).passthrough() }), asyncHandler((req, res) => {
   const decision = req.params.decision;
   if (decision !== 'approve' && decision !== 'refuse') return res.status(404).json({ error: 'Not found' });
   const asked = get('SELECT job_id FROM job_reopen_requests WHERE id = ?', toInt(req.params.rid));
@@ -751,6 +755,7 @@ router.get(
 router.post(
   '/:id/transition',
   requireAuth,
+  transitionValidation,
   chainPipeline.idempotencyGuard('job_transition'),
   mustOwn,
   asyncHandler((req, res) => {

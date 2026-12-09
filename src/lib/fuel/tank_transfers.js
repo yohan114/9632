@@ -265,7 +265,7 @@ function createTransferRequest(payload = {}, actor = null) {
     ) VALUES (
       ?, ?, ?, ?, ?, ?,
       ?, ?, ?, ?, ?, ?,
-      ?, ?, ?, ?, datetime('now'), ?, CASE WHEN ? = 'APPROVED' THEN datetime('now') ELSE NULL END, datetime('now')
+      ?, ?, ?, ?, COALESCE(?, datetime('now')), ?, CASE WHEN ? = 'APPROVED' THEN datetime('now') ELSE NULL END, datetime('now')
     )
   `,
     id, transferNo, srcTank.id, dstTank.id, srcTank.project_id || null, dstTank.project_id || null,
@@ -274,6 +274,7 @@ function createTransferRequest(payload = {}, actor = null) {
     requestedChannel, status,
     payload.reason ? String(payload.reason).trim() : null,
     actorId,
+    payload.requestedDate ? new Date(payload.requestedDate).toISOString() : null,
     status === 'APPROVED' ? actorId : null,
     status
   );

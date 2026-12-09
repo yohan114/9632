@@ -19,6 +19,8 @@ const v2Engine = require('../lib/fuel/v2_engine');
 const transportRequests = require('../lib/fuel/transport_requests');
 const tankTransfers = require('../lib/fuel/tank_transfers');
 const chainPipeline = require('../lib/chain_pipeline');
+const { validate, z } = require('../middleware/validate');
+const transferCreateValidation = validate({ body: z.object({ sourceTankId: z.string().trim().min(1).optional(), fromTankId: z.string().trim().min(1).optional(), destTankId: z.string().trim().min(1).optional(), toTankId: z.string().trim().min(1).optional(), targetTankId: z.string().trim().min(1).optional(), requestedLitres: z.coerce.number().positive().optional(), litres: z.coerce.number().positive().optional(), requestedDate: z.string().date().optional() }).passthrough() });
 const fuelScope = require('../lib/fuel/scope');
 const ceypetcoSync = require('../lib/fuel/ceypetco_sync');
 const fuelReprice = require('../lib/fuel/reprice');
@@ -1025,6 +1027,7 @@ router.get(
 router.post(
   '/tank-transfers',
   requireAuth,
+  transferCreateValidation,
   chainPipeline.idempotencyGuard('fuel_transfer_create'),
   fuelScope.requireFuelAccess({
     sections: ['fuel_transport', 'fuel', 'fuel_tanks'],

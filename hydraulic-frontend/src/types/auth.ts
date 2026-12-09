@@ -1,3 +1,5 @@
+export type { AuthUser, SessionPolicy } from '@workshopone/shared-types';
+
 export type UserRole =
   | 'admin'
   | 'manager'

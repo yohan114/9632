@@ -1,0 +1,13 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "checkJs": true,
+    "allowJs": true,
+    "strict": true
+  },
+  "include": [
+    "shared/types/**/*.ts",
+    "src/lib/money.js"
+  ],
+  "exclude": ["node_modules", "hydraulic-frontend", "Fuel-System-V2-Ref"]
+}

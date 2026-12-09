@@ -12,6 +12,8 @@ const express = require('express');
 const connection = require('../db');
 const sql = require('../lib/sql');
 const jobs = require('../services/jobs');
+const { validate, z } = require('../../middleware/validate');
+const createJobValidation = validate({ body: z.object({ CustomerID: z.coerce.number().int().positive(), MachineID: z.coerce.number().int().positive().optional(), Description: z.string().trim().min(1).max(2000), JobDate: z.string().optional() }).passthrough() });
 const router = express.Router();
 
 function fail(res, err) {
@@ -117,7 +119,7 @@ router.get('/api/jobs/:id', async (req, res) => {
   } catch (err) { fail(res, err); }
 });
 
-router.post('/api/jobs', async (req, res) => {
+router.post('/api/jobs', createJobValidation, async (req, res) => {
   try {
     const result = jobs.createJob({ ...(req.body || {}), postedBy: actor(req) });
     res.locals.audit = { entity: 'job', entityId: result.jobId, action: 'create' };

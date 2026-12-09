@@ -1,4 +1,7 @@
 'use strict';
+// @ts-check
+
+/** @typedef {import('../../shared/types/models').JobDto} JobDto */
 
 // ===========================================================================
 // Advisory intelligence (Phase 5 §1 + §4). Everything here is READ-ONLY — it
@@ -13,6 +16,7 @@ const round = (n) => Math.round((Number(n) || 0) * 100) / 100;
 const daysAgoISO = (n) => new Date(Date.now() - n * 86400 * 1000).toISOString().slice(0, 10);
 
 // ---- global service-due list ---------------------------------------------
+/** @returns {Array<import('../../shared/types/models').JobDto>} */
 function serviceDue() {
   const rows = all(
     `SELECT ss.asset_id, ss.machine_label, ss.interval_hours, ss.expected_cost,
@@ -45,6 +49,7 @@ const OIL_WS = (sl) => `COALESCE((SELECT jx.workshop_id FROM job_cards jx WHERE 
 const GRN_WS = (g) => `COALESCE((SELECT mx.workshop_id FROM mrn mx WHERE mx.id = ${g}.mrn_id), ${g}.store_id)`;
 
 // ---- unusual consumption (asset compared to ITSELF) ----------------------
+/** @param {number} [factor] @param {{ws?: number|number[]|null}} [opts] */
 function unusualConsumption(factor = config.anomalyConsumptionFactor, opts = {}) {
   const inWs = wsSql(OIL_WS('sl'), opts.ws);
   const recentDays = 30;
@@ -78,6 +83,7 @@ function unusualConsumption(factor = config.anomalyConsumptionFactor, opts = {})
 }
 
 // ---- duplicate MRN / likely double-entry ---------------------------------
+/** @param {{ws?: number|number[]|null}} [opts] */
 function duplicateMrn(opts = {}) {
   const inWs = wsSql('m.workshop_id', opts.ws);
   const duplicate_numbers = all(`SELECT m.mrn_no, COUNT(*) c FROM mrn m WHERE 1 = 1${inWs} GROUP BY m.mrn_no HAVING c > 1`);
@@ -93,6 +99,7 @@ function duplicateMrn(opts = {}) {
 }
 
 // ---- GRN price spike (item vs its own recent price history) --------------
+/** @param {number} [factor] @param {{ws?: number|number[]|null}} [opts] */
 function grnPriceSpikes(factor = config.anomalyPriceSpikeFactor, opts = {}) {
   // One workshop's receipts, against that workshop's own prices for the item.
   const inWs = wsSql(GRN_WS('g'), opts.ws);
@@ -111,6 +118,7 @@ function grnPriceSpikes(factor = config.anomalyPriceSpikeFactor, opts = {}) {
 }
 
 // ---- periodic integrity check --------------------------------------------
+/** @param {{ws?: number|number[]|null}} [opts] */
 function integrityCheck(opts = {}) {
   const issues = [];
   const add = (type, detail) => issues.push({ type, detail });

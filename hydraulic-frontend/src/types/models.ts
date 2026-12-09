@@ -1,4 +1,5 @@
 // Domain models for Hydraulic ERP
+export type { StoreDto, JobDto, FuelTransferDto, HydraulicJobDto } from '@workshopone/shared-types';
 
 export interface Customer {
   CustomerID: number;

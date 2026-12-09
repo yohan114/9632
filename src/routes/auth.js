@@ -11,6 +11,10 @@ const capabilities = require('../lib/capabilities');
 const mfa = require('../lib/mfa');
 const { asyncHandler, require_, toInt } = require('../lib/http');
 const config = require('../config');
+const { validate, z } = require('../middleware/validate');
+const loginValidation = validate({ body: z.object({ username: z.string().trim().min(1).max(80), password: z.string().min(1).max(1024) }).passthrough() });
+const mfaVerifyValidation = validate({ body: z.object({ challenge: z.string().min(1), code: z.string().trim().min(1).max(32) }).passthrough() });
+const sessionIdValidation = validate({ params: z.object({ id: z.coerce.number().int().positive() }) });
 
 const router = express.Router();
 
@@ -135,6 +139,7 @@ function startSession(req, res, user, { mfaVerified = false, method = 'password'
 
 router.post(
   '/login',
+  loginValidation,
   asyncHandler((req, res) => {
     require_(req.body, ['username', 'password']);
     // Checked BEFORE the password is verified, so a locked key costs nothing to refuse and no
@@ -197,6 +202,7 @@ const tooMany = (wait) => `Too many failed sign-ins. Try again in ${Math.ceil(wa
 // recovery code).
 router.post(
   '/mfa/verify',
+  mfaVerifyValidation,
   asyncHandler((req, res) => {
     require_(req.body, ['challenge', 'code']);
     const ip = clientIp(req);
@@ -333,7 +339,7 @@ router.get('/sessions', auth.requireAuth, (req, res) => {
   res.json({ sessions: auth.listSessions(req.user.id, req.user.token), policy: sessionPolicy() });
 });
 
-router.post('/sessions/:id/revoke', auth.requireAuth, asyncHandler((req, res) => {
+router.post('/sessions/:id/revoke', auth.requireAuth, sessionIdValidation, asyncHandler((req, res) => {
   const id = toInt(req.params.id);
   const s = get('SELECT id, token, user_agent, ip FROM sessions WHERE id = ? AND user_id = ?', id, req.user.id);
   if (!s) return res.status(404).json({ error: 'That session has already ended.' });

@@ -1,7 +1,10 @@
 'use strict';
+// @ts-check
+
+/** @typedef {import('../../../shared/types/models').MoneyValue} MoneyValue */
 
 /**
- * Pure billing mathematics module â€” no DB access, 100% deterministic & unit-testable.
+ * Pure billing mathematics module ÔÇö no DB access, 100% deterministic & unit-testable.
  * Replicates the E&C Machine Rental Calculator:
  *   billable = max(actual, minimum)
  *   rentalAmount = fuelOnly ? 0 : round(billable * rate)

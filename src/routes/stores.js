@@ -202,6 +202,14 @@ const n2price = (v) => Math.round((Number(v) || 0) * 100) / 100;
 // trim to a string or null (blank fields must not become empty strings in the DB)
 const clean = (v) => (v == null ? null : (String(v).trim() || null));
 
+const { validate, z } = require('../middleware/validate');
+const storeIdValidation = validate({ params: z.object({ id: z.coerce.number().int().positive() }) });
+const positiveId = z.coerce.number().int().positive();
+const mrnCreateValidation = validate({ body: z.object({ req_date: z.string().optional(), asset_id: positiveId.optional(), job_id: positiveId.optional() }).passthrough() });
+const grnCreateValidation = validate({ body: z.object({ mrn_id: positiveId.optional(), mrn_line_id: positiveId.optional(), qty: z.coerce.number().positive().optional(), received_date: z.string().optional(), purchase_date: z.string().optional() }).passthrough() });
+const issueCreateValidation = validate({ body: z.object({ asset_id: positiveId.optional(), job_id: positiveId.optional() }).passthrough() });
+const mtnCreateValidation = validate({ body: z.object({ from_store_location_id: positiveId.optional(), to_store_location_id: positiveId.optional(), items: z.array(z.object({ qty: z.any().optional() }).passthrough()).optional(), lines: z.array(z.object({ qty: z.any().optional() }).passthrough()).optional() }).passthrough() });
+
 const router = express.Router();
 
 // ---- Improvement plan, Step 2c: the Stores lists are your own workshops' ----------------------
@@ -1231,7 +1239,7 @@ router.get('/mrn/counts', asyncHandler((req, res) => {
   res.json({ all_todo: allTodo, to_certify: toCertify, to_approve: toApprove, to_receive: toReceive, partial, done, closed, rejected, all: total });
 }));
 
-router.post('/mrn', requireCap('stores.mrn.create'), chainPipeline.idempotencyGuard('mrn_create'), asyncHandler((req, res) => {
+router.post('/mrn', requireCap('stores.mrn.create'), mrnCreateValidation, chainPipeline.idempotencyGuard('mrn_create'), asyncHandler((req, res) => {
   const b = req.body;
   // Request target: 'general' (store stock) or 'vehicle'. The VEHICLE is authoritative —
   // any vehicle can be requested for, whether or not it has a job card open. A job card
@@ -2368,7 +2376,7 @@ function tbGrnAllowed(user, mrnLineId) {
   return permissions.meets(permissions.levelFor(user, 'tb_grn'), 'edit');
 }
 
-router.post('/grn', requireCap('stores.grn.receive'), chainPipeline.idempotencyGuard('grn_receive'), asyncHandler((req, res) => {
+router.post('/grn', requireCap('stores.grn.receive'), grnCreateValidation, chainPipeline.idempotencyGuard('grn_receive'), asyncHandler((req, res) => {
   const b = req.body;
   require_(b, ['qty']);
   const source = b.purchase_source;
@@ -4854,7 +4862,7 @@ router.post('/issues/:id/return', requireCap('stores.issue_return'), asyncHandle
 router.get('/issue-categories', asyncHandler((_req, res) =>
   res.json(all(`SELECT DISTINCT category FROM issues WHERE category IS NOT NULL AND TRIM(category) <> '' ORDER BY category`).map((r) => r.category))));
 
-router.post('/issues', requireCap('stores.issue'), chainPipeline.idempotencyGuard('issue_create'), asyncHandler((req, res) => {
+router.post('/issues', requireCap('stores.issue'), issueCreateValidation, chainPipeline.idempotencyGuard('issue_create'), asyncHandler((req, res) => {
   const b = req.body;
   require_(b, ['description']);
   // Cost object: every issue lands on a JOB CARD — no exceptions — and the vehicle is
@@ -5593,7 +5601,7 @@ function endsOf(b) {
   return out;
 }
 
-router.post('/mtn', requireCap('stores.mtn.edit'), chainPipeline.idempotencyGuard('mtn_create'), asyncHandler((req, res) => {
+router.post('/mtn', requireCap('stores.mtn.edit'), mtnCreateValidation, chainPipeline.idempotencyGuard('mtn_create'), asyncHandler((req, res) => {
   const b = req.body;
   const items = incomingMtnLines(b);
   if (!items.length) return res.status(400).json({ error: 'A transfer needs at least one item' });

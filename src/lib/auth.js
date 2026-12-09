@@ -1,4 +1,7 @@
 'use strict';
+// @ts-check
+
+/** @typedef {import('../../shared/types/auth').AuthUser} AuthUser */
 
 const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
@@ -30,6 +33,7 @@ function rolesForUser(userId) {
 
 // mfaVerified: the second factor was checked when this session was made. An enrolled user's session
 // without it is not honoured (authenticate below), so the only way to one is through the code.
+/** @param {number} userId @param {import('express').Request} req @param {{mfaVerified?: boolean}} [options] */
 function createSession(userId, req, { mfaVerified = false } = {}) {
   const token = crypto.randomBytes(32).toString('hex');
   const expires = new Date(Date.now() + config.sessionTtlHours * 3600 * 1000).toISOString();
@@ -90,6 +94,7 @@ function fromDbTime(s) {
  * still active, and the second factor passed if they have one. An idle session is deleted on the
  * spot. Returns { sess } or { sess: null, ended } with the reason.
  */
+/** @param {string|null|undefined} token */
 function liveSession(token) {
   if (!token) return { sess: null, ended: 'none' };
   const sess = get(
@@ -152,6 +157,7 @@ function listSessions(userId, currentToken) {
 }
 
 /** Populate req.user (or null) from the session cookie. Never blocks. */
+/** @param {import('express').Request & {user?: AuthUser}} req @param {import('express').Response} res @param {import('express').NextFunction} next */
 function authenticate(req, res, next) {
   req.user = null;
   const token = req.cookies && req.cookies[COOKIE];
@@ -225,6 +231,7 @@ function enforceMfaSetup(req, res, next) {
   return res.status(428).json({ error: 'Your role requires two-factor sign-in. Set it up to continue.', mfaSetupRequired: true });
 }
 
+/** @param {import('express').Request & {user?: AuthUser}} req @param {import('express').Response} res @param {import('express').NextFunction} next */
 function requireAuth(req, res, next) {
   if (!req.user) return res.status(401).json({ error: 'Authentication required' });
   next();

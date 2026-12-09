@@ -31,6 +31,9 @@ jobs:
             test/phase5c_frontend_modularization.test.js \
             test/w0_groundwork.test.js
 
+      - name: TypeScript typecheck
+        run: npm run typecheck
+
       - name: Run full test suite
         run: npm test
 
