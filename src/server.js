@@ -531,12 +531,20 @@ const getBuildToken = () => {
 // The quieter half was worse. The stale live-client had no handling for a refused socket and
 // retried once a second forever, against a server that had just started refusing anonymous ones.
 // Every open tab became a permanent stream of failing connections, and the site felt slow.
+const sendUnifiedShell = (res) => {
+  const token = getBuildToken();
+  const html = fs.readFileSync(path.join(publicDir, 'app-shell.html'), 'utf8')
+    .replace(/(\/hydraulic\/hyd-module\.(?:js|css))(\?v=[^"']*)?/g, `$1?v=${token}`);
+  res.type('html').set('Cache-Control', 'no-cache, no-store, must-revalidate').set('Pragma', 'no-cache').send(html);
+};
 const sendIndex = (res) => {
   const token = getBuildToken();
   const html = fs.readFileSync(path.join(publicDir, 'index.html'), 'utf8')
     .replace(/(\/(?:app\.js|styles\.css|(?:js|modules)\/[\w.-]+\.(?:js|css)))(\?v=[^"']*)?/g, `$1?v=${token}`);
   res.type('html').set('Cache-Control', 'no-cache, no-store, must-revalidate').set('Pragma', 'no-cache').send(html);
 };
+app.get('/app', (_req, res) => sendUnifiedShell(res));
+app.get('/app/', (_req, res) => sendUnifiedShell(res));
 app.get('/', (_req, res) => sendIndex(res));
 app.use(express.static(publicDir, { index: false }));
 app.get('*', (req, res, next) => {

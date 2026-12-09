@@ -1,4 +1,6 @@
 import React, { useEffect, useState } from 'react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { UnifiedShell } from './components/shell/UnifiedShell';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { HostProvider, HydraulicHostProps, useHost } from './context/HostContext';
 import { DashboardPage } from './pages/DashboardPage';
@@ -11,6 +13,8 @@ import { LedgerPage } from './pages/LedgerPage';
 import { LabourBillsPage } from './pages/LabourBillsPage';
 import { SessionsModal } from './components/auth/SessionsModal';
 import { Loader2, Lock, ShieldAlert, ArrowLeft } from 'lucide-react';
+
+const hydraulicQueryClient = new QueryClient({ defaultOptions: { queries: { retry: 1, refetchOnWindowFocus: false } } });
 
 const VALID_SECTIONS = [
   'dashboard',
@@ -182,12 +186,15 @@ const fallbackHost: HydraulicHostProps = {
 };
 
 export const App: React.FC<{ host?: HydraulicHostProps }> = ({ host }) => {
+  if (host?.section === 'unified') return <UnifiedShell />;
   return (
-    <HostProvider host={host || fallbackHost}>
-      <AuthProvider>
-        <MainLayout />
-      </AuthProvider>
-    </HostProvider>
+    <QueryClientProvider client={hydraulicQueryClient}>
+      <HostProvider host={host || fallbackHost}>
+        <AuthProvider>
+          <MainLayout />
+        </AuthProvider>
+      </HostProvider>
+    </QueryClientProvider>
   );
 };
 
