@@ -1,4 +1,7 @@
 'use strict';
+// @ts-check
+
+/** @typedef {import('../../shared/types/models').JobDto} JobDto */
 
 // ===========================================================================
 // Advisory intelligence (Phase 5 §1 + §4). Everything here is READ-ONLY — it
@@ -13,6 +16,7 @@ const round = (n) => Math.round((Number(n) || 0) * 100) / 100;
 const daysAgoISO = (n) => new Date(Date.now() - n * 86400 * 1000).toISOString().slice(0, 10);
 
 // ---- global service-due list ---------------------------------------------
+/** @returns {Array<import('../../shared/types/models').JobDto>} */
 function serviceDue() {
   const rows = all(
     `SELECT ss.asset_id, ss.machine_label, ss.interval_hours, ss.expected_cost,
@@ -45,6 +49,7 @@ const OIL_WS = (sl) => `COALESCE((SELECT jx.workshop_id FROM job_cards jx WHERE 
 const GRN_WS = (g) => `COALESCE((SELECT mx.workshop_id FROM mrn mx WHERE mx.id = ${g}.mrn_id), ${g}.store_id)`;
 
 // ---- unusual consumption (asset compared to ITSELF) ----------------------
+/** @param {number} [factor] @param {{ws?: number|number[]|null}} [opts] */
 function unusualConsumption(factor = config.anomalyConsumptionFactor, opts = {}) {
   const inWs = wsSql(OIL_WS('sl'), opts.ws);
   const recentDays = 30;
@@ -78,6 +83,7 @@ function unusualConsumption(factor = config.anomalyConsumptionFactor, opts = {})
 }
 
 // ---- duplicate MRN / likely double-entry ---------------------------------
+/** @param {{ws?: number|number[]|null}} [opts] */
 function duplicateMrn(opts = {}) {
   const inWs = wsSql('m.workshop_id', opts.ws);
   const duplicate_numbers = all(`SELECT m.mrn_no, COUNT(*) c FROM mrn m WHERE 1 = 1${inWs} GROUP BY m.mrn_no HAVING c > 1`);
@@ -93,6 +99,7 @@ function duplicateMrn(opts = {}) {
 }
 
 // ---- GRN price spike (item vs its own recent price history) --------------
+/** @param {number} [factor] @param {{ws?: number|number[]|null}} [opts] */
 function grnPriceSpikes(factor = config.anomalyPriceSpikeFactor, opts = {}) {
   // One workshop's receipts, against that workshop's own prices for the item.
   const inWs = wsSql(GRN_WS('g'), opts.ws);
@@ -111,6 +118,7 @@ function grnPriceSpikes(factor = config.anomalyPriceSpikeFactor, opts = {}) {
 }
 
 // ---- periodic integrity check --------------------------------------------
+/** @param {{ws?: number|number[]|null}} [opts] */
 function integrityCheck(opts = {}) {
   const issues = [];
   const add = (type, detail) => issues.push({ type, detail });
@@ -139,12 +147,53 @@ function integrityCheck(opts = {}) {
   return { issues, count: issues.length };
 }
 
+function hydraulicAttentionDetails() {
+  const empty = { pending_labour_bills: [], low_stock: [], recon_overlaps: [], pending_reclassifications: [] };
+  try {
+    const cfg = require('../config');
+    if (!cfg.hydraulicEnabled) return empty;
+    const hConn = require('../hydraulic/db');
+    const hdb = hConn && hConn._db;
+    if (!hdb) return empty;
+    const pending_labour_bills = hdb.prepare(`
+      SELECT BillID, BillNo, Status, JobCount, TotalAmount, CreatedAt, CreatedBy
+        FROM LabourBills
+       WHERE Status != 'CLOSED'
+       ORDER BY BillID DESC
+       LIMIT 30
+    `).all();
+    const low_stock = hdb.prepare(`
+      SELECT InventoryID, UniqueID, ProductName, SpecificationCode, Qty, ReorderLevel, Unit
+        FROM Inventory
+       WHERE COALESCE(Qty, 0) <= COALESCE(ReorderLevel, 5)
+       ORDER BY Qty ASC, ProductName ASC
+       LIMIT 40
+    `).all();
+    const pending_reclassifications = hdb.prepare(`
+      SELECT InvoiceID, InvoiceNo, InvoiceDate, BilledToName, GrandTotal
+        FROM Invoices
+       WHERE Status = 'Pending Approval'
+       ORDER BY InvoiceID DESC
+       LIMIT 20
+    `).all();
+    let recon_overlaps = [];
+    try {
+      const hydBridge = require('../hydraulic/assetBridge');
+      const rec = hydBridge.getW1VehicleCostReconciliation({ status: 'OVERLAPS' });
+      recon_overlaps = (rec && rec.items) || [];
+    } catch (_) {}
+    return { pending_labour_bills, low_stock, recon_overlaps, pending_reclassifications };
+  } catch (_) {
+    return empty;
+  }
+}
+
 // ---- summary counts for the dashboard "needs attention" panel ------------
 /** opts.ws: one workshop's counts (or a list of workshops'); the service plan is the fleet's. */
 function needsAttentionSummary(opts = {}) {
   const ws = opts.ws == null ? null : opts.ws;
   const dup = duplicateMrn({ ws });
-  return {
+  const summary = {
     service_due: serviceDue().filter((s) => s.due).length,
     unusual_consumption: unusualConsumption(undefined, { ws }).length,
     duplicate_mrn: dup.duplicate_numbers.length + dup.likely_double_entries.length,
@@ -153,6 +202,16 @@ function needsAttentionSummary(opts = {}) {
     // Vehicles carrying more than one open job card (pre-date the one-open-card rule).
     vehicle_conflicts: require('./jobstate').duplicateOpenJobs({ workshopId: ws }).length,
   };
+  try {
+    const cfg = require('../config');
+    if (cfg.hydraulicEnabled) {
+      const hyd = hydraulicAttentionDetails();
+      summary.hydraulic_labour_bills = hyd.pending_labour_bills.length;
+      summary.hydraulic_low_stock = hyd.low_stock.length;
+      summary.hydraulic_recon_overlaps = hyd.recon_overlaps.length;
+    }
+  } catch (_) {}
+  return summary;
 }
 
 // ---- battery warranty radar (≤60 days or configurable window) ------------
@@ -179,6 +238,7 @@ module.exports = {
   duplicateMrn,
   grnPriceSpikes,
   integrityCheck,
+  hydraulicAttentionDetails,
   needsAttentionSummary,
   warrantyRadar,
 };

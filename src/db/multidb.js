@@ -440,8 +440,251 @@ function runIntegrityVerification() {
   return results;
 }
 
+function ensureColIfTableExists(targetDb, tableName, colName, colDef) {
+  const hasTbl = targetDb.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(tableName);
+  if (!hasTbl) return;
+  const cols = targetDb.prepare(`PRAGMA table_info("${tableName}")`).all().map((c) => c.name);
+  if (!cols.includes(colName)) {
+    targetDb.exec(`ALTER TABLE "${tableName}" ADD COLUMN ${colName} ${colDef}`);
+  }
+}
+
+function stripMissingReferencesSql(sql, missingTables) {
+  let out = String(sql || '');
+  for (const tbl of missingTables) {
+    const esc = tbl.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    out = out.replace(
+      new RegExp(`,\\s*FOREIGN\\s+KEY\\s*\\([^)]+\\)\\s*REFERENCES\\s+["'\`]?${esc}["'\`]?\\s*(?:\\([^)]*\\))?(?:\\s+ON\\s+(?:DELETE|UPDATE)\\s+(?:CASCADE|SET\\s+NULL|SET\\s+DEFAULT|RESTRICT|NO\\s+ACTION))*(?:\\s+MATCH\\s+\\w+)?(?:\\s+(?:NOT\\s+)?DEFERRABLE(?:\\s+INITIALLY\\s+(?:DEFERRED|IMMEDIATE))?)?`, 'gi'),
+      ''
+    );
+    out = out.replace(
+      new RegExp(`FOREIGN\\s+KEY\\s*\\([^)]+\\)\\s*REFERENCES\\s+["'\`]?${esc}["'\`]?\\s*(?:\\([^)]*\\))?(?:\\s+ON\\s+(?:DELETE|UPDATE)\\s+(?:CASCADE|SET\\s+NULL|SET\\s+DEFAULT|RESTRICT|NO\\s+ACTION))*(?:\\s+MATCH\\s+\\w+)?(?:\\s+(?:NOT\\s+)?DEFERRABLE(?:\\s+INITIALLY\\s+(?:DEFERRED|IMMEDIATE))?)?\\s*,\\s*`, 'gi'),
+      ''
+    );
+    out = out.replace(
+      new RegExp(`\\s+REFERENCES\\s+["'\`]?${esc}["'\`]?\\s*(?:\\([^)]*\\))?(?:\\s+ON\\s+(?:DELETE|UPDATE)\\s+(?:CASCADE|SET\\s+NULL|SET\\s+DEFAULT|RESTRICT|NO\\s+ACTION))*(?:\\s+MATCH\\s+\\w+)?(?:\\s+(?:NOT\\s+)?DEFERRABLE(?:\\s+INITIALLY\\s+(?:DEFERRED|IMMEDIATE))?)?`, 'gi'),
+      ''
+    );
+  }
+  return out;
+}
+
+function repairDanglingCrossDbForeignKeys(targetDb, label = 'db') {
+  if (!targetDb) return;
+  const tables = targetDb.prepare("SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all();
+  const existingNames = new Set(tables.map((t) => String(t.name).toLowerCase()));
+
+  // Drop empty stale *_new rebuild remnants (e.g., fabrication_costing_sheets_new) when base table exists
+  for (const t of tables) {
+    if (t.name.endsWith('_new')) {
+      const baseName = t.name.slice(0, -4);
+      if (existingNames.has(baseName.toLowerCase())) {
+        try {
+          const c = targetDb.prepare(`SELECT COUNT(*) AS c FROM "${t.name}"`).get();
+          if (c && c.c === 0) {
+            targetDb.exec(`DROP TABLE IF EXISTS "${t.name}"`);
+            existingNames.delete(t.name.toLowerCase());
+          }
+        } catch {}
+      }
+    }
+  }
+
+  for (const t of tables) {
+    if (!existingNames.has(t.name.toLowerCase()) || !t.sql) continue;
+    let fks = [];
+    try {
+      fks = targetDb.prepare(`PRAGMA foreign_key_list("${t.name}")`).all();
+    } catch { continue; }
+    const missing = Array.from(new Set(fks.map((x) => x.table).filter((refTbl) => !existingNames.has(String(refTbl).toLowerCase()))));
+    if (!missing.length) continue;
+
+    const newSql = stripMissingReferencesSql(t.sql, missing);
+    if (newSql === t.sql) continue;
+
+    const indexes = targetDb.prepare("SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = ? AND sql IS NOT NULL").all(t.name);
+    const triggers = targetDb.prepare("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = ? AND sql IS NOT NULL").all(t.name);
+    const oldName = `__fk_old_${t.name}`;
+    const prevFk = targetDb.pragma('foreign_keys', { simple: true });
+    targetDb.pragma('foreign_keys = OFF');
+    try {
+      targetDb.transaction(() => {
+        targetDb.exec(`DROP TABLE IF EXISTS "${oldName}"`);
+        targetDb.exec(`ALTER TABLE "${t.name}" RENAME TO "${oldName}"`);
+        targetDb.exec(newSql);
+        targetDb.exec(`INSERT INTO "${t.name}" SELECT * FROM "${oldName}"`);
+        targetDb.exec(`DROP TABLE "${oldName}"`);
+        for (const idx of indexes) targetDb.exec(idx.sql);
+        for (const trg of triggers) targetDb.exec(trg.sql);
+      })();
+      console.log(`[multidb] Repaired cross-DB FK constraints on ${label}.${t.name} (removed refs to: ${missing.join(', ')})`);
+    } catch (err) {
+      console.warn(`[multidb] Failed repairing cross-DB FKs on ${label}.${t.name}:`, err.message);
+    } finally {
+      targetDb.pragma(`foreign_keys = ${prevFk ? 'ON' : 'OFF'}`);
+    }
+  }
+}
+
+function ensureWorkshopSchemaParity(wdb) {
+  wdb.exec(`
+    CREATE TABLE IF NOT EXISTS settings (
+      key   TEXT PRIMARY KEY,
+      value TEXT
+    );
+    CREATE TABLE IF NOT EXISTS audit_ledger (
+      id               INTEGER PRIMARY KEY AUTOINCREMENT,
+      timestamp        TEXT NOT NULL DEFAULT (datetime('now')),
+      user_id          INTEGER NOT NULL,
+      action           TEXT NOT NULL,
+      entity           TEXT NOT NULL,
+      entity_id        INTEGER,
+      payload_snapshot TEXT NOT NULL,
+      prev_hash        TEXT NOT NULL,
+      hash             TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_audit_ledger_entity ON audit_ledger(entity, entity_id);
+    CREATE TABLE IF NOT EXISTS user_notification_reads (
+      user_id   INTEGER NOT NULL,
+      notif_key TEXT NOT NULL,
+      read_at   TEXT NOT NULL DEFAULT (datetime('now')),
+      PRIMARY KEY (user_id, notif_key)
+    );
+    CREATE INDEX IF NOT EXISTS idx_user_notif_reads_user ON user_notification_reads(user_id);
+  `);
+
+  ensureColIfTableExists(wdb, 'general_item_txns', 'source_issue_id', 'INTEGER');
+  ensureColIfTableExists(wdb, 'issues', 'source_table', 'TEXT');
+  ensureColIfTableExists(wdb, 'issues', 'source_id', 'INTEGER');
+  ensureColIfTableExists(wdb, 'job_daily_work', 'service_id', 'INTEGER');
+  ensureColIfTableExists(wdb, 'job_daily_work', 'work_type', 'TEXT');
+  ensureColIfTableExists(wdb, 'job_requests', 'service_type', 'TEXT');
+  ensureColIfTableExists(wdb, 'job_requests', 'service_id', 'INTEGER');
+  ensureColIfTableExists(wdb, 'job_requests', 'fabrication_kind', 'TEXT');
+  ensureColIfTableExists(wdb, 'job_requests', 'issue_store_location_id', 'INTEGER');
+  ensureColIfTableExists(wdb, 'service_jobs', 'job_request_id', 'INTEGER');
+  ensureColIfTableExists(wdb, 'stock_ledger', 'source_issue_id', 'INTEGER');
+  ensureColIfTableExists(wdb, 'store_locations', 'incharge_name', 'TEXT');
+  ensureColIfTableExists(wdb, 'store_locations', 'contact_phone', 'TEXT');
+  ensureColIfTableExists(wdb, 'store_locations', 'address', 'TEXT');
+  ensureColIfTableExists(wdb, 'store_locations', 'allow_direct_grn', 'INTEGER DEFAULT 1');
+  ensureColIfTableExists(wdb, 'store_locations', 'allow_direct_issue', 'INTEGER DEFAULT 1');
+  ensureColIfTableExists(wdb, 'store_locations', 'project_id', 'INTEGER');
+}
+
+function ensureMigrationLedger(targetDb) {
+  targetDb.exec(`CREATE TABLE IF NOT EXISTS schema_migrations (
+    migration_id TEXT PRIMARY KEY,
+    applied_at TEXT NOT NULL DEFAULT (datetime('now'))
+  )`);
+}
+
+function applyTrackedMigrations(targetDb, fileName, scopeName, migrations) {
+  ensureMigrationLedger(targetDb);
+  const wasApplied = targetDb.prepare('SELECT 1 FROM schema_migrations WHERE migration_id = ?');
+  const markApplied = targetDb.prepare('INSERT INTO schema_migrations (migration_id) VALUES (?)');
+  for (const [id, apply] of migrations) {
+    if (wasApplied.get(id)) continue;
+    try {
+      targetDb.transaction(() => {
+        apply(targetDb);
+        markApplied.run(id);
+      })();
+    } catch (err) {
+      throw new Error(`${scopeName} migration ${id} failed for ${fileName}: ${err.message}`, { cause: err });
+    }
+  }
+}
+
+function applyCoreMigrations(coreDb) {
+  const migrations = [
+    ['055_fuel_core_schema', (db) => require('../migrate/055_fuel_core_schema').runMigration(db)],
+    ['056_fleet_allocations_and_billing', (db) => require('../migrate/056_fleet_allocations_and_billing').runMigration(db)],
+    ['057_fleet_financial_ledger', (db) => require('../migrate/057_fleet_financial_ledger').runMigration(db)],
+    ['059_fleet_breakdowns_and_hire_fixes', (db) => require('../migrate/059_fleet_breakdowns_and_hire_fixes').runMigration(db)],
+    ['061_rate_cards_unit_separation', (db) => require('../migrate/061_rate_cards_unit_separation').runMigration(db)],
+    ['062_transport_fuel_running_chart', (db) => require('../migrate/062_transport_fuel_running_chart').runMigration(db)],
+    ['063_fuel_site_rbac_and_tank_cleanup', (db) => require('../migrate/063_fuel_site_rbac_and_tank_cleanup').runMigration(db)],
+    ['064_p0_hygiene_indexes_and_fuel_cost_backfill', (db) => require('../migrate/064_p0_hygiene_indexes_and_fuel_cost_backfill').runMigration(db)],
+    ['065_phase3_tanks_allocations_and_delivery_prices', (db) => require('../migrate/065_phase3_tanks_allocations_and_delivery_prices').runMigration(db)],
+    ['066_phase5_ops_and_data_hygiene', (db) => require('../migrate/066_phase5_ops_and_data_hygiene').runMigration(db)],
+    ['067_allocation_origin_and_costing_options', (db) => require('../migrate/067_allocation_origin_and_costing_options').runMigration(db)],
+    ['068_rate_cards_km_sync_and_asset_rates', (db) => require('../migrate/068_rate_cards_km_sync_and_asset_rates').runMigration(db)],
+    ['069_merge_zb0050_into_za0050', (db) => require('../migrate/069_merge_zb0050_into_za0050').runMigration(db)],
+    ['070_mark_hired_vehicles', (db) => require('../migrate/070_mark_hired_vehicles').runMigration(db)],
+    ['071_cap_daily_draft_bills_25_days', (db) => require('../migrate/071_cap_daily_draft_bills_25_days').runMigration(db)],
+    ['072_exclude_outside_billed_vehicles', (db) => require('../migrate/072_exclude_outside_billed_vehicles').runMigration(db)],
+    ['073_exclude_old_month_external_vehicles', (db) => require('../migrate/073_exclude_old_month_external_vehicles').runMigration(db)],
+    ['074_restore_41_7225_double_cab', (db) => require('../migrate/074_restore_41_7225_double_cab').runMigration(db)],
+    ['075_prepare_nov2026_site_draft_bills', (db) => require('../migrate/075_prepare_nov2026_site_draft_bills').runMigration(db)],
+    ['076_stage_a_financial_accuracy', (db) => require('../migrate/076_stage_a_financial_accuracy').runMigration(db)],
+    ['077_stage_b_data_costing_accuracy', (db) => require('../migrate/077_stage_b_data_costing_accuracy').runMigration(db)],
+    ['078_stage_c_operational_compliance', (db) => require('../migrate/078_stage_c_operational_compliance').runMigration(db)],
+    ['079_transport_fuel_approval_and_dual_vehicle', (db) => require('../migrate/079_transport_fuel_approval_and_dual_vehicle').runMigration(db)],
+    ['080_fuel_tank_transfers', (db) => require('../migrate/080_fuel_tank_transfers').runMigration(db)],
+    ['081_fuel_request_date', (db) => require('../migrate/081_fuel_request_date').runMigration(db)],
+    ['082_cost_teardown_sections_and_indexes', (db) => require('../migrate/082_cost_teardown_sections_and_indexes').runMigration(db)],
+    ['083_cost_teardown_fleet_role', (db) => require('../migrate/083_cost_teardown_fleet_role').runMigration(db)],
+    ['085_historical_site_attribution', (db) => require('../migrate/085_historical_site_attribution').runMigration(db, { hydraulicDb: null })],
+    ['086_fix_hourly_wet_rates_and_dedup', (db) => require('../migrate/086_fix_hourly_wet_rates_and_dedup').runMigration(db)],
+    ['087_sync_per_unit_2026_rates', (db) => require('../migrate/087_sync_per_unit_2026_rates').runMigration(db)],
+    ['088_sync_rates_from_vps_canonical', (db) => require('../migrate/088_sync_rates_from_vps_canonical').runMigration(db)],
+    ['089_running_charts_and_meters', (db) => require('../migrate/089_running_charts_and_meters').runMigration(db)],
+    ['090_backfill_running_chart_crosslinks', (db) => require('../migrate/090_backfill_running_chart_crosslinks').runMigration(db)],
+  ];
+  applyTrackedMigrations(coreDb, 'core.db', 'Core', migrations);
+}
+
+function ensureWorkshopProjectColumns(db) {
+  const tables = [
+    'service_jobs', 'issues', 'general_item_txns', 'tyre_battery_issues', 'outsourcing_requests',
+    'job_cards', 'stock_ledger', 'fuel_issues', 'fleet_bills', 'vehicle_hiring_revenue', 'vehicle_driver_other_costs',
+  ];
+  const hasTable = (name) => !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name);
+  for (const table of tables) {
+    if (!hasTable(table)) continue;
+    const cols = new Set(db.prepare(`PRAGMA table_info("${table}")`).all().map((c) => c.name));
+    if (!cols.has('project_id')) db.exec(`ALTER TABLE "${table}" ADD COLUMN project_id INTEGER`);
+    if (!cols.has('project_id_source')) db.exec(`ALTER TABLE "${table}" ADD COLUMN project_id_source TEXT`);
+  }
+  if (hasTable('service_jobs')) db.exec('CREATE INDEX IF NOT EXISTS idx_service_jobs_project_date ON service_jobs(project_id, service_date)');
+  if (hasTable('fuel_issues')) db.exec('CREATE INDEX IF NOT EXISTS idx_fuel_issues_project_date ON fuel_issues(project_id, issue_date)');
+}
+
+function applyWorkshopMigrations(wdb, fileName) {
+  // These migrations own tables queried through activeDb() in MULTIDB mode. Migrations that
+  // rewrite core-owned assets/rates are intentionally applied by applyCoreMigrations() only.
+  const migrations = [
+    ['055_fuel_core_schema', (db) => require('../migrate/055_fuel_core_schema').runMigration(db)],
+    ['056_fleet_allocations_and_billing', (db) => require('../migrate/056_fleet_allocations_and_billing').runMigration(db)],
+    ['057_fleet_financial_ledger', (db) => require('../migrate/057_fleet_financial_ledger').runMigration(db)],
+    ['057_assistant_transport_jobcard_permissions', (db) => require('../migrate/057_assistant_transport_jobcard_permissions').runMigration(db, { settingKey: 'migration_1929_057_done' })],
+    ['058_assistant_transport_assets_projects_jr_edit', (db) => require('../migrate/058_assistant_transport_assets_projects_jr_edit').runMigration(db)],
+    ['059_fleet_breakdowns_and_hire_fixes', (db) => require('../migrate/059_fleet_breakdowns_and_hire_fixes').runMigration(db)],
+    ['060_service_filter_plan', (db) => require('../migrate/060_service_filter_plan').runMigration(db)],
+    ['062_transport_fuel_running_chart', (db) => require('../migrate/062_transport_fuel_running_chart').runMigration(db)],
+    ['063_fuel_site_rbac_and_tank_cleanup', (db) => require('../migrate/063_fuel_site_rbac_and_tank_cleanup').runMigration(db)],
+    ['064_p0_hygiene_indexes_and_fuel_cost_backfill', (db) => require('../migrate/064_p0_hygiene_indexes_and_fuel_cost_backfill').runMigration(db)],
+    ['065_phase3_tanks_allocations_and_delivery_prices', (db) => require('../migrate/065_phase3_tanks_allocations_and_delivery_prices').runMigration(db)],
+    ['066_phase5_ops_and_data_hygiene', (db) => require('../migrate/066_phase5_ops_and_data_hygiene').runMigration(db)],
+    ['067_allocation_origin_and_costing_options', (db) => require('../migrate/067_allocation_origin_and_costing_options').runMigration(db)],
+    ['077_stage_b_data_costing_accuracy', (db) => require('../migrate/077_stage_b_data_costing_accuracy').runMigration(db)],
+    ['078_stage_c_operational_compliance', (db) => require('../migrate/078_stage_c_operational_compliance').runMigration(db)],
+    ['079_transport_fuel_approval_and_dual_vehicle', (db) => require('../migrate/079_transport_fuel_approval_and_dual_vehicle').runMigration(db)],
+    ['080_fuel_tank_transfers', (db) => require('../migrate/080_fuel_tank_transfers').runMigration(db)],
+    ['081_fuel_request_date', (db) => require('../migrate/081_fuel_request_date').runMigration(db)],
+    ['084_service_data_module_upgrade', (db) => require('../migrate/084_service_data_module_upgrade').runMigration(db)],
+    ['085_historical_site_attribution', (db) => ensureWorkshopProjectColumns(db)],
+    ['089_running_charts_and_meters', (db) => require('../migrate/089_running_charts_and_meters').runMigration(db)],
+    ['091_job_card_inspections', (db) => require('../migrate/091_job_card_inspections').runMigration(db)],
+  ];
+  applyTrackedMigrations(wdb, fileName, 'Workshop', migrations);
+}
+
 function migrate() {
   if (!isMultiDbEnabled) return;
+  const cDbForMigrate = getCoreDb();
+  applyCoreMigrations(cDbForMigrate);
   const wsDir = getWorkshopsDir();
   if (fs.existsSync(wsDir)) {
     const wsFiles = fs.readdirSync(wsDir).filter((f) => f.endsWith('.db'));
@@ -449,6 +692,8 @@ function migrate() {
       try {
         const dbPath = path.join(wsDir, f);
         const wdb = new Database(dbPath);
+        wdb.pragma('foreign_keys = OFF');
+        ensureWorkshopSchemaParity(wdb);
         wdb.exec(`
           CREATE TABLE IF NOT EXISTS line_evidence_photos (
             id            INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -528,17 +773,35 @@ function migrate() {
           if (!gitCols.includes('mtn_id')) wdb.exec('ALTER TABLE general_item_txns ADD COLUMN mtn_id INTEGER');
         }
 
-        try {
-          require('../lib/store_locations').migrateStoreLocationsStage2(wdb);
+        require('../lib/store_locations').migrateStoreLocationsStage2(wdb);
           require('../migrate/050_fabrication_job_type').rebuildJobCardsIfNeeded(wdb, f);
           require('../migrate/052_fabrication_access_and_schema').runMigration(wdb);
           require('../migrate/053_mtn_store_locations').runMigration(wdb);
           require('../migrate/054_ccom_outsourcing').runMigration(wdb);
-        } catch {}
+          if (!wdb.prepare("SELECT 1 FROM settings WHERE key = 'migration_1929_055_done'").get()) {
+            const m55 = require('../migrate/055_storekeeper_grants_and_price_sync').runMigration(wdb, { coreDb: cDbForMigrate });
+            if (m55 && Array.isArray(m55.affectedJobIds) && m55.affectedJobIds.length) {
+              try {
+                wdb.exec(`ATTACH DATABASE '${getCoreDbPath().replace(/\\/g, '/')}' AS core`);
+                const costing = require('../lib/costing');
+                storage.run({ workshopId: 1, db: wdb }, () => {
+                  for (const jid of m55.affectedJobIds) {
+                    try { costing.refreshJobTotals(jid); } catch {}
+                  }
+                });
+              } catch (e) {
+                console.warn(`[055] Cost refresh warning on ${f}:`, e.message);
+              }
+            }
+            wdb.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('migration_1929_055_done', '1')").run();
+          }
+          require('../migrate/056_job_request_driver_fields_and_daily_cost').runMigration(wdb);
+          applyWorkshopMigrations(wdb, f);
 
+        repairDanglingCrossDbForeignKeys(wdb, f);
         wdb.close();
       } catch (err) {
-        // ignore
+        throw new Error(`[multidb] Failed opening/migrating ${f}: ${err.message}`, { cause: err });
       }
     }
   }
@@ -563,12 +826,15 @@ function migrate() {
     try {
       require('../migrate/052_fabrication_access_and_schema').runMigration(coreDb);
       require('../migrate/054_ccom_outsourcing').runMigration(coreDb);
-      require('../migrate/055_fuel_core_schema').runMigration(coreDb);
-      require('../migrate/056_fleet_allocations_and_billing').runMigration(coreDb);
-      require('../migrate/057_fleet_financial_ledger').runMigration(coreDb);
+      require('../migrate/055_storekeeper_grants_and_price_sync').runMigration(coreDb);
+      require('../migrate/056_job_request_driver_fields_and_daily_cost').runMigration(coreDb);
+      require('../lib/stand_in').initTable(coreDb);
+      require('../lib/dual_auth').initDualAuthTables(coreDb);
     } catch (err) {
-      console.warn('Failed to run migration 052 on coreDb:', err.message);
+      console.warn('Failed to run migrations on coreDb:', err.message);
     }
+
+    repairDanglingCrossDbForeignKeys(coreDb, 'core.db');
 
     try {
       coreDb.prepare("DELETE FROM role_capabilities WHERE role IN ('storekeeper', 'main_storekeeper') AND capability = 'stores.items.price'").run();
@@ -595,6 +861,7 @@ function migrate() {
       baseDb.exec(STORE_LOCATIONS_CORE_SCHEMA);
       require('../lib/store_locations').seedStoreLocations(baseDb);
       require('../lib/store_locations').migrateStoreLocationsStage2(baseDb);
+      require('../migrate/056_job_request_driver_fields_and_daily_cost').runMigration(baseDb);
     } catch {}
   }
 

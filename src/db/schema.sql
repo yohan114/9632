@@ -56,6 +56,8 @@ CREATE TABLE IF NOT EXISTS assets (
   status             TEXT NOT NULL DEFAULT 'active'
                        CHECK (status IN ('active','idle','under_repair','decommissioned')),
   running_hours      REAL,                    -- for service-interval reminders
+  running_km         REAL,                    -- vehicle odometer snapshot in km
+  meter_updated_at   TEXT,                    -- latest synced meter reading timestamp
   in_register        INTEGER NOT NULL DEFAULT 0, -- 1 = from the fleet register; 0 = seen only in Stores/Jobs (review)
   legacy_fleet_id    INTEGER,                 -- source fleet_assets.id (old->new id map)
   notes              TEXT,
@@ -919,6 +921,9 @@ CREATE TABLE IF NOT EXISTS job_cards (
   total_cost           REAL DEFAULT 0,
   created_at           TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at           TEXT NOT NULL DEFAULT (datetime('now')),
+  driver_name          TEXT,
+  contact_no           TEXT,
+  meter_reading        TEXT,
   fabrication_kind     TEXT,
   issue_store_location_id INTEGER REFERENCES store_locations(id)
 );
@@ -1846,3 +1851,186 @@ CREATE TABLE IF NOT EXISTS vehicle_doc_reminders (
 );
 CREATE INDEX IF NOT EXISTS idx_vdoc_reminders_ver ON vehicle_doc_reminders(version_id);
 CREATE INDEX IF NOT EXISTS idx_vdoc_reminders_stage ON vehicle_doc_reminders(stage);
+
+-- Workshop Monthly Overheads (Daily Cost Reporting)
+CREATE TABLE IF NOT EXISTS workshop_monthly_overheads (
+  id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+  workshop_id         INTEGER NOT NULL DEFAULT 1,
+  year_month          TEXT NOT NULL,
+  electricity_cost    REAL NOT NULL DEFAULT 60000.0,
+  internet_bill       REAL NOT NULL DEFAULT 5000.0,
+  telephone_allowance REAL NOT NULL DEFAULT 13250.0,
+  travelling_allowance REAL NOT NULL DEFAULT 0.0,
+  other_expenses      REAL NOT NULL DEFAULT 5000.0,
+  notes               TEXT,
+  updated_by          INTEGER REFERENCES users(id),
+  updated_at          TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE(workshop_id, year_month)
+);
+CREATE INDEX IF NOT EXISTS idx_workshop_overheads_ym ON workshop_monthly_overheads(year_month);
+
+-- ===========================================================================
+-- Galagedara / Multi-Site Running Charts & Standard Fuel Consumption Rates
+-- ===========================================================================
+CREATE TABLE IF NOT EXISTS standard_fuel_rates (
+  id              INTEGER PRIMARY KEY AUTOINCREMENT,
+  fleet_kind      TEXT NOT NULL CHECK (fleet_kind IN ('VEHICLE', 'MACHINE')),
+  type_name       TEXT NOT NULL,
+  type_norm       TEXT NOT NULL,
+  rule_operator   TEXT NOT NULL CHECK (rule_operator IN ('MIN_KM_PER_L', 'MAX_L_PER_HR', 'MAX_L_PER_DAY')),
+  threshold_value REAL,
+  unit            TEXT NOT NULL,
+  prepared_by     TEXT,
+  decided_by      TEXT,
+  effective_from  TEXT NOT NULL DEFAULT '2026-10-01',
+  active          INTEGER NOT NULL DEFAULT 1,
+  created_at      TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at      TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE(fleet_kind, type_norm)
+);
+
+CREATE TABLE IF NOT EXISTS running_chart_imports (
+  id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+  project_id          INTEGER NOT NULL REFERENCES projects(id),
+  year_month          TEXT NOT NULL,
+  sheet_kind          TEXT NOT NULL CHECK (sheet_kind IN ('COMPANY_MACHINE', 'HIRE_VEHICLE', 'MIXED')),
+  filename            TEXT NOT NULL,
+  file_sha256         TEXT NOT NULL,
+  status              TEXT NOT NULL DEFAULT 'COMMITTED' CHECK (status IN ('PREVIEW', 'COMMITTED', 'SUPERSEDED')),
+  summary_totals_json TEXT,
+  reconciliation_json TEXT,
+  notes               TEXT,
+  imported_by         INTEGER REFERENCES users(id),
+  imported_at         TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_rc_imports_proj_ym ON running_chart_imports(project_id, year_month, sheet_kind, status);
+CREATE INDEX IF NOT EXISTS idx_rc_imports_sha ON running_chart_imports(file_sha256);
+
+CREATE TABLE IF NOT EXISTS running_chart_entries (
+  id                     INTEGER PRIMARY KEY AUTOINCREMENT,
+  import_id              INTEGER NOT NULL REFERENCES running_chart_imports(id) ON DELETE CASCADE,
+  project_id             INTEGER NOT NULL REFERENCES projects(id),
+  asset_id               INTEGER REFERENCES assets(id),
+  raw_vehicle_label      TEXT NOT NULL,
+  sheet_vehicle_type     TEXT,
+  ownership_tag          TEXT CHECK (ownership_tag IN ('COMPANY', 'HIRE')),
+  year_month             TEXT NOT NULL,
+  entry_date             TEXT NOT NULL,
+  ref_no                 INTEGER,
+  r_chart_no             TEXT,
+  run_status             TEXT NOT NULL DEFAULT 'RUNNING',
+  start_meter            REAL,
+  end_meter              REAL,
+  worked_units           REAL,
+  unit_type              TEXT NOT NULL CHECK (unit_type IN ('KM', 'HOURS')),
+  start_time_raw         TEXT,
+  end_time_raw           TEXT,
+  clock_hours            REAL,
+  normalized_clock_hours REAL,
+  fuel_issue_meter       REAL,
+  fuel_litres            REAL NOT NULL DEFAULT 0,
+  fuel_rate              REAL,
+  oil_15w40_l            REAL NOT NULL DEFAULT 0,
+  oil_ds40_l             REAL NOT NULL DEFAULT 0,
+  oil_hydraulic_l        REAL NOT NULL DEFAULT 0,
+  oil_gear_l             REAL NOT NULL DEFAULT 0,
+  adblue_l               REAL NOT NULL DEFAULT 0,
+  oil_diff_l             REAL NOT NULL DEFAULT 0,
+  grease_kg              REAL NOT NULL DEFAULT 0,
+  remarks                TEXT,
+  service_meter_hint     REAL,
+  flags_json             TEXT,
+  corrected_start_meter  REAL,
+  corrected_end_meter    REAL,
+  corrected_worked_units REAL,
+  corrected_clock_hours  REAL,
+  correction_note        TEXT,
+  corrected_by           INTEGER REFERENCES users(id),
+  corrected_at           TEXT,
+  import_key             TEXT NOT NULL,
+  created_at             TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at             TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE(import_id, import_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_rc_entries_proj_ym ON running_chart_entries(project_id, year_month);
+CREATE INDEX IF NOT EXISTS idx_rc_entries_asset_date ON running_chart_entries(asset_id, entry_date);
+CREATE INDEX IF NOT EXISTS idx_rc_entries_chart_no ON running_chart_entries(r_chart_no);
+CREATE INDEX IF NOT EXISTS idx_rc_entries_import_key ON running_chart_entries(import_key);
+
+CREATE TABLE IF NOT EXISTS running_chart_monthly_summaries (
+  id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+  import_id             INTEGER NOT NULL REFERENCES running_chart_imports(id) ON DELETE CASCADE,
+  project_id            INTEGER NOT NULL REFERENCES projects(id),
+  asset_id              INTEGER REFERENCES assets(id),
+  raw_vehicle_label     TEXT NOT NULL,
+  sheet_vehicle_type    TEXT,
+  ownership_tag         TEXT CHECK (ownership_tag IN ('COMPANY', 'HIRE')),
+  year_month            TEXT NOT NULL,
+  sheet_kind            TEXT NOT NULL CHECK (sheet_kind IN ('COMPANY_MACHINE', 'HIRE_VEHICLE', 'MIXED')),
+  working_days          REAL,
+  sheet_worked_units    REAL,
+  sheet_clock_hours     REAL,
+  sheet_fuel_litres     REAL,
+  sheet_consumption     REAL,
+  hire_rate_hour        REAL,
+  hire_rate_day         REAL,
+  hire_amount           REAL,
+  fuel_rate             REAL,
+  fuel_cost             REAL,
+  total_amount          REAL,
+  driver_name           TEXT,
+  oil_15w40_l           REAL NOT NULL DEFAULT 0,
+  oil_ds40_l            REAL NOT NULL DEFAULT 0,
+  oil_hydraulic_l       REAL NOT NULL DEFAULT 0,
+  oil_gear_l            REAL NOT NULL DEFAULT 0,
+  adblue_l              REAL NOT NULL DEFAULT 0,
+  oil_diff_l            REAL NOT NULL DEFAULT 0,
+  grease_kg             REAL NOT NULL DEFAULT 0,
+  computed_worked_units REAL,
+  coherent_worked_units REAL,
+  computed_clock_hours  REAL,
+  computed_fuel_litres  REAL,
+  variance_notes_json   TEXT,
+  standard_rate_status  TEXT NOT NULL DEFAULT 'NO_STANDARD',
+  created_at            TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE(import_id, sheet_kind, raw_vehicle_label)
+);
+
+CREATE INDEX IF NOT EXISTS idx_rc_summaries_proj_ym ON running_chart_monthly_summaries(project_id, year_month, sheet_kind);
+CREATE INDEX IF NOT EXISTS idx_rc_summaries_asset ON running_chart_monthly_summaries(asset_id, year_month);
+
+-- ---------------------------------------------------------------------------
+-- Job Card Section-Wise Photo Inspections (Before Work & After Work)
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS job_card_inspections (
+  id           INTEGER PRIMARY KEY AUTOINCREMENT,
+  job_card_id  INTEGER NOT NULL REFERENCES job_cards(id) ON DELETE CASCADE,
+  stage        TEXT NOT NULL CHECK (stage IN ('BEFORE_WORK', 'AFTER_WORK')),
+  section      TEXT NOT NULL CHECK (section IN ('EXTERIOR', 'INTERIOR', 'ENGINE_MECHANICAL', 'HYDRAULIC', 'OIL_LEVELS', 'OTHER')),
+  notes        TEXT,
+  updated_by   INTEGER REFERENCES users(id),
+  created_at   TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at   TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE(job_card_id, stage, section)
+);
+
+CREATE TABLE IF NOT EXISTS job_card_inspection_photos (
+  id              INTEGER PRIMARY KEY AUTOINCREMENT,
+  inspection_id   INTEGER REFERENCES job_card_inspections(id) ON DELETE SET NULL,
+  job_card_id     INTEGER NOT NULL REFERENCES job_cards(id) ON DELETE CASCADE,
+  stage           TEXT NOT NULL CHECK (stage IN ('BEFORE_WORK', 'AFTER_WORK')),
+  section         TEXT NOT NULL CHECK (section IN ('EXTERIOR', 'INTERIOR', 'ENGINE_MECHANICAL', 'HYDRAULIC', 'OIL_LEVELS', 'OTHER')),
+  file_path       TEXT NOT NULL,
+  image_url       TEXT NOT NULL,
+  file_name       TEXT NOT NULL,
+  mime_type       TEXT NOT NULL,
+  file_size       INTEGER NOT NULL DEFAULT 0,
+  caption         TEXT,
+  uploaded_by_id  INTEGER REFERENCES users(id),
+  created_at      TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_jci_job_stage ON job_card_inspections(job_card_id, stage);
+CREATE INDEX IF NOT EXISTS idx_jcip_job_stage_section ON job_card_inspection_photos(job_card_id, stage, section, created_at);

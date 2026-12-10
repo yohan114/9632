@@ -1,0 +1,4150 @@
+{
+  "generatedFrom": "Fuel-System-V2-Ref/scripts/data/rate_cards.json",
+  "count": 518,
+  "entries": [
+    {
+      "ec": "LB-22",
+      "reg": "ZB-2586",
+      "cat": "Backhoe Loader",
+      "d": 200000,
+      "w": 280000,
+      "fw": 415000
+    },
+    {
+      "ec": "LB-23",
+      "reg": "ZB-2587",
+      "cat": "Backhoe Loader",
+      "d": 200000,
+      "w": 280000,
+      "fw": 415000
+    },
+    {
+      "ec": "LB-24",
+      "reg": "ZB-2583",
+      "cat": "Backhoe Loader",
+      "d": 200000,
+      "w": 280000,
+      "fw": 415000
+    },
+    {
+      "ec": "LB-16",
+      "reg": "ZB-1547",
+      "cat": "Backhoe Loader",
+      "d": 200000,
+      "w": 280000,
+      "fw": 415000
+    },
+    {
+      "ec": "LB-02",
+      "reg": "ZA-2963",
+      "cat": "Backhoe Loader",
+      "d": 200000,
+      "w": 280000,
+      "fw": 415000
+    },
+    {
+      "ec": "LB-03",
+      "reg": "ZA-2964",
+      "cat": "Backhoe Loader",
+      "d": 200000,
+      "w": 280000,
+      "fw": 415000
+    },
+    {
+      "ec": "LB-09",
+      "reg": "ZA-6069",
+      "cat": "Backhoe Loader",
+      "d": 200000,
+      "w": 280000,
+      "fw": 415000
+    },
+    {
+      "ec": "LB-11",
+      "reg": "ZA-7092",
+      "cat": "Backhoe Loader",
+      "d": 200000,
+      "w": 280000,
+      "fw": 415000
+    },
+    {
+      "ec": "LB-13",
+      "reg": "ZA-7965",
+      "cat": "Backhoe Loader",
+      "d": 200000,
+      "w": 280000,
+      "fw": 415000
+    },
+    {
+      "ec": "LB-15",
+      "reg": "ZB-1047",
+      "cat": "Backhoe Loader",
+      "d": 184000,
+      "w": 260000,
+      "fw": 382000
+    },
+    {
+      "ec": "LB-10",
+      "reg": "ZA-7034",
+      "cat": "Backhoe Loader",
+      "d": 184000,
+      "w": 260000,
+      "fw": 382000
+    },
+    {
+      "ec": "LB-14",
+      "reg": "ZA-7968",
+      "cat": "Backhoe Loader",
+      "d": 184000,
+      "w": 260000,
+      "fw": 382000
+    },
+    {
+      "ec": "LB-12",
+      "reg": "ZA-8337",
+      "cat": "Backhoe Loader",
+      "d": 184000,
+      "w": 260000,
+      "fw": 382000
+    },
+    {
+      "ec": "LB-17",
+      "reg": "ZB-1546",
+      "cat": "Backhoe Loader",
+      "d": 184000,
+      "w": 260000,
+      "fw": 382000
+    },
+    {
+      "ec": "LB-18",
+      "reg": "ZB-1548",
+      "cat": "Backhoe Loader",
+      "d": 184000,
+      "w": 260000,
+      "fw": 382000
+    },
+    {
+      "ec": "LB-08",
+      "reg": "ZA-6068",
+      "cat": "Backhoe Loader",
+      "d": 184000,
+      "w": 260000,
+      "fw": 382000
+    },
+    {
+      "ec": "LB-19",
+      "reg": "ZB-1978",
+      "cat": "Backhoe Loader",
+      "d": 184000,
+      "w": 260000,
+      "fw": 382000
+    },
+    {
+      "ec": "LB-01",
+      "reg": "ZA-2609",
+      "cat": "Backhoe Loader",
+      "d": 164000,
+      "w": 240000,
+      "fw": 340000
+    },
+    {
+      "ec": "LB-20",
+      "reg": "ZB-1979",
+      "cat": "Backhoe Loader",
+      "d": 164000,
+      "w": 240000,
+      "fw": 340000
+    },
+    {
+      "ec": "LB-21",
+      "reg": "ZB-1980",
+      "cat": "Backhoe Loader",
+      "d": 164000,
+      "w": 240000,
+      "fw": 340000
+    },
+    {
+      "ec": "LB-05",
+      "reg": "RS-0483",
+      "cat": "Backhoe Loader",
+      "d": 144000,
+      "w": 220000,
+      "fw": 299000
+    },
+    {
+      "ec": "LB-07",
+      "reg": "ZA-2608",
+      "cat": "Backhoe Loader",
+      "d": 130000,
+      "w": 210000,
+      "fw": 270000
+    },
+    {
+      "ec": "LB-06",
+      "reg": "ZA-0447",
+      "cat": "Backhoe Loader",
+      "d": 130000,
+      "w": 210000,
+      "fw": 270000
+    },
+    {
+      "ec": "LB-04",
+      "reg": "RS-0401",
+      "cat": "Backhoe Loader",
+      "d": 116000,
+      "w": 195000,
+      "fw": 241000
+    },
+    {
+      "ec": "LD-09",
+      "reg": "",
+      "cat": "Wheel Loader",
+      "d": 380000,
+      "w": 460000,
+      "fw": 845000
+    },
+    {
+      "ec": "LD-07",
+      "reg": "",
+      "cat": "Wheel Loader",
+      "d": 350000,
+      "w": 430000,
+      "fw": 777000
+    },
+    {
+      "ec": "LD-05",
+      "reg": "",
+      "cat": "Wheel Loader",
+      "d": 312000,
+      "w": 390000,
+      "fw": 693000
+    },
+    {
+      "ec": "LD-08",
+      "reg": "",
+      "cat": "Wheel Loader",
+      "d": 312000,
+      "w": 390000,
+      "fw": 693000
+    },
+    {
+      "ec": "LD-04",
+      "reg": "",
+      "cat": "Wheel Loader",
+      "d": 312000,
+      "w": 390000,
+      "fw": 693000
+    },
+    {
+      "ec": "LD-06",
+      "reg": "ZA-3116",
+      "cat": "Wheel Loader",
+      "d": 312000,
+      "w": 390000,
+      "fw": 693000
+    },
+    {
+      "ec": "LD-03",
+      "reg": "",
+      "cat": "Wheel Loader",
+      "d": 312000,
+      "w": 390000,
+      "fw": 693000
+    },
+    {
+      "ec": "LD-02",
+      "reg": "",
+      "cat": "Wheel Loader",
+      "d": 312000,
+      "w": 390000,
+      "fw": 693000
+    },
+    {
+      "ec": "LD-01",
+      "reg": "",
+      "cat": "Wheel Loader",
+      "d": 274000,
+      "w": 350000,
+      "fw": 608000
+    },
+    {
+      "ec": "TM-18",
+      "reg": "ZA-8511",
+      "cat": "Truck Mixer",
+      "d": 225000,
+      "w": 305000,
+      "fw": 446000
+    },
+    {
+      "ec": "TM-19",
+      "reg": "ZA-8445",
+      "cat": "Truck Mixer",
+      "d": 225000,
+      "w": 305000,
+      "fw": 446000
+    },
+    {
+      "ec": "TM-15",
+      "reg": "ZA-7925",
+      "cat": "Truck Mixer",
+      "d": 225000,
+      "w": 305000,
+      "fw": 446000
+    },
+    {
+      "ec": "TM-11",
+      "reg": "ZA-7291",
+      "cat": "Truck Mixer",
+      "d": 225000,
+      "w": 305000,
+      "fw": 446000
+    },
+    {
+      "ec": "TM-12",
+      "reg": "ZA-7290",
+      "cat": "Truck Mixer",
+      "d": 225000,
+      "w": 305000,
+      "fw": 446000
+    },
+    {
+      "ec": "TM-14",
+      "reg": "ZA-7810",
+      "cat": "Truck Mixer",
+      "d": 225000,
+      "w": 305000,
+      "fw": 446000
+    },
+    {
+      "ec": "TM-16",
+      "reg": "ZA-8033",
+      "cat": "Truck Mixer",
+      "d": 225000,
+      "w": 305000,
+      "fw": 446000
+    },
+    {
+      "ec": "TM-21",
+      "reg": "ZA-0050",
+      "cat": "Truck Mixer",
+      "d": 225000,
+      "w": 305000,
+      "fw": 446000
+    },
+    {
+      "ec": "TM-10",
+      "reg": "ZA-6395",
+      "cat": "Truck Mixer",
+      "d": 225000,
+      "w": 305000,
+      "fw": 446000
+    },
+    {
+      "ec": "TM-09",
+      "reg": "ZA-6255",
+      "cat": "Truck Mixer",
+      "d": 159000,
+      "w": 235000,
+      "fw": 315000
+    },
+    {
+      "ec": "TM-04",
+      "reg": "LL-0690",
+      "cat": "Truck Mixer",
+      "d": 159000,
+      "w": 235000,
+      "fw": 315000
+    },
+    {
+      "ec": "TM-03",
+      "reg": "LK-5047",
+      "cat": "Truck Mixer",
+      "d": 142000,
+      "w": 220000,
+      "fw": 281000
+    },
+    {
+      "ec": "TM-08",
+      "reg": "LJ-8055",
+      "cat": "Truck Mixer",
+      "d": 142000,
+      "w": 220000,
+      "fw": 281000
+    },
+    {
+      "ec": "TM-01",
+      "reg": "LK-5048",
+      "cat": "Truck Mixer",
+      "d": 142000,
+      "w": 220000,
+      "fw": 281000
+    },
+    {
+      "ec": "TM-05",
+      "reg": "LH-5474",
+      "cat": "Truck Mixer",
+      "d": 142000,
+      "w": 220000,
+      "fw": 281000
+    },
+    {
+      "ec": "TM-06",
+      "reg": "LH-5475",
+      "cat": "Truck Mixer",
+      "d": 142000,
+      "w": 220000,
+      "fw": 281000
+    },
+    {
+      "ec": "TM-20",
+      "reg": "Fiori",
+      "cat": "Self Loader Mixer",
+      "d": 244000,
+      "w": 320000,
+      "fw": 488000
+    },
+    {
+      "ec": "TM-13",
+      "reg": "Fiori",
+      "cat": "Self Loader Mixer",
+      "d": 244000,
+      "w": 320000,
+      "fw": 488000
+    },
+    {
+      "ec": "TM-17",
+      "reg": "Fiori",
+      "cat": "Self Loader Mixer",
+      "d": 244000,
+      "w": 320000,
+      "fw": 488000
+    },
+    {
+      "ec": "SR-17",
+      "reg": "",
+      "cat": "Static Roller",
+      "d": 230000,
+      "w": 310000,
+      "fw": 460000
+    },
+    {
+      "ec": "SR-18",
+      "reg": "",
+      "cat": "Static Roller",
+      "d": 230000,
+      "w": 310000,
+      "fw": 460000
+    },
+    {
+      "ec": "SR-19",
+      "reg": "",
+      "cat": "Static Roller",
+      "d": 230000,
+      "w": 310000,
+      "fw": 460000
+    },
+    {
+      "ec": "SR-08",
+      "reg": "",
+      "cat": "Static Roller",
+      "d": 212000,
+      "w": 290000,
+      "fw": 423000
+    },
+    {
+      "ec": "SR-15",
+      "reg": "",
+      "cat": "Static Roller",
+      "d": 212000,
+      "w": 290000,
+      "fw": 423000
+    },
+    {
+      "ec": "SR-12",
+      "reg": "",
+      "cat": "Static Roller",
+      "d": 212000,
+      "w": 290000,
+      "fw": 423000
+    },
+    {
+      "ec": "SR-01",
+      "reg": "",
+      "cat": "Static Roller",
+      "d": 189000,
+      "w": 265000,
+      "fw": 377000
+    },
+    {
+      "ec": "SR-05",
+      "reg": "",
+      "cat": "Static Roller",
+      "d": 189000,
+      "w": 265000,
+      "fw": 377000
+    },
+    {
+      "ec": "SR-02",
+      "reg": "",
+      "cat": "Static Roller",
+      "d": 189000,
+      "w": 265000,
+      "fw": 377000
+    },
+    {
+      "ec": "SR-03",
+      "reg": "",
+      "cat": "Static Roller",
+      "d": 189000,
+      "w": 265000,
+      "fw": 377000
+    },
+    {
+      "ec": "SR-04",
+      "reg": "",
+      "cat": "Static Roller",
+      "d": 189000,
+      "w": 265000,
+      "fw": 377000
+    },
+    {
+      "ec": "SR-07",
+      "reg": "",
+      "cat": "Static Roller",
+      "d": 189000,
+      "w": 265000,
+      "fw": 377000
+    },
+    {
+      "ec": "SR-06",
+      "reg": "",
+      "cat": "Static Roller",
+      "d": 166000,
+      "w": 245000,
+      "fw": 331000
+    },
+    {
+      "ec": "SR-09",
+      "reg": "",
+      "cat": "Static Roller",
+      "d": 133000,
+      "w": 210000,
+      "fw": 267000
+    },
+    {
+      "ec": "SR-13",
+      "reg": "",
+      "cat": "Static Roller",
+      "d": 133000,
+      "w": 210000,
+      "fw": 267000
+    },
+    {
+      "ec": "SR-16",
+      "reg": "",
+      "cat": "Static Roller",
+      "d": 133000,
+      "w": 210000,
+      "fw": 267000
+    },
+    {
+      "ec": "SR-11",
+      "reg": "",
+      "cat": "Static Roller",
+      "d": 133000,
+      "w": 210000,
+      "fw": 267000
+    },
+    {
+      "ec": "SR-10",
+      "reg": "",
+      "cat": "Static Roller",
+      "d": 133000,
+      "w": 210000,
+      "fw": 267000
+    },
+    {
+      "ec": "SR-14",
+      "reg": "",
+      "cat": "Static Roller",
+      "d": 133000,
+      "w": 210000,
+      "fw": 267000
+    },
+    {
+      "ec": "VR-01",
+      "reg": "",
+      "cat": "Vibrating Roller",
+      "d": 179000,
+      "w": 255000,
+      "fw": 359000
+    },
+    {
+      "ec": "VR-02",
+      "reg": "",
+      "cat": "Vibrating Roller",
+      "d": 179000,
+      "w": 255000,
+      "fw": 359000
+    },
+    {
+      "ec": "VR-03",
+      "reg": "",
+      "cat": "Vibrating Roller",
+      "d": 179000,
+      "w": 255000,
+      "fw": 359000
+    },
+    {
+      "ec": "VR-14",
+      "reg": "",
+      "cat": "Vibrating Roller",
+      "d": 179000,
+      "w": 255000,
+      "fw": 359000
+    },
+    {
+      "ec": "VR-18",
+      "reg": "",
+      "cat": "Vibrating Roller",
+      "d": 179000,
+      "w": 255000,
+      "fw": 359000
+    },
+    {
+      "ec": "VR-31",
+      "reg": "",
+      "cat": "Vibrating Roller",
+      "d": 179000,
+      "w": 255000,
+      "fw": 359000
+    },
+    {
+      "ec": "VR-30",
+      "reg": "",
+      "cat": "Vibrating Roller",
+      "d": 179000,
+      "w": 255000,
+      "fw": 359000
+    },
+    {
+      "ec": "VR-32",
+      "reg": "",
+      "cat": "Vibrating Roller",
+      "d": 179000,
+      "w": 255000,
+      "fw": 359000
+    },
+    {
+      "ec": "VR-69",
+      "reg": "",
+      "cat": "Vibrating Roller",
+      "d": 179000,
+      "w": 255000,
+      "fw": 359000
+    },
+    {
+      "ec": "VR-04",
+      "reg": "",
+      "cat": "Vibrating Roller",
+      "d": 179000,
+      "w": 255000,
+      "fw": 359000
+    },
+    {
+      "ec": "VR-28",
+      "reg": "",
+      "cat": "Vibrating Roller",
+      "d": 179000,
+      "w": 255000,
+      "fw": 359000
+    },
+    {
+      "ec": "VR-29",
+      "reg": "",
+      "cat": "Vibrating Roller",
+      "d": 179000,
+      "w": 255000,
+      "fw": 359000
+    },
+    {
+      "ec": "VR-27",
+      "reg": "",
+      "cat": "Vibrating Roller",
+      "d": 160000,
+      "w": 240000,
+      "fw": 320000
+    },
+    {
+      "ec": "VR-21",
+      "reg": "",
+      "cat": "Vibrating Roller",
+      "d": 160000,
+      "w": 240000,
+      "fw": 320000
+    },
+    {
+      "ec": "VR-05",
+      "reg": "",
+      "cat": "Vibrating Roller",
+      "d": 160000,
+      "w": 240000,
+      "fw": 320000
+    },
+    {
+      "ec": "VR-06",
+      "reg": "",
+      "cat": "Vibrating Roller",
+      "d": 160000,
+      "w": 240000,
+      "fw": 320000
+    },
+    {
+      "ec": "VR-10",
+      "reg": "",
+      "cat": "Vibrating Roller",
+      "d": 160000,
+      "w": 240000,
+      "fw": 320000
+    },
+    {
+      "ec": "VR-70",
+      "reg": "",
+      "cat": "Vibrating Roller",
+      "d": 160000,
+      "w": 240000,
+      "fw": 320000
+    },
+    {
+      "ec": "VR-24",
+      "reg": "",
+      "cat": "Vibrating Roller",
+      "d": 160000,
+      "w": 240000,
+      "fw": 320000
+    },
+    {
+      "ec": "VR-71",
+      "reg": "",
+      "cat": "Vibrating Roller",
+      "d": 160000,
+      "w": 240000,
+      "fw": 320000
+    },
+    {
+      "ec": "VR-07",
+      "reg": "",
+      "cat": "Vibrating Roller",
+      "d": 160000,
+      "w": 240000,
+      "fw": 320000
+    },
+    {
+      "ec": "VR-09",
+      "reg": "",
+      "cat": "Vibrating Roller",
+      "d": 160000,
+      "w": 240000,
+      "fw": 320000
+    },
+    {
+      "ec": "VR-11",
+      "reg": "",
+      "cat": "Vibrating Roller",
+      "d": 160000,
+      "w": 240000,
+      "fw": 320000
+    },
+    {
+      "ec": "VR-20",
+      "reg": "",
+      "cat": "Vibrating Roller",
+      "d": 160000,
+      "w": 240000,
+      "fw": 320000
+    },
+    {
+      "ec": "VR-08",
+      "reg": "",
+      "cat": "Vibrating Roller",
+      "d": 160000,
+      "w": 240000,
+      "fw": 320000
+    },
+    {
+      "ec": "VR-12",
+      "reg": "",
+      "cat": "Vibrating Roller",
+      "d": 160000,
+      "w": 240000,
+      "fw": 320000
+    },
+    {
+      "ec": "VR-13",
+      "reg": "",
+      "cat": "Vibrating Roller",
+      "d": 160000,
+      "w": 240000,
+      "fw": 320000
+    },
+    {
+      "ec": "VR-15",
+      "reg": "",
+      "cat": "Vibrating Roller",
+      "d": 160000,
+      "w": 240000,
+      "fw": 320000
+    },
+    {
+      "ec": "VR-16",
+      "reg": "",
+      "cat": "Vibrating Roller",
+      "d": 160000,
+      "w": 240000,
+      "fw": 320000
+    },
+    {
+      "ec": "VR-17",
+      "reg": "",
+      "cat": "Vibrating Roller",
+      "d": 160000,
+      "w": 240000,
+      "fw": 320000
+    },
+    {
+      "ec": "VR-19",
+      "reg": "",
+      "cat": "Vibrating Roller",
+      "d": 113000,
+      "w": 190000,
+      "fw": 226000
+    },
+    {
+      "ec": "VR-22",
+      "reg": "",
+      "cat": "Vibrating Roller",
+      "d": 113000,
+      "w": 190000,
+      "fw": 226000
+    },
+    {
+      "ec": "VR-23",
+      "reg": "",
+      "cat": "Vibrating Roller",
+      "d": 113000,
+      "w": 190000,
+      "fw": 226000
+    },
+    {
+      "ec": "VR-25",
+      "reg": "",
+      "cat": "Vibrating Roller",
+      "d": 113000,
+      "w": 190000,
+      "fw": 226000
+    },
+    {
+      "ec": "VR-26",
+      "reg": "",
+      "cat": "Vibrating Roller",
+      "d": 113000,
+      "w": 190000,
+      "fw": 226000
+    },
+    {
+      "ec": "VR-33",
+      "reg": "",
+      "cat": "Vibrating Roller",
+      "d": 113000,
+      "w": 190000,
+      "fw": 226000
+    },
+    {
+      "ec": "VR-34",
+      "reg": "",
+      "cat": "Vibrating Roller",
+      "d": 113000,
+      "w": 190000,
+      "fw": 226000
+    },
+    {
+      "ec": "VR-35",
+      "reg": "",
+      "cat": "Vibrating Roller",
+      "d": 113000,
+      "w": 190000,
+      "fw": 226000
+    },
+    {
+      "ec": "VR-36",
+      "reg": "",
+      "cat": "Vibrating Roller",
+      "d": 113000,
+      "w": 190000,
+      "fw": 226000
+    },
+    {
+      "ec": "VR-37",
+      "reg": "",
+      "cat": "Vibrating Roller",
+      "d": 113000,
+      "w": 190000,
+      "fw": 226000
+    },
+    {
+      "ec": "VR-38",
+      "reg": "",
+      "cat": "Vibrating Roller",
+      "d": 113000,
+      "w": 190000,
+      "fw": 226000
+    },
+    {
+      "ec": "VR-39",
+      "reg": "",
+      "cat": "Vibrating Roller",
+      "d": 113000,
+      "w": 190000,
+      "fw": 226000
+    },
+    {
+      "ec": "VR-40",
+      "reg": "",
+      "cat": "Vibrating Roller",
+      "d": 113000,
+      "w": 190000,
+      "fw": 226000
+    },
+    {
+      "ec": "VR-41",
+      "reg": "",
+      "cat": "Vibrating Roller",
+      "d": 113000,
+      "w": 190000,
+      "fw": 226000
+    },
+    {
+      "ec": "VR-42",
+      "reg": "",
+      "cat": "Vibrating Roller",
+      "d": 113000,
+      "w": 190000,
+      "fw": 226000
+    },
+    {
+      "ec": "VR-43",
+      "reg": "",
+      "cat": "Vibrating Roller",
+      "d": 113000,
+      "w": 190000,
+      "fw": 226000
+    },
+    {
+      "ec": "VR-46",
+      "reg": "",
+      "cat": "Vibrating Roller",
+      "d": 113000,
+      "w": 190000,
+      "fw": 226000
+    },
+    {
+      "ec": "VR-47",
+      "reg": "",
+      "cat": "Vibrating Roller",
+      "d": 113000,
+      "w": 190000,
+      "fw": 226000
+    },
+    {
+      "ec": "VR-48",
+      "reg": "",
+      "cat": "Vibrating Roller",
+      "d": 113000,
+      "w": 190000,
+      "fw": 226000
+    },
+    {
+      "ec": "VR-49",
+      "reg": "",
+      "cat": "Vibrating Roller",
+      "d": 113000,
+      "w": 190000,
+      "fw": 226000
+    },
+    {
+      "ec": "VR-50",
+      "reg": "",
+      "cat": "Vibrating Roller",
+      "d": 113000,
+      "w": 190000,
+      "fw": 226000
+    },
+    {
+      "ec": "VR-51",
+      "reg": "",
+      "cat": "Vibrating Roller",
+      "d": 113000,
+      "w": 190000,
+      "fw": 226000
+    },
+    {
+      "ec": "VR-52",
+      "reg": "",
+      "cat": "Vibrating Roller",
+      "d": 113000,
+      "w": 190000,
+      "fw": 226000
+    },
+    {
+      "ec": "VR-53",
+      "reg": "",
+      "cat": "Vibrating Roller",
+      "d": 113000,
+      "w": 190000,
+      "fw": 226000
+    },
+    {
+      "ec": "VR-54",
+      "reg": "",
+      "cat": "Vibrating Roller",
+      "d": 113000,
+      "w": 190000,
+      "fw": 226000
+    },
+    {
+      "ec": "VR-55",
+      "reg": "",
+      "cat": "Vibrating Roller",
+      "d": 113000,
+      "w": 190000,
+      "fw": 226000
+    },
+    {
+      "ec": "VR-56",
+      "reg": "",
+      "cat": "Vibrating Roller",
+      "d": 113000,
+      "w": 190000,
+      "fw": 226000
+    },
+    {
+      "ec": "VR-57",
+      "reg": "",
+      "cat": "Vibrating Roller",
+      "d": 113000,
+      "w": 190000,
+      "fw": 226000
+    },
+    {
+      "ec": "VR-58",
+      "reg": "",
+      "cat": "Vibrating Roller",
+      "d": 113000,
+      "w": 190000,
+      "fw": 226000
+    },
+    {
+      "ec": "VR-59",
+      "reg": "",
+      "cat": "Vibrating Roller",
+      "d": 113000,
+      "w": 190000,
+      "fw": 226000
+    },
+    {
+      "ec": "VR-60",
+      "reg": "",
+      "cat": "Vibrating Roller",
+      "d": 113000,
+      "w": 190000,
+      "fw": 226000
+    },
+    {
+      "ec": "VR-61",
+      "reg": "",
+      "cat": "Vibrating Roller",
+      "d": 113000,
+      "w": 190000,
+      "fw": 226000
+    },
+    {
+      "ec": "VR-62",
+      "reg": "",
+      "cat": "Vibrating Roller",
+      "d": 113000,
+      "w": 190000,
+      "fw": 226000
+    },
+    {
+      "ec": "VR-63",
+      "reg": "",
+      "cat": "Vibrating Roller",
+      "d": 113000,
+      "w": 190000,
+      "fw": 226000
+    },
+    {
+      "ec": "VR-64",
+      "reg": "",
+      "cat": "Vibrating Roller",
+      "d": 113000,
+      "w": 190000,
+      "fw": 226000
+    },
+    {
+      "ec": "VR-65",
+      "reg": "",
+      "cat": "Vibrating Roller",
+      "d": 113000,
+      "w": 190000,
+      "fw": 226000
+    },
+    {
+      "ec": "VR-66",
+      "reg": "",
+      "cat": "Vibrating Roller",
+      "d": 113000,
+      "w": 190000,
+      "fw": 226000
+    },
+    {
+      "ec": "VR-67",
+      "reg": "",
+      "cat": "Vibrating Roller",
+      "d": 113000,
+      "w": 190000,
+      "fw": 226000
+    },
+    {
+      "ec": "VR-44",
+      "reg": "",
+      "cat": "Vibrating Roller",
+      "d": 113000,
+      "w": 190000,
+      "fw": 226000
+    },
+    {
+      "ec": "",
+      "reg": "",
+      "cat": "Vibrating Roller",
+      "d": 113000,
+      "w": 190000,
+      "fw": 226000
+    },
+    {
+      "ec": "VR-68",
+      "reg": "",
+      "cat": "Vibrating Roller",
+      "d": 113000,
+      "w": 190000,
+      "fw": 226000
+    },
+    {
+      "ec": "VR-45",
+      "reg": "",
+      "cat": "Vibrating Roller",
+      "d": 113000,
+      "w": 190000,
+      "fw": 226000
+    },
+    {
+      "ec": "PTR-03",
+      "reg": "",
+      "cat": "Pneumatic Roller",
+      "d": 164000,
+      "w": 240000,
+      "fw": 324000
+    },
+    {
+      "ec": "PTR-04",
+      "reg": "",
+      "cat": "Pneumatic Roller",
+      "d": 164000,
+      "w": 240000,
+      "fw": 324000
+    },
+    {
+      "ec": "PTR-05",
+      "reg": "",
+      "cat": "Pneumatic Roller",
+      "d": 164000,
+      "w": 240000,
+      "fw": 324000
+    },
+    {
+      "ec": "PTR-07",
+      "reg": "",
+      "cat": "Pneumatic Roller",
+      "d": 164000,
+      "w": 240000,
+      "fw": 324000
+    },
+    {
+      "ec": "PTR-01",
+      "reg": "",
+      "cat": "Pneumatic Roller",
+      "d": 164000,
+      "w": 240000,
+      "fw": 324000
+    },
+    {
+      "ec": "PTR-06",
+      "reg": "",
+      "cat": "Pneumatic Roller",
+      "d": 164000,
+      "w": 240000,
+      "fw": 324000
+    },
+    {
+      "ec": "PTR-02",
+      "reg": "",
+      "cat": "Pneumatic Roller",
+      "d": 164000,
+      "w": 240000,
+      "fw": 324000
+    },
+    {
+      "ec": "PTR-09",
+      "reg": "",
+      "cat": "Pneumatic Roller",
+      "d": 130000,
+      "w": 210000,
+      "fw": 257000
+    },
+    {
+      "ec": "PTR-10",
+      "reg": "",
+      "cat": "Pneumatic Roller",
+      "d": 116000,
+      "w": 195000,
+      "fw": 229000
+    },
+    {
+      "ec": "PTR-08",
+      "reg": "",
+      "cat": "Pneumatic Roller",
+      "d": 116000,
+      "w": 195000,
+      "fw": 229000
+    },
+    {
+      "ec": "MG-12",
+      "reg": "ZB-2564",
+      "cat": "Motor Grader",
+      "d": 435000,
+      "w": 515000,
+      "fw": 965000
+    },
+    {
+      "ec": "MG-13",
+      "reg": "ZB-2585",
+      "cat": "Motor Grader",
+      "d": 435000,
+      "w": 515000,
+      "fw": 965000
+    },
+    {
+      "ec": "MG-09",
+      "reg": "ZB-2562",
+      "cat": "Motor Grader",
+      "d": 435000,
+      "w": 515000,
+      "fw": 965000
+    },
+    {
+      "ec": "MG-08",
+      "reg": "ZB-2561",
+      "cat": "Motor Grader",
+      "d": 435000,
+      "w": 515000,
+      "fw": 965000
+    },
+    {
+      "ec": "MG-10",
+      "reg": "ZB-2559",
+      "cat": "Motor Grader",
+      "d": 435000,
+      "w": 515000,
+      "fw": 965000
+    },
+    {
+      "ec": "MG-14",
+      "reg": "",
+      "cat": "Motor Grader",
+      "d": 357000,
+      "w": 435000,
+      "fw": 791000
+    },
+    {
+      "ec": "MG-15",
+      "reg": "",
+      "cat": "Motor Grader",
+      "d": 313000,
+      "w": 390000,
+      "fw": 695000
+    },
+    {
+      "ec": "MG-01",
+      "reg": "",
+      "cat": "Motor Grader",
+      "d": 252000,
+      "w": 330000,
+      "fw": 560000
+    },
+    {
+      "ec": "MG-02",
+      "reg": "",
+      "cat": "Motor Grader",
+      "d": 252000,
+      "w": 330000,
+      "fw": 560000
+    },
+    {
+      "ec": "MG-16",
+      "reg": "",
+      "cat": "Motor Grader",
+      "d": 252000,
+      "w": 330000,
+      "fw": 560000
+    },
+    {
+      "ec": "MG-04",
+      "reg": "",
+      "cat": "Motor Grader",
+      "d": 252000,
+      "w": 330000,
+      "fw": 560000
+    },
+    {
+      "ec": "MG-05",
+      "reg": "",
+      "cat": "Motor Grader",
+      "d": 252000,
+      "w": 330000,
+      "fw": 560000
+    },
+    {
+      "ec": "MG-07",
+      "reg": "ZA-4344",
+      "cat": "Motor Grader",
+      "d": 252000,
+      "w": 330000,
+      "fw": 560000
+    },
+    {
+      "ec": "MG-11",
+      "reg": "",
+      "cat": "Motor Grader",
+      "d": 252000,
+      "w": 330000,
+      "fw": 560000
+    },
+    {
+      "ec": "MG-03",
+      "reg": "",
+      "cat": "Motor Grader",
+      "d": 252000,
+      "w": 330000,
+      "fw": 560000
+    },
+    {
+      "ec": "MG-06",
+      "reg": "",
+      "cat": "Motor Grader",
+      "d": 252000,
+      "w": 330000,
+      "fw": 560000
+    },
+    {
+      "ec": "SL-21",
+      "reg": "",
+      "cat": "Skid Steer",
+      "d": 135000,
+      "w": 215000,
+      "fw": 270000
+    },
+    {
+      "ec": "SL-10",
+      "reg": "",
+      "cat": "Skid Steer",
+      "d": 135000,
+      "w": 215000,
+      "fw": 270000
+    },
+    {
+      "ec": "SL-13",
+      "reg": "",
+      "cat": "Skid Steer",
+      "d": 135000,
+      "w": 215000,
+      "fw": 270000
+    },
+    {
+      "ec": "SL-24",
+      "reg": "",
+      "cat": "Skid Steer",
+      "d": 135000,
+      "w": 215000,
+      "fw": 270000
+    },
+    {
+      "ec": "SL-14",
+      "reg": "",
+      "cat": "Skid Steer",
+      "d": 135000,
+      "w": 215000,
+      "fw": 270000
+    },
+    {
+      "ec": "SL-20",
+      "reg": "",
+      "cat": "Skid Steer",
+      "d": 135000,
+      "w": 215000,
+      "fw": 270000
+    },
+    {
+      "ec": "SL-01",
+      "reg": "",
+      "cat": "Skid Steer",
+      "d": 124000,
+      "w": 200000,
+      "fw": 248000
+    },
+    {
+      "ec": "SL-03",
+      "reg": "",
+      "cat": "Skid Steer",
+      "d": 124000,
+      "w": 200000,
+      "fw": 248000
+    },
+    {
+      "ec": "SL-04",
+      "reg": "",
+      "cat": "Skid Steer",
+      "d": 124000,
+      "w": 200000,
+      "fw": 248000
+    },
+    {
+      "ec": "SL-05",
+      "reg": "",
+      "cat": "Skid Steer",
+      "d": 124000,
+      "w": 200000,
+      "fw": 248000
+    },
+    {
+      "ec": "SL-11",
+      "reg": "",
+      "cat": "Skid Steer",
+      "d": 124000,
+      "w": 200000,
+      "fw": 248000
+    },
+    {
+      "ec": "SL-15",
+      "reg": "",
+      "cat": "Skid Steer",
+      "d": 124000,
+      "w": 200000,
+      "fw": 248000
+    },
+    {
+      "ec": "SL-16",
+      "reg": "",
+      "cat": "Skid Steer",
+      "d": 124000,
+      "w": 200000,
+      "fw": 248000
+    },
+    {
+      "ec": "SL-17",
+      "reg": "",
+      "cat": "Skid Steer",
+      "d": 124000,
+      "w": 200000,
+      "fw": 248000
+    },
+    {
+      "ec": "SL-06",
+      "reg": "",
+      "cat": "Skid Steer",
+      "d": 124000,
+      "w": 200000,
+      "fw": 248000
+    },
+    {
+      "ec": "SL-08",
+      "reg": "",
+      "cat": "Skid Steer",
+      "d": 124000,
+      "w": 200000,
+      "fw": 248000
+    },
+    {
+      "ec": "SL-12",
+      "reg": "",
+      "cat": "Skid Steer",
+      "d": 124000,
+      "w": 200000,
+      "fw": 248000
+    },
+    {
+      "ec": "SL-18",
+      "reg": "",
+      "cat": "Skid Steer",
+      "d": 124000,
+      "w": 200000,
+      "fw": 248000
+    },
+    {
+      "ec": "SL-22",
+      "reg": "",
+      "cat": "Skid Steer",
+      "d": 124000,
+      "w": 200000,
+      "fw": 248000
+    },
+    {
+      "ec": "SL-23",
+      "reg": "",
+      "cat": "Skid Steer",
+      "d": 124000,
+      "w": 200000,
+      "fw": 248000
+    },
+    {
+      "ec": "SL-19",
+      "reg": "",
+      "cat": "Skid Steer",
+      "d": 124000,
+      "w": 200000,
+      "fw": 248000
+    },
+    {
+      "ec": "SL-07",
+      "reg": "",
+      "cat": "Skid Steer",
+      "d": 111000,
+      "w": 190000,
+      "fw": 221000
+    },
+    {
+      "ec": "SL-02",
+      "reg": "",
+      "cat": "Skid Steer",
+      "d": 111000,
+      "w": 190000,
+      "fw": 221000
+    },
+    {
+      "ec": "SL-25",
+      "reg": "",
+      "cat": "Skid Steer",
+      "d": 111000,
+      "w": 190000,
+      "fw": 221000
+    },
+    {
+      "ec": "SL-09",
+      "reg": "",
+      "cat": "Skid Steer",
+      "d": 111000,
+      "w": 190000,
+      "fw": 221000
+    },
+    {
+      "ec": "AP-10",
+      "reg": "",
+      "cat": "Asphalt Paver",
+      "d": 360000,
+      "w": 440000,
+      "fw": 805000
+    },
+    {
+      "ec": "AP-08",
+      "reg": "",
+      "cat": "Asphalt Paver",
+      "d": 331000,
+      "w": 410000,
+      "fw": 741000
+    },
+    {
+      "ec": "AP-03",
+      "reg": "",
+      "cat": "Asphalt Paver",
+      "d": 295000,
+      "w": 375000,
+      "fw": 660000
+    },
+    {
+      "ec": "AP-04",
+      "reg": "",
+      "cat": "Asphalt Paver",
+      "d": 295000,
+      "w": 375000,
+      "fw": 660000
+    },
+    {
+      "ec": "AP-02",
+      "reg": "",
+      "cat": "Asphalt Paver",
+      "d": 295000,
+      "w": 375000,
+      "fw": 660000
+    },
+    {
+      "ec": "AP-05",
+      "reg": "",
+      "cat": "Asphalt Paver",
+      "d": 295000,
+      "w": 375000,
+      "fw": 660000
+    },
+    {
+      "ec": "AP-01",
+      "reg": "",
+      "cat": "Asphalt Paver",
+      "d": 295000,
+      "w": 375000,
+      "fw": 660000
+    },
+    {
+      "ec": "AP-09",
+      "reg": "",
+      "cat": "Asphalt Paver",
+      "d": 295000,
+      "w": 375000,
+      "fw": 660000
+    },
+    {
+      "ec": "AP-11",
+      "reg": "",
+      "cat": "Asphalt Paver",
+      "d": 259000,
+      "w": 335000,
+      "fw": 580000
+    },
+    {
+      "ec": "AP-06",
+      "reg": "",
+      "cat": "Asphalt Paver",
+      "d": 209000,
+      "w": 285000,
+      "fw": 467000
+    },
+    {
+      "ec": "AP-07",
+      "reg": "",
+      "cat": "Asphalt Paver",
+      "d": 209000,
+      "w": 285000,
+      "fw": 467000
+    },
+    {
+      "ec": "BS-05",
+      "reg": "ZB-1469",
+      "cat": "Bitumen Bowser",
+      "d": 161000,
+      "w": 240000,
+      "fw": 322000
+    },
+    {
+      "ec": "BS-02",
+      "reg": "LL-0623",
+      "cat": "Bitumen Bowser",
+      "d": 144000,
+      "w": 220000,
+      "fw": 287000
+    },
+    {
+      "ec": "BS-04",
+      "reg": "LM-2298",
+      "cat": "Bitumen Bowser",
+      "d": 144000,
+      "w": 220000,
+      "fw": 287000
+    },
+    {
+      "ec": "BS-01",
+      "reg": "43-3416",
+      "cat": "Bitumen Bowser",
+      "d": 102000,
+      "w": 180000,
+      "fw": 203000
+    },
+    {
+      "ec": "CR-01",
+      "reg": "ZA-8395",
+      "cat": "Mobile Crane",
+      "d": 255000,
+      "w": 335000,
+      "fw": 510000
+    },
+    {
+      "ec": "CR-02",
+      "reg": "ZA-9716",
+      "cat": "Mobile Crane",
+      "d": 255000,
+      "w": 335000,
+      "fw": 510000
+    },
+    {
+      "ec": "BM-02",
+      "reg": "LC-0434",
+      "cat": "Boom Truck",
+      "d": 180000,
+      "w": 260000,
+      "fw": 360000
+    },
+    {
+      "ec": "BM-03",
+      "reg": "LN-8277",
+      "cat": "Boom Truck",
+      "d": 180000,
+      "w": 260000,
+      "fw": 360000
+    },
+    {
+      "ec": "BM-04",
+      "reg": "LN-8278",
+      "cat": "Boom Truck",
+      "d": 163000,
+      "w": 240000,
+      "fw": 325000
+    },
+    {
+      "ec": "BM-01",
+      "reg": "48-4849",
+      "cat": "Boom Truck",
+      "d": 145000,
+      "w": 225000,
+      "fw": 290000
+    },
+    {
+      "ec": "BD-05",
+      "reg": "LM-6653",
+      "cat": "Prime Mover / Bed",
+      "d": 225000,
+      "w": 305000,
+      "fw": 446000
+    },
+    {
+      "ec": "BD-04",
+      "reg": "LY-4524",
+      "cat": "Prime Mover / Bed",
+      "d": 201000,
+      "w": 280000,
+      "fw": 398000
+    },
+    {
+      "ec": "BD-03",
+      "reg": "LY-1614",
+      "cat": "Prime Mover / Bed",
+      "d": 201000,
+      "w": 280000,
+      "fw": 398000
+    },
+    {
+      "ec": "BM-05",
+      "reg": "LK-5041",
+      "cat": "Prime Mover / Bed",
+      "d": 201000,
+      "w": 280000,
+      "fw": 398000
+    },
+    {
+      "ec": "BD-08",
+      "reg": "LN-8279",
+      "cat": "Prime Mover / Bed",
+      "d": 176000,
+      "w": 255000,
+      "fw": 349000
+    },
+    {
+      "ec": "BD-06",
+      "reg": "325-5120",
+      "cat": "Prime Mover / Bed",
+      "d": 142000,
+      "w": 220000,
+      "fw": 281000
+    },
+    {
+      "ec": "BD-02",
+      "reg": "GL-0019",
+      "cat": "Prime Mover / Bed",
+      "d": 142000,
+      "w": 220000,
+      "fw": 281000
+    },
+    {
+      "ec": "BD-01",
+      "reg": "LL-1782",
+      "cat": "Prime Mover / Bed",
+      "d": 142000,
+      "w": 220000,
+      "fw": 281000
+    },
+    {
+      "ec": "PC-02",
+      "reg": "ZB-1496",
+      "cat": "Pump Truck (Concrete)",
+      "d": 386000,
+      "w": 465000,
+      "fw": 860000
+    },
+    {
+      "ec": "PC-01",
+      "reg": "ZA-8373",
+      "cat": "Pump Truck (Concrete)",
+      "d": 302000,
+      "w": 380000,
+      "fw": 673000
+    },
+    {
+      "ec": "DC-25",
+      "reg": "PJ-5688",
+      "cat": "Double Cab (Pickup)",
+      "d": 87000,
+      "w": 161000,
+      "fw": 161000
+    },
+    {
+      "ec": "DC-27",
+      "reg": "PJ-7605",
+      "cat": "Double Cab (Pickup)",
+      "d": 87000,
+      "w": 161000,
+      "fw": 161000
+    },
+    {
+      "ec": "DC-28",
+      "reg": "PJ-7606",
+      "cat": "Double Cab (Pickup)",
+      "d": 87000,
+      "w": 161000,
+      "fw": 161000
+    },
+    {
+      "ec": "DC-29",
+      "reg": "PJ-7598",
+      "cat": "Double Cab (Pickup)",
+      "d": 87000,
+      "w": 161000,
+      "fw": 161000
+    },
+    {
+      "ec": "DC-30",
+      "reg": "PJ-7601",
+      "cat": "Double Cab (Pickup)",
+      "d": 87000,
+      "w": 161000,
+      "fw": 161000
+    },
+    {
+      "ec": "DC-26",
+      "reg": "PJ-7604",
+      "cat": "Double Cab (Pickup)",
+      "d": 87000,
+      "w": 161000,
+      "fw": 161000
+    },
+    {
+      "ec": "DC-31",
+      "reg": "PI-3982",
+      "cat": "Double Cab (Pickup)",
+      "d": 87000,
+      "w": 161000,
+      "fw": 161000
+    },
+    {
+      "ec": "DC-32",
+      "reg": "PH-9072",
+      "cat": "Double Cab (Pickup)",
+      "d": 87000,
+      "w": 161000,
+      "fw": 161000
+    },
+    {
+      "ec": "DC-21",
+      "reg": "PH-3945",
+      "cat": "Double Cab (Pickup)",
+      "d": 87000,
+      "w": 161000,
+      "fw": 161000
+    },
+    {
+      "ec": "DC-20",
+      "reg": "PH-0765",
+      "cat": "Double Cab (Pickup)",
+      "d": 87000,
+      "w": 161000,
+      "fw": 161000
+    },
+    {
+      "ec": "DC-22",
+      "reg": "PE-3911",
+      "cat": "Double Cab (Pickup)",
+      "d": 78000,
+      "w": 144000,
+      "fw": 144000
+    },
+    {
+      "ec": "DC-14",
+      "reg": "PD-6917",
+      "cat": "Double Cab (Pickup)",
+      "d": 78000,
+      "w": 144000,
+      "fw": 144000
+    },
+    {
+      "ec": "DC-15",
+      "reg": "PE-6582",
+      "cat": "Double Cab (Pickup)",
+      "d": 68000,
+      "w": 126000,
+      "fw": 126000
+    },
+    {
+      "ec": "DC-18",
+      "reg": "PE-5879",
+      "cat": "Double Cab (Pickup)",
+      "d": 68000,
+      "w": 126000,
+      "fw": 126000
+    },
+    {
+      "ec": "DC-19",
+      "reg": "PD-8451",
+      "cat": "Double Cab (Pickup)",
+      "d": 68000,
+      "w": 126000,
+      "fw": 126000
+    },
+    {
+      "ec": "DC-23",
+      "reg": "PD-4739",
+      "cat": "Double Cab (Pickup)",
+      "d": 68000,
+      "w": 126000,
+      "fw": 126000
+    },
+    {
+      "ec": "DC-24",
+      "reg": "PC-7812",
+      "cat": "Double Cab (Pickup)",
+      "d": 68000,
+      "w": 126000,
+      "fw": 126000
+    },
+    {
+      "ec": "DC-06",
+      "reg": "PA-4193",
+      "cat": "Double Cab (Pickup)",
+      "d": 68000,
+      "w": 126000,
+      "fw": 126000
+    },
+    {
+      "ec": "DC-16",
+      "reg": "PA-4102",
+      "cat": "Double Cab (Pickup)",
+      "d": 68000,
+      "w": 126000,
+      "fw": 126000
+    },
+    {
+      "ec": "DC-11",
+      "reg": "HU-5097",
+      "cat": "Double Cab (Pickup)",
+      "d": 62000,
+      "w": 114000,
+      "fw": 114000
+    },
+    {
+      "ec": "DC-12",
+      "reg": "253-2574",
+      "cat": "Double Cab (Pickup)",
+      "d": 55000,
+      "w": 102000,
+      "fw": 102000
+    },
+    {
+      "ec": "DC-08",
+      "reg": "59-5421",
+      "cat": "Double Cab (Pickup)",
+      "d": 55000,
+      "w": 102000,
+      "fw": 102000
+    },
+    {
+      "ec": "DC-10",
+      "reg": "28-4314",
+      "cat": "Double Cab (Pickup)",
+      "d": 55000,
+      "w": 102000,
+      "fw": 102000
+    },
+    {
+      "ec": "DC-07",
+      "reg": "51-8083",
+      "cat": "Double Cab (Pickup)",
+      "d": 55000,
+      "w": 102000,
+      "fw": 102000
+    },
+    {
+      "ec": "",
+      "reg": "PJ-7604",
+      "cat": "Double Cab (Pickup)",
+      "d": 55000,
+      "w": 102000,
+      "fw": 102000
+    },
+    {
+      "ec": "",
+      "reg": "PE-7986",
+      "cat": "Van",
+      "d": 65000,
+      "w": 115000,
+      "fw": 115000
+    },
+    {
+      "ec": "",
+      "reg": "54-7084",
+      "cat": "Van",
+      "d": 52000,
+      "w": 93000,
+      "fw": 93000
+    },
+    {
+      "ec": "PV-01",
+      "reg": "51-7158",
+      "cat": "Van",
+      "d": 52000,
+      "w": 93000,
+      "fw": 93000
+    },
+    {
+      "ec": "HCC-09",
+      "reg": "PJ-6376",
+      "cat": "Crew Cab",
+      "d": 69000,
+      "w": 129000,
+      "fw": 129000
+    },
+    {
+      "ec": "HCC-11",
+      "reg": "LO-9810",
+      "cat": "Crew Cab",
+      "d": 69000,
+      "w": 129000,
+      "fw": 129000
+    },
+    {
+      "ec": "HCC-08",
+      "reg": "LN-1867",
+      "cat": "Crew Cab",
+      "d": 69000,
+      "w": 129000,
+      "fw": 129000
+    },
+    {
+      "ec": "HCC-05",
+      "reg": "PH-6742",
+      "cat": "Crew Cab",
+      "d": 69000,
+      "w": 129000,
+      "fw": 129000
+    },
+    {
+      "ec": "HCC-06",
+      "reg": "PH-6744",
+      "cat": "Crew Cab",
+      "d": 69000,
+      "w": 129000,
+      "fw": 129000
+    },
+    {
+      "ec": "HCC-07",
+      "reg": "PH-6747",
+      "cat": "Crew Cab",
+      "d": 69000,
+      "w": 129000,
+      "fw": 129000
+    },
+    {
+      "ec": "HCC-01",
+      "reg": "PA-4879",
+      "cat": "Crew Cab",
+      "d": 49000,
+      "w": 91000,
+      "fw": 91000
+    },
+    {
+      "ec": "HCC-02",
+      "reg": "PA-6398",
+      "cat": "Crew Cab",
+      "d": 44000,
+      "w": 81000,
+      "fw": 81000
+    },
+    {
+      "ec": "HCC-03",
+      "reg": "PA-6399",
+      "cat": "Crew Cab",
+      "d": 44000,
+      "w": 81000,
+      "fw": 81000
+    },
+    {
+      "ec": "HCC-10",
+      "reg": "40-8060",
+      "cat": "Crew Cab",
+      "d": 44000,
+      "w": 81000,
+      "fw": 81000
+    },
+    {
+      "ec": "HCC-04",
+      "reg": "325-3448",
+      "cat": "Crew Cab",
+      "d": 44000,
+      "w": 81000,
+      "fw": 81000
+    },
+    {
+      "ec": "SC-10",
+      "reg": "DAH-2228",
+      "cat": "Single Cab",
+      "d": 60000,
+      "w": 106000,
+      "fw": 106000
+    },
+    {
+      "ec": "SC-11",
+      "reg": "DAH-2229",
+      "cat": "Single Cab",
+      "d": 60000,
+      "w": 106000,
+      "fw": 106000
+    },
+    {
+      "ec": "SC-12",
+      "reg": "DAH-2230",
+      "cat": "Single Cab",
+      "d": 60000,
+      "w": 106000,
+      "fw": 106000
+    },
+    {
+      "ec": "SC-13",
+      "reg": "DAH-2231",
+      "cat": "Single Cab",
+      "d": 60000,
+      "w": 106000,
+      "fw": 106000
+    },
+    {
+      "ec": "SC-14",
+      "reg": "DAH-2491",
+      "cat": "Single Cab",
+      "d": 60000,
+      "w": 106000,
+      "fw": 106000
+    },
+    {
+      "ec": "SC-06",
+      "reg": "PY-2408",
+      "cat": "Single Cab",
+      "d": 53000,
+      "w": 94000,
+      "fw": 94000
+    },
+    {
+      "ec": "SC-07",
+      "reg": "PX-2180",
+      "cat": "Single Cab",
+      "d": 53000,
+      "w": 94000,
+      "fw": 94000
+    },
+    {
+      "ec": "SC-04",
+      "reg": "PT-1569",
+      "cat": "Single Cab",
+      "d": 53000,
+      "w": 94000,
+      "fw": 94000
+    },
+    {
+      "ec": "SC-09",
+      "reg": "PR-1469",
+      "cat": "Single Cab",
+      "d": 53000,
+      "w": 94000,
+      "fw": 94000
+    },
+    {
+      "ec": "SC-08",
+      "reg": "PR-1504",
+      "cat": "Single Cab",
+      "d": 53000,
+      "w": 94000,
+      "fw": 94000
+    },
+    {
+      "ec": "SC-15",
+      "reg": "47-5112",
+      "cat": "Single Cab",
+      "d": 53000,
+      "w": 94000,
+      "fw": 94000
+    },
+    {
+      "ec": "SC-02",
+      "reg": "LB-4824",
+      "cat": "Single Cab",
+      "d": 47000,
+      "w": 83000,
+      "fw": 83000
+    },
+    {
+      "ec": "SC-05",
+      "reg": "PV-6889",
+      "cat": "Single Cab",
+      "d": 38000,
+      "w": 67000,
+      "fw": 67000
+    },
+    {
+      "ec": "DT-61",
+      "reg": "LP-1581",
+      "cat": "Dump Truck (Tipper)",
+      "d": 155000,
+      "w": 235000,
+      "fw": 325000
+    },
+    {
+      "ec": "DT-08",
+      "reg": "LI-7620",
+      "cat": "Dump Truck (Tipper)",
+      "d": 155000,
+      "w": 235000,
+      "fw": 325000
+    },
+    {
+      "ec": "DT-09",
+      "reg": "LI-7701",
+      "cat": "Dump Truck (Tipper)",
+      "d": 155000,
+      "w": 235000,
+      "fw": 325000
+    },
+    {
+      "ec": "DT-11",
+      "reg": "LK-6738",
+      "cat": "Dump Truck (Tipper)",
+      "d": 155000,
+      "w": 235000,
+      "fw": 325000
+    },
+    {
+      "ec": "DT-13",
+      "reg": "LK-2366",
+      "cat": "Dump Truck (Tipper)",
+      "d": 155000,
+      "w": 235000,
+      "fw": 325000
+    },
+    {
+      "ec": "DT-18",
+      "reg": "LM-5721",
+      "cat": "Dump Truck (Tipper)",
+      "d": 155000,
+      "w": 235000,
+      "fw": 325000
+    },
+    {
+      "ec": "DT-29",
+      "reg": "LJ-5559",
+      "cat": "Dump Truck (Tipper)",
+      "d": 155000,
+      "w": 235000,
+      "fw": 325000
+    },
+    {
+      "ec": "DT-30",
+      "reg": "LI-3851",
+      "cat": "Dump Truck (Tipper)",
+      "d": 155000,
+      "w": 235000,
+      "fw": 325000
+    },
+    {
+      "ec": "DT-32",
+      "reg": "LM-5719",
+      "cat": "Dump Truck (Tipper)",
+      "d": 155000,
+      "w": 235000,
+      "fw": 325000
+    },
+    {
+      "ec": "DT-33",
+      "reg": "LM-5723",
+      "cat": "Dump Truck (Tipper)",
+      "d": 155000,
+      "w": 235000,
+      "fw": 325000
+    },
+    {
+      "ec": "DT-34",
+      "reg": "LM-5720",
+      "cat": "Dump Truck (Tipper)",
+      "d": 155000,
+      "w": 235000,
+      "fw": 325000
+    },
+    {
+      "ec": "DT-35",
+      "reg": "LM-7940",
+      "cat": "Dump Truck (Tipper)",
+      "d": 155000,
+      "w": 235000,
+      "fw": 325000
+    },
+    {
+      "ec": "DT-36",
+      "reg": "LM-7948",
+      "cat": "Dump Truck (Tipper)",
+      "d": 155000,
+      "w": 235000,
+      "fw": 325000
+    },
+    {
+      "ec": "DT-37",
+      "reg": "LM-7949",
+      "cat": "Dump Truck (Tipper)",
+      "d": 155000,
+      "w": 235000,
+      "fw": 325000
+    },
+    {
+      "ec": "DT-38",
+      "reg": "LM-7942",
+      "cat": "Dump Truck (Tipper)",
+      "d": 155000,
+      "w": 235000,
+      "fw": 325000
+    },
+    {
+      "ec": "DT-39",
+      "reg": "LM-7951",
+      "cat": "Dump Truck (Tipper)",
+      "d": 155000,
+      "w": 235000,
+      "fw": 325000
+    },
+    {
+      "ec": "DT-43",
+      "reg": "LO-4823",
+      "cat": "Dump Truck (Tipper)",
+      "d": 155000,
+      "w": 235000,
+      "fw": 325000
+    },
+    {
+      "ec": "DT-44",
+      "reg": "LO-4824",
+      "cat": "Dump Truck (Tipper)",
+      "d": 155000,
+      "w": 235000,
+      "fw": 325000
+    },
+    {
+      "ec": "DT-45",
+      "reg": "LO-4816",
+      "cat": "Dump Truck (Tipper)",
+      "d": 155000,
+      "w": 235000,
+      "fw": 325000
+    },
+    {
+      "ec": "DT-49",
+      "reg": "LO-5984",
+      "cat": "Dump Truck (Tipper)",
+      "d": 155000,
+      "w": 235000,
+      "fw": 325000
+    },
+    {
+      "ec": "DT-50",
+      "reg": "LO-5985",
+      "cat": "Dump Truck (Tipper)",
+      "d": 155000,
+      "w": 235000,
+      "fw": 325000
+    },
+    {
+      "ec": "DT-51",
+      "reg": "LO-5981",
+      "cat": "Dump Truck (Tipper)",
+      "d": 155000,
+      "w": 235000,
+      "fw": 325000
+    },
+    {
+      "ec": "DT-53",
+      "reg": "LO-7183",
+      "cat": "Dump Truck (Tipper)",
+      "d": 155000,
+      "w": 235000,
+      "fw": 325000
+    },
+    {
+      "ec": "DT-54",
+      "reg": "LO-7180",
+      "cat": "Dump Truck (Tipper)",
+      "d": 155000,
+      "w": 235000,
+      "fw": 325000
+    },
+    {
+      "ec": "DT-55",
+      "reg": "LO-7182",
+      "cat": "Dump Truck (Tipper)",
+      "d": 155000,
+      "w": 235000,
+      "fw": 325000
+    },
+    {
+      "ec": "DT-56",
+      "reg": "LO-7181",
+      "cat": "Dump Truck (Tipper)",
+      "d": 155000,
+      "w": 235000,
+      "fw": 325000
+    },
+    {
+      "ec": "DT-57",
+      "reg": "LO-7184",
+      "cat": "Dump Truck (Tipper)",
+      "d": 155000,
+      "w": 235000,
+      "fw": 325000
+    },
+    {
+      "ec": "DT-58",
+      "reg": "LO-8349",
+      "cat": "Dump Truck (Tipper)",
+      "d": 155000,
+      "w": 235000,
+      "fw": 325000
+    },
+    {
+      "ec": "DT-42",
+      "reg": "LO-4822",
+      "cat": "Dump Truck (Tipper)",
+      "d": 143000,
+      "w": 220000,
+      "fw": 299000
+    },
+    {
+      "ec": "DT-59",
+      "reg": "LO-8348",
+      "cat": "Dump Truck (Tipper)",
+      "d": 143000,
+      "w": 220000,
+      "fw": 299000
+    },
+    {
+      "ec": "DT-60",
+      "reg": "LO-8350",
+      "cat": "Dump Truck (Tipper)",
+      "d": 143000,
+      "w": 220000,
+      "fw": 299000
+    },
+    {
+      "ec": "DT-62",
+      "reg": "LP-1573",
+      "cat": "Dump Truck (Tipper)",
+      "d": 143000,
+      "w": 220000,
+      "fw": 299000
+    },
+    {
+      "ec": "DT-46",
+      "reg": "LO-4821",
+      "cat": "Dump Truck (Tipper)",
+      "d": 143000,
+      "w": 220000,
+      "fw": 299000
+    },
+    {
+      "ec": "DT-48",
+      "reg": "LO-5986",
+      "cat": "Dump Truck (Tipper)",
+      "d": 143000,
+      "w": 220000,
+      "fw": 299000
+    },
+    {
+      "ec": "DT-63",
+      "reg": "LP-1567",
+      "cat": "Dump Truck (Tipper)",
+      "d": 143000,
+      "w": 220000,
+      "fw": 299000
+    },
+    {
+      "ec": "DT-64",
+      "reg": "LP-1576",
+      "cat": "Dump Truck (Tipper)",
+      "d": 143000,
+      "w": 220000,
+      "fw": 299000
+    },
+    {
+      "ec": "DT-65",
+      "reg": "LP-1571",
+      "cat": "Dump Truck (Tipper)",
+      "d": 143000,
+      "w": 220000,
+      "fw": 299000
+    },
+    {
+      "ec": "DT-66",
+      "reg": "LP-1582",
+      "cat": "Dump Truck (Tipper)",
+      "d": 143000,
+      "w": 220000,
+      "fw": 299000
+    },
+    {
+      "ec": "DT-67",
+      "reg": "LP-1572",
+      "cat": "Dump Truck (Tipper)",
+      "d": 143000,
+      "w": 220000,
+      "fw": 299000
+    },
+    {
+      "ec": "DT-68",
+      "reg": "LP-1569",
+      "cat": "Dump Truck (Tipper)",
+      "d": 143000,
+      "w": 220000,
+      "fw": 299000
+    },
+    {
+      "ec": "DT-69",
+      "reg": "LP-1579",
+      "cat": "Dump Truck (Tipper)",
+      "d": 143000,
+      "w": 220000,
+      "fw": 299000
+    },
+    {
+      "ec": "DT-70",
+      "reg": "LP-1574",
+      "cat": "Dump Truck (Tipper)",
+      "d": 143000,
+      "w": 220000,
+      "fw": 299000
+    },
+    {
+      "ec": "DT-71",
+      "reg": "LP-1578",
+      "cat": "Dump Truck (Tipper)",
+      "d": 143000,
+      "w": 220000,
+      "fw": 299000
+    },
+    {
+      "ec": "DT-72",
+      "reg": "LP-1580",
+      "cat": "Dump Truck (Tipper)",
+      "d": 143000,
+      "w": 220000,
+      "fw": 299000
+    },
+    {
+      "ec": "DT-40",
+      "reg": "LN-9046",
+      "cat": "Dump Truck (Tipper)",
+      "d": 143000,
+      "w": 220000,
+      "fw": 299000
+    },
+    {
+      "ec": "DT-15",
+      "reg": "LM-5722",
+      "cat": "Dump Truck (Tipper)",
+      "d": 143000,
+      "w": 220000,
+      "fw": 299000
+    },
+    {
+      "ec": "DT-73",
+      "reg": "LP-1568",
+      "cat": "Dump Truck (Tipper)",
+      "d": 143000,
+      "w": 220000,
+      "fw": 299000
+    },
+    {
+      "ec": "DT-74",
+      "reg": "LP-1577",
+      "cat": "Dump Truck (Tipper)",
+      "d": 143000,
+      "w": 220000,
+      "fw": 299000
+    },
+    {
+      "ec": "DT-75",
+      "reg": "LP-1566",
+      "cat": "Dump Truck (Tipper)",
+      "d": 143000,
+      "w": 220000,
+      "fw": 299000
+    },
+    {
+      "ec": "DT-76",
+      "reg": "LP-1710",
+      "cat": "Dump Truck (Tipper)",
+      "d": 143000,
+      "w": 220000,
+      "fw": 299000
+    },
+    {
+      "ec": "DT-77",
+      "reg": "LP-1719",
+      "cat": "Dump Truck (Tipper)",
+      "d": 143000,
+      "w": 220000,
+      "fw": 299000
+    },
+    {
+      "ec": "DT-78",
+      "reg": "LP-1709",
+      "cat": "Dump Truck (Tipper)",
+      "d": 143000,
+      "w": 220000,
+      "fw": 299000
+    },
+    {
+      "ec": "DT-79",
+      "reg": "LP-1713",
+      "cat": "Dump Truck (Tipper)",
+      "d": 143000,
+      "w": 220000,
+      "fw": 299000
+    },
+    {
+      "ec": "DT-80",
+      "reg": "LP-1720",
+      "cat": "Dump Truck (Tipper)",
+      "d": 143000,
+      "w": 220000,
+      "fw": 299000
+    },
+    {
+      "ec": "DT-81",
+      "reg": "LP-1715",
+      "cat": "Dump Truck (Tipper)",
+      "d": 143000,
+      "w": 220000,
+      "fw": 299000
+    },
+    {
+      "ec": "DT-47",
+      "reg": "LO-5983",
+      "cat": "Dump Truck (Tipper)",
+      "d": 143000,
+      "w": 220000,
+      "fw": 299000
+    },
+    {
+      "ec": "DT-82",
+      "reg": "LP-1716",
+      "cat": "Dump Truck (Tipper)",
+      "d": 143000,
+      "w": 220000,
+      "fw": 299000
+    },
+    {
+      "ec": "DT-83",
+      "reg": "LP-1712",
+      "cat": "Dump Truck (Tipper)",
+      "d": 143000,
+      "w": 220000,
+      "fw": 299000
+    },
+    {
+      "ec": "DT-27",
+      "reg": "LL-0936",
+      "cat": "Dump Truck (Tipper)",
+      "d": 127000,
+      "w": 205000,
+      "fw": 267000
+    },
+    {
+      "ec": "DT-02",
+      "reg": "LL-0920",
+      "cat": "Dump Truck (Tipper)",
+      "d": 127000,
+      "w": 205000,
+      "fw": 267000
+    },
+    {
+      "ec": "DT-03",
+      "reg": "LK-4057",
+      "cat": "Dump Truck (Tipper)",
+      "d": 127000,
+      "w": 205000,
+      "fw": 267000
+    },
+    {
+      "ec": "DT-05",
+      "reg": "HS-1773",
+      "cat": "Dump Truck (Tipper)",
+      "d": 127000,
+      "w": 205000,
+      "fw": 267000
+    },
+    {
+      "ec": "DT-14",
+      "reg": "LK-4056",
+      "cat": "Dump Truck (Tipper)",
+      "d": 127000,
+      "w": 205000,
+      "fw": 267000
+    },
+    {
+      "ec": "DT-25",
+      "reg": "LK-4058",
+      "cat": "Dump Truck (Tipper)",
+      "d": 127000,
+      "w": 205000,
+      "fw": 267000
+    },
+    {
+      "ec": "DT-16",
+      "reg": "LK-4059",
+      "cat": "Dump Truck (Tipper)",
+      "d": 127000,
+      "w": 205000,
+      "fw": 267000
+    },
+    {
+      "ec": "DT-10",
+      "reg": "LK-6740",
+      "cat": "Dump Truck (Tipper)",
+      "d": 127000,
+      "w": 205000,
+      "fw": 267000
+    },
+    {
+      "ec": "DT-84",
+      "reg": "LP-1711",
+      "cat": "Dump Truck (Tipper)",
+      "d": 127000,
+      "w": 205000,
+      "fw": 267000
+    },
+    {
+      "ec": "DT-12",
+      "reg": "LK-2276",
+      "cat": "Dump Truck (Tipper)",
+      "d": 127000,
+      "w": 205000,
+      "fw": 267000
+    },
+    {
+      "ec": "DT-85",
+      "reg": "LP-1718",
+      "cat": "Dump Truck (Tipper)",
+      "d": 127000,
+      "w": 205000,
+      "fw": 267000
+    },
+    {
+      "ec": "DT-28",
+      "reg": "LJ-5203",
+      "cat": "Dump Truck (Tipper)",
+      "d": 127000,
+      "w": 205000,
+      "fw": 267000
+    },
+    {
+      "ec": "",
+      "reg": "LJ-5559",
+      "cat": "Dump Truck (Tipper)",
+      "d": 127000,
+      "w": 205000,
+      "fw": 267000
+    },
+    {
+      "ec": "DT-24",
+      "reg": "LI-2427",
+      "cat": "Dump Truck (Tipper)",
+      "d": 127000,
+      "w": 205000,
+      "fw": 267000
+    },
+    {
+      "ec": "DT-17",
+      "reg": "LI-3402",
+      "cat": "Dump Truck (Tipper)",
+      "d": 127000,
+      "w": 205000,
+      "fw": 267000
+    },
+    {
+      "ec": "DT-19",
+      "reg": "LI-3396",
+      "cat": "Dump Truck (Tipper)",
+      "d": 127000,
+      "w": 205000,
+      "fw": 267000
+    },
+    {
+      "ec": "DT-20",
+      "reg": "LI-3401",
+      "cat": "Dump Truck (Tipper)",
+      "d": 127000,
+      "w": 205000,
+      "fw": 267000
+    },
+    {
+      "ec": "DT-21",
+      "reg": "LI-3395",
+      "cat": "Dump Truck (Tipper)",
+      "d": 127000,
+      "w": 205000,
+      "fw": 267000
+    },
+    {
+      "ec": "DT-07",
+      "reg": "LI-7618",
+      "cat": "Dump Truck (Tipper)",
+      "d": 127000,
+      "w": 205000,
+      "fw": 267000
+    },
+    {
+      "ec": "",
+      "reg": "LI-7620",
+      "cat": "Dump Truck (Tipper)",
+      "d": 127000,
+      "w": 205000,
+      "fw": 267000
+    },
+    {
+      "ec": "",
+      "reg": "LI-7701",
+      "cat": "Dump Truck (Tipper)",
+      "d": 127000,
+      "w": 205000,
+      "fw": 267000
+    },
+    {
+      "ec": "",
+      "reg": "LM-5722",
+      "cat": "Dump Truck (Tipper)",
+      "d": 127000,
+      "w": 205000,
+      "fw": 267000
+    },
+    {
+      "ec": "DT-22",
+      "reg": "LH-5586",
+      "cat": "Dump Truck (Tipper)",
+      "d": 127000,
+      "w": 205000,
+      "fw": 267000
+    },
+    {
+      "ec": "DT-23",
+      "reg": "LK-5586",
+      "cat": "Dump Truck (Tipper)",
+      "d": 127000,
+      "w": 205000,
+      "fw": 267000
+    },
+    {
+      "ec": "DT-31",
+      "reg": "LE-4986",
+      "cat": "Dump Truck (Tipper)",
+      "d": 112000,
+      "w": 190000,
+      "fw": 234000
+    },
+    {
+      "ec": "DT-01",
+      "reg": "LB-9496",
+      "cat": "Dump Truck (Tipper)",
+      "d": 112000,
+      "w": 190000,
+      "fw": 234000
+    },
+    {
+      "ec": "DT-52",
+      "reg": "LA-4229",
+      "cat": "Dump Truck (Tipper)",
+      "d": 112000,
+      "w": 190000,
+      "fw": 234000
+    },
+    {
+      "ec": "DT-04",
+      "reg": "HS-1794",
+      "cat": "Dump Truck (Tipper)",
+      "d": 101000,
+      "w": 180000,
+      "fw": 211000
+    },
+    {
+      "ec": "DT-26",
+      "reg": "LK-4061",
+      "cat": "Dump Truck (Tipper)",
+      "d": 101000,
+      "w": 180000,
+      "fw": 211000
+    },
+    {
+      "ec": "DT-41",
+      "reg": "HO-9850",
+      "cat": "Dump Truck (Tipper)",
+      "d": 101000,
+      "w": 180000,
+      "fw": 211000
+    },
+    {
+      "ec": "",
+      "reg": "RY-2390",
+      "cat": "Trailer",
+      "d": 115000,
+      "w": 120000,
+      "fw": 120000
+    },
+    {
+      "ec": "",
+      "reg": "RY-2390",
+      "cat": "Trailer",
+      "d": 115000,
+      "w": 120000,
+      "fw": 120000
+    },
+    {
+      "ec": "",
+      "reg": "RY-2390",
+      "cat": "Trailer",
+      "d": 115000,
+      "w": 120000,
+      "fw": 120000
+    },
+    {
+      "ec": "",
+      "reg": "RY-0614",
+      "cat": "Trailer",
+      "d": 115000,
+      "w": 120000,
+      "fw": 120000
+    },
+    {
+      "ec": "",
+      "reg": "RV-1990",
+      "cat": "Trailer",
+      "d": 90000,
+      "w": 94000,
+      "fw": 94000
+    },
+    {
+      "ec": "",
+      "reg": "RV-1990",
+      "cat": "Trailer",
+      "d": 90000,
+      "w": 94000,
+      "fw": 94000
+    },
+    {
+      "ec": "",
+      "reg": "LX-1679",
+      "cat": "Lorry Trailer",
+      "d": 172000,
+      "w": 180000,
+      "fw": 180000
+    },
+    {
+      "ec": "",
+      "reg": "HD-9005",
+      "cat": "Lorry Trailer",
+      "d": 137000,
+      "w": 143000,
+      "fw": 143000
+    },
+    {
+      "ec": "",
+      "reg": "LX-1045",
+      "cat": "Lorry Trailer",
+      "d": 122000,
+      "w": 128000,
+      "fw": 128000
+    },
+    {
+      "ec": "DB-04",
+      "reg": "41-1130",
+      "cat": "Diesel Bowser",
+      "d": 97000,
+      "w": 175000,
+      "fw": 176000
+    },
+    {
+      "ec": "DB-01",
+      "reg": "LA-9208",
+      "cat": "Diesel Bowser",
+      "d": 97000,
+      "w": 175000,
+      "fw": 176000
+    },
+    {
+      "ec": "DB-05",
+      "reg": "LA-1359",
+      "cat": "Diesel Bowser",
+      "d": 78000,
+      "w": 142000,
+      "fw": 142000
+    },
+    {
+      "ec": "DB-02",
+      "reg": "68-5115",
+      "cat": "Diesel Bowser",
+      "d": 78000,
+      "w": 142000,
+      "fw": 142000
+    },
+    {
+      "ec": "DB-03",
+      "reg": "40-2955",
+      "cat": "Diesel Bowser",
+      "d": 78000,
+      "w": 142000,
+      "fw": 142000
+    },
+    {
+      "ec": "",
+      "reg": "",
+      "cat": "Diesel Bowser",
+      "d": 78000,
+      "w": 142000,
+      "fw": 142000
+    },
+    {
+      "ec": "HEX-42",
+      "reg": "",
+      "cat": "Excavator",
+      "d": 473000,
+      "w": 550000,
+      "fw": 1051000
+    },
+    {
+      "ec": "HEX-43",
+      "reg": "",
+      "cat": "Excavator",
+      "d": 473000,
+      "w": 550000,
+      "fw": 1051000
+    },
+    {
+      "ec": "HEX-45",
+      "reg": "",
+      "cat": "Excavator",
+      "d": 473000,
+      "w": 550000,
+      "fw": 1051000
+    },
+    {
+      "ec": "HEX-46",
+      "reg": "",
+      "cat": "Excavator",
+      "d": 473000,
+      "w": 550000,
+      "fw": 1051000
+    },
+    {
+      "ec": "HEX-36",
+      "reg": "",
+      "cat": "Excavator",
+      "d": 257000,
+      "w": 335000,
+      "fw": 571000
+    },
+    {
+      "ec": "HEX-25",
+      "reg": "14160",
+      "cat": "Excavator",
+      "d": 455000,
+      "w": 535000,
+      "fw": 1010000
+    },
+    {
+      "ec": "HEX-32",
+      "reg": "14160",
+      "cat": "Excavator",
+      "d": 455000,
+      "w": 535000,
+      "fw": 1010000
+    },
+    {
+      "ec": "HEX-33",
+      "reg": "14160",
+      "cat": "Excavator",
+      "d": 455000,
+      "w": 535000,
+      "fw": 1010000
+    },
+    {
+      "ec": "HEX-35",
+      "reg": "14160",
+      "cat": "Excavator",
+      "d": 455000,
+      "w": 535000,
+      "fw": 1010000
+    },
+    {
+      "ec": "HEX-38",
+      "reg": "14160",
+      "cat": "Excavator",
+      "d": 455000,
+      "w": 535000,
+      "fw": 1010000
+    },
+    {
+      "ec": "HEX-34",
+      "reg": "",
+      "cat": "Excavator",
+      "d": 435000,
+      "w": 515000,
+      "fw": 966000
+    },
+    {
+      "ec": "HEX-39",
+      "reg": "",
+      "cat": "Excavator",
+      "d": 435000,
+      "w": 515000,
+      "fw": 966000
+    },
+    {
+      "ec": "HEX-23",
+      "reg": "",
+      "cat": "Excavator",
+      "d": 396000,
+      "w": 475000,
+      "fw": 879000
+    },
+    {
+      "ec": "HEX-14",
+      "reg": "",
+      "cat": "Excavator",
+      "d": 194000,
+      "w": 270000,
+      "fw": 431000
+    },
+    {
+      "ec": "HEX-22",
+      "reg": "",
+      "cat": "Excavator",
+      "d": 335000,
+      "w": 415000,
+      "fw": 744000
+    },
+    {
+      "ec": "HEX-18",
+      "reg": "",
+      "cat": "Excavator",
+      "d": 247000,
+      "w": 325000,
+      "fw": 548000
+    },
+    {
+      "ec": "HEX-07",
+      "reg": "",
+      "cat": "Excavator",
+      "d": 353000,
+      "w": 430000,
+      "fw": 783000
+    },
+    {
+      "ec": "HEX-31",
+      "reg": "",
+      "cat": "Excavator",
+      "d": 194000,
+      "w": 270000,
+      "fw": 431000
+    },
+    {
+      "ec": "HEX-29",
+      "reg": "",
+      "cat": "Excavator",
+      "d": 300000,
+      "w": 380000,
+      "fw": 666000
+    },
+    {
+      "ec": "HEX-15",
+      "reg": "",
+      "cat": "Excavator",
+      "d": 194000,
+      "w": 270000,
+      "fw": 431000
+    },
+    {
+      "ec": "HEX-01",
+      "reg": "",
+      "cat": "Excavator",
+      "d": 370000,
+      "w": 450000,
+      "fw": 822000
+    },
+    {
+      "ec": "HEX-21",
+      "reg": "",
+      "cat": "Excavator",
+      "d": 300000,
+      "w": 380000,
+      "fw": 666000
+    },
+    {
+      "ec": "HEX-24",
+      "reg": "",
+      "cat": "Excavator",
+      "d": 194000,
+      "w": 270000,
+      "fw": 431000
+    },
+    {
+      "ec": "HEX-28",
+      "reg": "",
+      "cat": "Excavator",
+      "d": 247000,
+      "w": 325000,
+      "fw": 548000
+    },
+    {
+      "ec": "HEX-04",
+      "reg": "",
+      "cat": "Excavator",
+      "d": 300000,
+      "w": 380000,
+      "fw": 666000
+    },
+    {
+      "ec": "HEX-03",
+      "reg": "",
+      "cat": "Excavator",
+      "d": 353000,
+      "w": 430000,
+      "fw": 783000
+    },
+    {
+      "ec": "HEX-02",
+      "reg": "",
+      "cat": "Excavator",
+      "d": 300000,
+      "w": 380000,
+      "fw": 666000
+    },
+    {
+      "ec": "HEX-13",
+      "reg": "",
+      "cat": "Excavator",
+      "d": 194000,
+      "w": 270000,
+      "fw": 431000
+    },
+    {
+      "ec": "HEX-05",
+      "reg": "",
+      "cat": "Excavator",
+      "d": 217000,
+      "w": 295000,
+      "fw": 481000
+    },
+    {
+      "ec": "HEX-06",
+      "reg": "",
+      "cat": "Excavator",
+      "d": 170000,
+      "w": 250000,
+      "fw": 378000
+    },
+    {
+      "ec": "HEX-09",
+      "reg": "",
+      "cat": "Excavator",
+      "d": 170000,
+      "w": 250000,
+      "fw": 378000
+    },
+    {
+      "ec": "HEX-19",
+      "reg": "",
+      "cat": "Excavator",
+      "d": 310000,
+      "w": 390000,
+      "fw": 688000
+    },
+    {
+      "ec": "HEX-20",
+      "reg": "",
+      "cat": "Excavator",
+      "d": 170000,
+      "w": 250000,
+      "fw": 378000
+    },
+    {
+      "ec": "HEX-12",
+      "reg": "",
+      "cat": "Excavator",
+      "d": 249000,
+      "w": 325000,
+      "fw": 554000
+    },
+    {
+      "ec": "HEX-26",
+      "reg": "",
+      "cat": "Excavator",
+      "d": 324000,
+      "w": 400000,
+      "fw": 720000
+    },
+    {
+      "ec": "HEX-27",
+      "reg": "",
+      "cat": "Excavator",
+      "d": 162000,
+      "w": 240000,
+      "fw": 360000
+    },
+    {
+      "ec": "HEX-17",
+      "reg": "",
+      "cat": "Excavator",
+      "d": 274000,
+      "w": 350000,
+      "fw": 609000
+    },
+    {
+      "ec": "HEX-37",
+      "reg": "",
+      "cat": "Excavator",
+      "d": 324000,
+      "w": 400000,
+      "fw": 720000
+    },
+    {
+      "ec": "HEX-41",
+      "reg": "",
+      "cat": "Excavator",
+      "d": 274000,
+      "w": 350000,
+      "fw": 609000
+    },
+    {
+      "ec": "HEX-44",
+      "reg": "",
+      "cat": "Excavator",
+      "d": 212000,
+      "w": 290000,
+      "fw": 471000
+    },
+    {
+      "ec": "HEX-40",
+      "reg": "",
+      "cat": "Excavator",
+      "d": 262000,
+      "w": 340000,
+      "fw": 582000
+    },
+    {
+      "ec": "WB-18",
+      "reg": "LO-1059",
+      "cat": "Water Bowser",
+      "d": 138000,
+      "w": 215000,
+      "fw": 271000
+    },
+    {
+      "ec": "WB-04",
+      "reg": "LI-3405",
+      "cat": "Water Bowser",
+      "d": 123000,
+      "w": 200000,
+      "fw": 242000
+    },
+    {
+      "ec": "WB-05",
+      "reg": "LA-4229",
+      "cat": "Water Bowser",
+      "d": 108000,
+      "w": 185000,
+      "fw": 212000
+    },
+    {
+      "ec": "WB-03",
+      "reg": "HO-9850",
+      "cat": "Water Bowser",
+      "d": 98000,
+      "w": 175000,
+      "fw": 192000
+    },
+    {
+      "ec": "WB-06",
+      "reg": "227-7971",
+      "cat": "Water Bowser",
+      "d": 98000,
+      "w": 175000,
+      "fw": 192000
+    },
+    {
+      "ec": "WB-01",
+      "reg": "48-8072",
+      "cat": "Water Bowser",
+      "d": 87000,
+      "w": 165000,
+      "fw": 171000
+    },
+    {
+      "ec": "WB-02",
+      "reg": "43-1191",
+      "cat": "Water Bowser",
+      "d": 87000,
+      "w": 165000,
+      "fw": 171000
+    },
+    {
+      "ec": "WB-08",
+      "reg": "",
+      "cat": "Water Bowser",
+      "d": 87000,
+      "w": 165000,
+      "fw": 171000
+    },
+    {
+      "ec": "WB-09",
+      "reg": "RY-0299",
+      "cat": "Water Bowser",
+      "d": 87000,
+      "w": 165000,
+      "fw": 171000
+    },
+    {
+      "ec": "WB-20",
+      "reg": "LD-8875",
+      "cat": "Water Bowser",
+      "d": 87000,
+      "w": 165000,
+      "fw": 171000
+    },
+    {
+      "ec": "WB-10",
+      "reg": "RY-0301",
+      "cat": "Water Bowser",
+      "d": 87000,
+      "w": 165000,
+      "fw": 171000
+    },
+    {
+      "ec": "WB-11",
+      "reg": "RY-0304",
+      "cat": "Water Bowser",
+      "d": 87000,
+      "w": 165000,
+      "fw": 171000
+    },
+    {
+      "ec": "WB-12",
+      "reg": "RY-2392",
+      "cat": "Water Bowser",
+      "d": 87000,
+      "w": 165000,
+      "fw": 171000
+    },
+    {
+      "ec": "WB-13",
+      "reg": "",
+      "cat": "Water Bowser",
+      "d": 87000,
+      "w": 165000,
+      "fw": 171000
+    },
+    {
+      "ec": "WB-14",
+      "reg": "",
+      "cat": "Water Bowser",
+      "d": 87000,
+      "w": 165000,
+      "fw": 171000
+    },
+    {
+      "ec": "WB-15",
+      "reg": "RY-2390",
+      "cat": "Water Bowser",
+      "d": 87000,
+      "w": 165000,
+      "fw": 171000
+    },
+    {
+      "ec": "WB-16",
+      "reg": "",
+      "cat": "Water Bowser",
+      "d": 87000,
+      "w": 165000,
+      "fw": 171000
+    },
+    {
+      "ec": "WB-17",
+      "reg": "",
+      "cat": "Water Bowser",
+      "d": 87000,
+      "w": 165000,
+      "fw": 171000
+    },
+    {
+      "ec": "WB-19",
+      "reg": "",
+      "cat": "Water Bowser",
+      "d": 87000,
+      "w": 165000,
+      "fw": 171000
+    },
+    {
+      "ec": "FT-06",
+      "reg": "RD-3536",
+      "cat": "Farm Tractor",
+      "d": 94000,
+      "w": 170000,
+      "fw": 172000
+    },
+    {
+      "ec": "FT-08",
+      "reg": "RD-3537",
+      "cat": "Farm Tractor",
+      "d": 94000,
+      "w": 170000,
+      "fw": 172000
+    },
+    {
+      "ec": "FT-10",
+      "reg": "RD-6318",
+      "cat": "Farm Tractor",
+      "d": 94000,
+      "w": 170000,
+      "fw": 172000
+    },
+    {
+      "ec": "FT-07",
+      "reg": "RC-9894",
+      "cat": "Farm Tractor",
+      "d": 94000,
+      "w": 170000,
+      "fw": 172000
+    },
+    {
+      "ec": "FT-11",
+      "reg": "RF-0748",
+      "cat": "Farm Tractor",
+      "d": 83000,
+      "w": 151000,
+      "fw": 151000
+    },
+    {
+      "ec": "FT-03",
+      "reg": "RA-3051",
+      "cat": "Farm Tractor",
+      "d": 83000,
+      "w": 151000,
+      "fw": 151000
+    },
+    {
+      "ec": "FT-04",
+      "reg": "RA-3052",
+      "cat": "Farm Tractor",
+      "d": 83000,
+      "w": 151000,
+      "fw": 151000
+    },
+    {
+      "ec": "FT-09",
+      "reg": "49-5294",
+      "cat": "Farm Tractor",
+      "d": 67000,
+      "w": 122000,
+      "fw": 122000
+    },
+    {
+      "ec": "FT-02",
+      "reg": "49-2289",
+      "cat": "Farm Tractor",
+      "d": 67000,
+      "w": 122000,
+      "fw": 122000
+    },
+    {
+      "ec": "",
+      "reg": "49-2288",
+      "cat": "Farm Tractor",
+      "d": 67000,
+      "w": 122000,
+      "fw": 122000
+    },
+    {
+      "ec": "",
+      "reg": "RA-3052",
+      "cat": "Farm Tractor",
+      "d": 67000,
+      "w": 122000,
+      "fw": 122000
+    },
+    {
+      "ec": "FT-05",
+      "reg": "RF-0748",
+      "cat": "Farm Tractor",
+      "d": 67000,
+      "w": 122000,
+      "fw": 122000
+    },
+    {
+      "ec": "MB-11",
+      "reg": "BET-3726",
+      "cat": "Motor Bicycle",
+      "d": 28000,
+      "w": 30000,
+      "fw": 46000
+    },
+    {
+      "ec": "",
+      "reg": "",
+      "cat": "Motor Bicycle",
+      "d": 28000,
+      "w": 30000,
+      "fw": 46000
+    },
+    {
+      "ec": "MB-09",
+      "reg": "MV-5841",
+      "cat": "Motor Bicycle",
+      "d": 28000,
+      "w": 30000,
+      "fw": 46000
+    },
+    {
+      "ec": "MB-18",
+      "reg": "WQ-9941",
+      "cat": "Motor Bicycle",
+      "d": 28000,
+      "w": 30000,
+      "fw": 46000
+    },
+    {
+      "ec": "MB-19",
+      "reg": "BET-3772",
+      "cat": "Motor Bicycle",
+      "d": 28000,
+      "w": 30000,
+      "fw": 46000
+    },
+    {
+      "ec": "MB-10",
+      "reg": "BEF-7850",
+      "cat": "Motor Bicycle",
+      "d": 28000,
+      "w": 30000,
+      "fw": 46000
+    },
+    {
+      "ec": "MB-15",
+      "reg": "BEF-7836",
+      "cat": "Motor Bicycle",
+      "d": 28000,
+      "w": 30000,
+      "fw": 46000
+    },
+    {
+      "ec": "",
+      "reg": "",
+      "cat": "Motor Bicycle",
+      "d": 28000,
+      "w": 30000,
+      "fw": 46000
+    },
+    {
+      "ec": "",
+      "reg": "",
+      "cat": "Motor Bicycle",
+      "d": 28000,
+      "w": 30000,
+      "fw": 46000
+    },
+    {
+      "ec": "MB-35",
+      "reg": "BEB-3132",
+      "cat": "Motor Bicycle",
+      "d": 28000,
+      "w": 30000,
+      "fw": 46000
+    },
+    {
+      "ec": "MB-25",
+      "reg": "BDJ-2374",
+      "cat": "Motor Bicycle",
+      "d": 28000,
+      "w": 30000,
+      "fw": 46000
+    },
+    {
+      "ec": "",
+      "reg": "",
+      "cat": "Motor Bicycle",
+      "d": 28000,
+      "w": 30000,
+      "fw": 46000
+    },
+    {
+      "ec": "MB-29",
+      "reg": "BCN-9805",
+      "cat": "Motor Bicycle",
+      "d": 28000,
+      "w": 30000,
+      "fw": 46000
+    },
+    {
+      "ec": "",
+      "reg": "",
+      "cat": "Motor Bicycle",
+      "d": 28000,
+      "w": 30000,
+      "fw": 46000
+    },
+    {
+      "ec": "MB-32",
+      "reg": "BAN-2012",
+      "cat": "Motor Bicycle",
+      "d": 25000,
+      "w": 25000,
+      "fw": 41000
+    },
+    {
+      "ec": "",
+      "reg": "",
+      "cat": "Motor Bicycle",
+      "d": 25000,
+      "w": 25000,
+      "fw": 41000
+    },
+    {
+      "ec": "MB-17",
+      "reg": "XW-9221",
+      "cat": "Motor Bicycle",
+      "d": 25000,
+      "w": 25000,
+      "fw": 41000
+    },
+    {
+      "ec": "",
+      "reg": "",
+      "cat": "Motor Bicycle",
+      "d": 25000,
+      "w": 25000,
+      "fw": 41000
+    },
+    {
+      "ec": "",
+      "reg": "",
+      "cat": "Motor Bicycle",
+      "d": 25000,
+      "w": 25000,
+      "fw": 41000
+    },
+    {
+      "ec": "MB-22",
+      "reg": "BAB-8828",
+      "cat": "Motor Bicycle",
+      "d": 25000,
+      "w": 25000,
+      "fw": 41000
+    },
+    {
+      "ec": "",
+      "reg": "",
+      "cat": "Motor Bicycle",
+      "d": 25000,
+      "w": 25000,
+      "fw": 41000
+    },
+    {
+      "ec": "",
+      "reg": "",
+      "cat": "Motor Bicycle",
+      "d": 25000,
+      "w": 25000,
+      "fw": 41000
+    },
+    {
+      "ec": "MB-14",
+      "reg": "XG-6801",
+      "cat": "Motor Bicycle",
+      "d": 25000,
+      "w": 25000,
+      "fw": 41000
+    },
+    {
+      "ec": "",
+      "reg": "",
+      "cat": "Motor Bicycle",
+      "d": 25000,
+      "w": 25000,
+      "fw": 41000
+    },
+    {
+      "ec": "",
+      "reg": "",
+      "cat": "Motor Bicycle",
+      "d": 25000,
+      "w": 25000,
+      "fw": 41000
+    },
+    {
+      "ec": "MB-13",
+      "reg": "TS-5399",
+      "cat": "Motor Bicycle",
+      "d": 22000,
+      "w": 22000,
+      "fw": 36000
+    },
+    {
+      "ec": "MB-08",
+      "reg": "MV-4276",
+      "cat": "Motor Bicycle",
+      "d": 22000,
+      "w": 22000,
+      "fw": 36000
+    },
+    {
+      "ec": "",
+      "reg": "",
+      "cat": "Motor Bicycle",
+      "d": 22000,
+      "w": 22000,
+      "fw": 36000
+    },
+    {
+      "ec": "MB-07",
+      "reg": "MP-3092",
+      "cat": "Motor Bicycle",
+      "d": 22000,
+      "w": 22000,
+      "fw": 36000
+    },
+    {
+      "ec": "MB-16",
+      "reg": "XP-8682",
+      "cat": "Motor Bicycle",
+      "d": 20000,
+      "w": 20000,
+      "fw": 33000
+    },
+    {
+      "ec": "MB-05",
+      "reg": "HO-0217",
+      "cat": "Motor Bicycle",
+      "d": 20000,
+      "w": 20000,
+      "fw": 33000
+    },
+    {
+      "ec": "MB-20",
+      "reg": "XW-9217",
+      "cat": "Motor Bicycle",
+      "d": 17000,
+      "w": 17000,
+      "fw": 29000
+    },
+    {
+      "ec": "MB-21",
+      "reg": "XW-9222",
+      "cat": "Motor Bicycle",
+      "d": 17000,
+      "w": 17000,
+      "fw": 29000
+    },
+    {
+      "ec": "MB-23",
+      "reg": "BAB-8832",
+      "cat": "Motor Bicycle",
+      "d": 17000,
+      "w": 17000,
+      "fw": 29000
+    },
+    {
+      "ec": "MB-26",
+      "reg": "BDI-8546",
+      "cat": "Motor Bicycle",
+      "d": 17000,
+      "w": 17000,
+      "fw": 29000
+    },
+    {
+      "ec": "MB-27",
+      "reg": "BDI-8556",
+      "cat": "Motor Bicycle",
+      "d": 17000,
+      "w": 17000,
+      "fw": 29000
+    },
+    {
+      "ec": "MB-28",
+      "reg": "BDJ-2375",
+      "cat": "Motor Bicycle",
+      "d": 17000,
+      "w": 17000,
+      "fw": 29000
+    },
+    {
+      "ec": "MB-30",
+      "reg": "BCN-9802",
+      "cat": "Motor Bicycle",
+      "d": 17000,
+      "w": 17000,
+      "fw": 29000
+    },
+    {
+      "ec": "MB-31",
+      "reg": "BAB-8839",
+      "cat": "Motor Bicycle",
+      "d": 17000,
+      "w": 17000,
+      "fw": 29000
+    },
+    {
+      "ec": "MB-33",
+      "reg": "BAN-2021",
+      "cat": "Motor Bicycle",
+      "d": 17000,
+      "w": 17000,
+      "fw": 29000
+    },
+    {
+      "ec": "MB-34",
+      "reg": "WQ-9935",
+      "cat": "Motor Bicycle",
+      "d": 17000,
+      "w": 17000,
+      "fw": 29000
+    },
+    {
+      "ec": "",
+      "reg": "BIE-8552",
+      "cat": "Motor Bicycle",
+      "d": 17000,
+      "w": 17000,
+      "fw": 29000
+    },
+    {
+      "ec": "MB-37",
+      "reg": "BET-8556",
+      "cat": "Motor Bicycle",
+      "d": 17000,
+      "w": 17000,
+      "fw": 29000
+    },
+    {
+      "ec": "",
+      "reg": "BFR-4276",
+      "cat": "Motor Bicycle",
+      "d": 17000,
+      "w": 17000,
+      "fw": 29000
+    },
+    {
+      "ec": "",
+      "reg": "BHT-3482",
+      "cat": "Motor Bicycle",
+      "d": 17000,
+      "w": 17000,
+      "fw": 29000
+    },
+    {
+      "ec": "",
+      "reg": "BGI-5000",
+      "cat": "Motor Bicycle",
+      "d": 17000,
+      "w": 17000,
+      "fw": 29000
+    },
+    {
+      "ec": "",
+      "reg": "BII-2125",
+      "cat": "Motor Bicycle",
+      "d": 17000,
+      "w": 17000,
+      "fw": 29000
+    },
+    {
+      "ec": "",
+      "reg": "BIG-4988",
+      "cat": "Motor Bicycle",
+      "d": 17000,
+      "w": 17000,
+      "fw": 29000
+    },
+    {
+      "ec": "",
+      "reg": "BGY-6440",
+      "cat": "Motor Bicycle",
+      "d": 17000,
+      "w": 17000,
+      "fw": 29000
+    },
+    {
+      "ec": "",
+      "reg": "BGY-6446",
+      "cat": "Motor Bicycle",
+      "d": 17000,
+      "w": 17000,
+      "fw": 29000
+    },
+    {
+      "ec": "",
+      "reg": "BGY-6445",
+      "cat": "Motor Bicycle",
+      "d": 17000,
+      "w": 17000,
+      "fw": 29000
+    },
+    {
+      "ec": "MB-36",
+      "reg": "BIE-8589",
+      "cat": "Motor Bicycle",
+      "d": 17000,
+      "w": 17000,
+      "fw": 29000
+    },
+    {
+      "ec": "",
+      "reg": "BID-8738",
+      "cat": "Motor Bicycle",
+      "d": 17000,
+      "w": 17000,
+      "fw": 29000
+    },
+    {
+      "ec": "TB-10",
+      "reg": "RY-0304",
+      "cat": "Tractor Bowser",
+      "d": 87000,
+      "w": 161000,
+      "fw": 161000
+    },
+    {
+      "ec": "TB-11",
+      "reg": "RY-0301",
+      "cat": "Tractor Bowser",
+      "d": 87000,
+      "w": 161000,
+      "fw": 161000
+    },
+    {
+      "ec": "TB-12",
+      "reg": "",
+      "cat": "Tractor Bowser",
+      "d": 87000,
+      "w": 161000,
+      "fw": 161000
+    },
+    {
+      "ec": "TB-09",
+      "reg": "RY-0299",
+      "cat": "Tractor Bowser",
+      "d": 87000,
+      "w": 161000,
+      "fw": 161000
+    },
+    {
+      "ec": "TB-01",
+      "reg": "",
+      "cat": "Tractor Bowser",
+      "d": 55000,
+      "w": 102000,
+      "fw": 102000
+    },
+    {
+      "ec": "TB-04",
+      "reg": "",
+      "cat": "Tractor Bowser",
+      "d": 55000,
+      "w": 102000,
+      "fw": 102000
+    },
+    {
+      "ec": "TB-15",
+      "reg": "",
+      "cat": "Tractor Bowser",
+      "d": 55000,
+      "w": 102000,
+      "fw": 102000
+    },
+    {
+      "ec": "TB-16",
+      "reg": "",
+      "cat": "Tractor Bowser",
+      "d": 55000,
+      "w": 102000,
+      "fw": 102000
+    },
+    {
+      "ec": "TB-17",
+      "reg": "",
+      "cat": "Tractor Bowser",
+      "d": 55000,
+      "w": 102000,
+      "fw": 102000
+    },
+    {
+      "ec": "TB-18",
+      "reg": "",
+      "cat": "Tractor Bowser",
+      "d": 55000,
+      "w": 102000,
+      "fw": 102000
+    },
+    {
+      "ec": "FL-01",
+      "reg": "",
+      "cat": "Forklift",
+      "d": 90000,
+      "w": 170000,
+      "fw": 177000
+    },
+    {
+      "ec": "FL-02",
+      "reg": "",
+      "cat": "Forklift",
+      "d": 90000,
+      "w": 170000,
+      "fw": 177000
+    },
+    {
+      "ec": "FL-03",
+      "reg": "",
+      "cat": "Forklift",
+      "d": 90000,
+      "w": 170000,
+      "fw": 177000
+    }
+  ]
+}

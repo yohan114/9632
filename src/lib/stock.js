@@ -454,11 +454,17 @@ function rebuild(opts = {}) {
     }
 
     // 4. FILTERS consumed on a service — the only record of filters actually used.
+    //    Voided services and External Vendor services do NOT deduct internal workshop stock.
+    const svcColsStock = new Set(all('PRAGMA table_info(service_jobs)').map((c) => c.name));
+    const svcActiveClause = [
+      svcColsStock.has('status') ? "AND COALESCE(s.status, 'ACTIVE') <> 'VOIDED'" : '',
+      svcColsStock.has('performed_by_type') ? "AND COALESCE(s.performed_by_type, 'INTERNAL_WORKSHOP') <> 'EXTERNAL_VENDOR'" : '',
+    ].filter(Boolean).join(' ');
     for (const f of all(
       `SELECT f.id, f.filter_no, f.filter_no_norm, f.category, f.qty, f.price, f.physical_store_id,
               s.service_date, s.asset_id, s.job_no, s.store_id, s.physical_store_id AS job_phys_store_id
          FROM service_filters f JOIN service_jobs s ON s.id = f.service_id
-        WHERE COALESCE(f.qty,0) > 0${idsIn('service_filters', 'f.id')}`)) {
+        WHERE COALESCE(f.qty,0) > 0 ${svcActiveClause}${idsIn('service_filters', 'f.id')}`)) {
       // The issue side needs the number dug out of the writing just as much as the receipt side.
       // 105 service lines name TWO filters at once — "JS-1030 & 278 607 989 916" — and joined up
       // they made a key no receipt could ever carry, so a filter was fitted and never once met

@@ -147,45 +147,141 @@ function counts(ws, projId = null) {
  */
 function costFigures(ws, projId = null) {
   const { year, month } = nowYM();
-  // A project store's figures are its project's vehicles, whether or not the person is also held to
-  // a workshop (a project store without a workshop of its own leaves them at their home workshop).
+  // A project's figures come from transaction-level project_id (job_cards, direct issues,
+  // direct stock_ledger oil, and service_jobs), NEVER solely assets.current_project_id, so
+  // historical early-month site costs are preserved even after vehicles transfer out.
   if (projId != null) {
     const pId = Number(projId);
-    const top_5_cost_vehicles = all(
-      `SELECT v.asset_id, a.code, a.registration, a.ec_code,
-              ROUND(v.total_cost,2) AS total_cost, ROUND(v.parts_cost,2) AS parts_cost,
-              ROUND(v.oil_cost,2) AS oil_cost, ROUND(v.filter_cost,2) AS filter_cost, ROUND(v.labour_cost,2) AS labour_cost
-         FROM vehicle_monthly_costs v
-         JOIN assets a ON a.id = v.asset_id
-        WHERE v.year = ? AND v.month = ? AND v.total_cost > 0 AND a.current_project_id = ?
-        ORDER BY v.total_cost DESC LIMIT 5`, year, month, pId);
-
+    const curYm = `${year}-${String(month).padStart(2, '0')}`;
     const periods = lastNMonths(6);
-    const minIdx = periods[0].year * 12 + periods[0].month;
-    const trendRows = all(
-      `SELECT v.year, v.month,
-              ROUND(SUM(v.parts_cost),2) AS parts_cost, ROUND(SUM(v.oil_cost),2) AS oil_cost,
-              ROUND(SUM(v.filter_cost),2) AS filter_cost, ROUND(SUM(v.labour_cost),2) AS labour_cost,
-              ROUND(SUM(v.total_cost),2) AS total_cost
-         FROM vehicle_monthly_costs v
-         JOIN assets a ON a.id = v.asset_id
-        WHERE (v.year * 12 + v.month) >= ? AND a.current_project_id = ?
-        GROUP BY v.year, v.month`, minIdx, pId);
-    const byKey = {};
-    for (const r of trendRows) byKey[r.year + '-' + r.month] = r;
+    const minYm = `${periods[0].year}-${String(periods[0].month).padStart(2, '0')}`;
+
+    const monthBucket = new Map();
+    const ensureM = (ym) => {
+      if (!monthBucket.has(ym)) monthBucket.set(ym, { parts_cost: 0, oil_cost: 0, filter_cost: 0, labour_cost: 0, total_cost: 0 });
+      return monthBucket.get(ym);
+    };
+    const assetCur = new Map();
+    const ensureA = (aid) => {
+      if (!assetCur.has(aid)) assetCur.set(aid, { parts_cost: 0, oil_cost: 0, filter_cost: 0, labour_cost: 0, total_cost: 0 });
+      return assetCur.get(aid);
+    };
+
+    // 1. Job cards attributed to this project
+    for (const r of all(`
+      SELECT substr(COALESCE(NULLIF(TRIM(completed_at), ''), NULLIF(TRIM(requested_at), ''), created_at), 1, 7) AS ym,
+             asset_id,
+             COALESCE(material_cost, 0) + COALESCE(general_cost, 0) + COALESCE(external_cost, 0) AS parts_c,
+             COALESCE(oil_cost, 0) AS oil_c,
+             COALESCE(labour_cost, 0) AS labour_c,
+             COALESCE(total_cost, 0) AS total_c
+        FROM job_cards
+       WHERE project_id = ?
+         AND COALESCE(status, '') <> 'REJECTED'
+         AND substr(COALESCE(NULLIF(TRIM(completed_at), ''), NULLIF(TRIM(requested_at), ''), created_at), 1, 7) >= ?
+    `, pId, minYm)) {
+      if (!r.ym) continue;
+      const mb = ensureM(r.ym);
+      const tot = Number(r.total_c) || (Number(r.parts_c) + Number(r.oil_c) + Number(r.labour_c));
+      mb.parts_cost += Number(r.parts_c) || 0;
+      mb.oil_cost += Number(r.oil_c) || 0;
+      mb.labour_cost += Number(r.labour_c) || 0;
+      mb.total_cost += tot;
+      if (r.ym === curYm && r.asset_id) {
+        const ab = ensureA(r.asset_id);
+        ab.parts_cost += Number(r.parts_c) || 0;
+        ab.oil_cost += Number(r.oil_c) || 0;
+        ab.labour_cost += Number(r.labour_c) || 0;
+        ab.total_cost += tot;
+      }
+    }
+
+    // 2. Direct store issues (unlinked to job_id & service_id)
+    for (const r of all(`
+      SELECT substr(issue_date, 1, 7) AS ym, asset_id,
+             COALESCE(qty, 0) * COALESCE(unit_price, 0) AS cost
+        FROM issues
+       WHERE project_id = ?
+         AND job_id IS NULL
+         AND service_id IS NULL
+         AND COALESCE(voided, 0) = 0
+         AND (source_table IS NULL OR source_table NOT IN ('stock_ledger', 'general_item_txns'))
+         AND substr(issue_date, 1, 7) >= ?
+    `, pId, minYm)) {
+      if (!r.ym || !(r.cost > 0)) continue;
+      const c = Number(r.cost) || 0;
+      const mb = ensureM(r.ym);
+      mb.parts_cost += c;
+      mb.total_cost += c;
+      if (r.ym === curYm && r.asset_id) {
+        const ab = ensureA(r.asset_id);
+        ab.parts_cost += c;
+        ab.total_cost += c;
+      }
+    }
+
+    // 3. Service jobs (oils, filters, labour, external)
+    for (const r of all(`
+      SELECT substr(s.service_date, 1, 7) AS ym, s.asset_id,
+             (SELECT COALESCE(SUM(COALESCE(o.price, 0)), 0) FROM service_oils o WHERE o.service_id = s.id) AS oil_c,
+             (SELECT COALESCE(SUM(COALESCE(NULLIF(f.price, 0), fp.unit_price, 0) * COALESCE(f.qty, 1)), 0)
+                FROM service_filters f LEFT JOIN filter_prices fp ON fp.filter_no_norm = f.filter_no_norm WHERE f.service_id = s.id) AS fil_c,
+             COALESCE(s.labour_charge, 0) + COALESCE(s.sundry_amount, 0) + COALESCE(s.external_service_charge, 0) AS lab_c,
+             COALESCE(s.grand_total, 0) AS gt_c
+        FROM service_jobs s
+       WHERE s.project_id = ?
+         AND COALESCE(s.status, 'ACTIVE') <> 'VOIDED'
+         AND substr(s.service_date, 1, 7) >= ?
+    `, pId, minYm)) {
+      if (!r.ym) continue;
+      const comp = (Number(r.oil_c) || 0) + (Number(r.fil_c) || 0) + (Number(r.lab_c) || 0);
+      const tot = comp > 0 ? comp : (Number(r.gt_c) || 0);
+      const mb = ensureM(r.ym);
+      mb.oil_cost += Number(r.oil_c) || 0;
+      mb.filter_cost += Number(r.fil_c) || 0;
+      mb.labour_cost += Number(r.lab_c) || 0;
+      mb.total_cost += tot;
+      if (r.ym === curYm && r.asset_id) {
+        const ab = ensureA(r.asset_id);
+        ab.oil_cost += Number(r.oil_c) || 0;
+        ab.filter_cost += Number(r.fil_c) || 0;
+        ab.labour_cost += Number(r.lab_c) || 0;
+        ab.total_cost += tot;
+      }
+    }
+
     const monthly_cost_trend = periods.map((p) => {
-      const r = byKey[p.year + '-' + p.month] || {};
+      const ym = `${p.year}-${String(p.month).padStart(2, '0')}`;
+      const b = monthBucket.get(ym) || {};
       return {
         month: p.label, year: p.year, month_num: p.month,
-        parts_cost: r.parts_cost || 0, oil_cost: r.oil_cost || 0,
-        filter_cost: r.filter_cost || 0, labour_cost: r.labour_cost || 0, total_cost: r.total_cost || 0,
+        parts_cost: r2(b.parts_cost), oil_cost: r2(b.oil_cost),
+        filter_cost: r2(b.filter_cost), labour_cost: r2(b.labour_cost), total_cost: r2(b.total_cost),
       };
     });
-    const monthly_cost_total = get(
-      `SELECT COALESCE(SUM(v.total_cost), 0) v
-         FROM vehicle_monthly_costs v
-         JOIN assets a ON a.id = v.asset_id
-        WHERE v.year = ? AND v.month = ? AND a.current_project_id = ?`, year, month, pId).v;
+    const curBucket = monthBucket.get(curYm) || {};
+    const monthly_cost_total = r2(curBucket.total_cost);
+
+    const topIds = [...assetCur.entries()]
+      .filter(([, v]) => v.total_cost > 0)
+      .sort((a, b) => b[1].total_cost - a[1].total_cost)
+      .slice(0, 5);
+    const top_5_cost_vehicles = topIds.map(([aid, v]) => {
+      const a = get('SELECT id, code, registration, ec_code, current_project_id FROM assets WHERE id = ?', aid) || {};
+      return {
+        asset_id: aid,
+        code: a.code || null,
+        registration: a.registration || null,
+        ec_code: a.ec_code || null,
+        site_assignment_status: Number(a.current_project_id || 0) === pId ? 'CURRENT' : 'TRANSFERRED_OUT',
+        total_cost: r2(v.total_cost),
+        parts_cost: r2(v.parts_cost),
+        oil_cost: r2(v.oil_cost),
+        filter_cost: r2(v.filter_cost),
+        labour_cost: r2(v.labour_cost),
+      };
+    });
+
     return { monthly_cost_total, monthly_cost_trend, top_5_cost_vehicles };
   }
   if (ws == null) {
@@ -292,7 +388,7 @@ router.get('/overview', asyncHandler((req, res) => {
   const ws = scope.reach(req.user);   // Step 2b: null = every workshop
   const canReports = permissions.reaches(req.user, 'reports') || hasCap(req.user, 'reports.financial');
   const canJobs = permissions.reaches(req.user, 'jobs') || permissions.reaches(req.user, 'jobrequests');
-  const canStores = permissions.reaches(req.user, 'stores') || permissions.reaches(req.user, 'oil') || permissions.reaches(req.user, 'generalstock');
+  const canStores = permissions.reaches(req.user, 'stores') || permissions.reaches(req.user, 'oil') || permissions.reaches(req.user, 'batteries') || permissions.reaches(req.user, 'filters');
 
   const projId = (req.user && !req.user.isAllSitesMode) ? req.user.activeProjectId : null;
   const { active_jobs, vehicles_in_workshop, pending_requests, todays_issue_cost } = counts(ws, projId);
@@ -371,9 +467,10 @@ router.get('/workflow-monitor', asyncHandler((req, res) => {
   const andJ = jOwn.sql ? ` AND ${jOwn.sql}` : '';
   const active_jobs = get(`SELECT COUNT(*) c FROM job_cards j WHERE ${jobstate.openSql('j')}${andJ}`, ...jOwn.params).c;
   const vehicles_in_workshop = get(`SELECT COUNT(DISTINCT j.asset_id) c FROM job_cards j WHERE ${jobstate.openSql('j')} AND j.asset_id IS NOT NULL${andJ}`, ...jOwn.params).c;
-  // Step 2b: your own workshops' cost this month, your own store's low stock.
+  // Step 2b: your own workshops' or active project's cost this month, your own store's low stock.
   const canReports = canMod('reports') || may('reports.financial');
-  const { monthly_cost_total } = canReports ? costFigures(rReach) : { monthly_cost_total: null };
+  const projId = (user && !user.isAllSitesMode) ? user.activeProjectId : null;
+  const { monthly_cost_total } = canReports ? costFigures(rReach, projId) : { monthly_cost_total: null };
   const low = lowStock(user);
   const low_stock_total = low.general + low.oil + low.filter;
 
@@ -759,7 +856,7 @@ router.get('/workflow-monitor', asyncHandler((req, res) => {
     is_admin: (user.roles || []).includes('admin'),
     domains: {
       jobs: canMod('jobs') || canMod('jobrequests') || canMod('service'),
-      stores: canMod('stores') || canMod('oil') || canMod('generalstock'),
+      stores: canMod('stores') || canMod('oil') || canMod('batteries') || canMod('filters'),
       purchasing: canMod('purchasing'),
       mechanics: canSeeMechanics,
       assets: canMod('assets') || canMod('batteries') || canMod('tyres'),
@@ -952,14 +1049,15 @@ router.get('/stores-controls', asyncHandler((req, res) => {
 
 router.get('/live-stats', asyncHandler((req, res) => {
   const ws = scope.reach(req.user);   // Step 2b: as the overview
+  const projId = (req.user && !req.user.isAllSitesMode) ? req.user.activeProjectId : null;
   const canReports = permissions.reaches(req.user, 'reports') || hasCap(req.user, 'reports.financial');
-  const c = counts(ws);
+  const c = counts(ws, projId);
   const low = lowStock(req.user);
   res.json({
     active_jobs: c.active_jobs, pending_requests: c.pending_requests,
     low_stock_alerts: low.general + low.oil + low.filter,
     todays_cost: canReports ? c.todays_issue_cost : null,
-    monthly_cost: canReports ? costFigures(ws).monthly_cost_total : null,
+    monthly_cost: canReports ? costFigures(ws, projId).monthly_cost_total : null,
   });
 }));
 

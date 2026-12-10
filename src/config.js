@@ -68,12 +68,15 @@ const config = {
   port: int('PORT', 3000),
   host: process.env.HOST || '0.0.0.0', // bind all interfaces so the LAN can reach it
   dbPath: path.resolve(ROOT, process.env.DB_PATH || './data/workshopone_merged.db'),
+  dbClient: String(process.env.DB_CLIENT || (process.env.DATABASE_URL ? 'postgres' : 'sqlite')).toLowerCase(),
+  databaseUrl: process.env.DATABASE_URL || null,
   // NOT USED, and deliberately left saying so. A session token is 32 random bytes from
   // crypto.randomBytes stored server-side in `sessions` — nothing is signed, so there is no secret
   // to keep. The deployment notes used to tell you to change this before go-live, which sent you
   // hunting for a risk that was never there while the real one (accounts still on their demo
   // password) sat untouched. Left in place only so an existing .env does not become invalid.
   sessionSecret: process.env.SESSION_SECRET || 'unused-session-tokens-are-random',
+  sessionCookieName: (process.env.SESSION_COOKIE_NAME && process.env.SESSION_COOKIE_NAME.trim()) || 'wo_session',
   sessionTtlHours: int('SESSION_TTL_HOURS', 12),
   // Signed out after this long with no mouse, keyboard or touch input (0 = never). A PC left signed
   // in at the stores counter is the case this is for.
@@ -100,6 +103,13 @@ const config = {
   // Filter Plan falls back to its own date estimate and says so on screen.
   servicePlannerUrl: process.env.SERVICE_PLANNER_URL || 'http://localhost:3300',
   servicePlannerToken: process.env.SERVICE_PLANNER_TOKEN || '',
+  ceypetcoSyncEnabled: !['0', 'false', 'no', 'off'].includes(String(process.env.CEYPETCO_SYNC_ENABLED || 'true').trim().toLowerCase()),
+  ceypetcoSyncIntervalMinutes: int('CEYPETCO_SYNC_INTERVAL_MINUTES', 30),
+
+  // Integrated Hydraulic Hose Repair & Smart Billing subsystem (dedicated SQLite file)
+  hydraulicEnabled: !['0', 'false', 'no', 'off'].includes(String(process.env.HYDRAULIC_ENABLED || '1').trim().toLowerCase()),
+  hydraulicDbPath: path.resolve(ROOT, process.env.HYDRAULIC_DB || process.env.HYDRAULIC_DB_PATH || './data/hydraulic.db'),
+  hydraulicLabourBillKeyPath: path.resolve(ROOT, process.env.HYDRAULIC_LABOUR_BILL_KEY_PATH || './data/hydraulic_labour_bill.key'),
 };
 
 function num(name, def) {

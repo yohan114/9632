@@ -27,7 +27,7 @@ function latestSnapshot() {
   if (!fs.existsSync(config.backupDir)) return null;
   const entries = fs.readdirSync(config.backupDir, { withFileTypes: true });
   const candidates = entries
-    .filter((e) => e.name.startsWith(PREFIX) && !e.name.endsWith('.manifest.json') && !e.name.endsWith('.tmp') && e.name !== 'backup-status.json')
+    .filter((e) => e.name.startsWith(PREFIX) && !e.name.endsWith('.hydraulic.db') && !e.name.endsWith('.manifest.json') && !e.name.endsWith('.tmp') && e.name !== 'backup-status.json')
     .map((e) => e.name)
     .sort();
   return candidates.length ? path.join(config.backupDir, candidates[candidates.length - 1]) : null;
@@ -108,6 +108,17 @@ if (has('--replace')) {
   }
   fs.copyFileSync(snapshot, config.dbPath);
   stripWal(config.dbPath);
+  const pairedHyd = snapshot.replace(/\.db$/, '.hydraulic.db');
+  if (fs.existsSync(pairedHyd) && config.hydraulicDbPath) {
+    if (fs.existsSync(config.hydraulicDbPath)) {
+      const hydSafety = config.hydraulicDbPath + '.pre-restore-' + new Date().toISOString().replace(/[:.]/g, '-');
+      fs.copyFileSync(config.hydraulicDbPath, hydSafety);
+      console.log('Safety copy of current Hydraulic DB ->', hydSafety);
+    }
+    fs.copyFileSync(pairedHyd, config.hydraulicDbPath);
+    stripWal(config.hydraulicDbPath);
+    console.log('Hydraulic DB replaced with paired snapshot.');
+  }
   console.log('Live DB replaced with snapshot. Restart the server.');
   process.exit(0);
 }
@@ -208,7 +219,36 @@ if (isDirectoryBundle) {
     }
     console.log('  ' + '-'.repeat(58));
     console.log(`\n  Restore VERIFIED: integrity_check ok, ${names.length} tables, ${total} rows total.`);
-    verdict = { ok: true, snapshot: path.basename(snapshot), tables: names.length, rows: total, differ_from_live: mismatches };
+
+    let hydraulicVerdict = null;
+    const pairedHyd = snapshot.replace(/\.db$/, '.hydraulic.db');
+    if (fs.existsSync(pairedHyd)) {
+      const hydScratch = path.join(config.backupDir, '_restore_verify_scratch.hydraulic.db');
+      try {
+        fs.copyFileSync(pairedHyd, hydScratch);
+        stripWal(hydScratch);
+        const hCheck = integrity(hydScratch);
+        if (!hCheck.ok) {
+          throw new Error('Hydraulic DB integrity_check failed: ' + hCheck.messages.join(', '));
+        }
+        const hDb = new Database(hydScratch, { readonly: true });
+        let fkErrs = [];
+        try { fkErrs = hDb.pragma('foreign_key_check'); } finally { hDb.close(); }
+        if (fkErrs.length > 0) {
+          throw new Error(`Hydraulic DB foreign_key_check reported ${fkErrs.length} violation(s)`);
+        }
+        const hCounts = tableCounts(hydScratch);
+        const hTables = Object.keys(hCounts).length;
+        const hRows = Object.values(hCounts).reduce((s, v) => s + (typeof v === 'number' ? v : 0), 0);
+        console.log(`  Hydraulic DB VERIFIED: integrity_check ok, fk ok, ${hTables} tables, ${hRows} rows.`);
+        hydraulicVerdict = { ok: true, tables: hTables, rows: hRows };
+      } finally {
+        stripWal(hydScratch);
+        try { fs.unlinkSync(hydScratch); } catch {}
+      }
+    }
+
+    verdict = { ok: true, snapshot: path.basename(snapshot), tables: names.length, rows: total, differ_from_live: mismatches, hydraulic: hydraulicVerdict };
   } catch (e) {
     verdict = { ok: false, snapshot: path.basename(snapshot), error: e.message };
     console.error('\n  RESTORE CHECK FAILED:', e.message, '\n');

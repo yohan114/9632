@@ -14,10 +14,12 @@ const { requireModule } = require('./lib/permissions');
 const { errorHandler, asyncHandler } = require('./lib/http');
 const { startScheduler } = require('./lib/backup');
 const backupStatus = require('./lib/backup_status');
-const { securityHeaders, originGuard, trustedOrigins, originAllowed } = require('./lib/security');
+const { securityHeaders, originGuard, trustedOrigins, originAllowed, cspReport, CSP_REPORT_PATH } = require('./lib/security');
 const dailyReports = require('./lib/daily_reports');
 const emitter = require('./lib/emitter');
 const vehicleDocuments = require('./lib/vehicle_documents');
+const ceypetcoSync = require('./lib/fuel/ceypetco_sync');
+const hydraulic = config.hydraulicEnabled ? require('./hydraulic') : null;
 
 // Apply schema on boot (idempotent).
 migrate();
@@ -44,6 +46,10 @@ app.set('trust proxy', process.env.TRUST_PROXY || 'loopback');
 // "X-Powered-By: Express" tells a scanner which exploits to try first, and tells a user nothing.
 app.disable('x-powered-by');
 app.use(securityHeaders);
+app.use(require('./lib/compress')());
+// Browsers report what the Content-Security-Policy blocked. Outside /api (no CSRF check: the
+// browser posts these itself) and before sign-in, with its own small body limit.
+app.post(CSP_REPORT_PATH, cspReport());
 // Before the body parsers: a cross-site write is refused before its body is even read.
 app.use('/api', originGuard());
 
@@ -63,7 +69,11 @@ const isUploadRoute = (req) => {
     p.includes('/evidence') ||
     p.includes('/vehicle-documents') ||
     p.includes('/fleet/documents') ||
-    p.includes('/signature')
+    p.includes('/signature') ||
+    p.includes('/inspections') ||
+    p.startsWith('/api/hydraulic/inventory/import') ||
+    p.startsWith('/api/hydraulic/pricing/import') ||
+    p.includes('/running-charts')
   );
 };
 
@@ -140,7 +150,7 @@ app.get('/uploads/*', requireAuth, asyncHandler(async (req, res) => {
   }
   // 2. Technical and fabrication drawings
   else if (normalized.startsWith('drawings/')) {
-    if (!hasCap(user, 'fabrication.view') && !hasCap(user, 'jobs.view')) {
+    if (!hasCap(user, 'fabrication.view') && !hasCap(user, 'fabrication.drawings')) {
       return res.status(403).json({ error: 'Forbidden: Insufficient capability to view technical drawings' });
     }
   }
@@ -150,10 +160,30 @@ app.get('/uploads/*', requireAuth, asyncHandler(async (req, res) => {
       return res.status(403).json({ error: 'Forbidden: Insufficient capability to view evidence photos' });
     }
   }
+  // 3b. Job Card Before/After Inspection photos
+  else if (normalized.startsWith('inspections/')) {
+    if (!hasCap(user, 'jobs.view') && !hasCap(user, 'fabrication.view')) {
+      return res.status(403).json({ error: 'Forbidden: Insufficient capability to view job card inspection photos' });
+    }
+    const jobMatch = normalized.match(/^inspections\/job_(\d+)\//);
+    if (jobMatch) {
+      const jobId = Number(jobMatch[1]);
+      const jobRow = get('SELECT workshop_id FROM job_cards WHERE id = ?', jobId);
+      if (jobRow && !require('./lib/scope').mayRead(user, jobRow.workshop_id, 'job')) {
+        return res.status(403).json({ error: 'Forbidden: Inspection photo belongs to a job card outside your workshop' });
+      }
+    }
+  }
   // 4. Outsourcing documents
   else if (normalized.startsWith('outsourcing/')) {
     if (!hasCap(user, 'outsourcing.view')) {
       return res.status(403).json({ error: 'Forbidden: Insufficient capability outsourcing.view' });
+    }
+  }
+  // 5. Default-closed gate for any other subfolder under /uploads/
+  else {
+    if (!hasCap(user, 'stores.view') && !hasCap(user, 'jobs.view') && !hasCap(user, 'fuel.view') && !hasCap(user, 'assets.view') && !hasCap(user, 'fabrication.view')) {
+      return res.status(403).json({ error: 'Forbidden: Insufficient capability to view uploaded file' });
     }
   }
 
@@ -265,7 +295,14 @@ app.use('/api/audit-logs', require('./routes/audit_logs'));
 // them. Without this the hard gate 403s the pickers before the route can trim them, which is the
 // shape this merge first produced: a hard gate from one lineage over a trimming route from the other.
 const PICKER_PATH = new Set(['/', '/search']);
-const assetsGate = (req, res, next) => (req.method === 'GET' && PICKER_PATH.has(req.path) ? next() : requireModule('assets')(req, res, next));
+const ASSETS_CAP_WRITE_PATH = /^\/(merge-preview|merge|\d+\/triage)$/;
+const assetsGate = (req, res, next) => {
+  if (req.method === 'GET' && PICKER_PATH.has(req.path)) return next();
+  if ((req.method === 'POST' || req.method === 'PATCH') && ASSETS_CAP_WRITE_PATH.test(req.path)) {
+    return requireModule('assets', 'view')(req, res, next);
+  }
+  return requireModule('assets')(req, res, next);
+};
 app.use('/api/assets', assetsGate, require('./routes/assets'));
 // The alias queue is a section of its own: it was reachable by any signed-in account, including a
 // role given nothing, because this lineage gated the reference routers in the nav only.
@@ -302,25 +339,37 @@ app.use('/api/stores', storesGate, require('./routes/stores'));
 app.use('/api/store-locations', require('./routes/store_locations'));
 app.use('/api/stores/locations', require('./routes/store_locations'));
 app.use('/api/general-stock', requireModule('stores'), require('./routes/general_stock'));
+const requireServicePlanModule = requireModule('service_plan');
+const requireFiltersModule = requireModule('filters');
+const filtersGate = (req, res, next) => (
+  req.path === '/service-plan' || req.path.startsWith('/service-plan/')
+    ? requireServicePlanModule(req, res, next)
+    : requireFiltersModule(req, res, next)
+);
 app.use('/api/oil', requireModule('oil'), require('./routes/oil'));
 app.use('/api/batteries', requireModule('batteries'), require('./routes/batteries'));
-app.use('/api/filters', requireModule('filters'), require('./routes/filters'));
+app.use('/api/filters', filtersGate, require('./routes/filters'));
 app.use('/api/filter-stock', requireModule('filters'), require('./routes/filter_stock'));
 app.use('/api/tools', require('./routes/tools'));
 // The stock cockpit reads the whole stores position, so it needs Stores clearance. This branch
 // mounted it bare and its own routes ask only for requireAuth, which left every signed-in account
 // -- including a role deliberately given nothing -- able to read it. main gated the mount; that
 // gate is kept, in this branch's vocabulary.
-app.use('/api/stock-cockpit', requireModule('stores'), require('./routes/stock_cockpit'));
+const STOCK_COCKPIT_APPROVAL_PATH = /^\/(reconcile-negative|sync-oil-cache|guard-policy)$/;
+const stockCockpitGate = (req, res, next) =>
+  (req.method === 'POST' && STOCK_COCKPIT_APPROVAL_PATH.test(req.path))
+    ? requireModule('stores', 'view')(req, res, next)
+    : requireModule('stores')(req, res, next);
+app.use('/api/stock-cockpit', stockCockpitGate, require('./routes/stock_cockpit'));
 const jobsGate = (req, res, next) => {
-  if (req.user && (hasCap(req.user, 'fabrication.open_card') || (req.user.roles && req.user.roles.includes('fabrication_officer')))) {
+  if (req.user && hasCap(req.user, 'fabrication.open_card')) {
     return next();
   }
   return requireModule('jobs')(req, res, next);
 };
 app.use('/api/jobs', jobsGate, require('./routes/jobcards'));
 const jobRequestsGate = (req, res, next) => {
-  if (req.user && (hasCap(req.user, 'jobrequests.create_fabrication') || (req.user.roles && req.user.roles.includes('fabrication_officer')))) {
+  if (req.user && hasCap(req.user, 'jobrequests.create_fabrication')) {
     return next();
   }
   return requireModule('jobrequests')(req, res, next);
@@ -399,19 +448,74 @@ app.use('/api/vehicle-costing', require('./routes/vehicle_costing'));
 // Meter Readings & Daily Telemetry
 app.use('/api/meters', require('./routes/meters'));
 app.use('/api/fuel/readings', require('./routes/meters'));
+app.use('/api/running-charts', require('./routes/running_charts'));
 
 // Fuel System compatibility aliases
 app.use('/api/tanks', require('./routes/fuel_tanks'));
 app.use('/api/billing', require('./routes/hire_billing'));
 
+// Integrated Hydraulic Hose Repair & Smart Billing Subsystem
+if (hydraulic) {
+  app.use('/api/hydraulic', hydraulic.router);
+}
+
 // Static frontend (SPA). index.html is served with a per-boot cache-bust token on
 // app.js / styles.css so a normal reload always picks up the latest build.
 const publicDir = path.join(__dirname, '..', 'public');
+const hydraulicPublicDir = path.join(publicDir, 'hydraulic');
+const HYDRAULIC_SECTION_REDIRECTS = {
+  '': 'hydraulic-dashboard',
+  dashboard: 'hydraulic-dashboard',
+  invoices: 'hydraulic-invoices',
+  jobs: 'hydraulic-jobs',
+  inventory: 'hydraulic-inventory',
+  'job-profit': 'hydraulic-profit',
+  'labour-bills': 'hydraulic-labour-bills',
+  procurement: 'hydraulic-procurement',
+  ledger: 'hydraulic-ledger',
+  users: 'access',
+};
+const redirectHydraulicToUnifiedShell = (req, res) => {
+  const sub = String(req.params[0] || '').replace(/^\/+|\/+$/g, '').split('/')[0].toLowerCase();
+  const targetRoute = HYDRAULIC_SECTION_REDIRECTS[sub] || 'hydraulic-dashboard';
+  const sp = new URLSearchParams();
+  for (const [k, v] of Object.entries(req.query || {})) {
+    if (k === 'embed' || k === 'section') continue;
+    if (Array.isArray(v)) v.forEach((item) => sp.append(k, String(item)));
+    else if (v != null) sp.set(k, String(v));
+  }
+  const qs = sp.toString();
+  res.redirect(302, `/#/${targetRoute}${qs ? `?${qs}` : ''}`);
+};
+if (hydraulic) {
+  app.get('/hydraulic', redirectHydraulicToUnifiedShell);
+  app.get('/hydraulic/', redirectHydraulicToUnifiedShell);
+  app.use('/hydraulic', express.static(hydraulicPublicDir, { index: false, redirect: false }));
+  app.get('/hydraulic/*', redirectHydraulicToUnifiedShell);
+}
 const BUILD = Date.now();
 const getBuildToken = () => {
   try {
-    const stat = fs.statSync(path.join(publicDir, 'app.js'));
-    return Math.floor(stat.mtimeMs);
+    let latest = BUILD;
+    const roots = [
+      path.join(publicDir, 'app.js'),
+      path.join(publicDir, 'styles.css'),
+      path.join(hydraulicPublicDir, 'hyd-module.js'),
+      path.join(hydraulicPublicDir, 'hyd-module.css'),
+    ];
+    for (const sub of ['modules', 'js']) {
+      const dir = path.join(publicDir, sub);
+      if (fs.existsSync(dir)) {
+        for (const f of fs.readdirSync(dir)) {
+          if (f.endsWith('.js') || f.endsWith('.css')) roots.push(path.join(dir, f));
+        }
+      }
+    }
+    latest = 0;
+    for (const p of roots) {
+      if (fs.existsSync(p)) latest = Math.max(latest, Math.floor(fs.statSync(p).mtimeMs));
+    }
+    return latest || BUILD;
   } catch {
     return BUILD;
   }
@@ -427,12 +531,24 @@ const getBuildToken = () => {
 // The quieter half was worse. The stale live-client had no handling for a refused socket and
 // retried once a second forever, against a server that had just started refusing anonymous ones.
 // Every open tab became a permanent stream of failing connections, and the site felt slow.
+const sendUnifiedShell = (res) => {
+  const token = getBuildToken();
+  const html = fs.readFileSync(path.join(publicDir, 'app-shell.html'), 'utf8')
+    .replace(/(\/hydraulic\/hyd-module\.(?:js|css))(\?v=[^"']*)?/g, `$1?v=${token}`);
+  res.type('html').set('Cache-Control', 'no-cache, no-store, must-revalidate').set('Pragma', 'no-cache').send(html);
+};
 const sendIndex = (res) => {
   const token = getBuildToken();
   const html = fs.readFileSync(path.join(publicDir, 'index.html'), 'utf8')
     .replace(/(\/(?:app\.js|styles\.css|(?:js|modules)\/[\w.-]+\.(?:js|css)))(\?v=[^"']*)?/g, `$1?v=${token}`);
   res.type('html').set('Cache-Control', 'no-cache, no-store, must-revalidate').set('Pragma', 'no-cache').send(html);
 };
+app.get('/app', (_req, res) => sendUnifiedShell(res));
+app.get('/app/', (_req, res) => sendUnifiedShell(res));
+app.get('/app/*', (_req, res) => sendUnifiedShell(res));
+app.get('/legacy', (_req, res) => sendIndex(res));
+app.get('/legacy/', (_req, res) => sendIndex(res));
+app.get('/legacy/*', (_req, res) => sendIndex(res));
 app.get('/', (_req, res) => sendIndex(res));
 app.use(express.static(publicDir, { index: false }));
 app.get('*', (req, res, next) => {
@@ -531,7 +647,7 @@ function sweepSockets() {
 emitter.on('sessions_changed', () => setImmediate(sweepSockets));
 setInterval(sweepSockets, 60 * 1000).unref();
 
-const LIVE_EVENTS = ['stock_updated', 'oil_updated', 'filter_updated', 'job_updated', 'request_updated', 'dashboard_refresh', 'data_changed', 'maintenance_alert'];
+const LIVE_EVENTS = ['stock_updated', 'oil_updated', 'filter_updated', 'job_updated', 'request_updated', 'fuel_request_updated', 'fuel_issue_updated', 'fuel_tank_transfer_updated', 'hydraulic_updated', 'hydraulic_labour_bill_updated', 'dashboard_refresh', 'data_changed', 'maintenance_alert'];
 for (const event of LIVE_EVENTS) {
   emitter.on(event, (data) => io.emit(event, data));
 }
@@ -562,7 +678,13 @@ if (require.main === module) {
   // code 1 instead of carrying on half-broken (src/lib/lifecycle.js).
   const lifecycle = require('./lib/lifecycle').install({
     file: config.crashLog,
-    onStop: () => require('./db').db.close(),
+    onStop: () => {
+      try { ceypetcoSync.stopScheduler(); } catch (_) {}
+      try { if (hydraulic) hydraulic.shutdown(); } catch (_) {}
+      try { httpServer.close(); } catch (_) {}
+      try { require('./db').db.pragma('wal_checkpoint(TRUNCATE)'); } catch (_) {}
+      require('./db').db.close();
+    },
   });
 
   // A PORT SOMETHING ELSE ALREADY HOLDS is the startup failure an office PC actually hits, and as
@@ -585,6 +707,28 @@ if (require.main === module) {
   dailyReports.startScheduler();
   // Periodic statutory compliance checks, reminder logs, and future version promotion.
   vehicleDocuments.startScheduler();
+  // Automatic daily/periodic Ceypetco fuel price sync.
+  ceypetcoSync.startScheduler();
+  // Initialize Hydraulic Hose Shop migrations & automated labour bill scheduler.
+  if (hydraulic) {
+    hydraulic.init().catch((err) => {
+      console.error('[hydraulic] Initialization error:', err.message);
+    });
+  }
+  try {
+    const rec = require('./lib/aliases').reconcilePendingAliases();
+    if (rec && rec.linked > 0) {
+      console.log(`[aliases] Reconciled ${rec.linked} pending asset alias(es) against existing fleet assets`);
+    }
+  } catch (_) {}
+  const pruneExpiredSessions = () => {
+    try {
+      const { run } = require('./db');
+      run("DELETE FROM sessions WHERE expires_at < datetime('now')");
+    } catch (_) {}
+  };
+  pruneExpiredSessions();
+  setInterval(pruneExpiredSessions, 60 * 60 * 1000).unref();
   httpServer.listen(config.port, config.host, () => {
     console.log(`WorkshopOne listening on ${config.host}:${config.port}`);
     console.log('Real-time (socket.io) enabled');
@@ -614,3 +758,4 @@ if (require.main === module) {
 module.exports = app;
 module.exports.httpServer = httpServer;
 module.exports.io = io;
+module.exports.hydraulic = hydraulic;

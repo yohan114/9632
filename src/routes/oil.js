@@ -15,6 +15,7 @@ const lubricants = require('../lib/lubricants');
 const stores = require('../lib/stores');
 const scope = require('../lib/scope');
 const stock = require('../lib/stock');
+const siteAttribution = require('../lib/site_attribution');
 
 const router = express.Router();
 
@@ -182,6 +183,7 @@ router.post('/products/:id/prices', requireCap('oil.prices.edit'), asyncHandler(
 router.get('/ledger', asyncHandler((req, res) => {
   const clauses = [];
   const params = [];
+  if (req.query.id) { clauses.push('sl.id = ?'); params.push(toInt(req.query.id)); }
   if (req.query.product_id) { clauses.push('sl.product_id = ?'); params.push(toInt(req.query.product_id)); }
   if (req.query.asset_id) { clauses.push('sl.asset_id = ?'); params.push(toInt(req.query.asset_id)); }
   if (req.query.from) { clauses.push('sl.txn_date >= ?'); params.push(req.query.from); }
@@ -245,12 +247,17 @@ router.post('/ledger', requireCap('oil.ledger.post'), asyncHandler((req, res) =>
   const isService = b.consumer_type === 'service';
   const lineCost = qtyMag * (unitPrice || 0);
 
+  const oilSiteAttr = siteAttribution.resolveSiteAtDate(assetId, txnDate, {
+    explicitProjectId: toInt(b.project_id),
+    jobCardId: toInt(b.job_id),
+  });
+
   const ledgerId = tx(() => {
     const info = run(
-      `INSERT INTO stock_ledger (product_id, kind, qty, balance_after, unit_price, asset_id, project_id, job_id, consumer, consumer_type, mr_no, mtn_no, txn_date, note, store_id)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO stock_ledger (product_id, kind, qty, balance_after, unit_price, asset_id, project_id, project_id_source, job_id, consumer, consumer_type, mr_no, mtn_no, txn_date, note, store_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       productId, b.kind, signed, balanceAfter, unitPrice == null ? null : unitPrice, assetId || null,
-      toInt(b.project_id), toInt(b.job_id), b.consumer || null, b.consumer_type || null, b.mr_no || null, b.mtn_no || null, txnDate, b.note || null,
+      oilSiteAttr.project_id, oilSiteAttr.project_id_source, toInt(b.job_id), b.consumer || null, b.consumer_type || null, b.mr_no || null, b.mtn_no || null, txnDate, b.note || null,
       stores.forEntry(req.user, toInt(b.job_id), txnDate)   // Stage 4: the job's store, else the writer's
     );
     // Keep the denormalised balance in lock-step with the ledger (source of truth stays

@@ -20,6 +20,7 @@
 const { get, all, run, tx } = require('../db');
 const mechanics = require('./mechanics');
 const lubricants = require('./lubricants');
+const money = require('./money');
 
 /** Hourly rate effective for a mechanic on a given date (via the name resolver). */
 function labourRateFor(mechanic, onDate) {
@@ -72,9 +73,9 @@ function computeJobCost(jobId) {
   // FULL hours at their own rate (owner's rule: 2 mechanics × 8h = 8h×r1 + 8h×r2),
   // so a crew of N summed over (row.hours × rate) yields hours × Σ(crew rates).
   const labourLines = [];
-  let labour = 0;
+  let labourCents = 0;
   if (job.type === 'service') {
-    labour = job.flat_labour != null ? job.flat_labour : 0;
+    labourCents = money.toCents(job.flat_labour != null ? job.flat_labour : 0);
     if (job.flat_labour != null) {
       labourLines.push({ mechanic: '(service flat charge)', hours: 0, rate: null, amount: job.flat_labour, work_date: jobDate, flat: true });
     }
@@ -88,8 +89,8 @@ function computeJobCost(jobId) {
       if (!names.length) { labourLines.push({ mechanic: w.mechanic, hours: hrs, rate: null, amount: 0, work_date: w.work_date }); continue; }
       for (const nm of names) {
         const rate = labourRateFor(nm, wd);
-        const amount = rate != null ? hrs * rate : 0;
-        labour += amount;
+        const amount = rate != null ? money.multiply(hrs, rate) : 0;
+        labourCents += money.toCents(amount);
         // Stage 6: travel to a field job is labour like any hour, marked so it can be shown apart.
         labourLines.push({ mechanic: nm, hours: hrs, rate, amount, work_date: w.work_date, travel: !!w.travel });
       }
@@ -101,8 +102,8 @@ function computeJobCost(jobId) {
   // IS a real job cost and MUST count — it is distinct from the external WORK value below (the
   // owner's personally-tracked "external cost of our job"), which stays excluded. So every job_part
   // is summed here, including external-repair lines.
-  let material = 0;
-  let outside = 0; // the outside-repair charges inside material, shown apart on Ready to close
+  let materialCents = 0;
+  let outsideCents = 0; // the outside-repair charges inside material, shown apart on Ready to close
   // A LUBRICANT is oil cost wherever it was written down. Since the Oil section's own
   // Issue/Top-up was retired, a drum handed over on a job arrives here as a job_part like any
   // other part — so oil cost has to follow the ITEM, not the book it was recorded in, or the
@@ -115,52 +116,72 @@ function computeJobCost(jobId) {
   for (const p of all(`SELECT * FROM job_parts WHERE job_id = ?`, jobId)) {
     if (p.unit_price == null) continue;
     if (lubricants.isLubricant(p.description, (p.created_at || jobDate || '').slice(0, 10))) { lubeParts.push(p); continue; }
-    material += (p.qty || 0) * p.unit_price;
-    if (p.is_external_repair || p.source_type === 'external') outside += (p.qty || 0) * p.unit_price;
+    const amountCents = money.toCents(money.multiply(p.qty || 0, p.unit_price));
+    materialCents += amountCents;
+    if (p.is_external_repair || p.source_type === 'external') outsideCents += amountCents;
   }
 
   // --- oil (stock ledger issues to this job, plus lubricants issued through Stores) ---
-  let oil = 0;
-  for (const p of lubeParts) oil += (p.qty || 0) * p.unit_price;
+  let oilCents = 0;
+  for (const p of lubeParts) oilCents += money.toCents(money.multiply(p.qty || 0, p.unit_price));
   for (const l of all(`SELECT * FROM stock_ledger WHERE job_id = ? AND kind = 'issue'`, jobId)) {
     const qty = Math.abs(l.qty || 0);
     const price = l.unit_price != null ? l.unit_price : productPriceOn(l.product_id, (l.txn_date || jobDate).slice(0, 10));
-    if (price != null) oil += qty * price;
+    if (price != null) oilCents += money.toCents(money.multiply(qty, price));
   }
 
   // --- general (general item issues to this job) ---
-  let general = 0;
-  for (const g of all(`SELECT t.*, si.unit_cost FROM general_item_txns t LEFT JOIN store_items si ON si.id = t.store_item_id WHERE t.job_id = ? AND t.txn_type = 'issue'`, jobId)) {
-    const price = g.unit_price != null ? g.unit_price : (g.unit_cost || 0);
-    general += Math.abs(g.qty || 0) * price;
+  let generalCents = 0;
+  for (const g of all(`
+    SELECT t.*, si.unit_cost
+      FROM general_item_txns t
+      LEFT JOIN store_items si ON si.id = t.store_item_id
+     WHERE t.job_id = ? AND t.txn_type = 'issue'
+       AND (t.source_issue_id IS NULL OR NOT EXISTS (
+         SELECT 1 FROM job_parts jp WHERE jp.source_type = 'issue' AND jp.source_id = t.source_issue_id
+       ))
+  `, jobId)) {
+    const price = (g.unit_price != null && g.unit_price > 0) ? g.unit_price : (g.unit_cost || 0);
+    generalCents += money.toCents(money.multiply(Math.abs(g.qty || 0), price));
   }
 
-  // --- external WORK value (daily-work is_external only): the "external cost of our job" from the
-  // owner's Excel, tracked PERSONALLY. Computed for reference but NOT added to the total. External
-  // REPAIR charges are counted inside material above — they are a different thing. ---
-  let external = 0;
-  for (const w of all('SELECT * FROM job_daily_work WHERE job_id = ? AND is_external = 1', jobId)) {
-    external += w.external_value || 0;
-  }
-
+  // External WORK values are intentionally excluded; external REPAIR charges are in material.
   // --- field transport (Stage 6): km × the rate per km in force when they were entered ---
-  const field = job.field && job.field_km > 0 && job.field_km_rate != null ? job.field_km * job.field_km_rate : 0;
+  const field = job.field && job.field_km > 0 && job.field_km_rate != null ? money.multiply(job.field_km, job.field_km_rate) : 0;
   const travel = labourLines.filter((l) => l.travel);
 
-  // The external WORK value is deliberately EXCLUDED (owner's personal value): not added to the total,
-  // external_cost stays 0. External REPAIR charges DO count (they sit inside material).
-  const total = labour + material + oil + general + field;
+  // --- posted CCOM outsourcing invoices (vendor invoices linked via outsourcing_cost_links) ---
+  let ccomCost = 0;
+  try {
+    const ccomRow = get(
+      `SELECT COALESCE(SUM(ocl.amount), 0) AS ccom_cost
+         FROM outsourcing_cost_links ocl
+         JOIN outsourcing_requests orq ON orq.id = ocl.request_id
+        WHERE orq.repair_job_id = ? AND ocl.posted_to_parent = 1`,
+      jobId
+    );
+    ccomCost = Number(ccomRow && ccomRow.ccom_cost) || 0;
+  } catch (_) {}
+
+  // The external WORK value is deliberately EXCLUDED (owner's personal value): not added to the total.
+  // External REPAIR charges sit inside material; posted CCOM outsourcing invoices sit inside external_cost.
+  const labour = money.fromCents(labourCents);
+  const material = money.fromCents(materialCents);
+  const outside = money.fromCents(outsideCents);
+  const oil = money.fromCents(oilCents);
+  const general = money.fromCents(generalCents);
+  const total = money.add(labour, material, oil, general, field, ccomCost);
   return {
-    labour_cost: round2(labour),
-    material_cost: round2(material),
-    outside_cost: round2(outside),
-    oil_cost: round2(oil),
-    general_cost: round2(general),
-    external_cost: 0,
-    field_cost: round2(field),
+    labour_cost: labour,
+    material_cost: material,
+    outside_cost: outside,
+    oil_cost: oil,
+    general_cost: general,
+    external_cost: round2(ccomCost),
+    field_cost: field,
     // Hours of the travel LINES (a crew of two travelling 2 h is 2 h on the road, charged twice).
     travel_hours: round2((get('SELECT COALESCE(SUM(hours),0) h FROM job_daily_work WHERE job_id = ? AND travel = 1 AND is_external = 0', jobId) || {}).h),
-    travel_cost: round2(travel.reduce((t, l) => t + (l.amount || 0), 0)),
+    travel_cost: money.fromCents(travel.reduce((sum, line) => sum + money.toCents(line.amount || 0), 0)),
     total_cost: round2(total),
     labourLines,
   };
@@ -425,7 +446,7 @@ function recalcVehicleMonth(assetId, year, month) {
     `SELECT COALESCE(SUM(i.qty * COALESCE(i.unit_price, 0)), 0) v
        FROM issues i
       WHERE i.asset_id = ? AND substr(i.issue_date,1,7) = ?
-        AND (LOWER(i.category) LIKE '%lubric%' OR LOWER(i.category) LIKE '%oil%')
+        AND (LOWER(COALESCE(i.category,'')) LIKE '%lubric%' OR LOWER(COALESCE(i.category,'')) LIKE '%oil%')
         AND NOT EXISTS (SELECT 1 FROM stock_ledger sl WHERE sl.source_issue_id = i.id)`, assetId, ym).v;
 
   const oil = round2(slOil + issuesOil);
@@ -436,20 +457,54 @@ function recalcVehicleMonth(assetId, year, month) {
           - COALESCE((SELECT SUM(r.qty * COALESCE(ir.unit_price,0)) FROM issue_returns r JOIN issues ir ON ir.id = r.issue_id
                        WHERE ir.asset_id = ? AND substr(ir.issue_date,1,7) = ?), 0) v
        FROM issues WHERE asset_id = ? AND substr(issue_date,1,7) = ?
-        AND LOWER(category) NOT LIKE '%lubric%' AND LOWER(category) NOT LIKE '%oil%'`, assetId, ym, assetId, ym).v);
+        AND COALESCE(LOWER(category), '') NOT LIKE '%lubric%' AND COALESCE(LOWER(category), '') NOT LIKE '%oil%'`, assetId, ym, assetId, ym).v);
 
   const row = get('SELECT * FROM vehicle_monthly_costs WHERE asset_id = ? AND year = ? AND month = ?', assetId, year, month);
-  if (!row) {
-    if (!labour && !parts && !oil) return null;               // nothing to record
-    run(`INSERT INTO vehicle_monthly_costs (asset_id, year, month, labour_cost, parts_cost, oil_cost, total_cost, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'))`, assetId, year, month, labour, parts, oil, round2(labour + parts + oil));
-    return { labour, parts };
+
+  let fuel = row ? Number(row.fuel_cost || 0) : 0;
+  try {
+    const fi = get(
+      `SELECT COALESCE(SUM(
+         CASE
+           WHEN COALESCE(total_cost_cents, 0) > 0 THEN total_cost_cents / 100.0
+           WHEN COALESCE(cost_cents, 0) > 0 THEN cost_cents / 100.0
+           WHEN COALESCE(total_price, 0) > 0 THEN total_price
+           WHEN COALESCE(fuel_price_cents, price_per_litre_cents, 0) > 0 THEN (COALESCE(litres, 0) * COALESCE(fuel_price_cents, price_per_litre_cents)) / 100.0
+           ELSE COALESCE(litres, 0) * COALESCE(unit_price, 0)
+         END
+       ), 0) AS v
+         FROM fuel_issues
+        WHERE asset_id = ?
+          AND substr(issue_date, 1, 7) = ?
+          AND COALESCE(is_voided, voided, 0) = 0`,
+      assetId, ym
+    );
+    fuel = round2(fi ? fi.v : 0);
+  } catch (_) {
+    // Stripped unit-test schemas without fuel_issues keep existing row.fuel_cost safely.
   }
-  const others = ['fuel_cost', 'filter_cost', 'battery_cost'].reduce((s, c) => s + (row[c] || 0), 0);
+
+  if (!row) {
+    if (!labour && !parts && !oil && !fuel) return null;               // nothing to record
+    run(`INSERT INTO vehicle_monthly_costs (asset_id, year, month, fuel_cost, labour_cost, parts_cost, oil_cost, total_cost, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))`,
+        assetId, year, month, fuel, labour, parts, oil, round2(fuel + labour + parts + oil));
+    return { labour, parts, oil, fuel };
+  }
+  const others = ['filter_cost', 'battery_cost'].reduce((s, c) => s + (row[c] || 0), 0);
   run(`UPDATE vehicle_monthly_costs
-          SET labour_cost = ?, parts_cost = ?, oil_cost = ?, total_cost = ?, updated_at = datetime('now')
-        WHERE id = ?`, labour, parts, oil, round2(others + labour + parts + oil), row.id);
-  return { labour, parts };
+          SET fuel_cost = ?, labour_cost = ?, parts_cost = ?, oil_cost = ?, total_cost = ?, updated_at = datetime('now')
+        WHERE id = ?`, fuel, labour, parts, oil, round2(others + fuel + labour + parts + oil), row.id);
+  return { labour, parts, oil, fuel };
+}
+
+function recalcFuelVehicleMonth(assetId, issueDate) {
+  if (!assetId || !issueDate) return null;
+  const ym = String(issueDate).trim().slice(0, 7);
+  if (!/^\d{4}-\d{2}$/.test(ym)) return null;
+  const [yr, mo] = ym.split('-').map(Number);
+  if (!yr || !mo) return null;
+  return recalcVehicleMonth(assetId, yr, mo);
 }
 
 /** Every (asset, year, month) a job's costs touch — the buckets to refresh when it moves. */
@@ -527,6 +582,7 @@ module.exports = {
   refreshJobTotals,
   snapshotJobCost,
   recalcVehicleMonth,
+  recalcFuelVehicleMonth,
   vehicleMonthsForJob,
   projectCost,
   projectsCostSummary,

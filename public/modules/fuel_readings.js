@@ -18,6 +18,7 @@
 
   async function renderFuelReadings(content) {
     let activeTab = 'meters';
+    const canRecord = (typeof isAdmin === 'function' && isAdmin()) || (typeof canDo === 'function' && canDo('fuel.readings.record'));
 
     content.innerHTML = `
       <div class="crumb"><a href="#/dashboard">Dashboard</a> / <a href="#/fuel">Fuel System</a> / Smart Meter Readings &amp; Daily Condition</div>
@@ -27,8 +28,8 @@
           <p class="muted" style="margin:4px 0 0 0">Unified odometer/hour-meter ledger with Live Meter Guard coherence check and daily Working/Breakdown log</p>
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
-          <button class="btn primary" id="btn_new_reading">📟 + Enter Meter Reading</button>
-          <button class="btn" id="btn_new_condition">🛠️ + Log Breakdown / Condition</button>
+          ${canRecord ? '<button class="btn primary" id="btn_new_reading">📟 + Enter Meter Reading</button>' : ''}
+          ${canRecord ? '<button class="btn" id="btn_new_condition">🛠️ + Log Breakdown / Condition</button>' : ''}
           <a href="#/fuel?tab=vehicle-360" class="btn">🚗 Vehicle 360° View</a>
         </div>
       </div>
@@ -54,7 +55,8 @@
     });
 
     // Smart Meter Entry Modal with Live Meter Guard
-    qs('#btn_new_reading').onclick = () => {
+    const newReadingBtn = qs('#btn_new_reading');
+    if (newReadingBtn) newReadingBtn.onclick = () => {
       const modal = document.createElement('div');
       modal.className = 'modal-bg modal-backdrop';
       modal.innerHTML = `
@@ -135,11 +137,11 @@
             overWrap.style.display = 'flex';
           } else if (res.warning) {
             guardBox.style.background = 'rgba(245,158,11,0.12)';
-            guardBox.innerHTML = `⚠️ <b>${esc(res.warning)}</b><br><span>✅ <b>${esc(res.asset.code)}</b> (${esc(res.asset.registration || '')}) · ${prevStr}${deltaStr}</span>`;
+            guardBox.innerHTML = `⚠️ <b>${esc(res.warning)}</b><br><span>✅ ${typeof fmtVehicleBadge === 'function' ? fmtVehicleBadge(res.asset) : `<b>${esc(res.asset.code)}</b> (${esc(res.asset.registration || '')})`} · ${prevStr}${deltaStr}</span>`;
             overWrap.style.display = 'none';
           } else {
             guardBox.style.background = 'rgba(16,185,129,0.1)';
-            guardBox.innerHTML = `✅ <b>${esc(res.asset.code)}</b> (${esc(res.asset.registration || 'No Reg')} · ${esc(res.asset.category || '')})<br>${prevStr}${deltaStr}`;
+            guardBox.innerHTML = `✅ ${typeof fmtVehicleBadge === 'function' ? fmtVehicleBadge(res.asset) : `<b>${esc(res.asset.code)}</b> (${esc(res.asset.registration || 'No Reg')})`} <span class="muted">(${esc(res.asset.category || '')})</span><br>${prevStr}${deltaStr}`;
             overWrap.style.display = 'none';
           }
         } catch (_) {}
@@ -147,6 +149,8 @@
 
       codeInp.oninput = () => { clearTimeout(timer); timer = setTimeout(checkLive, 200); };
       valInp.oninput = () => { clearTimeout(timer); timer = setTimeout(checkLive, 200); };
+      const dateInp = modal.querySelector('#nr_date');
+      if (dateInp) dateInp.onchange = () => { clearTimeout(timer); checkLive(); };
 
       modal.querySelector('#btn_nr_cancel').onclick = () => modal.remove();
       modal.onclick = (e) => { if (e.target === modal) modal.remove(); };
@@ -162,6 +166,7 @@
               meter_type: modal.querySelector('#nr_type').value,
               reading_date: modal.querySelector('#nr_date').value,
               notes: modal.querySelector('#nr_notes').value.trim(),
+              forceOverride: modal.querySelector('#nr_override').checked,
               ignore_warning: modal.querySelector('#nr_override').checked,
             },
           });
@@ -169,13 +174,21 @@
           modal.remove();
           switchTab('meters');
         } catch (err) {
-          alert('Meter Guard: ' + err.message);
+          if (guardBox) {
+            guardBox.style.background = 'rgba(239,68,68,0.12)';
+            guardBox.innerHTML = `🚫 <b>${esc(err.message)}</b>`;
+          }
+          if (overWrap && /Meter Guard|below last|previous|spike|Roll|override/i.test(err.message)) {
+            overWrap.style.display = 'flex';
+          }
+          if (typeof toast === 'function') toast('Meter Guard: ' + err.message, 'err');
         }
       };
     };
 
     // Log Daily Working / Breakdown Condition Modal
-    qs('#btn_new_condition').onclick = () => {
+    const newCondBtn = qs('#btn_new_condition');
+    if (newCondBtn) newCondBtn.onclick = () => {
       const modal = document.createElement('div');
       modal.className = 'modal-bg modal-backdrop';
       modal.innerHTML = `
@@ -224,17 +237,17 @@
             method: 'POST',
             body: {
               asset_code: modal.querySelector('#cd_code').value.trim(),
-              date: modal.querySelector('#cd_date').value,
-              status: modal.querySelector('#cd_status').value,
-              reason: modal.querySelector('#cd_reason').value.trim(),
-              notes: modal.querySelector('#cd_notes').value.trim(),
+              condition_date: modal.querySelector('#cd_date').value,
+              state: modal.querySelector('#cd_status').value,
+              breakdown_reason: modal.querySelector('#cd_reason').value.trim(),
+              notes: [modal.querySelector('#cd_reason').value.trim(), modal.querySelector('#cd_notes').value.trim()].filter(Boolean).join(' — '),
             },
           });
           toast('Daily condition logged!');
           modal.remove();
           switchTab('conditions');
         } catch (err) {
-          alert(err.message);
+          if (typeof toast === 'function') toast(err.message, 'err');
         }
       };
     };
@@ -243,10 +256,11 @@
     async function renderMetersTab(box) {
       box.innerHTML = `
         <div class="card" style="padding:12px;margin-bottom:14px;display:flex;gap:10px;align-items:center;flex-wrap:wrap">
-          <input type="text" id="mr_search" class="input sm" placeholder="Search vehicle code, reg no, notes..." style="flex:1;min-width:220px">
+          <input type="text" id="mr_search" class="input sm" placeholder="Search vehicle code, reg no, R Chart No, notes..." style="flex:1;min-width:220px">
           <select id="mr_source" class="input sm">
             <option value="ALL">All Reading Sources</option>
-            <option value="MANUAL">Manual / Running Chart</option>
+            <option value="RUNNING_CHART">Running Chart (Daily / Excel)</option>
+            <option value="MANUAL">Manual Entry</option>
             <option value="FUEL_ISSUE">Fuel Dispense Slip</option>
           </select>
           <button class="btn sm primary" id="btn_mr_filter">Filter</button>
@@ -258,18 +272,19 @@
             <thead>
               <tr style="background:rgba(0,0,0,0.02)">
                 <th style="padding:10px 12px">Date</th>
-                <th style="padding:10px 12px">Vehicle (360° Link)</th>
+                <th style="padding:10px 12px">Vehicle · E&amp;C &amp; Reg (360° Link)</th>
                 <th style="padding:10px 12px">Registration</th>
                 <th style="padding:10px 12px">Category</th>
                 <th style="padding:10px 12px">Unit</th>
                 <th style="padding:10px 12px;text-align:right">Meter Reading</th>
+                <th style="padding:10px 12px">R Chart No</th>
                 <th style="padding:10px 12px">Source</th>
                 <th style="padding:10px 12px">Recorded By</th>
                 <th style="padding:10px 12px">Notes</th>
               </tr>
             </thead>
             <tbody id="mr_tbody">
-              <tr><td colspan="9" style="text-align:center;padding:24px" class="muted">Loading unified meter readings...</td></tr>
+              <tr><td colspan="10" style="text-align:center;padding:24px" class="muted">Loading unified meter readings...</td></tr>
             </tbody>
           </table>
         </div>
@@ -283,26 +298,27 @@
           const rows = await api(`/meters?search=${encodeURIComponent(search)}&source=${encodeURIComponent(source)}&limit=350`);
           qs('#mr_count', box).textContent = `Showing ${rows.length} meter records`;
           if (!rows.length) {
-            tbody.innerHTML = '<tr><td colspan="9" style="text-align:center;padding:24px" class="muted">No matching meter readings found.</td></tr>';
+            tbody.innerHTML = '<tr><td colspan="10" style="text-align:center;padding:24px" class="muted">No matching meter readings found.</td></tr>';
             return;
           }
           tbody.innerHTML = rows.map((r) => `
             <tr>
               <td style="padding:9px 12px;white-space:nowrap">${esc(String(r.reading_date || '').slice(0, 10))}</td>
               <td style="padding:9px 12px">
-                <a href="#/fuel?tab=vehicle-360&vehicle=${encodeURIComponent(r.asset_code || '')}" style="font-weight:700;color:var(--primary,#0066ff);text-decoration:underline">${esc(r.asset_code || '—')}</a>
+                <a href="#/fuel?tab=vehicle-360&vehicle=${encodeURIComponent(r.asset_code || '')}" style="font-weight:700;color:var(--primary,#0066ff);text-decoration:underline">${typeof fmtVehicleBadge === 'function' ? fmtVehicleBadge({ asset_code: r.asset_code, ec_code: r.asset_ec_code, registration: r.asset_reg }) : esc(r.asset_code || '—')}</a>
               </td>
               <td style="padding:9px 12px">${esc(r.asset_reg || '—')}</td>
               <td style="padding:9px 12px" class="muted">${esc(r.asset_category || '—')}</td>
               <td style="padding:9px 12px"><span class="badge">${esc(r.meter_type || 'HOURS')}</span></td>
               <td style="padding:9px 12px;text-align:right;font-weight:800">${fmtNum(r.reading, 1)}</td>
+              <td style="padding:9px 12px">${r.running_chart_no ? `<span class="badge">${esc(r.running_chart_no)}</span>` : '—'}</td>
               <td style="padding:9px 12px"><span class="badge" style="background:rgba(37,99,235,0.1);color:#1d4ed8">${esc(r.origin || r.source || 'MANUAL')}</span></td>
               <td style="padding:9px 12px">${esc(r.recorded_by_name || 'System')}</td>
               <td style="padding:9px 12px" class="muted">${esc(r.notes || '—')}</td>
             </tr>
           `).join('');
         } catch (err) {
-          tbody.innerHTML = `<tr><td colspan="9" class="err" style="padding:20px">${esc(err.message)}</td></tr>`;
+          tbody.innerHTML = `<tr><td colspan="10" class="err" style="padding:20px">${esc(err.message)}</td></tr>`;
         }
       }
 
@@ -348,27 +364,33 @@
         const st = qs('#cd_filter_status', box).value;
         const tbody = qs('#cd_tbody', box);
         try {
-          const rows = await api(`/meters/conditions?status=${encodeURIComponent(st)}`);
+          const res = await api(`/meters/conditions?status=${encodeURIComponent(st)}`);
+          const rows = Array.isArray(res) ? res : (res && Array.isArray(res.rows) ? res.rows : []);
           if (!rows.length) {
             tbody.innerHTML = '<tr><td colspan="8" style="text-align:center;padding:24px" class="muted">No daily condition records found.</td></tr>';
             return;
           }
-          tbody.innerHTML = rows.map((r) => `
+          tbody.innerHTML = rows.map((r) => {
+            const condDate = String(r.condition_date || r.date || '').slice(0, 10);
+            const condState = r.state || r.status || 'WORKING';
+            const badge = condState === 'BREAKDOWN'
+              ? '<span class="badge danger">🔴 BREAKDOWN</span>'
+              : (condState === 'IDLE'
+                ? '<span class="badge warn">🟡 IDLE / STANDBY</span>'
+                : '<span class="badge ok">🟢 WORKING</span>');
+            return `
             <tr>
-              <td style="padding:9px 12px">${esc(String(r.date || '').slice(0, 10))}</td>
+              <td style="padding:9px 12px">${esc(condDate)}</td>
               <td style="padding:9px 12px"><b>${esc(r.asset_code || '—')}</b></td>
               <td style="padding:9px 12px">${esc(r.asset_reg || '—')}</td>
               <td style="padding:9px 12px">${esc(r.asset_category || '—')}</td>
-              <td style="padding:9px 12px">
-                ${r.status === 'BREAKDOWN'
-                  ? '<span class="badge danger">🔴 BREAKDOWN</span>'
-                  : '<span class="badge ok">🟢 WORKING</span>'}
-              </td>
+              <td style="padding:9px 12px">${badge}</td>
               <td style="padding:9px 12px">${esc(r.reason || '—')}</td>
-              <td style="padding:9px 12px" class="muted">${esc(r.notes || '—')}</td>
+              <td style="padding:9px 12px" class="muted">${esc(r.notes || r.project_name || '—')}</td>
               <td style="padding:9px 12px">${esc(r.recorded_by_name || 'System')}</td>
             </tr>
-          `).join('');
+          `;
+          }).join('');
         } catch (err) {
           tbody.innerHTML = `<tr><td colspan="8" class="err" style="padding:20px">${esc(err.message)}</td></tr>`;
         }

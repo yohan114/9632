@@ -1,4 +1,7 @@
 'use strict';
+// @ts-check
+
+/** @typedef {import('../../shared/types/models').StoreDto} StoreDto */
 
 /**
  * ===========================================================================
@@ -375,6 +378,7 @@ function listDiscrepancies(filter = {}) {
  * If identical request already processed, replays saved response.
  * If request currently pending, returns 409 Conflict.
  */
+/** @param {string} [actionName] @returns {import('express').RequestHandler} */
 function idempotencyGuard(actionName = 'stores_op') {
   return (req, res, next) => {
     // Only guard state-mutating requests (POST, PUT, PATCH, DELETE)
@@ -395,6 +399,8 @@ function idempotencyGuard(actionName = 'stores_op') {
     }
 
     const userId = req.user ? req.user.id : null;
+    // Keep only recent keys; expired entries must not permanently block a retried operation.
+    run("DELETE FROM idempotency_keys WHERE created_at < datetime('now', '-7 days')");
     const existing = get('SELECT * FROM idempotency_keys WHERE key = ?', key);
 
     if (existing) {

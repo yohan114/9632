@@ -39,6 +39,7 @@ const CAPABILITIES = [
   C('jobs.view', 'jobs', 'View open and closed job cards and service sheets', ALL_ROLES, null, 'jobs', '03', 'Operations'),
   C('jobs.create', 'jobs', 'Open a job card from an approved job request', ['workshop', 'manager'], 'jobs', 'jobs', '01', 'Operations'),
   C('jobs.edit', 'jobs', 'Change a job card\'s vehicle, description or type', ['workshop', 'operational_manager', 'manager'], 'jobs', 'jobs', '02', 'Operations'),
+  C('jobs.edit_closed', 'jobs', 'Change items on a CLOSED job card', ['workshop', 'storekeeper', 'operational_manager', 'manager'], 'jobs', 'jobs', '02', 'Operations'),
   C('jobs.delete', 'jobs', 'Delete or void an un-started job card', ['manager'], 'jobs', 'jobs', '06', 'Operations', true),
   C('jobs.approve_transport', 'jobs', 'Approve a job card — transport step', ['transport_manager'], 'jobs', 'jobs', '10', 'Operations'),
   C('jobs.approve_operations', 'jobs', 'Approve a job card — operations step', OPS_MANAGERS, 'jobs', 'jobs', '10', 'Operations'),
@@ -47,8 +48,6 @@ const CAPABILITIES = [
   C('jobs.complete', 'jobs', 'Mark a job card\'s physical repair work complete', ['workshop'], 'jobs', 'jobs', '02', 'Operations'),
   C('jobs.close', 'jobs', 'Close a job card and seal financial posting', ['operational_manager', 'workshop', 'manager'], 'jobs', 'jobs', '10', 'Operations'),
   C('jobs.close_on_date', 'jobs', 'Close a job card on a chosen (past) date', ['operational_manager', 'workshop', 'manager'], 'jobs', 'jobs', '02', 'Operations'),
-  // Read by jobstate.checkAdd (daily work, parts, prices, attachments, edits on a CLOSED card).
-  C('jobs.edit_closed', 'jobs', 'Change items on a CLOSED job card', ['workshop', 'storekeeper', 'manager'], 'jobs', 'jobs', '02', 'Operations'),
   C('jobs.reject', 'jobs', 'Reject a job card at an approval step', ['transport_manager', 'operational_manager', 'manager'], 'jobs', 'jobs', '10', 'Operations'),
   C('jobs.return', 'jobs', 'Send a job card back to "requested" state', ['transport_manager', 'operational_manager', 'manager'], 'jobs', 'jobs', '10', 'Operations'),
   C('jobs.reopen', 'jobs', 'Reopen a CLOSED job card for corrections', ['operational_manager', 'manager', 'workshop'], 'jobs', 'jobs', '02', 'Operations', true),
@@ -70,6 +69,7 @@ const CAPABILITIES = [
   C('jobrequests.view', 'jobrequests', 'View incoming vehicle repair requests', ALL_ROLES, null, 'jobs', '03', 'Operations'),
   C('jobrequests.create', 'jobrequests', 'Raise a job request from driver or field', ['assistant_transport_manager', 'transport_manager', 'workshop'], 'jobrequests', 'jobs', '01', 'Operations'),
   C('jobrequests.create_fabrication', 'jobrequests', 'Raise a fabrication job request', ['assistant_transport_manager', 'transport_manager', 'workshop', 'manager', 'operational_manager', 'fabrication_officer'], 'jobrequests', 'jobs', '01', 'Operations'),
+  C('jobrequests.edit', 'jobrequests', 'Edit or correct an unapproved job request', ['assistant_transport_manager', 'transport_manager', 'operational_manager', 'manager'], 'jobrequests', 'jobs', '02', 'Operations'),
   C('jobrequests.certify', 'jobrequests', 'Certify a job request (transport step)', ['transport_manager'], 'jobrequests', 'jobs', 'A1', 'Operations'),
   C('jobrequests.approve', 'jobrequests', 'Approve a job request (operations step)', OPS_MANAGERS, 'jobrequests', 'jobs', '10', 'Operations'),
   C('jobrequests.reject', 'jobrequests', 'Reject a job request at certify or approve step', ['transport_manager', 'operational_manager', 'manager'], 'jobrequests', 'jobs', '10', 'Operations'),
@@ -98,7 +98,7 @@ const CAPABILITIES = [
   C('attendance.record', 'dailywork', 'Record technician daily attendance (Present/Absent/Leave)', ['workshop', 'manager'], null, 'dailywork', '01', 'Operations'),
   C('attendance.unlock', 'dailywork', 'Unlock historical signed-off attendance day', OPS_MANAGERS, null, 'dailywork', '02', 'Operations', true),
   C('attendance.signoff', 'dailywork', 'Sign off a day\'s attendance and work tallies (locks day)', ['workshop', 'manager'], null, 'dailywork', '10', 'Operations'),
-  C('attendance.settings', 'dailywork', 'Configure overtime policy and attendance locks', ['manager'], null, 'dailywork', '02', 'Operations'),
+  C('attendance.settings', 'dailywork', 'Configure overtime policy and attendance locks', [], null, 'dailywork', '02', 'Operations'),
 
   // ---- 7. Service Records (Z_WO_SERV) --------------------------------------------------------
   C('services.view', 'services', 'View preventative maintenance records and service passports', ALL_ROLES, null, 'services', '03', 'Operations'),
@@ -122,11 +122,11 @@ const CAPABILITIES = [
 
   // ---- 9. Assets Master Register (Z_WO_ASSET) ------------------------------------------------
   C('assets.view', 'assets', 'View asset master register, specifications, and meter history', ALL_ROLES, null, 'assets', '03', 'Fleet'),
-  C('assets.create', 'assets', 'Register a new vehicle or heavy machine in the fleet', ['storekeeper', 'manager', 'transport_manager', 'operational_manager'], 'assets', 'assets', '01', 'Fleet'),
-  C('assets.edit', 'assets', 'Edit vehicle make, model, chassis, engine, and year', ['storekeeper', 'manager', 'transport_manager', 'operational_manager'], 'assets', 'assets', '02', 'Fleet'),
+  C('assets.create', 'assets', 'Register a new vehicle or heavy machine in the fleet', ['storekeeper', 'assistant_transport_manager', 'manager', 'transport_manager', 'operational_manager'], 'assets', 'assets', '01', 'Fleet'),
+  C('assets.edit', 'assets', 'Edit vehicle make, model, chassis, engine, and year', ['storekeeper', 'assistant_transport_manager', 'manager', 'transport_manager', 'operational_manager'], 'assets', 'assets', '02', 'Fleet'),
   C('assets.delete', 'assets', 'Delete an asset record from the system registry', ['manager'], 'assets', 'assets', '06', 'Fleet', true),
   C('assets.deactivate', 'assets', 'Mark machine decommissioned, scrapped, or archived', ALL_MANAGERS, 'assets', 'assets', '02', 'Fleet'),
-  C('assets.photo.upload', 'assets', 'Upload, re-order, and categorize asset gallery photos', ['storekeeper', 'workshop', 'manager', 'transport_manager'], 'assets', 'assets', '02', 'Fleet'),
+  C('assets.photo.upload', 'assets', 'Upload, re-order, and categorize asset gallery photos', ['storekeeper', 'assistant_transport_manager', 'workshop', 'manager', 'transport_manager'], 'assets', 'assets', '02', 'Fleet'),
   C('assets.repoint', 'assets', 'Repoint legacy vehicle codes to standardized numbers', ['manager'], null, 'assets', '02', 'Fleet'),
   C('assets.move', 'assets', 'Move a machine to another project or site', ALL_MANAGERS, null, 'operations', '02', 'Fleet'),
   C('assets.export', 'assets', 'Export complete fleet register and depreciation summaries', ALL_MANAGERS, null, 'assets', '08', 'Fleet'),
@@ -166,7 +166,7 @@ const CAPABILITIES = [
 
   // ---- 13. Projects & Sites (Z_WO_PRJ) -------------------------------------------------------
   C('projects.view', 'projects', 'View civil projects, road schemes, and quarry sites', ALL_ROLES, null, 'projects', '03', 'Fleet'),
-  C('projects.manage', 'projects', 'Create and edit projects and their constituent sites', OPS_MANAGERS, null, 'projects', '02', 'Fleet'),
+  C('projects.manage', 'projects', 'Create and edit projects and their constituent sites', ['assistant_transport_manager', ...OPS_MANAGERS], null, 'projects', '02', 'Fleet'),
   C('projects.close', 'projects', 'Mark civil contract completed and archive project', OPS_MANAGERS, null, 'projects', '02', 'Fleet'),
   C('projects.export', 'projects', 'Export projects master directory and active sites', OPS_MANAGERS, null, 'projects', '08', 'Fleet'),
 
@@ -226,6 +226,7 @@ const CAPABILITIES = [
   C('stores.stock.count', 'stores', 'Open and record physical stock counts', SITE_STORE_STAFF, 'stores', 'stores', '01', 'Inventory'),
   C('stores.count', 'stores', 'Legacy alias: Open and record physical stock counts', SITE_STORE_STAFF, 'stores', 'stores', '01', 'Inventory'),
   C('stores.count.approve', 'stores', 'Approve a stock take and put its corrections into stock (HO)', OPS_MANAGERS, null, 'stores', '10', 'Inventory', true),
+  C('stores.stock.override_negative', 'stores', 'Override non-negative stock guard with a documented reason', OPS_MANAGERS, null, 'stores', '10', 'Inventory', true),
   C('stores.disposal.edit', 'stores', 'Write a disposal note (scrap and waste oil to sell)', STORE_STAFF, 'stores', 'stores', '01', 'Inventory'),
   C('stores.disposal.approve', 'stores', 'Approve a disposal note, with buyer, amount and date', OPS_MANAGERS, null, 'stores', '10', 'Inventory'),
 
@@ -388,21 +389,26 @@ const CAPABILITIES = [
   // ============================================================================================
   // DOMAIN 6: FUEL & BULK TANKS (Z_WO_FUEL)
   // ============================================================================================
-  C('fuel.view', 'fuel', 'View fuel issues, tank stock, meter readings and fuel logs', ALL_ROLES.concat(['fuel_officer', 'accountant']), null, 'fuel', '03', 'Operations'),
-  C('fuel.request', 'fuel', 'Raise a fuel requisition request for vehicles or machinery', OPS_MANAGERS.concat(['transport_manager', 'workshop', 'site_storekeeper', 'fuel_officer']), null, 'fuel', '01', 'Operations'),
-  C('fuel.issue', 'fuel', 'Dispense fuel and record authoritative fuel issues with meter readings', ['workshop', 'site_storekeeper', 'storekeeper', 'fuel_officer'].concat(OPS_MANAGERS), null, 'fuel', '02', 'Operations'),
-  C('fuel.approve', 'fuel', 'Approve fuel requisitions and bulk supply orders', OPS_MANAGERS.concat(['transport_manager']), null, 'fuel', '10', 'Operations'),
-  C('fuel.approve_request', 'fuel', 'Review and approve vehicle fuel requisition requests', OPS_MANAGERS.concat(['transport_manager', 'fuel_officer']), null, 'fuel', '10', 'Operations'),
-  C('fuel.correct', 'fuel', 'Submit and approve fuel issue corrections with photo evidence', OPS_MANAGERS.concat(['fuel_officer']), null, 'fuel', '02', 'Operations', true),
-  C('fuel.approve_correction', 'fuel', 'Approve or reject fuel issue adjustments and stock corrections', OPS_MANAGERS.concat(['fuel_officer', 'manager']), null, 'fuel', '10', 'Operations', true),
-  C('fuel.void', 'fuel', 'Void an erroneous fuel issue transaction with documented reason', ['manager'], null, 'fuel', '06', 'Operations', true),
-  C('fuel.export', 'fuel', 'Export fuel consumption logs and bowser reconciliations', OPS_MANAGERS.concat(['transport_manager', 'fuel_officer', 'accountant']), null, 'fuel', '08', 'Operations'),
-  C('fuel.tanks.view', 'fuel_tanks', 'View bulk storage tanks, bowser levels, and dip chart history', ALL_ROLES.concat(['fuel_officer', 'accountant']), null, 'fuel_tanks', '03', 'Operations'),
+  C('fuel.view', 'fuel', 'View fuel issues register, tank stock overview, and site fuel logs', ['storekeeper', 'main_storekeeper', 'site_storekeeper', 'workshop', 'transport_manager', 'assistant_transport_manager', 'transport_assistant_manager', 'transport_assistant', 'operational_manager', 'manager', 'viewer', 'fuel_officer', 'accountant'], null, 'fuel', '03', 'Operations'),
+  C('fuel.console.view', 'fuel', 'Access Site Pump Operator console (approved pump queue, own issue history, fuel add & delivery history)', ['pump_operator', 'fuel_officer'].concat(OPS_MANAGERS), null, 'fuel', '03', 'Operations'),
+  C('fuel.all_sites', 'fuel', 'View and operate fuel workflows across all project sites and tanks (Head Office / Managers)', OPS_MANAGERS.concat(['transport_manager', 'assistant_transport_manager', 'transport_assistant_manager', 'transport_assistant', 'accountant']), null, 'fuel', '03', 'Operations'),
+  C('fuel.request', 'fuel', 'Raise a fuel requisition request for vehicles or machinery', OPS_MANAGERS.concat(['transport_manager', 'assistant_transport_manager', 'transport_assistant_manager', 'transport_assistant', 'workshop', 'site_storekeeper', 'storekeeper', 'fuel_requester']), null, 'fuel_transport', '01', 'Operations'),
+  C('fuel.issue', 'fuel', 'Dispense fuel against approved requests and record authoritative fuel issues', ['pump_operator', 'fuel_officer'], null, 'fuel', '02', 'Operations'),
+  C('fuel.transfer', 'fuel', 'Record bulk tank-to-tank (SITE-*) fuel transfers without a vehicle transport request', ['fuel_officer'].concat(OPS_MANAGERS), null, 'fuel', '02', 'Operations'),
+  C('fuel.approve', 'fuel', 'Approve fuel requisitions and bulk supply orders', OPS_MANAGERS.concat(['transport_manager', 'assistant_transport_manager', 'transport_assistant_manager']), null, 'fuel', '10', 'Operations'),
+  C('fuel.approve_site_request', 'fuel', 'Approve standard within-norm site fuel requests for pump dispatch', OPS_MANAGERS.concat(['transport_manager', 'assistant_transport_manager', 'transport_assistant_manager', 'transport_assistant']), null, 'fuel_transport', '10', 'Operations'),
+  C('fuel.approve_request', 'fuel', 'Review and approve vehicle fuel requisition requests (>20% over norm)', OPS_MANAGERS.concat(['transport_manager', 'assistant_transport_manager', 'transport_assistant_manager']), null, 'fuel_transport', '10', 'Operations'),
+  C('fuel.correction.request', 'fuel', 'Request an edit or void change on a recorded fuel issue (requires Admin approval)', ['pump_operator', 'fuel_officer', 'workshop', 'site_storekeeper', 'storekeeper'].concat(OPS_MANAGERS), null, 'fuel', '01', 'Operations'),
+  C('fuel.correct', 'fuel', 'Edit fuel issue records directly (Admin / explicitly authorized)', [], null, 'fuel', '02', 'Operations', true),
+  C('fuel.approve_correction', 'fuel', 'Approve or reject fuel issue change/void requests (Admin only by default)', [], null, 'fuel', '10', 'Operations', true),
+  C('fuel.void', 'fuel', 'Void an erroneous fuel issue transaction directly with documented reason', [], null, 'fuel', '06', 'Operations', true),
+  C('fuel.export', 'fuel', 'Export fuel consumption logs and bowser reconciliations', OPS_MANAGERS.concat(['transport_manager', 'assistant_transport_manager', 'transport_assistant_manager', 'fuel_officer', 'accountant']), null, 'fuel', '08', 'Operations'),
+  C('fuel.tanks.view', 'fuel_tanks', 'View bulk storage tanks, bowser levels, and dip chart history', ['storekeeper', 'main_storekeeper', 'site_storekeeper', 'workshop', 'transport_manager', 'assistant_transport_manager', 'transport_assistant_manager', 'transport_assistant', 'operational_manager', 'manager', 'viewer', 'fuel_officer', 'accountant'], null, 'fuel_tanks', '03', 'Operations'),
   C('fuel.tanks.manage', 'fuel_tanks', 'Configure bulk fuel tanks, calibration curves, and project bindings', ['manager', 'operational_manager', 'fuel_officer'], null, 'fuel_tanks', '02', 'Operations'),
-  C('fuel.tanks.dip', 'fuel_tanks', 'Record physical dipstick measurements and reconcile theoretical balance', ['workshop', 'site_storekeeper', 'storekeeper', 'fuel_officer'].concat(OPS_MANAGERS), null, 'fuel_tanks', '02', 'Operations'),
-  C('fuel.tanks.refill', 'fuel_tanks', 'Receive bulk fuel deliveries from Ceypetco/dealers into storage tanks', ['workshop', 'site_storekeeper', 'fuel_officer'].concat(OPS_MANAGERS), null, 'fuel_tanks', '01', 'Operations'),
-  C('fuel.prices.view', 'fuel_prices', 'View Ceypetco market fuel price history', OPS_MANAGERS.concat(['transport_manager', 'viewer', 'fuel_officer', 'accountant']), null, 'fuel_prices', '03', 'Operations'),
-  C('fuel.prices.manage', 'fuel_prices', 'Set or update Ceypetco fuel retail price points in LKR cents', ['manager', 'operational_manager', 'fuel_officer', 'accountant'], null, 'fuel_prices', '02', 'Operations'),
+  C('fuel.tanks.dip', 'fuel_tanks', 'Record physical dipstick measurements and reconcile theoretical balance', ['fuel_officer'].concat(OPS_MANAGERS), null, 'fuel_tanks', '02', 'Operations'),
+  C('fuel.tanks.refill', 'fuel_tanks', 'Receive bulk fuel deliveries and add stock into storage tanks', ['pump_operator', 'fuel_officer'].concat(OPS_MANAGERS), null, 'fuel_tanks', '01', 'Operations'),
+  C('fuel.prices.view', 'fuel_prices', 'View Ceypetco market fuel price history', OPS_MANAGERS.concat(['transport_manager', 'assistant_transport_manager', 'transport_assistant_manager', 'transport_assistant', 'fuel_officer', 'accountant']), null, 'fuel_prices', '03', 'Operations'),
+  C('fuel.prices.manage', 'fuel_prices', 'Set or update Ceypetco fuel retail price points in LKR cents', ['manager', 'operational_manager', 'accountant'], null, 'fuel_prices', '02', 'Operations'),
 
   // ============================================================================================
   // DOMAIN 7: HIRE ALLOCATIONS & RENTAL BILLING (Z_WO_HIRE)
@@ -415,6 +421,7 @@ const CAPABILITIES = [
   C('hire.billing.generate', 'hire', 'Generate monthly machine rental and fuel recharge bills', OPS_MANAGERS.concat(['accountant']), null, 'hire', '01', 'Fleet'),
   C('hire.billing.finalise', 'hire', 'Finalise, issue, and seal machine rental bills with tax calculation', ['manager', 'accountant'], null, 'hire', '10', 'Fleet', true),
   C('hire.billing.export', 'hire', 'Export customer and project billing statements and invoice PDFs', OPS_MANAGERS.concat(['transport_manager', 'accountant']), null, 'hire', '08', 'Fleet'),
+  C('hire.breakdowns.adjust', 'hire', 'Adjust machine breakdown start and close dates for rental billing', [], null, 'hire', '02', 'Fleet'),
 
   // ============================================================================================
   // DOMAIN 8: FLEET FINANCE & EXECUTIVE DASHBOARD (Z_WO_FIN)
@@ -424,17 +431,70 @@ const CAPABILITIES = [
   C('fleet.profitability.export', 'finance', 'Export vehicle P&L analysis and audited financial statements', ['manager', 'operational_manager', 'accountant'], null, 'finance', '08', 'Fleet'),
   C('finance.period.close', 'finance', 'Seal and lock a monthly financial period against further postings', ['manager', 'accountant'], null, 'finance', '10', 'Fleet', true),
   C('finance.period.reopen', 'finance', 'Reopen a sealed financial period for authorized audit adjustments', [], null, 'finance', '02', 'Fleet', true),
-  C('master_dashboard.view', 'master_dashboard', 'Access consolidated executive master dashboard across maintenance, fuel and hire', OPS_MANAGERS.concat(['transport_manager', 'accountant']), null, 'master_dashboard', '03', 'Operations'),
+  C('master_dashboard.view', 'master_dashboard', 'Access consolidated executive master dashboard across maintenance, fuel and hire', OPS_MANAGERS.concat(['transport_manager', 'accountant', 'hydraulic_ho_accounts', 'hydraulic_executive']), null, 'master_dashboard', '03', 'Operations'),
 
   // ============================================================================================
   // DOMAIN 9: VEHICLE COSTING & FINAL P&L (Z_WO_COSTING)
   // ============================================================================================
   C('costing.view', 'costing', 'View Monthly Vehicle Final Costing Report & P&L Analysis', OPS_MANAGERS.concat(['transport_manager', 'accountant', 'viewer']), null, 'costing', '03', 'Fleet'),
   C('costing.manage', 'costing', 'Manage Vehicle Hiring Revenue and Driver/Other Costs', OPS_MANAGERS.concat(['accountant']), null, 'costing', '02', 'Fleet'),
-  C('fuel.readings.view', 'fuel_readings', 'View daily pump meter readings and asset telemetry', ALL_ROLES.concat(['fuel_officer', 'accountant']), null, 'fuel_readings', '03', 'Operations'),
-  C('fuel.readings.record', 'fuel_readings', 'Record daily pump meter readings', ['workshop', 'site_storekeeper', 'storekeeper', 'fuel_officer'].concat(OPS_MANAGERS), null, 'fuel_readings', '02', 'Operations'),
-  C('fuel.reports.view', 'fuel_reports', 'View fuel efficiency norms, site breakdown & variance reports', ALL_ROLES.concat(['fuel_officer', 'accountant']), null, 'fuel_reports', '03', 'Operations'),
-  C('fuel.alerts.view', 'fuel_alerts', 'View fuel anomaly, threshold, and discrepancy alerts', ALL_ROLES.concat(['fuel_officer', 'accountant']), null, 'fuel_alerts', '03', 'Operations'),
+  C('fuel.readings.view', 'fuel_readings', 'View daily pump meter readings and asset telemetry', ['storekeeper', 'main_storekeeper', 'site_storekeeper', 'workshop', 'transport_manager', 'assistant_transport_manager', 'transport_assistant_manager', 'transport_assistant', 'operational_manager', 'manager', 'fuel_officer', 'accountant'], null, 'fuel_readings', '03', 'Operations'),
+  C('fuel.readings.record', 'fuel_readings', 'Record daily pump meter readings', ['workshop', 'site_storekeeper', 'storekeeper', 'fuel_officer', 'transport_manager', 'assistant_transport_manager', 'transport_assistant_manager', 'transport_assistant'].concat(OPS_MANAGERS), null, 'fuel_readings', '02', 'Operations'),
+  C('fuel.reports.view', 'fuel_reports', 'View fuel efficiency norms, site breakdown & variance reports', ['transport_manager', 'assistant_transport_manager', 'transport_assistant_manager', 'transport_assistant', 'operational_manager', 'manager', 'fuel_officer', 'accountant'], null, 'fuel_reports', '03', 'Operations'),
+  C('fuel.alerts.view', 'fuel_alerts', 'View fuel anomaly, threshold, and discrepancy alerts', ['transport_manager', 'assistant_transport_manager', 'transport_assistant_manager', 'transport_assistant', 'operational_manager', 'manager', 'fuel_officer', 'accountant'], null, 'fuel_alerts', '03', 'Operations'),
+  C('fuel.transport.view', 'fuel_transport', 'View transport fuel requests, running chart logs & pump cross-check', ['storekeeper', 'main_storekeeper', 'site_storekeeper', 'workshop', 'transport_manager', 'assistant_transport_manager', 'transport_assistant_manager', 'transport_assistant', 'operational_manager', 'manager', 'viewer', 'fuel_officer', 'fuel_requester', 'accountant', 'engineer', 'assistant_engineer'], null, 'fuel_transport', '03', 'Operations'),
+  C('fuel.transport.request', 'fuel_transport', 'Raise transport fuel & running chart requisitions with recommended fuel calculation', OPS_MANAGERS.concat(['transport_manager', 'assistant_transport_manager', 'transport_assistant_manager', 'transport_assistant', 'workshop', 'site_storekeeper', 'storekeeper', 'fuel_requester', 'engineer', 'assistant_engineer']), null, 'fuel_transport', '01', 'Operations'),
+  C('fuel.transport.crosscheck', 'fuel_transport', 'Audit & export cross-check reports comparing running chart, recommended, requested & issued fuel', OPS_MANAGERS.concat(['transport_manager', 'assistant_transport_manager', 'transport_assistant_manager', 'transport_assistant', 'fuel_officer', 'accountant']), null, 'fuel_transport', '08', 'Operations'),
+
+  // ============================================================================================
+  // DOMAIN 10: HYDRAULIC HOSE SHOP & SMART BILLING (Z_WO_HYD)
+  // ============================================================================================
+  C('hydraulic.view', 'hydraulic', 'Access Hydraulic Hose Repair & Smart Billing dashboard and operational overview', ['manager', 'operational_manager', 'workshop', 'accountant', 'hydraulic_cashier', 'hydraulic_ho_accounts', 'hydraulic_ws_accounts', 'hydraulic_executive'], null, 'hydraulic', '03', 'Operations'),
+  C('hydraulic.invoice.read', 'hydraulic_billing', 'View Hydraulic invoices, revisions, printouts, and customer billing history', ['manager', 'operational_manager', 'workshop', 'accountant', 'hydraulic_cashier', 'hydraulic_ho_accounts', 'hydraulic_ws_accounts', 'hydraulic_executive'], null, 'hydraulic_billing', '03', 'Operations'),
+  C('hydraulic.invoice.create', 'hydraulic_billing', 'Create and edit draft Hydraulic invoices', ['manager', 'hydraulic_cashier'], null, 'hydraulic_billing', '01', 'Operations'),
+  C('hydraulic.invoice.finalize', 'hydraulic_billing', 'Finalize Hydraulic invoices (locks bill, deducts stock, posts GL)', ['manager', 'hydraulic_cashier'], null, 'hydraulic_billing', '10', 'Operations'),
+  C('hydraulic.invoice.revise', 'hydraulic_billing', 'Revise finalized Hydraulic invoices with audit revision chain', ['manager', 'hydraulic_cashier'], null, 'hydraulic_billing', '02', 'Operations'),
+  C('hydraulic.invoice.cancel', 'hydraulic_billing', 'Cancel/void finalized Hydraulic invoices (restores stock & reverses GL)', ['manager'], null, 'hydraulic_billing', '06', 'Operations', true),
+  C('hydraulic.invoice.reclassify', 'hydraulic_billing', 'Reclassify Hydraulic invoices between Internal Fleet and External Commercial', ['manager'], null, 'hydraulic_billing', '02', 'Operations', true),
+  C('hydraulic.receipt.read', 'hydraulic_billing', 'View Hydraulic customer receipts, credits, and payment allocations', ['manager', 'accountant', 'hydraulic_cashier', 'hydraulic_ho_accounts', 'hydraulic_ws_accounts', 'hydraulic_executive'], null, 'hydraulic_billing', '03', 'Operations'),
+  C('hydraulic.receipt.create', 'hydraulic_billing', 'Record customer payment receipts against external Hydraulic invoices', ['manager', 'accountant', 'hydraulic_cashier', 'hydraulic_ho_accounts', 'hydraulic_ws_accounts'], null, 'hydraulic_billing', '01', 'Operations'),
+  C('hydraulic.receipt.correct', 'hydraulic_billing', 'Void or reallocate Hydraulic payment receipts', ['manager', 'accountant', 'hydraulic_ho_accounts', 'hydraulic_ws_accounts'], null, 'hydraulic_billing', '02', 'Operations', true),
+  C('hydraulic.refund.request', 'hydraulic_billing', 'Request a customer credit refund (4-Eyes Stage 1)', ['manager', 'hydraulic_cashier'], null, 'hydraulic_billing', '01', 'Operations'),
+  C('hydraulic.refund.approve', 'hydraulic_billing', 'Approve a requested customer credit refund (4-Eyes Stage 2)', ['manager'], null, 'hydraulic_billing', '10', 'Operations', true),
+  C('hydraulic.refund.execute', 'hydraulic_billing', 'Execute an approved customer credit refund payout', ['manager'], null, 'hydraulic_billing', '02', 'Operations', true),
+  C('hydraulic.inventory.read', 'hydraulic_inventory', 'View Hydraulic hose/fitting inventory, stock movements, and rate card', ['manager', 'operational_manager', 'workshop', 'accountant', 'hydraulic_cashier', 'hydraulic_ho_accounts', 'hydraulic_ws_accounts', 'hydraulic_executive'], null, 'hydraulic_inventory', '03', 'Inventory'),
+  C('hydraulic.inventory.adjust', 'hydraulic_inventory', 'Add/edit Hydraulic inventory items, stock takes, and adjustments', ['manager', 'operational_manager', 'hydraulic_cashier'], null, 'hydraulic_inventory', '02', 'Inventory'),
+  C('hydraulic.inventory.cost.view', 'hydraulic_inventory', 'CONFIDENTIAL: View wholesale landed cost, unit cost, and profit margins in Hydraulic shop (unmasked)', ['manager', 'operational_manager', 'accountant', 'hydraulic_ho_accounts', 'hydraulic_ws_accounts', 'hydraulic_executive'], null, 'hydraulic_inventory', '03', 'Inventory'),
+  C('hydraulic.pricing.manage', 'hydraulic_inventory', 'Import pricing master workbooks and update Hydraulic Rate Card & unit costs', ['manager'], null, 'hydraulic_inventory', '02', 'Inventory'),
+  C('hydraulic.customer.manage', 'hydraulic_billing', 'Create/edit Hydraulic customers, machines, and WorkshopOne fleet links', ['manager', 'hydraulic_cashier'], null, 'hydraulic_billing', '02', 'Operations'),
+  C('hydraulic.supplier.manage', 'hydraulic_procurement', 'Create and maintain Hydraulic hose & fitting suppliers', ['manager'], null, 'hydraulic_procurement', '02', 'Procurement'),
+  C('hydraulic.job.manage', 'hydraulic_jobs', 'Manage Hydraulic quotations, bench job cards, technician labour, and job profit flags', ['manager', 'operational_manager', 'workshop', 'hydraulic_cashier', 'hydraulic_ws_accounts'], null, 'hydraulic_jobs', '02', 'Operations'),
+  C('hydraulic.procurement.manage', 'hydraulic_procurement', 'Manage Hydraulic POs, landed-cost Goods Receipts, supplier bills, and payables', ['manager', 'operational_manager'], null, 'hydraulic_procurement', '02', 'Procurement'),
+  C('hydraulic.journal.read', 'hydraulic_ledger', 'View Hydraulic Chart of Accounts, General Ledger journals, and reversal logs', ['manager', 'accountant', 'hydraulic_cashier', 'hydraulic_ho_accounts', 'hydraulic_ws_accounts', 'hydraulic_executive'], null, 'hydraulic_ledger', '03', 'Analysis'),
+  C('hydraulic.journal.create', 'hydraulic_ledger', 'Post manual double-entry journal entries to Hydraulic General Ledger', ['manager', 'accountant', 'hydraulic_ho_accounts', 'hydraulic_ws_accounts'], null, 'hydraulic_ledger', '01', 'Analysis'),
+  C('hydraulic.journal.reverse', 'hydraulic_ledger', 'Post reversing journals in Hydraulic General Ledger', ['manager', 'accountant', 'hydraulic_ho_accounts'], null, 'hydraulic_ledger', '02', 'Analysis', true),
+  C('hydraulic.period.close', 'hydraulic_ledger', 'Close a Hydraulic accounting period or execute year-end close', ['manager', 'accountant', 'hydraulic_ho_accounts'], null, 'hydraulic_ledger', '10', 'Analysis', true),
+  C('hydraulic.period.reopen', 'hydraulic_ledger', 'Reopen a closed Hydraulic accounting period', ['manager', 'hydraulic_ho_accounts'], null, 'hydraulic_ledger', '02', 'Analysis', true),
+  C('hydraulic.report.operational', 'hydraulic_jobs', 'View Hydraulic operational dashboard and Job Profit Analysis', ['manager', 'operational_manager', 'workshop', 'accountant', 'hydraulic_cashier', 'hydraulic_ho_accounts', 'hydraulic_ws_accounts', 'hydraulic_executive'], null, 'hydraulic_jobs', '03', 'Analysis'),
+  C('hydraulic.report.financial', 'hydraulic_ledger', 'View Hydraulic Trial Balance, P&L, Balance Sheet, Stock Valuation, and Receivables Ageing', ['manager', 'operational_manager', 'accountant', 'hydraulic_cashier', 'hydraulic_ho_accounts', 'hydraulic_ws_accounts', 'hydraulic_executive'], null, 'hydraulic_ledger', '03', 'Analysis'),
+  C('hydraulic.report.export', 'hydraulic_ledger', 'Export Hydraulic financial and Job Profit Excel/PDF statements', ['manager', 'accountant', 'hydraulic_ho_accounts', 'hydraulic_executive'], null, 'hydraulic_ledger', '08', 'Analysis'),
+  C('hydraulic.report.reconcile', 'hydraulic_ledger', 'Run Hydraulic GL completeness and inventory-to-ledger reconciliation diagnostics', ['manager', 'accountant', 'hydraulic_ho_accounts'], null, 'hydraulic_ledger', '03', 'Analysis'),
+  C('hydraulic.labourbill.view', 'hydraulic_labour_bills', 'View auto-generated Hydraulic workshop labour bills and hash-chained approval trail', ['manager', 'operational_manager', 'workshop', 'accountant', 'hydraulic_cashier', 'hydraulic_ho_accounts', 'hydraulic_ws_accounts', 'hydraulic_executive'], null, 'hydraulic_labour_bills', '03', 'Operations'),
+  C('hydraulic.labourbill.certify', 'hydraulic_labour_bills', 'Stage 1: Certify Hydraulic workshop labour bills and adjust draft job items', ['workshop'], null, 'hydraulic_labour_bills', 'A1', 'Operations'),
+  C('hydraulic.labourbill.approve_om', 'hydraulic_labour_bills', 'Stage 2: Operations Manager approval of certified Hydraulic labour bills', ['operational_manager', 'manager'], null, 'hydraulic_labour_bills', '10', 'Operations', true),
+  C('hydraulic.labourbill.approve_ho', 'hydraulic_labour_bills', 'Stage 3: Head Office Accounts approval of Hydraulic labour bills', ['hydraulic_ho_accounts', 'accountant'], null, 'hydraulic_labour_bills', '10', 'Operations', true),
+  C('hydraulic.labourbill.pay', 'hydraulic_labour_bills', 'Stage 4: Workshop Accounts payment, GL clearing, and AES-256-GCM seal of approved labour bills', ['hydraulic_ws_accounts'], null, 'hydraulic_labour_bills', '02', 'Operations', true),
+  C('hydraulic.labourbill.admin', 'hydraulic_labour_bills', 'Configure Hydraulic labour bill auto-generation thresholds and force trigger checks', ['manager'], null, 'hydraulic_labour_bills', '02', 'Operations'),
+  C('hydraulic.audit.view', 'hydraulic', 'View Hydraulic transactional and security audit logs', ['manager'], null, 'hydraulic', '03', 'Admin'),
+
+  // ============================================================================================
+  // DOMAIN 8: RUNNING CHARTS & STANDARD CONSUMPTION AUDIT (Z_WO_RC)
+  // ============================================================================================
+  C('running_charts.view', 'running_charts', 'View daily running charts, monthly equipment summaries, and fuel reconciliation', ['operational_manager', 'manager', 'transport_manager', 'assistant_transport_manager', 'transport_assistant_manager', 'transport_assistant', 'workshop', 'fuel_officer', 'site_storekeeper', 'storekeeper', 'main_storekeeper', 'engineer', 'assistant_engineer', 'viewer', 'accountant'], null, 'running_charts', '03', 'Operations'),
+  C('running_charts.import', 'running_charts', 'Preview and commit Excel/CSV daily running charts for project sites', ['operational_manager', 'manager', 'transport_manager', 'assistant_transport_manager', 'transport_assistant_manager', 'transport_assistant', 'workshop', 'fuel_officer', 'site_storekeeper'], null, 'running_charts', '01', 'Operations'),
+  C('running_charts.correct', 'running_charts', 'Apply audited corrections to daily running chart meter and clock-hour rows', ['operational_manager', 'manager', 'transport_manager', 'assistant_transport_manager', 'transport_assistant_manager', 'transport_assistant', 'workshop', 'fuel_officer'], 'running_charts', 'running_charts', '02', 'Operations'),
+  C('running_charts.verify', 'running_charts', 'Sign off and verify monthly running chart import batches', ['operational_manager', 'manager', 'transport_manager'], null, 'running_charts', '10', 'Operations'),
+  C('running_charts.export', 'running_charts', 'Export running charts, anomalies, and standard consumption audit to Excel', ['operational_manager', 'manager', 'transport_manager', 'assistant_transport_manager', 'transport_assistant_manager', 'transport_assistant', 'workshop', 'fuel_officer', 'site_storekeeper', 'storekeeper', 'main_storekeeper', 'engineer', 'assistant_engineer', 'viewer', 'accountant'], null, 'running_charts', '08', 'Operations'),
 ];
 
 
@@ -455,6 +515,11 @@ function seedCapabilities() {
   // Enforce SoD compliance by cleaning legacy toxic combinations on baseline role templates
   run("DELETE FROM role_capabilities WHERE role IN ('storekeeper', 'main_storekeeper') AND capability = 'stores.items.price'");
   run("DELETE FROM role_capabilities WHERE role = 'manager' AND capability IN ('stores.stock.count', 'stores.count', 'purchasing.po.create')");
+  // Clean Fuel SoD toxic combinations & remove fuel caps from non-fuel roles (fuel = none)
+  run("DELETE FROM role_capabilities WHERE role IN ('purchase_head_office', 'purchase_local', 'fabrication_officer') AND capability LIKE 'fuel.%'");
+  run("DELETE FROM role_capabilities WHERE role IN ('storekeeper', 'site_storekeeper', 'workshop', 'operational_manager', 'manager') AND capability = 'fuel.issue'");
+  run("DELETE FROM role_capabilities WHERE role = 'fuel_officer' AND capability IN ('fuel.request', 'fuel.transport.request', 'fuel.approve_request', 'fuel.correct', 'fuel.approve_correction')");
+  run("DELETE FROM role_capabilities WHERE role IN ('operational_manager', 'manager') AND capability IN ('fuel.correct', 'fuel.approve_correction')");
   return { seeded };
 }
 
@@ -476,37 +541,47 @@ function effectiveCaps(user) {
   if (roles.includes('admin')) return CAP_KEYS.slice();
 
   // Temporary access / elevation check
+  let expiredElevationOnly = false;
   if (user.access_until) {
     const until = new Date(user.access_until);
     if (!isNaN(until.getTime()) && until < new Date()) {
-      let hasOverrides = false;
+      let hasPositiveElevation = false;
       if (user.id) {
         try {
-          const rowC = get('SELECT 1 FROM user_capabilities WHERE user_id = ? LIMIT 1', user.id);
-          const rowP = get('SELECT 1 FROM user_permissions WHERE user_id = ? LIMIT 1', user.id);
-          hasOverrides = !!(rowC || rowP);
+          const posCap = get('SELECT 1 FROM user_capabilities WHERE user_id = ? AND granted = 1 LIMIT 1', user.id);
+          if (posCap) {
+            hasPositiveElevation = true;
+          } else {
+            const permissions = require('./permissions');
+            const permRows = all('SELECT section, level FROM user_permissions WHERE user_id = ?', user.id);
+            hasPositiveElevation = permRows.some((r) => permissions.rank(r.level) > permissions.rank(permissions.levelForRoles(roles, r.section)));
+          }
         } catch (_) {}
       }
-      if (!hasOverrides) return [];
-      return capsForRoles(roles);
+      if (!hasPositiveElevation) return [];
+      expiredElevationOnly = true;
     }
   }
 
   // Start with role capabilities (baseline template)
   const set = new Set(capsForRoles(roles));
 
-  // If elevation has NOT expired, apply user-level capability overrides
+  // Apply user-level capability overrides:
+  // If elevation expired, drop positive grants (granted = 1) while still enforcing revocations (granted = 0).
   if (user.id) {
     const userCaps = all('SELECT capability, granted FROM user_capabilities WHERE user_id = ?', user.id);
     for (const uc of userCaps) {
       if (isCapability(uc.capability)) {
-        if (uc.granted) set.add(uc.capability);
-        else set.delete(uc.capability);
+        if (uc.granted) {
+          if (!expiredElevationOnly) set.add(uc.capability);
+        } else {
+          set.delete(uc.capability);
+        }
       }
     }
 
-    // Step 3b: stand-in delegated approval capabilities (plan §4.2)
-    if (!user.skipDelegations) {
+    // Step 3b: stand-in delegated approval capabilities (plan §4.2, skipped if expired)
+    if (!expiredElevationOnly && !user.skipDelegations) {
       try {
         const standIn = require('./stand_in');
         const dCaps = standIn.delegatedCapsFor(user.id);

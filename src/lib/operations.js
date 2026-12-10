@@ -20,6 +20,7 @@
 
 const { get, all, run, tx } = require('../db');
 const jobstate = require('./jobstate');
+const siteAttribution = require('./site_attribution');
 
 const fail = (status, msg) => { const e = new Error(msg); e.status = status; throw e; };
 const clean = (v, max = 300) => (v == null ? '' : String(v).trim().slice(0, max));
@@ -104,6 +105,14 @@ function moveMachine(actor, assetId, body = {}) {
                      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
     a.id, date, a.current_project_id || null, a.current_site_id || null, to.project_id, to.site_id, note, actor.id).lastInsertRowid;
     run("UPDATE assets SET current_project_id = ?, current_site_id = ?, updated_at = datetime('now') WHERE id = ?", to.project_id, to.site_id, a.id);
+    siteAttribution.syncVehicleSiteTransfer({
+      assetId: a.id,
+      fromProjectId: a.current_project_id || null,
+      toProjectId: to.project_id || null,
+      moveDate: date,
+      actorId: actor ? actor.id : null,
+      note: note || 'Moved via site operations',
+    });
     return mid;
   });
   audit({ userId: actor.id, entity: 'asset', entityId: a.id, action: 'move',
@@ -123,10 +132,19 @@ function recordEdit(actor, before, after) {
   if (!siteStays && after.current_site_id) run('UPDATE assets SET current_site_id = NULL WHERE id = ?', after.id);
   const last = get('SELECT move_date FROM asset_moves WHERE asset_id = ? ORDER BY move_date DESC, id DESC LIMIT 1', after.id);
   const date = last && last.move_date > today() ? last.move_date : today();
-  return run(`INSERT INTO asset_moves (asset_id, move_date, from_project_id, from_site_id, to_project_id, to_site_id, note, moved_by)
+  const moveId = run(`INSERT INTO asset_moves (asset_id, move_date, from_project_id, from_site_id, to_project_id, to_site_id, note, moved_by)
               VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
   after.id, date, before.current_project_id || null, before.current_site_id || null, after.current_project_id || null, siteId,
   'Changed on the machine page', actor.id).lastInsertRowid;
+  siteAttribution.syncVehicleSiteTransfer({
+    assetId: after.id,
+    fromProjectId: before.current_project_id || null,
+    toProjectId: after.current_project_id || null,
+    moveDate: date,
+    actorId: actor ? actor.id : null,
+    note: 'Changed on the machine page',
+  });
+  return moveId;
 }
 
 /** Where a machine was on a day, from its moves (sorted by date); `current` when it never moved. */

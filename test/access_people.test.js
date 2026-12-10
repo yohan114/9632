@@ -189,7 +189,7 @@ test('the People list and one person\'s access, for whoever manages access', asy
   const d = (await call('boss', 'GET', `/access/people/${U.help}`)).body;
   assert.strictEqual(d.user.id, U.help);
   assert.deepStrictEqual(d.user.roles.map((r) => r.name), ['helper']);
-  assert.strictEqual(d.sections.length, 28, 'the 28 sidebar sections (22 + fabrication, cockpit and the four fuel-merge ones)');
+  assert.strictEqual(d.sections.length, 29, 'the 29 sidebar sections (22 + fabrication, cockpit, the four fuel-merge ones, and hydraulic)');
   assert.deepStrictEqual(d.levels, ['none', 'view', 'add', 'edit', 'full']);
   const sec = (k) => d.sections.find((x) => x.key === k);
   assert.deepStrictEqual(

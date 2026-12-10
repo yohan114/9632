@@ -39,6 +39,8 @@ const fs = require('fs');
 const evidencePhotos = require('../lib/evidence_photos');
 const reorderRebalance = require('../lib/reorder_rebalance');
 const storeLocations = require('../lib/store_locations');
+const pricingQueue = require('../lib/pricing_queue');
+const siteAttribution = require('../lib/site_attribution');
 
 // The store a list is narrowed to: the one asked for (the screens send X-Store-Location-Id), else
 // the person's own store. Someone in all-sites mode (head office, the Central Main Stores) who asks
@@ -48,6 +50,19 @@ function listStoreId(req, { physical = false } = {}) {
   const asked = req.headers['x-store-location-id'] || req.query.store_location_id || (physical ? req.query.physical_store_id : null);
   if (asked) return toInt(asked);
   return req.user && !req.user.isAllSitesMode ? toInt(req.user.activeStoreId) : null;
+}
+
+/**
+ * Resolve optional store location filter for GRN / Issue list & count endpoints.
+ * Head-office users in All-Sites mode (`isAllSitesMode`) see across all stores unless
+ * they explicitly specify `x-store-location-id`, `store_location_id`, or `physical_store_id`.
+ */
+function resolveListStoreFilter(req) {
+  const explicit = toInt(
+    req.headers['x-store-location-id'] || req.query.store_location_id || req.query.physical_store_id
+  );
+  if (explicit) return explicit;
+  return req.user?.isAllSitesMode ? null : toInt(req.user?.activeStoreId);
 }
 
 /**
@@ -187,6 +202,14 @@ const n2price = (v) => Math.round((Number(v) || 0) * 100) / 100;
 // trim to a string or null (blank fields must not become empty strings in the DB)
 const clean = (v) => (v == null ? null : (String(v).trim() || null));
 
+const { validate, z } = require('../middleware/validate');
+const storeIdValidation = validate({ params: z.object({ id: z.coerce.number().int().positive() }) });
+const positiveId = z.coerce.number().int().positive();
+const mrnCreateValidation = validate({ body: z.object({ req_date: z.string().optional(), asset_id: positiveId.optional(), job_id: positiveId.optional() }).passthrough() });
+const grnCreateValidation = validate({ body: z.object({ mrn_id: positiveId.optional(), mrn_line_id: positiveId.optional(), qty: z.coerce.number().positive().optional(), received_date: z.string().optional(), purchase_date: z.string().optional() }).passthrough() });
+const issueCreateValidation = validate({ body: z.object({ asset_id: positiveId.optional(), job_id: positiveId.optional() }).passthrough() });
+const mtnCreateValidation = validate({ body: z.object({ from_store_location_id: positiveId.optional(), to_store_location_id: positiveId.optional(), items: z.array(z.object({ qty: z.any().optional() }).passthrough()).optional(), lines: z.array(z.object({ qty: z.any().optional() }).passthrough()).optional() }).passthrough() });
+
 const router = express.Router();
 
 // ---- Improvement plan, Step 2c: the Stores lists are your own workshops' ----------------------
@@ -204,19 +227,23 @@ const ownWsCond = (user, expr) => { const s = ownWs(user, expr); return s ? s.sl
 /** Guard a record whose workshop `sql` finds by id: null when the person may reach it, else the 403 body. */
 function reachRefusal(user, what, sql, id) {
   if (!user) return null;
+  let skipWorkshopScope = false;
   try {
     const context = require('../lib/context');
     const ss = context.storeScopeFor(user);
     if (!ss.isGlobal) {
       if (what === 'receipt') {
         const g = get(`
-          SELECT g.physical_store_id, g.store_id, m.workshop_id
+          SELECT g.physical_store_id, g.store_id, g.purchase_source, g.purchase_source_norm, m.workshop_id
             FROM grn g
             LEFT JOIN mrn m ON m.id = g.mrn_id
            WHERE g.id = ?`, id);
         const sid = (g && g.physical_store_id) || (g && g.store_id);
         const isOwnWorkshop = g && g.workshop_id && user.workshop_id && g.workshop_id === user.workshop_id;
-        if (sid && !ss.canAccess(sid, 'view') && !isOwnWorkshop) {
+        const isHeadOfficeGrn = g && (g.purchase_source === 'head_office' || g.purchase_source_norm === 'head_office');
+        const isCwStoreUser = user.workshop_id === 1 && (ss.canAccess(1, 'view') || ss.canAccess(2, 'view'));
+        if (isHeadOfficeGrn && isCwStoreUser) skipWorkshopScope = true;
+        if (sid && !ss.canAccess(sid, 'view') && !isOwnWorkshop && !(isHeadOfficeGrn && isCwStoreUser)) {
           return { error: `Tenancy boundary violation: ${what} #${id} belongs to a different store location.`, status: 403 };
         }
       } else if (what === 'issue') {
@@ -234,7 +261,7 @@ function reachRefusal(user, what, sql, id) {
     }
   } catch (_) {}
 
-  if (!scope.enabled()) return null;
+  if (skipWorkshopScope || !scope.enabled()) return null;
   const r = get(sql, id);
   if (!r) return null;
   const ws = r.ws || require('../lib/workshops').defaultId();
@@ -252,44 +279,100 @@ const lineRefusal = (user, id) => reachRefusal(user, 'request',
  * and refresh affected Job Cards so costs update immediately.
  */
 function cascadeGrnPrice(grnId, unitPrice) {
-  if (unitPrice === undefined || unitPrice === '' || unitPrice === null || isNaN(Number(unitPrice))) return;
+  if (unitPrice === undefined || unitPrice === '' || unitPrice === null || isNaN(Number(unitPrice))) {
+    return { issuesUpdated: 0, jobPartsUpdated: 0, jobsRefreshed: 0 };
+  }
   const price = toNum(unitPrice);
-  const grn = get('SELECT id, mrn_id, mrn_line_id, store_item_id, description, qty FROM grn WHERE id = ?', grnId);
-  if (!grn) return;
+  const grn = get('SELECT id, mrn_id, mrn_line_id, store_item_id, description, qty, delivery_date, grn_date FROM grn WHERE id = ?', grnId);
+  if (!grn) return { issuesUpdated: 0, jobPartsUpdated: 0, jobsRefreshed: 0 };
 
   const affectedJobIds = new Set();
+  const buckets = new Map();
+  let issuesUpdated = 0;
+  let jobPartsUpdated = 0;
+  const trackBucket = (assetId, dateStr) => {
+    if (!assetId || !dateStr) return;
+    const ym = String(dateStr).slice(0, 7);
+    if (!/^\d{4}-\d{2}$/.test(ym)) return;
+    const [year, month] = ym.split('-').map(Number);
+    if (year && month) buckets.set(`${assetId}:${ym}`, { assetId, year, month });
+  };
+
+  run("UPDATE stock_moves SET unit_price = ? WHERE source_table = 'grn' AND source_id = ?", price, grnId);
 
   // 1. Update all issues linked to this GRN (by grn_id or mrn_line_id)
   const linkedIssues = all(`
-    SELECT id, job_id, asset_id FROM issues
+    SELECT id, job_id, asset_id, issue_date, qty, description FROM issues
      WHERE grn_id = ?
         OR (? IS NOT NULL AND mrn_line_id = ?)
   `, grnId, grn.mrn_line_id, grn.mrn_line_id);
   for (const iss of linkedIssues) {
-    run('UPDATE issues SET unit_price = ?, grn_id = COALESCE(grn_id, ?) WHERE id = ?', price, grnId, iss.id);
-    if (iss.job_id) affectedJobIds.add(iss.job_id);
+    run(
+      'UPDATE issues SET unit_price = ?, grn_id = COALESCE(grn_id, ?) WHERE id = ?',
+      price, grnId, iss.id
+    );
+    issuesUpdated++;
+    run("UPDATE stock_moves SET unit_price = ? WHERE source_table = 'issues' AND source_id = ?", price, iss.id);
+    trackBucket(iss.asset_id, iss.issue_date);
+    if (iss.job_id) {
+      affectedJobIds.add(iss.job_id);
+      const hasJp = get(`
+        SELECT id FROM job_parts
+         WHERE job_id = ?
+           AND (
+             (source_type = 'issue' AND source_id = ?)
+             OR (source_type = 'grn' AND source_id = ?)
+             OR (? IS NOT NULL AND mrn_line_id = ?)
+           )
+         LIMIT 1
+      `, iss.job_id, iss.id, grnId, grn.mrn_line_id, grn.mrn_line_id);
+      if (!hasJp) {
+        const hasGit = get('SELECT id FROM general_item_txns WHERE source_issue_id = ? LIMIT 1', iss.id);
+        if (!hasGit) {
+          run(
+            `INSERT INTO job_parts (job_id, mrn_line_id, description, qty, unit_price, source_type, source_id)
+             VALUES (?, ?, ?, ?, ?, 'issue', ?)`,
+            iss.job_id, grn.mrn_line_id || null, iss.description || grn.description || 'Store Issue', iss.qty || 1, price, iss.id
+          );
+          jobPartsUpdated++;
+        }
+      }
+    }
 
     // Update job_parts that came from this issue
-    run("UPDATE job_parts SET unit_price = ? WHERE source_type = 'issue' AND source_id = ?", price, iss.id);
+    const jpRes = run("UPDATE job_parts SET unit_price = ? WHERE source_type = 'issue' AND source_id = ?", price, iss.id);
+    jobPartsUpdated += jpRes.changes || 0;
 
     // Update general_item_txns that came from this issue
     run('UPDATE general_item_txns SET unit_price = ? WHERE source_issue_id = ?', price, iss.id);
   }
 
   // 2. Update job_parts directly linked to this GRN (source_type = 'grn')
-  const grnParts = all("SELECT job_id FROM job_parts WHERE source_type = 'grn' AND source_id = ?", grnId);
+  const grnParts = all(`
+    SELECT jp.job_id, jc.asset_id, jc.completed_at, jc.requested_at
+      FROM job_parts jp
+      LEFT JOIN job_cards jc ON jc.id = jp.job_id
+     WHERE jp.source_type = 'grn' AND jp.source_id = ?
+  `, grnId);
   for (const gp of grnParts) {
     if (gp.job_id) affectedJobIds.add(gp.job_id);
+    trackBucket(gp.asset_id, grn.delivery_date || grn.grn_date || gp.completed_at || gp.requested_at);
   }
-  run("UPDATE job_parts SET unit_price = ? WHERE source_type = 'grn' AND source_id = ?", price, grnId);
+  jobPartsUpdated += (run("UPDATE job_parts SET unit_price = ? WHERE source_type = 'grn' AND source_id = ?", price, grnId).changes || 0);
 
   // 3. Update job_parts linked via mrn_line_id
   if (grn.mrn_line_id) {
-    const mlParts = all('SELECT job_id FROM job_parts WHERE mrn_line_id = ?', grn.mrn_line_id);
+    const mlParts = all(`
+      SELECT jp.job_id, jc.asset_id, jc.completed_at, jc.requested_at
+        FROM job_parts jp
+        LEFT JOIN job_cards jc ON jc.id = jp.job_id
+       WHERE jp.mrn_line_id = ?
+    `, grn.mrn_line_id);
     for (const mlp of mlParts) {
       if (mlp.job_id) affectedJobIds.add(mlp.job_id);
+      trackBucket(mlp.asset_id, grn.delivery_date || grn.grn_date || mlp.completed_at || mlp.requested_at);
     }
-    run('UPDATE job_parts SET unit_price = ? WHERE mrn_line_id = ?', price, grn.mrn_line_id);
+    jobPartsUpdated += (run('UPDATE job_parts SET unit_price = ? WHERE mrn_line_id = ?', price, grn.mrn_line_id).changes || 0);
   }
 
   // 4. Update store_items catalog unit_cost if store_item_id or description matches
@@ -304,13 +387,23 @@ function cascadeGrnPrice(grnId, unitPrice) {
     }
   }
 
-  // 5. Update unpriced general_item_txns for this store item
+  // 5. Update unpriced general_item_txns and issues/job_parts for this store item
   if (storeItemId) {
-    const gitJobs = all('SELECT DISTINCT job_id FROM general_item_txns WHERE store_item_id = ? AND (unit_price IS NULL OR unit_price = 0) AND job_id IS NOT NULL', storeItemId);
+    const gitJobs = all('SELECT DISTINCT job_id FROM general_item_txns WHERE store_item_id = ? AND (unit_price IS NULL OR unit_price <= 0) AND job_id IS NOT NULL', storeItemId);
     for (const gj of gitJobs) {
       if (gj.job_id) affectedJobIds.add(gj.job_id);
     }
-    run('UPDATE general_item_txns SET unit_price = ? WHERE store_item_id = ? AND (unit_price IS NULL OR unit_price = 0)', price, storeItemId);
+    run('UPDATE general_item_txns SET unit_price = ? WHERE store_item_id = ? AND (unit_price IS NULL OR unit_price <= 0)', price, storeItemId);
+
+    const unpricedIssues = all('SELECT id, job_id, asset_id, issue_date FROM issues WHERE store_item_id = ? AND (unit_price IS NULL OR unit_price <= 0)', storeItemId);
+    for (const ui of unpricedIssues) {
+      run('UPDATE issues SET unit_price = ? WHERE id = ?', price, ui.id);
+      issuesUpdated++;
+      run("UPDATE stock_moves SET unit_price = ? WHERE source_table = 'issues' AND source_id = ?", price, ui.id);
+      trackBucket(ui.asset_id, ui.issue_date);
+      if (ui.job_id) affectedJobIds.add(ui.job_id);
+      jobPartsUpdated += (run("UPDATE job_parts SET unit_price = ? WHERE source_type = 'issue' AND source_id = ? AND (unit_price IS NULL OR unit_price <= 0)", price, ui.id).changes || 0);
+    }
   }
 
   // 6. Check if MRN was raised for a specific job card
@@ -319,13 +412,20 @@ function cascadeGrnPrice(grnId, unitPrice) {
     if (m && m.job_id) affectedJobIds.add(m.job_id);
   }
 
-  // 7. Refresh totals on all affected Job Cards
+  // 7. Refresh totals on all affected Job Cards and monthly vehicle rollups
   const costing = require('../lib/costing');
   for (const jid of affectedJobIds) {
     try {
       costing.refreshJobTotals(jid);
     } catch (_) {}
   }
+  for (const b of buckets.values()) {
+    try {
+      costing.recalcVehicleMonth(b.assetId, b.year, b.month);
+    } catch (_) {}
+  }
+
+  return { issuesUpdated, jobPartsUpdated, jobsRefreshed: affectedJobIds.size };
 }
 // A receipt voucher is the workshops' whose receipts are on it: yours when any of them is.
 const VOUCHER_LINES = 'FROM grn g LEFT JOIN mrn m ON m.id = g.mrn_id WHERE (g.voucher_id = v.id OR g.grn_no = v.grn_no)';
@@ -553,7 +653,11 @@ router.post('/items/:id/txn', requireCap('stores.items.txn'), asyncHandler((req,
     const si = get('SELECT unit_cost FROM store_items WHERE id = ?', itemId);
     if (si && si.unit_cost != null && si.unit_cost > 0) txnPrice = si.unit_cost;
   }
+  if (b.txn_type === 'issue' && balanceAfter < 0 && !b.allow_negative_override) {
+    return res.status(409).json({ error: `Insufficient stock for ${item.name}. Available: ${prev}, requested: ${qtyMag}.` });
+  }
   const result = tx(() => {
+    const storeId = stores.forEntry(req.user, toInt(b.job_id), b.txn_date);
     const info = run(
       `INSERT INTO general_item_txns (store_item_id, txn_type, qty, balance_after, asset_id, job_id, unit_price, ref, txn_date, store_id)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -561,10 +665,23 @@ router.post('/items/:id/txn', requireCap('stores.items.txn'), asyncHandler((req,
       txnPrice, b.ref || null,
       b.txn_date || new Date().toISOString().slice(0, 10),
       // Stage 4: the job card's workshop's store, else the store of whoever wrote it down.
-      stores.forEntry(req.user, toInt(b.job_id), b.txn_date)
+      storeId
     );
     run('UPDATE store_items SET balance = ? WHERE id = ?', balanceAfter, itemId);
-    stockRule.check(stock.sync({ general_item_txns: [info.lastInsertRowid] }));      // Part 3
+    const guardOpts = {
+      actor: req.user,
+      allowNegativeOverride: !!b.allow_negative_override,
+      overrideReason: b.override_reason,
+    };
+    if (b.txn_type === 'issue') {
+      stockRule.checkLedgerBalance({
+        name: item.name,
+        balanceAfter,
+        wanted: qtyMag,
+        storeLabel: stores.label(storeId),
+      }, guardOpts);
+    }
+    stockRule.check(stock.sync({ general_item_txns: [info.lastInsertRowid] }), guardOpts);      // Part 3
     if (toInt(b.job_id)) {
       try { require('../lib/costing').refreshJobTotals(toInt(b.job_id)); } catch (_) {}
     }
@@ -1122,7 +1239,7 @@ router.get('/mrn/counts', asyncHandler((req, res) => {
   res.json({ all_todo: allTodo, to_certify: toCertify, to_approve: toApprove, to_receive: toReceive, partial, done, closed, rejected, all: total });
 }));
 
-router.post('/mrn', requireCap('stores.mrn.create'), chainPipeline.idempotencyGuard('mrn_create'), asyncHandler((req, res) => {
+router.post('/mrn', requireCap('stores.mrn.create'), mrnCreateValidation, chainPipeline.idempotencyGuard('mrn_create'), asyncHandler((req, res) => {
   const b = req.body;
   // Request target: 'general' (store stock) or 'vehicle'. The VEHICLE is authoritative —
   // any vehicle can be requested for, whether or not it has a job card open. A job card
@@ -1776,7 +1893,7 @@ router.get('/pending', asyncHandler((req, res) => {
 // A GRN with no unit_price is stock that landed without its cost, so it is missing from every
 // job/vehicle total until the invoice price is keyed in.
 function awaitingPriceRows(query, user) {
-  const clauses = ['g.unit_price IS NULL'];
+  const clauses = ['(g.unit_price IS NULL OR g.unit_price <= 0)'];
   const params = [];
   { const own = ownWsCond(user, GRN_WS); if (own) clauses.push(own); }   // Step 2c
   const src = query.source;
@@ -1791,7 +1908,7 @@ function awaitingPriceRows(query, user) {
     params.push(like, like, like, like, like);
   }
   return all(
-    `SELECT g.id, g.grn_no, g.grn_date, g.description, g.received_part_no, g.qty, g.supplier, g.invoice_no, g.invoice_date, g.delivery_date,
+    `SELECT g.id, g.grn_no, g.grn_date, g.store_item_id, g.description, g.received_part_no, g.qty, g.supplier, g.invoice_no, g.invoice_date, g.delivery_date,
             COALESCE(g.purchase_source_norm, ml.purchase_source, m.purchase_source) AS source,
             COALESCE(ml.category, si.category) AS category,
             m.id AS mrn_id, m.mrn_no, m.req_date, a.code AS asset_code,
@@ -1807,13 +1924,35 @@ function awaitingPriceRows(query, user) {
       LIMIT ${toInt(query.limit, 2000)}`, ...params);
 }
 
-router.get('/awaiting-price', asyncHandler((req, res) => res.json(awaitingPriceRows(req.query, req.user))));
+router.get('/awaiting-price', asyncHandler((req, res) => {
+  const rows = awaitingPriceRows(req.query, req.user);
+  res.json(pricingQueue.enrichAwaitingPriceRows(rows, {
+    hintOnly: req.query.hint === '1',
+    year: req.query.year || null,
+  }));
+}));
 
 router.get('/awaiting-price/summary', asyncHandler((req, res) => {
   res.json(all(
     `SELECT COALESCE(g.purchase_source_norm, ml.purchase_source, m.purchase_source) AS source, COUNT(*) count, ROUND(SUM(g.qty),2) qty
        FROM grn g LEFT JOIN mrn m ON m.id = g.mrn_id LEFT JOIN mrn_lines ml ON ml.id = g.mrn_line_id
-      WHERE g.unit_price IS NULL${ownWs(req.user, GRN_WS)} GROUP BY source`));
+      WHERE (g.unit_price IS NULL OR g.unit_price <= 0)${ownWs(req.user, GRN_WS)} GROUP BY source`));
+}));
+
+router.get('/pricing-queue/summary', asyncHandler((req, res) => {
+  res.json(pricingQueue.pricingQueueSummary(req.user));
+}));
+
+router.get('/unpriced-job-parts', asyncHandler((req, res) => {
+  res.json(pricingQueue.listUnpricedJobParts(req.query, req.user));
+}));
+
+router.post('/job-parts/bulk-price', requireCap('stores.grn.edit'), asyncHandler((req, res) => {
+  const rows = Array.isArray(req.body && req.body.rows) ? req.body.rows : [];
+  const result = pricingQueue.bulkPriceJobParts(rows, req.user, {
+    cascadeGrnPriceFn: cascadeGrnPrice,
+  });
+  res.json(result);
 }));
 
 // ---- shared report plumbing for the two stores lists (pending purchase / awaiting price) ----
@@ -1843,7 +1982,7 @@ h2{font-size:14px;margin:18px 0 6px;border-bottom:2px solid #333;padding-bottom:
 .meta{color:#555;font-size:12px;margin-bottom:8px}table{width:100%;border-collapse:collapse;font-size:12px;margin-bottom:8px}
 th,td{border:1px solid #bbb;padding:4px 7px;text-align:left}th{background:#eee}td.num,th.num{text-align:right}
 button{padding:8px 14px;font-size:14px;cursor:pointer;margin-bottom:10px}@media print{.noprint{display:none}}</style></head>
-<body><button class="noprint" onclick="window.print()">Print / Save PDF</button>
+<body><button class="noprint" data-print>Print / Save PDF</button><script src="/js/dom-actions.js"></script>
 <h1>${esc(title)}</h1><div class="meta">Edward &amp; Christie (Pvt) Ltd — Badalgama W/S · ${esc(subtitle)} · ${total} item(s)</div>
 ${body || '<p>No items.</p>'}</body></html>`;
 }
@@ -2212,7 +2351,7 @@ router.get('/pending/print.html', asyncHandler((req, res) => {
 <style>body{font-family:system-ui,Arial,sans-serif;margin:22px;color:#111}h1{font-size:19px;margin:0 0 2px}h2{font-size:14px;margin:18px 0 6px;border-bottom:2px solid #333;padding-bottom:3px}
 .meta{color:#555;font-size:12px;margin-bottom:8px}table{width:100%;border-collapse:collapse;font-size:12px;margin-bottom:8px}th,td{border:1px solid #bbb;padding:4px 7px;text-align:left}th{background:#eee}td.num,th.num{text-align:right}
 button{padding:8px 14px;font-size:14px;cursor:pointer;margin-bottom:10px}@media print{.noprint{display:none}}</style></head>
-<body><button class="noprint" onclick="window.print()">Print / Save PDF</button>
+<body><button class="noprint" data-print>Print / Save PDF</button><script src="/js/dom-actions.js"></script>
 <h1>Pending Purchases — ${esc(which)}</h1>
 <div class="meta">Edward &amp; Christie · items requested but not fully received (partial + not received) · ${rows.length} item(s)</div>
 ${req.query.source ? section(which, groups[req.query.source] || []) : section('Head Office', groups.head_office) + section('Local Purchase', groups.local_purchase) + section('Not Sourced Yet', groups.unsourced)}
@@ -2237,7 +2376,7 @@ function tbGrnAllowed(user, mrnLineId) {
   return permissions.meets(permissions.levelFor(user, 'tb_grn'), 'edit');
 }
 
-router.post('/grn', requireCap('stores.grn.receive'), chainPipeline.idempotencyGuard('grn_receive'), asyncHandler((req, res) => {
+router.post('/grn', requireCap('stores.grn.receive'), grnCreateValidation, chainPipeline.idempotencyGuard('grn_receive'), asyncHandler((req, res) => {
   const b = req.body;
   require_(b, ['qty']);
   const source = b.purchase_source;
@@ -3310,7 +3449,19 @@ router.get('/pipeline/trace', requireAuth, asyncHandler((req, res) => {
             const j = get('SELECT id FROM job_cards WHERE job_no = ?', rawQ);
             if (j) jobId = j.id;
             else {
-              const a = get('SELECT id FROM assets WHERE code = ? OR registration = ?', rawQ, rawQ);
+              const rawNorm = aliases.normalize(rawQ);
+              const a = get(
+                `SELECT id FROM assets
+                  WHERE UPPER(code) = UPPER(?)
+                     OR UPPER(COALESCE(registration, '')) = UPPER(?)
+                     OR UPPER(COALESCE(ec_code, '')) = UPPER(?)
+                     OR (code_norm = ? AND ? <> '')
+                     OR (UPPER(REPLACE(REPLACE(COALESCE(registration, ''), '-', ''), ' ', '')) = ? AND ? <> '')
+                     OR (UPPER(REPLACE(REPLACE(COALESCE(ec_code, ''), '-', ''), ' ', '')) = ? AND ? <> '')
+                  ORDER BY in_register DESC, id ASC
+                  LIMIT 1`,
+                rawQ, rawQ, rawQ, rawNorm, rawNorm, rawNorm, rawNorm, rawNorm, rawNorm
+              );
               if (a) {
                 const nearJob = get('SELECT id FROM job_cards WHERE asset_id = ? ORDER BY id DESC LIMIT 1', a.id);
                 if (nearJob) jobId = nearJob.id;
@@ -3762,8 +3913,7 @@ function checkFabricationOrStoreIssueAccess(user, targetPhysStoreId, jobId) {
       const isSiteUser = user.workshop_id && user.workshop_id !== 1 && !isMainStaff;
       let hasGrant = false;
       try {
-        const access = get('SELECT can_issue FROM store_location_access WHERE user_id = ? AND store_location_id = 1', user.id);
-        hasGrant = access && access.can_issue === 1;
+        hasGrant = context.storeScopeFor(user).canAccess(1, 'issue');
       } catch {}
       if (!isMainStaff && !hasGrant) {
         const err = new Error('You do not have permission to issue materials from Central Main Stores.');
@@ -3780,8 +3930,7 @@ function checkFabricationOrStoreIssueAccess(user, targetPhysStoreId, jobId) {
     if (!isMainStaff) {
       let hasGrant = false;
       try {
-        const access = get('SELECT can_issue FROM store_location_access WHERE user_id = ? AND store_location_id = 1', user.id);
-        hasGrant = access && access.can_issue === 1;
+        hasGrant = context.storeScopeFor(user).canAccess(1, 'issue');
       } catch {}
       if (!hasGrant) {
         const err = new Error('Issues from Central Main Stores are limited to main-store staff.');
@@ -3851,9 +4000,9 @@ function syncIssueToLedgers(issueId) {
       }
 
       run(`
-        INSERT INTO stock_ledger (product_id, kind, qty, balance_after, unit_price, asset_id, job_id, consumer, mr_no, txn_date, store_id, physical_store_id, source_issue_id)
-        VALUES (?, 'issue', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `, prodId, -Math.abs(iss.qty), newBal, price, assetId || null, iss.job_id || null, iss.purpose || iss.description, iss.min_no || 'Store Issue', iss.issue_date, iss.store_id || null, targetStoreId, iss.id);
+        INSERT INTO stock_ledger (product_id, kind, qty, balance_after, unit_price, asset_id, project_id, project_id_source, job_id, consumer, mr_no, txn_date, store_id, physical_store_id, source_issue_id)
+        VALUES (?, 'issue', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `, prodId, -Math.abs(iss.qty), newBal, price, assetId || null, iss.project_id || null, iss.project_id_source || null, iss.job_id || null, iss.purpose || iss.description, iss.min_no || 'Store Issue', iss.issue_date, iss.store_id || null, targetStoreId, iss.id);
       run('UPDATE products SET stock_qty = COALESCE(stock_qty, 0) - ? WHERE id = ?', Math.abs(iss.qty), prodId);
     }
   } else {
@@ -3910,9 +4059,9 @@ function syncIssueToLedgers(issueId) {
         }
 
         run(`
-          INSERT INTO general_item_txns (store_item_id, txn_type, qty, balance_after, unit_price, asset_id, job_id, ref, txn_date, store_id, physical_store_id, source_issue_id)
-          VALUES (?, 'issue', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `, storeItemId, -Math.abs(iss.qty), newBal, price, assetId || null, iss.job_id || null, iss.min_no || iss.purpose || 'Store Issue', iss.issue_date, iss.store_id || null, targetStoreId, iss.id);
+          INSERT INTO general_item_txns (store_item_id, txn_type, qty, balance_after, unit_price, asset_id, project_id, project_id_source, job_id, ref, txn_date, store_id, physical_store_id, source_issue_id)
+          VALUES (?, 'issue', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `, storeItemId, -Math.abs(iss.qty), newBal, price, assetId || null, iss.project_id || null, iss.project_id_source || null, iss.job_id || null, iss.min_no || iss.purpose || 'Store Issue', iss.issue_date, iss.store_id || null, targetStoreId, iss.id);
         run('UPDATE store_items SET balance = COALESCE(balance, 0) - ? WHERE id = ?', Math.abs(iss.qty), storeItemId);
       }
     }
@@ -4043,13 +4192,7 @@ router.post('/stock-issue', requireCap('stores.stock_issue'), asyncHandler((req,
   let minNo = clean(b.min_no);
   if (!minNo) minNo = 'MIN-' + nextMinNo();
   const purposeText = clean(b.purpose) || landedOn || (jobId ? `Job Card ${jobId}` : 'Store Issue');
-  const minInfo = run(
-    `INSERT INTO min_notes (min_no, issue_date, asset_id, job_id, purpose, requested_by, approved_by, received_by, status)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    minNo, issueDate, assetId, jobId, purposeText,
-    issuedBy || req.user.fullName || req.user.username, 'Store Supervisor', clean(b.received_by) || issuedBy || req.user.fullName || 'Recipient', 'issued'
-  );
-  const minId = minInfo.lastInsertRowid;
+  let minId;
 
   const done = [];
   const warnings = [];
@@ -4093,10 +4236,15 @@ router.post('/stock-issue', requireCap('stores.stock_issue'), asyncHandler((req,
 
     let physStoreId = fabStoreId || rec.physical_store_id || null;
     let legStoreId = isFabricationCard ? 1 : (rec.store_id || null);
+    const issSite = siteAttribution.resolveSiteAtDate(assetId, issueDate, {
+      explicitProjectId: toInt(ln.project_id || b.project_id),
+      jobCardId: jobId,
+      physicalStoreId: physStoreId,
+    });
     const info = run(
-      `INSERT INTO issues (asset_id, job_id, grn_id, store_item_id, description, qty, unit_price, issue_date, issued_by, category, category_id, min_id, min_no, purpose, physical_store_id, store_id)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      assetId, jobId, rec.grn_id, rec.store_item_id || null, rec.description, qty, linePrice, issueDate, issuedBy,
+      `INSERT INTO issues (asset_id, project_id, project_id_source, job_id, grn_id, store_item_id, description, qty, unit_price, issue_date, issued_by, category, category_id, min_id, min_no, purpose, physical_store_id, store_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      assetId, issSite.project_id, issSite.project_id_source, jobId, rec.grn_id, rec.store_item_id || null, rec.description, qty, linePrice, issueDate, issuedBy,
       cat.category, cat.category_id, minId, minNo, purposeText, physStoreId, legStoreId);
 
     // Was the cost already booked AT RECEIPT? That is specifically a source_type='grn' part —
@@ -4143,7 +4291,11 @@ router.post('/stock-issue', requireCap('stores.stock_issue'), asyncHandler((req,
       physStoreId || get('SELECT physical_store_id FROM issues WHERE id = ?', info.lastInsertRowid).physical_store_id);
     // The one issue rule (Part 3): not more than the shelf holds.
     stockRule.check([{ section: rec.section, item_key: rec.item_key, store_id: get('SELECT store_id FROM issues WHERE id = ?', info.lastInsertRowid).store_id,
-      delta: rec.counts ? -qty : 0 }]);
+      delta: rec.counts ? -qty : 0 }], {
+      actor: req.user,
+      allowNegativeOverride: !!b.allow_negative_override,
+      overrideReason: b.override_reason,
+    });
     syncIssueToLedgers(info.lastInsertRowid);
 
     done.push({
@@ -4154,6 +4306,14 @@ router.post('/stock-issue', requireCap('stores.stock_issue'), asyncHandler((req,
   };
 
   tx(() => {
+    const minInfo = run(
+      `INSERT INTO min_notes (min_no, issue_date, asset_id, job_id, purpose, requested_by, approved_by, received_by, status)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      minNo, issueDate, assetId, jobId, purposeText,
+      issuedBy || req.user.fullName || req.user.username, 'Store Supervisor', clean(b.received_by) || issuedBy || req.user.fullName || 'Recipient', 'issued'
+    );
+    minId = minInfo.lastInsertRowid;
+
     for (const ln of lines) {
       const qty = toNum(ln.qty, 0);
       if (!(qty > 0)) continue;
@@ -4180,10 +4340,15 @@ router.post('/stock-issue', requireCap('stores.stock_issue'), asyncHandler((req,
       // The issue document.
       let physStoreId = fabStoreId || null;
       let legStoreId = isFabricationCard ? 1 : null;
+      const catIssSite = siteAttribution.resolveSiteAtDate(assetId, issueDate, {
+        explicitProjectId: toInt(ln.project_id || b.project_id),
+        jobCardId: jobId,
+        physicalStoreId: physStoreId,
+      });
       const info = run(
-        `INSERT INTO issues (asset_id, job_id, store_item_id, description, qty, unit_price, issue_date, issued_by, category, category_id, min_id, min_no, purpose, physical_store_id, store_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        assetId, jobId, item.source_table === 'store_items' ? item.source_id : null,
+        `INSERT INTO issues (asset_id, project_id, project_id_source, job_id, store_item_id, description, qty, unit_price, issue_date, issued_by, category, category_id, min_id, min_no, purpose, physical_store_id, store_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        assetId, catIssSite.project_id, catIssSite.project_id_source, jobId, item.source_table === 'store_items' ? item.source_id : null,
         item.name, qty, linePrice, issueDate, issuedBy, cat.category, cat.category_id, minId, minNo, clean(ln.note) || purposeText,
         physStoreId, legStoreId);
 
@@ -4221,7 +4386,11 @@ router.post('/stock-issue', requireCap('stores.stock_issue'), asyncHandler((req,
       stockRule.check([{ section: item.section, item_key: item.item_key,
         store_id: legStoreId || get('SELECT store_id FROM issues WHERE id = ?', info.lastInsertRowid).store_id,
         physical_store_id: physStoreId || get('SELECT physical_store_id FROM issues WHERE id = ?', info.lastInsertRowid).physical_store_id,
-        delta: -qty }]);
+        delta: -qty }], {
+        actor: req.user,
+        allowNegativeOverride: !!b.allow_negative_override,
+        overrideReason: b.override_reason,
+      });
       syncIssueToLedgers(info.lastInsertRowid);
 
       const after = Math.round((before - qty) * 100) / 100;
@@ -4254,7 +4423,17 @@ router.post('/stock-issue', requireCap('stores.stock_issue'), asyncHandler((req,
 router.post('/grn/bulk-price', requireCap('stores.grn.edit'), asyncHandler((req, res) => {
   const rows = Array.isArray(req.body && req.body.rows) ? req.body.rows : [];
   if (!rows.length) return res.status(400).json({ error: 'Nothing to save' });
+  for (const r of rows) {
+    if (r && r.unit_price !== undefined && r.unit_price !== '' && r.unit_price !== null) {
+      const p = Number(r.unit_price);
+      if (!Number.isFinite(p) || p < 0) {
+        return res.status(400).json({ error: `Invalid unit_price for GRN #${r.id || '?'}: must be a non-negative number` });
+      }
+    }
+  }
   let saved = 0;
+  let jobsRefreshed = 0;
+  let jobPartsUpdated = 0;
   const touched = [];
   tx(() => {
     for (const r of rows) {
@@ -4291,14 +4470,18 @@ router.post('/grn/bulk-price', requireCap('stores.grn.edit'), asyncHandler((req,
         });
       }
       if (r.unit_price !== undefined && r.unit_price !== '' && r.unit_price !== null) {
-        cascadeGrnPrice(id, r.unit_price);
+        const casc = cascadeGrnPrice(id, r.unit_price);
+        if (casc) {
+          jobsRefreshed += casc.jobsRefreshed || 0;
+          jobPartsUpdated += casc.jobPartsUpdated || 0;
+        }
       }
       touched.push(id); saved++;
     }
     if (touched.length) stock.sync({ grn: touched });      // the price and date the shelf carries
   });
-  if (saved) audit.record({ userId: req.user.id, entity: 'grn', action: 'bulk_price', after: { count: saved, ids: touched.slice(0, 50) } });
-  res.json({ ok: true, saved });
+  if (saved) audit.record({ userId: req.user.id, entity: 'grn', action: 'bulk_price', after: { count: saved, jobs_refreshed: jobsRefreshed, job_parts_updated: jobPartsUpdated, ids: touched.slice(0, 50) } });
+  res.json({ ok: true, saved, jobs_refreshed: jobsRefreshed, job_parts_updated: jobPartsUpdated });
 }));
 
 // Receive many MRN lines at once (one row per line the storekeeper filled in).
@@ -4381,7 +4564,13 @@ router.post('/grn/bulk-receive', requireCap('stores.grn.receive'), asyncHandler(
         run('UPDATE mrn SET status = ? WHERE id = ?', open === 0 ? 'received' : (any > 0 ? 'partially_received' : 'open'), mid);
       }
     }
-    if (created.length) stock.sync({ grn: created });      // Part 3: on the shelf now
+    if (created.length) {
+      stock.sync({ grn: created });      // Part 3: on the shelf now
+      for (const cid of created) {
+        const gRow = get('SELECT unit_price FROM grn WHERE id = ?', cid);
+        if (gRow && Number(gRow.unit_price) > 0) cascadeGrnPrice(cid, gRow.unit_price);
+      }
+    }
   });
   if (created.length) audit.record({ userId: req.user.id, entity: 'grn', action: 'bulk_receive', after: { count: created.length, mrns: [...mrnIds] } });
   res.json({ ok: true, received: created.length, mrns: mrnIds.size, skipped });
@@ -4526,6 +4715,7 @@ router.get('/issues', asyncHandler((req, res) => {
     clauses.push('i.physical_store_id = ?');
     params.push(activeStoreId);
   }
+  if (req.query.id) { clauses.push('i.id = ?'); params.push(toInt(req.query.id)); }
   if (req.query.asset_id) { clauses.push('i.asset_id = ?'); params.push(toInt(req.query.asset_id)); }
   if (req.query.job_id) { clauses.push('i.job_id = ?'); params.push(toInt(req.query.job_id)); }
   if (req.query.category) { clauses.push('i.category = ?'); params.push(req.query.category); }
@@ -4673,7 +4863,7 @@ router.post('/issues/:id/return', requireCap('stores.issue_return'), asyncHandle
 router.get('/issue-categories', asyncHandler((_req, res) =>
   res.json(all(`SELECT DISTINCT category FROM issues WHERE category IS NOT NULL AND TRIM(category) <> '' ORDER BY category`).map((r) => r.category))));
 
-router.post('/issues', requireCap('stores.issue'), chainPipeline.idempotencyGuard('issue_create'), asyncHandler((req, res) => {
+router.post('/issues', requireCap('stores.issue'), issueCreateValidation, chainPipeline.idempotencyGuard('issue_create'), asyncHandler((req, res) => {
   const b = req.body;
   require_(b, ['description']);
   // Cost object: every issue lands on a JOB CARD — no exceptions — and the vehicle is
@@ -4755,11 +4945,17 @@ router.post('/issues', requireCap('stores.issue'), chainPipeline.idempotencyGuar
     if (mn && mn.chain_no) chainNo = mn.chain_no;
   }
 
+  const directIssSite = siteAttribution.resolveSiteAtDate(assetId, issueDate, {
+    explicitProjectId: toInt(b.project_id),
+    jobCardId: jobId,
+    physicalStoreId: physStoreId,
+  });
+
   const issueId = tx(() => {
     const info = run(
-      `INSERT INTO issues (asset_id, job_id, service_id, store_item_id, description, qty, unit_price, issue_date, issued_by, category, category_id, grn_id, mrn_line_id, chain_no, physical_store_id, store_id)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      assetId || null, jobId, serviceId, toInt(b.store_item_id), b.description, qty,
+      `INSERT INTO issues (asset_id, project_id, project_id_source, job_id, service_id, store_item_id, description, qty, unit_price, issue_date, issued_by, category, category_id, grn_id, mrn_line_id, chain_no, physical_store_id, store_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      assetId || null, directIssSite.project_id, directIssSite.project_id_source, jobId, serviceId, toInt(b.store_item_id), b.description, qty,
       unitPrice, issueDate, b.issued_by || null, cat.category, cat.category_id, grnId, mrnLineId, chainNo,
       physStoreId, legStoreId
     );
@@ -4786,7 +4982,11 @@ router.post('/issues', requireCap('stores.issue'), chainPipeline.idempotencyGuar
         assetId, yr, mo, lineCost, lineCost);
     }
     // Stores plan, Part 3: off the shelf now, and — once the store's rule has started — not past zero.
-    stockRule.check(stock.sync({ issues: [info.lastInsertRowid] }));
+    stockRule.check(stock.sync({ issues: [info.lastInsertRowid] }), {
+      actor: req.user,
+      allowNegativeOverride: !!b.allow_negative_override,
+      overrideReason: b.override_reason,
+    });
     syncIssueToLedgers(info.lastInsertRowid);
     return info.lastInsertRowid;
   });
@@ -4991,11 +5191,16 @@ router.post('/min', requireCap('stores.issue'), chainPipeline.idempotencyGuard('
 
       let linePhysStoreId = isFabrication ? targetPhysStoreId : (it.physical_store_id != null && it.physical_store_id !== '' ? toInt(it.physical_store_id) : targetPhysStoreId);
       let lineLegStoreId = isFabrication ? 1 : (it.store_id != null && it.store_id !== '' ? toInt(it.store_id) : null);
+      const minIssSite = siteAttribution.resolveSiteAtDate(assetId, issueDate, {
+        explicitProjectId: toInt(it.project_id || b.project_id),
+        jobCardId: jobId,
+        physicalStoreId: linePhysStoreId,
+      });
       const ins = run(
-        `INSERT INTO issues (asset_id, job_id, store_item_id, description, qty, unit, unit_price,
+        `INSERT INTO issues (asset_id, project_id, project_id_source, job_id, store_item_id, description, qty, unit, unit_price,
                              issue_date, issued_by, category, category_id, min_id, min_no, purpose, chain_no, physical_store_id, store_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        assetId, jobId, sId, desc, q, unit, unitPrice,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        assetId, minIssSite.project_id, minIssSite.project_id_source, jobId, sId, desc, q, unit, unitPrice,
         issueDate, reqBy, catName, catId, minId, minNo, clean(it.purpose) || purpose, chainNo,
         linePhysStoreId, lineLegStoreId
       );
@@ -5020,7 +5225,11 @@ router.post('/min', requireCap('stores.issue'), chainPipeline.idempotencyGuard('
     }
 
     if (createdIds.length) {
-      stockRule.check(stock.sync({ issues: createdIds }));
+      stockRule.check(stock.sync({ issues: createdIds }), {
+        actor: req.user,
+        allowNegativeOverride: !!b.allow_negative_override,
+        overrideReason: b.override_reason,
+      });
       for (const cid of createdIds) syncIssueToLedgers(cid);
     }
 
@@ -5393,7 +5602,7 @@ function endsOf(b) {
   return out;
 }
 
-router.post('/mtn', requireCap('stores.mtn.edit'), chainPipeline.idempotencyGuard('mtn_create'), asyncHandler((req, res) => {
+router.post('/mtn', requireCap('stores.mtn.edit'), mtnCreateValidation, chainPipeline.idempotencyGuard('mtn_create'), asyncHandler((req, res) => {
   const b = req.body;
   const items = incomingMtnLines(b);
   if (!items.length) return res.status(400).json({ error: 'A transfer needs at least one item' });
@@ -5924,12 +6133,19 @@ router.get('/export/mrn.xlsx', asyncHandler(async (req, res) => {
 // Comprehensive store reorder analysis, stock health, and inter-workshop opportunities
 router.get('/rebalance/analysis', permissions.requireModule('stores', 'view'), asyncHandler((req, res) => {
   const context = require('../lib/context');
-  const physicalStoreId = req.query.physical_store_id ? toInt(req.query.physical_store_id) : (req.user.activeStoreId || null);
+  const explicitPhys = req.query.physical_store_id ? toInt(req.query.physical_store_id) : null;
+  const explicitStore = req.query.store_id ? toInt(req.query.store_id) : null;
+  const physicalStoreId = explicitPhys || (!explicitStore ? (req.user.activeStoreId || null) : null);
   if (physicalStoreId) {
     context.assertStoreAccess(req, physicalStoreId);
+  } else if (explicitStore) {
+    const resolvedCtx = reorderRebalance.resolveStoreContext(explicitStore);
+    if (resolvedCtx && resolvedCtx.physical_store_id) {
+      context.assertStoreAccess(req, resolvedCtx.physical_store_id);
+    }
   }
   const userStore = stores.homeStore(req.user) || 1;
-  const storeId = req.query.store_id ? toInt(req.query.store_id) : (!physicalStoreId ? userStore : null);
+  const storeId = explicitStore || (!physicalStoreId ? userStore : null);
   const targetStore = physicalStoreId ? { physical_store_id: physicalStoreId } : storeId;
   const section = req.query.section ? String(req.query.section).toLowerCase() : null;
   const days = req.query.days ? toInt(req.query.days) : 90;
@@ -6025,12 +6241,19 @@ router.get('/rebalance/item-history', permissions.requireModule('stores', 'view'
 // Storekeeper Workspace & Physical Store Cockpit
 router.get('/cockpit', permissions.requireModule('stores', 'view'), asyncHandler((req, res) => {
   const context = require('../lib/context');
-  const physicalStoreId = req.query.physical_store_id ? toInt(req.query.physical_store_id) : (req.user.activeStoreId || null);
+  const explicitPhys = req.query.physical_store_id ? toInt(req.query.physical_store_id) : null;
+  const explicitStore = req.query.store_id ? toInt(req.query.store_id) : null;
+  const physicalStoreId = explicitPhys || (!explicitStore ? (req.user.activeStoreId || null) : null);
   if (physicalStoreId) {
     context.assertStoreAccess(req, physicalStoreId);
+  } else if (explicitStore) {
+    const resolvedCtx = reorderRebalance.resolveStoreContext(explicitStore);
+    if (resolvedCtx && resolvedCtx.physical_store_id) {
+      context.assertStoreAccess(req, resolvedCtx.physical_store_id);
+    }
   }
   const userStore = stores.homeStore(req.user) || 1;
-  const storeId = req.query.store_id ? toInt(req.query.store_id) : (!physicalStoreId ? userStore : null);
+  const storeId = explicitStore || (!physicalStoreId ? userStore : null);
   const targetStore = physicalStoreId ? { physical_store_id: physicalStoreId } : storeId;
   const days = req.query.days ? toInt(req.query.days) : 90;
 

@@ -1,6 +1,7 @@
 'use strict';
 
 const express = require('express');
+const multer = require('multer');
 const { get, all, run, tx } = require('../db');
 const { requireAuth, requireCap, hasCap } = require('../lib/auth');
 // The segregation-of-duties checks below exempt the admin. isAdmin() is the one admin test: routes
@@ -20,8 +21,57 @@ const workshops = require('../lib/workshops');
 const scope = require('../lib/scope');
 const emitter = require('../lib/emitter');
 const standIn = require('../lib/stand_in');
+const adminInterchange = require('../lib/admin_interchange');
+const siteAttribution = require('../lib/site_attribution');
+const chainPipeline = require('../lib/chain_pipeline');
+const jobInspections = require('../lib/job_inspections');
+const { validate, z } = require('../middleware/validate');
+const jobIdValidation = validate({ params: z.object({ id: z.coerce.number().int().positive() }) });
+const transitionValidation = validate({ params: z.object({ id: z.coerce.number().int().positive() }), body: z.object({ to: z.string().trim().min(1).max(40), reason: z.string().max(2000).optional() }).passthrough() });
 
 const router = express.Router();
+
+const INSPECTION_WRITE_CAPS = [
+  'jobs.dailywork',
+  'jobs.edit',
+  'jobs.start',
+  'jobs.complete',
+  'jobs.assign_workshop',
+  'jobs.create',
+  'jobs.parts',
+  'jobs.field',
+  'fabrication.open_card',
+];
+
+const inspectionUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: jobInspections.MAX_PHOTO_BYTES, files: 12 },
+});
+
+function parseInspectionMultipart(fieldName = 'photos') {
+  const handler = fieldName === 'photo'
+    ? inspectionUpload.single('photo')
+    : inspectionUpload.fields([
+        { name: 'photos', maxCount: 12 },
+        { name: 'photo', maxCount: 1 },
+      ]);
+  return (req, res, next) => {
+    const ct = String(req.headers['content-type'] || '').toLowerCase();
+    if (!ct.includes('multipart/form-data')) return next();
+    handler(req, res, (err) => {
+      if (!err) return next();
+      if (err.code === 'LIMIT_FILE_SIZE') {
+        return res.status(413).json({
+          error: `Image is too large. Maximum allowed size is ${Math.round(jobInspections.MAX_PHOTO_BYTES / (1024 * 1024))} MB per photo.`,
+        });
+      }
+      if (err.code === 'LIMIT_FILE_COUNT') {
+        return res.status(400).json({ error: 'Too many photos uploaded at once (maximum 12 per request).' });
+      }
+      return res.status(400).json({ error: err.message || 'Invalid multipart upload' });
+    });
+  };
+}
 
 // Stage 3 & Site Workshops: reading across workshops is permitted with jobs.view_other_workshops;
 // writing to another workshop's card is always refused.
@@ -205,6 +255,9 @@ router.get(
         delete r.cost_centre;
       }
     }
+    if (req.query.include_blockers === '1') {
+      require('../lib/job_blockers').attachBlockersToCards(rows);
+    }
     res.json(rows);
   })
 );
@@ -231,6 +284,7 @@ router.post(
   '/',
   requireAuth,
   requireCap('jobs.create', 'fabrication.open_card'),
+  validate({ body: z.object({ job_request_id: z.coerce.number().int().positive().optional(), take_in: z.coerce.boolean().optional(), workshop_id: z.coerce.number().int().positive().optional() }).passthrough() }),
   asyncHandler((req, res) => {
     const b = req.body;
     const jrId = toInt(b.job_request_id);
@@ -300,17 +354,25 @@ router.post(
     const takeIn = (b.take_in === true || b.take_in === 1 || b.take_in === '1') && hasCap(req.user, 'jobs.assign_workshop');
 
     const no = jobNo(type);
+    const reqDateVal = jr.req_date || new Date().toISOString().slice(0, 10);
+    const jcSiteAttr = siteAttribution.resolveSiteAtDate(jr.asset_id, reqDateVal, {
+      explicitProjectId: toInt(b.project_id) || jr.project_id,
+      jobRequestId: jr.id,
+      siteText: b.site,
+    });
     const jobId = tx(() => {
       const info = run(
-        `INSERT INTO job_cards (job_no, ref, asset_id, project_id, site, type, severity, description,
+        `INSERT INTO job_cards (job_no, ref, asset_id, project_id, project_id_source, site, type, severity, description,
                                 status, requested_by, requested_by_user, requested_at,
                                 approved_transport_at, approved_ops_at, workshop_id, job_request_id, fabrication_kind, issue_store_location_id,
-                                work_target, category, drawing_ref, drawing_path, drawing_filename, cost_centre, quantity_or_size, deliver_to)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                                work_target, category, drawing_ref, drawing_path, drawing_filename, cost_centre, quantity_or_size, deliver_to,
+                                driver_name, contact_no, meter_reading)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         no,
         b.ref || null,
         jr.asset_id,
-        jr.project_id,
+        jcSiteAttr.project_id,
+        jcSiteAttr.project_id_source,
         b.site || null,
         type,
         jr.severity === 'major' || jr.severity === 'minor' ? jr.severity : null,
@@ -318,7 +380,7 @@ router.post(
         takeIn ? 'IN_WORKSHOP' : 'APPROVED_OPERATIONS',
         jr.requested_by,
         jr.requested_by_user,
-        jr.req_date || new Date().toISOString().slice(0, 10),
+        reqDateVal,
         jr.certified_at,
         jr.approved_at,
         workshopId,
@@ -332,7 +394,10 @@ router.post(
         jr.drawing_filename || null,
         jr.cost_centre || null,
         jr.quantity_or_size || null,
-        jr.deliver_to || null
+        jr.deliver_to || null,
+        jr.driver_name || null,
+        jr.contact_no || null,
+        jr.meter_reading || null
       );
       const id = info.lastInsertRowid;
       // Both approvals mirrored onto the card's own trail — they were given on the request, and
@@ -380,7 +445,7 @@ router.get('/review/stuck', requireAuth, requireCap('jobs.triage'), asyncHandler
   res.json(require('../lib/job_review').listStuck({ workshopId: scope.reach(req.user) }));
 }));
 
-router.post('/review/apply', requireAuth, requireCap('jobs.triage'), asyncHandler((req, res) => {
+router.post('/review/apply', requireAuth, requireCap('jobs.triage'), validate({ body: z.object({ actions: z.array(z.object({ job_id: z.coerce.number().int().positive(), action: z.string().trim().min(1) }).passthrough()).min(1), reason: z.string().optional() }).passthrough() }), asyncHandler((req, res) => {
   for (const a of (Array.isArray(req.body.actions) ? req.body.actions : [])) {
     const no = scope.jobRefusal(req.user, toInt(a && a.job_id));
     if (no) return res.status(403).json(no);
@@ -418,7 +483,7 @@ router.get('/reopen-requests', requireAuth, requireCap('jobs.reopen'), asyncHand
   res.json(closeLib.pendingRequests({ excludeRequester: isAdmin(req.user) ? null : req.user.id, workshopId: scope.reach(req.user) }));
 }));
 
-router.post('/reopen-requests/:rid/:decision', requireAuth, requireCap('jobs.reopen'), asyncHandler((req, res) => {
+router.post('/reopen-requests/:rid/:decision', requireAuth, requireCap('jobs.reopen'), validate({ params: z.object({ rid: z.coerce.number().int().positive(), decision: z.enum(['approve', 'refuse']) }), body: z.object({ note: z.string().max(2000).optional() }).passthrough() }), asyncHandler((req, res) => {
   const decision = req.params.decision;
   if (decision !== 'approve' && decision !== 'refuse') return res.status(404).json({ error: 'Not found' });
   const asked = get('SELECT job_id FROM job_reopen_requests WHERE id = ?', toInt(req.params.rid));
@@ -453,6 +518,90 @@ router.get(
   })
 );
 
+// ---- System Admin: reassign & interchange daily work / materials ----------
+
+router.get(
+  '/admin/candidates',
+  requireAuth,
+  asyncHandler((req, res) => {
+    adminInterchange.assertAdmin(req.user);
+    const assetId = toInt(req.query.asset_id) || null;
+    const excludeJobId = toInt(req.query.exclude_job_id) || null;
+    const limit = Math.min(toInt(req.query.limit, 200), 500);
+    const clauses = [];
+    const params = [];
+    if (excludeJobId) {
+      clauses.push('j.id <> ?');
+      params.push(excludeJobId);
+    }
+    if (req.query.q && String(req.query.q).trim()) {
+      const raw = String(req.query.q).trim();
+      const esc = (t) => t.replace(/[\\%_]/g, (c) => '\\' + c);
+      const like = '%' + esc(raw) + '%';
+      clauses.push(`(j.job_no LIKE ? ESCAPE '\\' OR j.description LIKE ? ESCAPE '\\' OR a.code LIKE ? ESCAPE '\\' OR a.registration LIKE ? ESCAPE '\\' OR a.ec_code LIKE ? ESCAPE '\\')`);
+      params.push(like, like, like, like, like);
+    }
+    const where = clauses.length ? 'WHERE ' + clauses.join(' AND ') : '';
+    const rows = all(
+      `SELECT j.id, j.job_no, j.type, j.status, j.description, j.asset_id, j.workshop_id,
+              j.requested_at, j.completed_at, j.closed_at, j.total_cost, j.legacy_ref,
+              a.code AS asset_code, a.registration AS asset_reg, a.ec_code AS asset_ec,
+              w.code AS workshop_code, w.name AS workshop_name, p.name AS project_name
+         FROM job_cards j
+         LEFT JOIN assets a ON a.id = j.asset_id
+         LEFT JOIN workshops w ON w.id = j.workshop_id
+         LEFT JOIN projects p ON p.id = j.project_id
+        ${where}
+        ORDER BY (CASE WHEN ? IS NOT NULL AND j.asset_id = ? THEN 0 ELSE 1 END) ASC,
+                 (CASE WHEN COALESCE(j.legacy_ref, '') = 'general-workshop' THEN 1 ELSE 0 END) ASC,
+                 ${JOB_NO_ORDER}
+        LIMIT ?`,
+      ...params, assetId, assetId, limit
+    );
+    res.json(rows.map((r) => ({ ...r, same_vehicle: assetId && r.asset_id === assetId ? 1 : 0 })));
+  })
+);
+
+router.post(
+  '/admin/reassign',
+  requireAuth,
+  asyncHandler((req, res) => {
+    const b = req.body || {};
+    try {
+      const out = adminInterchange.moveItemsToJob(req.user, {
+        targetJobId: b.target_job_id !== undefined ? b.target_job_id : b.targetJobId,
+        items: b.items || {},
+        reason: b.reason || null,
+      });
+      res.json(out);
+    } catch (e) {
+      if (e.status) return res.status(e.status).json({ error: e.message });
+      throw e;
+    }
+  })
+);
+
+router.post(
+  '/admin/interchange',
+  requireAuth,
+  asyncHandler((req, res) => {
+    const b = req.body || {};
+    try {
+      const out = adminInterchange.interchangeBetweenJobs(req.user, {
+        jobAId: b.job_a_id !== undefined ? b.job_a_id : b.jobAId,
+        jobBId: b.job_b_id !== undefined ? b.job_b_id : b.jobBId,
+        moveAToB: b.move_a_to_b !== undefined ? b.move_a_to_b : b.moveAToB,
+        moveBToA: b.move_b_to_a !== undefined ? b.move_b_to_a : b.moveBToA,
+        reason: b.reason || null,
+      });
+      res.json(out);
+    } catch (e) {
+      if (e.status) return res.status(e.status).json({ error: e.message });
+      throw e;
+    }
+  })
+);
+
 // ---- detail ---------------------------------------------------------------
 
 router.get(
@@ -467,7 +616,7 @@ router.get(
     const dailyWork = all('SELECT * FROM job_daily_work WHERE job_id = ? ORDER BY work_date, id', id);
     const parts = all('SELECT * FROM job_parts WHERE job_id = ? ORDER BY id', id);
     // MRN request lines behind this job (requested, on order, or received), linked by
-    // job_id, job_parts attachment, or vehicle date window [job start - 7d ... job close + 7d].
+    // job_id, job_parts attachment, or unlinked vehicle date window [job start - 7d ... job close + 7d].
     const mrnItems = all(
       `SELECT m.id AS mrn_id, m.mrn_no, m.req_date, m.approval_status,
               ml.id AS mrn_line_id, ml.description, ml.category, ml.qty, ml.qty_received,
@@ -475,15 +624,52 @@ router.get(
               ml.purchase_source, ml.purchased_at,
               g.id AS grn_id, g.grn_no, g.delivery_date, g.unit_price,
               ROUND((COALESCE((SELECT SUM(i.qty) FROM issues i WHERE i.grn_id = g.id), 0) - COALESCE((SELECT SUM(r.qty) FROM issue_returns r JOIN issues ir ON ir.id = r.issue_id WHERE ir.grn_id = g.id), 0)), 2) AS qty_issued,
-              ROUND(MAX(0, COALESCE(g.qty, ml.qty_received, 0) - (COALESCE((SELECT SUM(i.qty) FROM issues i WHERE i.grn_id = g.id), 0) - COALESCE((SELECT SUM(r.qty) FROM issue_returns r JOIN issues ir ON ir.id = r.issue_id WHERE ir.grn_id = g.id), 0))), 2) AS remaining_in_store
+              ROUND(MAX(0, COALESCE(g.qty, ml.qty_received, 0) - (COALESCE((SELECT SUM(i.qty) FROM issues i WHERE i.grn_id = g.id), 0) - COALESCE((SELECT SUM(r.qty) FROM issue_returns r JOIN issues ir ON ir.id = r.issue_id WHERE ir.grn_id = g.id), 0))), 2) AS remaining_in_store,
+              EXISTS (
+                SELECT 1 FROM job_parts jp
+                 WHERE jp.job_id = j.id
+                   AND (jp.mrn_line_id = ml.id
+                        OR (jp.source_type = 'issue' AND g.id IS NOT NULL AND EXISTS (
+                          SELECT 1 FROM issues ix WHERE ix.id = jp.source_id AND ix.grn_id = g.id
+                        )))
+              ) AS attached_this_job,
+              (SELECT jp.id FROM job_parts jp
+                 JOIN job_cards jc ON jc.id = jp.job_id
+                WHERE COALESCE(jc.legacy_ref, '') = 'general-workshop'
+                  AND (jp.mrn_line_id = ml.id
+                       OR (jp.source_type = 'issue' AND g.id IS NOT NULL AND EXISTS (
+                         SELECT 1 FROM issues ix WHERE ix.id = jp.source_id AND ix.grn_id = g.id
+                       )))
+                ORDER BY jp.id LIMIT 1) AS general_ws_part_id,
+              (SELECT i.min_no FROM job_parts jp
+                 JOIN job_cards jc ON jc.id = jp.job_id
+                 JOIN issues i ON jp.source_type = 'issue' AND i.id = jp.source_id
+                WHERE COALESCE(jc.legacy_ref, '') = 'general-workshop'
+                  AND (jp.mrn_line_id = ml.id OR (g.id IS NOT NULL AND i.grn_id = g.id))
+                ORDER BY jp.id LIMIT 1) AS general_ws_min_no
          FROM mrn_lines ml
          JOIN mrn m ON m.id = ml.mrn_id
          LEFT JOIN grn g ON (g.mrn_line_id = ml.id OR (g.mrn_line_id IS NULL AND g.mrn_id = ml.mrn_id))
          JOIN job_cards j ON j.id = ?
-        WHERE m.job_id = j.id
+        WHERE (m.job_id = j.id
+               AND NOT EXISTS (
+                 SELECT 1 FROM job_parts jp
+                   JOIN job_cards jc ON jc.id = jp.job_id
+                  WHERE jp.mrn_line_id = ml.id
+                    AND jp.job_id <> j.id
+                    AND COALESCE(jc.legacy_ref, '') <> 'general-workshop'
+               ))
            OR ml.id IN (SELECT mrn_line_id FROM job_parts WHERE job_id = j.id AND mrn_line_id IS NOT NULL)
-           OR (m.asset_id = j.asset_id AND date(m.req_date) BETWEEN date(j.requested_at, '-7 days')
-                                                               AND date(COALESCE(j.closed_at, j.completed_at, date('now')), '+7 days'))
+           OR (m.job_id IS NULL
+               AND NOT EXISTS (
+                 SELECT 1 FROM job_parts jp
+                   JOIN job_cards jc ON jc.id = jp.job_id
+                  WHERE jp.mrn_line_id = ml.id
+                    AND COALESCE(jc.legacy_ref, '') <> 'general-workshop'
+               )
+               AND m.asset_id = j.asset_id
+               AND date(m.req_date) BETWEEN date(j.requested_at, '-7 days')
+                                        AND date(COALESCE(j.closed_at, j.completed_at, date('now')), '+7 days'))
         ORDER BY m.id DESC, ml.id`,
       id
     );
@@ -505,6 +691,19 @@ router.get(
     const snapshot = get('SELECT * FROM job_costs WHERE job_id = ? ORDER BY id DESC LIMIT 1', id);
     const unissued_shelf_parts = mrnItems.filter((m) => m.grn_id && m.remaining_in_store > 0.001);
 
+    let hydraulicWork = null;
+    try {
+      const config = require('../config');
+      if (config.hydraulicEnabled) {
+        const hydBridge = require('../hydraulic/assetBridge');
+        hydraulicWork = hydBridge.getHydraulicWorkForJobCard(id, {
+          assetId: job.asset_id,
+          refDateFrom: job.started_at || job.requested_at || job.created_at,
+          refDateTo: job.closed_at || job.completed_at || new Date().toISOString().slice(0, 10),
+        });
+      }
+    } catch (_) {}
+
     res.json({
       job,
       // Stage 6: the field side — site, times, response and downtime, km and their cost.
@@ -519,6 +718,7 @@ router.get(
       mrnItems,
       unissued_shelf_parts,
       outsourcingRequests: all(`SELECT r.*, v.name AS vendor_name, u.full_name AS assigned_engineer_name, cr.full_name AS created_by_name, cl.invoice_no AS posted_invoice_no, cl.amount AS posted_invoice_amount FROM outsourcing_requests r LEFT JOIN outsourcing_vendors v ON v.id = r.vendor_id LEFT JOIN users u ON u.id = r.assigned_engineer_id LEFT JOIN users cr ON cr.id = r.created_by LEFT JOIN outsourcing_cost_links cl ON cl.request_id = r.id WHERE r.repair_job_id = ? ORDER BY r.id DESC`, id),
+      hydraulicWork,
       labour: cost.labourLines,
       labourStored: labour,
       oilIssues,
@@ -542,6 +742,10 @@ router.get(
         `SELECT r.*, u.username AS reopened_by_name FROM job_reopens r
            LEFT JOIN users u ON u.id = r.reopened_by
           WHERE r.job_id = ? ORDER BY r.id DESC`, id),
+      inspections: jobInspections.getJobInspectionData(id, {
+        job,
+        readOnly: job.read_only || (!isAdmin(req.user) && !hasCap(req.user, ...INSPECTION_WRITE_CAPS)),
+      }),
     });
   })
 );
@@ -551,6 +755,8 @@ router.get(
 router.post(
   '/:id/transition',
   requireAuth,
+  transitionValidation,
+  chainPipeline.idempotencyGuard('job_transition'),
   mustOwn,
   asyncHandler((req, res) => {
     const id = toInt(req.params.id);
@@ -660,7 +866,12 @@ router.post(
           break;
       }
 
-      run(`UPDATE job_cards SET ${sets.join(', ')} WHERE id = ?`, ...params, id);
+      const updated = run(`UPDATE job_cards SET ${sets.join(', ')} WHERE id = ? AND status = ?`, ...params, id, job.status);
+      if (updated.changes !== 1) {
+        const err = new Error('Job is already closed or its state changed; reload and try again.');
+        err.status = 409;
+        throw err;
+      }
 
       if (target === 'CLOSED') {
         costing.snapshotJobCost(id);
@@ -1209,14 +1420,31 @@ router.get('/unassigned/parts', requireAuth, asyncHandler((req, res) => {
   if (gid) {
     const pParams = [gid];
     let pWhere = 'p.job_id = ?';
-    if (q) { pWhere += ` AND p.description LIKE ? ESCAPE '\\'`; pParams.push(q); }
+    if (q) {
+      pWhere += ` AND (p.description LIKE ? ESCAPE '\\' OR i.min_no LIKE ? ESCAPE '\\' OR m.mrn_no LIKE ? ESCAPE '\\' OR g.grn_no LIKE ? ESCAPE '\\' OR g2.grn_no LIKE ? ESCAPE '\\' OR a.code LIKE ? ESCAPE '\\' OR a.registration LIKE ? ESCAPE '\\' OR a.ec_code LIKE ? ESCAPE '\\')`;
+      pParams.push(q, q, q, q, q, q, q, q);
+    }
     parts = all(
-      `SELECT 'part' AS kind, p.id AS id, NULL AS grn_no, NULL AS mrn_no, NULL AS asset_id,
-              NULL AS asset_code, NULL AS asset_reg, p.description, p.qty, p.unit_price,
+      `SELECT 'part' AS kind, p.id AS id,
+              COALESCE(g.grn_no, g2.grn_no) AS grn_no,
+              COALESCE(i.mrn_no, m.mrn_no) AS mrn_no,
+              i.min_no,
+              COALESCE(i.asset_id, m.asset_id) AS asset_id,
+              a.code AS asset_code, a.registration AS asset_reg,
+              p.description, p.qty, p.unit_price,
               ROUND(p.qty * COALESCE(p.unit_price, 0), 2) AS value,
-              date(p.created_at) AS on_date, NULL AS category, p.mrn_line_id
-         FROM job_parts p WHERE ${pWhere}
-        ORDER BY p.id DESC LIMIT ${limit}`, ...pParams);
+              COALESCE(date(NULLIF(i.issue_date, '')), date(p.created_at)) AS on_date,
+              COALESCE(i.category, ml.category) AS category, p.mrn_line_id
+         FROM job_parts p
+         LEFT JOIN issues i ON (p.source_type = 'issue' AND i.id = p.source_id)
+         LEFT JOIN mrn_lines ml ON ml.id = COALESCE(p.mrn_line_id, i.mrn_line_id)
+         LEFT JOIN mrn m ON m.id = ml.mrn_id
+         LEFT JOIN grn g ON g.id = i.grn_id
+         LEFT JOIN grn g2 ON (p.source_type = 'grn' AND g2.id = p.source_id)
+         LEFT JOIN assets a ON a.id = COALESCE(i.asset_id, m.asset_id)
+        WHERE ${pWhere}
+        ORDER BY (COALESCE(i.asset_id, m.asset_id) IS NOT NULL AND COALESCE(i.asset_id, m.asset_id) = ?) DESC, p.id DESC
+        LIMIT ${limit}`, ...pParams, assetId || 0);
   }
   res.json({ receipts, parts, for_asset_id: assetId || null });
 }));
@@ -1291,6 +1519,7 @@ router.post('/:id/parts/attach', requireAuth, requireCap('jobs.parts'), mustOwn,
     return res.status(409).json({ error: 'Some of those items are already on a job card — reload and try again' });
   }
 
+  const attachCtx = { affectedJobs: new Set(), capturedJobs: new Set(), buckets: new Map(), workMonths: new Set() };
   tx(() => {
     for (const r of receipts) {
       // mrn_line_id is what keeps this receipt out of the unassigned list next time.
@@ -1298,9 +1527,15 @@ router.post('/:id/parts/attach', requireAuth, requireCap('jobs.parts'), mustOwn,
            VALUES (?, 'grn', ?, ?, ?, ?, 0, ?)`,
       id, r.id, r.description, r.qty, r.unit_price, r.mrn_line_id);
     }
-    for (const p of parts) run('UPDATE job_parts SET job_id = ? WHERE id = ?', id, p.id);
+    for (const p of parts) {
+      run('UPDATE job_parts SET job_id = ? WHERE id = ?', id, p.id);
+      adminInterchange.syncAttachedIssuePart(p, job, gid, attachCtx);
+    }
   });
   settleAfterMove(parts.length ? gid : null, id, job.asset_id);
+  for (const b of attachCtx.buckets.values()) {
+    costing.recalcVehicleMonth(b.assetId, b.year, b.month);
+  }
   audit.record({ userId: req.user.id, entity: 'job_parts', entityId: id, action: 'attach',
     after: { receipts: receipts.length, moved: parts.length } });
   res.json({ attached: receipts.length + parts.length,
@@ -1481,6 +1716,20 @@ router.patch(
       } else newAssetId = undefined;
     }
 
+    // -- driver & contact & meter reading
+    if (b.driver_name !== undefined) {
+      sets.push('driver_name = ?');
+      params.push(String(b.driver_name || '').trim() || null);
+    }
+    if (b.contact_no !== undefined || b.contact_number !== undefined) {
+      sets.push('contact_no = ?');
+      params.push(String(b.contact_no !== undefined ? b.contact_no : b.contact_number || '').trim() || null);
+    }
+    if (b.meter_reading !== undefined) {
+      sets.push('meter_reading = ?');
+      params.push(String(b.meter_reading || '').trim() || null);
+    }
+
     if (!sets.length) return res.json({ ...loadJob(id), warnings });
 
     // Buckets the job's money sits in BEFORE the move — they have to be recomputed after it,
@@ -1542,6 +1791,215 @@ router.get(
     const job = get('SELECT * FROM job_cards WHERE id = ?', id);
     if (!job) return res.status(404).json({ error: 'Job not found' });
     res.json({ cost: costing.reconciledCost(id), readiness: costing.closureReadiness(id) });
+  })
+);
+
+// ---- section-wise photo inspections (Before Work & After Work) ------------
+
+router.get(
+  '/:id/inspections',
+  requireAuth,
+  asyncHandler((req, res) => {
+    const id = toInt(req.params.id);
+    const job = loadJob(id);
+    if (!job) return res.status(404).json({ error: 'Job not found' });
+    const readOnly = scope.isReadOnly(req.user, job.workshop_id)
+      || (!isAdmin(req.user) && !hasCap(req.user, ...INSPECTION_WRITE_CAPS));
+    const data = jobInspections.getJobInspectionData(id, { job, readOnly });
+    res.json(data);
+  })
+);
+
+router.post(
+  '/:id/inspections/:stage/:section/photos',
+  requireAuth,
+  requireCap(...INSPECTION_WRITE_CAPS),
+  mustOwn,
+  parseInspectionMultipart('photos'),
+  asyncHandler((req, res) => {
+    const id = toInt(req.params.id);
+    const { stage, section } = req.params;
+    const b = req.body || {};
+
+    const multipartFiles = [];
+    if (req.file) multipartFiles.push(req.file);
+    if (req.files && Array.isArray(req.files.photos)) multipartFiles.push(...req.files.photos);
+    if (req.files && Array.isArray(req.files.photo)) multipartFiles.push(...req.files.photo);
+
+    const saved = [];
+    if (multipartFiles.length) {
+      const captions = Array.isArray(b.captions) ? b.captions : null;
+      multipartFiles.forEach((f, idx) => {
+        const cap = captions ? captions[idx] : (b.caption || '');
+        const p = jobInspections.saveInspectionPhoto({
+          jobCardId: id,
+          stage,
+          section,
+          buffer: f.buffer,
+          filename: f.originalname,
+          mimeType: f.mimetype,
+          caption: cap,
+          userId: req.user.id,
+        });
+        saved.push(p);
+      });
+    } else if (Array.isArray(b.photos) && b.photos.length) {
+      for (const item of b.photos) {
+        if (!item) continue;
+        const p = jobInspections.saveInspectionPhoto({
+          jobCardId: id,
+          stage,
+          section,
+          dataUrl: item.dataUrl || item.data_url || item.image || item.photo,
+          filename: item.filename || item.file_name || 'inspection.jpg',
+          mimeType: item.mimeType || item.mime_type || '',
+          caption: item.caption || b.caption || '',
+          userId: req.user.id,
+        });
+        saved.push(p);
+      }
+    } else if (b.dataUrl || b.data_url || b.image || b.photo) {
+      const p = jobInspections.saveInspectionPhoto({
+        jobCardId: id,
+        stage,
+        section,
+        dataUrl: b.dataUrl || b.data_url || b.image || b.photo,
+        filename: b.filename || b.file_name || 'inspection.jpg',
+        mimeType: b.mimeType || b.mime_type || '',
+        caption: b.caption || '',
+        userId: req.user.id,
+      });
+      saved.push(p);
+    } else {
+      return res.status(400).json({ error: 'Please select or capture at least one photo.' });
+    }
+
+    audit.record({
+      userId: req.user.id,
+      entity: 'job_card_inspection',
+      entityId: id,
+      action: 'upload_photo',
+      after: { stage: String(stage).toUpperCase(), section: String(section).toUpperCase(), count: saved.length },
+    });
+    emitter.emit('job_updated', { job_id: id, action: 'inspection_photo_uploaded', stage, section });
+    const job = loadJob(id);
+    const inspections = jobInspections.getJobInspectionData(id, { job, readOnly: false });
+    res.status(201).json({ ok: true, photos: saved, photo: saved[0], inspections });
+  })
+);
+
+router.put(
+  '/:id/inspections/:stage/:section/notes',
+  requireAuth,
+  requireCap(...INSPECTION_WRITE_CAPS),
+  mustOwn,
+  asyncHandler((req, res) => {
+    const id = toInt(req.params.id);
+    const { stage, section } = req.params;
+    const notes = (req.body && (req.body.notes ?? req.body.remarks)) || '';
+    const record = jobInspections.saveSectionNotes({
+      jobCardId: id,
+      stage,
+      section,
+      notes,
+      userId: req.user.id,
+    });
+    audit.record({
+      userId: req.user.id,
+      entity: 'job_card_inspection',
+      entityId: id,
+      action: 'save_notes',
+      after: { stage: record.stage, section: record.section },
+    });
+    emitter.emit('job_updated', { job_id: id, action: 'inspection_notes_updated', stage: record.stage, section: record.section });
+    const job = loadJob(id);
+    const inspections = jobInspections.getJobInspectionData(id, { job, readOnly: false });
+    res.json({ ok: true, record, inspections });
+  })
+);
+
+router.patch(
+  '/:id/inspections/photos/:photoId',
+  requireAuth,
+  requireCap(...INSPECTION_WRITE_CAPS),
+  mustOwn,
+  asyncHandler((req, res) => {
+    const id = toInt(req.params.id);
+    const photoId = toInt(req.params.photoId);
+    const caption = (req.body && req.body.caption) || '';
+    const photo = jobInspections.updatePhotoCaption({ jobCardId: id, photoId, caption });
+    audit.record({
+      userId: req.user.id,
+      entity: 'job_card_inspection_photo',
+      entityId: photoId,
+      action: 'update_caption',
+      after: { job_card_id: id, caption: photo.caption },
+    });
+    res.json({ ok: true, photo });
+  })
+);
+
+router.post(
+  '/:id/inspections/photos/:photoId/retake',
+  requireAuth,
+  requireCap(...INSPECTION_WRITE_CAPS),
+  mustOwn,
+  parseInspectionMultipart('photo'),
+  asyncHandler((req, res) => {
+    const id = toInt(req.params.id);
+    const photoId = toInt(req.params.photoId);
+    const b = req.body || {};
+    const f = req.file || (req.files && ((req.files.photo && req.files.photo[0]) || (req.files.photos && req.files.photos[0]))) || null;
+
+    if (!f && !(b.dataUrl || b.data_url || b.image || b.photo)) {
+      return res.status(400).json({ error: 'Please capture or choose a replacement photo.' });
+    }
+
+    const updated = jobInspections.retakeInspectionPhoto({
+      jobCardId: id,
+      photoId,
+      buffer: f ? f.buffer : null,
+      dataUrl: f ? null : (b.dataUrl || b.data_url || b.image || b.photo),
+      filename: f ? f.originalname : (b.filename || b.file_name || 'retake.jpg'),
+      mimeType: f ? f.mimetype : (b.mimeType || b.mime_type || ''),
+      caption: b.caption !== undefined ? b.caption : undefined,
+      userId: req.user.id,
+    });
+
+    audit.record({
+      userId: req.user.id,
+      entity: 'job_card_inspection_photo',
+      entityId: photoId,
+      action: 'retake_photo',
+      after: { job_card_id: id, stage: updated.stage, section: updated.section },
+    });
+    emitter.emit('job_updated', { job_id: id, action: 'inspection_photo_retaken', photo_id: photoId });
+    const job = loadJob(id);
+    const inspections = jobInspections.getJobInspectionData(id, { job, readOnly: false });
+    res.json({ ok: true, photo: updated, inspections });
+  })
+);
+
+router.delete(
+  '/:id/inspections/photos/:photoId',
+  requireAuth,
+  requireCap(...INSPECTION_WRITE_CAPS),
+  mustOwn,
+  asyncHandler((req, res) => {
+    const id = toInt(req.params.id);
+    const photoId = toInt(req.params.photoId);
+    const out = jobInspections.deleteInspectionPhoto({ jobCardId: id, photoId });
+    audit.record({
+      userId: req.user.id,
+      entity: 'job_card_inspection_photo',
+      entityId: photoId,
+      action: 'delete_photo',
+      after: { job_card_id: id, stage: out.stage, section: out.section },
+    });
+    emitter.emit('job_updated', { job_id: id, action: 'inspection_photo_deleted', photo_id: photoId });
+    const job = loadJob(id);
+    const inspections = jobInspections.getJobInspectionData(id, { job, readOnly: false });
+    res.json({ ...out, inspections });
   })
 );
 

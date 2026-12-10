@@ -13,6 +13,7 @@ const monthlyReport = require('../lib/monthly_cost_report');
 const mechanics = require('../lib/mechanics');
 const lubricants = require('../lib/lubricants');
 const scope = require('../lib/scope');
+const audit = require('../lib/audit');
 
 const { requireModule, requireView } = require('../lib/permissions');
 
@@ -134,6 +135,13 @@ router.get('/dashboard', asyncHandler((req, res) => {
   // cost by project, the stock and warranty warnings and the whole attention summary.
   const sees = (section) => permissions.meets(permissions.effectiveLevel(req.user, section), 'view');
   const seesJobs = sees('jobs');
+  const isAdm = req.user && Array.isArray(req.user.roles) && req.user.roles.includes('admin');
+  let hydraulic_summary = null;
+  if (config.hydraulicEnabled && (isAdm || (sees('hydraulic') && (hasCap(req.user, 'hydraulic.view') || hasCap(req.user, 'hydraulic.report.operational'))))) {
+    try {
+      hydraulic_summary = require('../hydraulic/assetBridge').getExecutiveSummary();
+    } catch (_) {}
+  }
   res.json({
     jobs_by_status: seesJobs ? jobs_by_status : [],
     awaiting_price: seesJobs ? awaiting : [],
@@ -146,13 +154,15 @@ router.get('/dashboard', asyncHandler((req, res) => {
     ready_to_close,
     attendance_today,
     field_down,
+    hydraulic_summary,
     // Step 2b: your own workshops' counts, like the job figures above.
     needs_attention: sees('attention') ? intelligence.needsAttentionSummary({ ws: require('../lib/scope').reach(req.user) }) : {},
   });
 }));
 
 // Consolidated project cost rollup across all projects
-router.get('/cost/by-project', requireModule('reports'), asyncHandler((req, res) => {
+router.get('/cost/by-project', requireModule('reports'), asyncHandler((req, res, next) => {
+  if (req.query.format === 'xlsx') return next();
   res.json(costing.projectsCostSummary({ ws: reportWs(req) }));
 }));
 
@@ -161,16 +171,24 @@ router.get('/service-due', requireModule('service_plan'), asyncHandler((_req, re
 
 // Step 2b: the anomalies and checks are each workshop's own (head office: all, or the one picked).
 // The service plan above stays the fleet's — the vehicles move between workshops.
-router.get('/anomalies', requireModule('attention'), asyncHandler((req, res) => res.json({
-  unusual_consumption: intelligence.unusualConsumption(undefined, { ws: reportWs(req) }),
-  duplicate_mrn: intelligence.duplicateMrn({ ws: reportWs(req) }),
-  grn_price_spikes: intelligence.grnPriceSpikes(undefined, { ws: reportWs(req) }),
-  thresholds: {
-    consumption_factor: config.anomalyConsumptionFactor,
-    price_spike_factor: config.anomalyPriceSpikeFactor,
-    note: 'Thresholds are business calls — set ANOMALY_CONSUMPTION_FACTOR / ANOMALY_PRICE_SPIKE_FACTOR in .env',
-  },
-})));
+router.get('/anomalies', requireModule('attention'), asyncHandler((req, res) => {
+  const isAdm = req.user && Array.isArray(req.user.roles) && req.user.roles.includes('admin');
+  const permissions = require('../lib/permissions');
+  const seesHyd = isAdm
+    || permissions.meets(permissions.effectiveLevel(req.user, 'hydraulic'), 'view')
+    || hasCap(req.user, 'hydraulic.view');
+  res.json({
+    unusual_consumption: intelligence.unusualConsumption(undefined, { ws: reportWs(req) }),
+    duplicate_mrn: intelligence.duplicateMrn({ ws: reportWs(req) }),
+    grn_price_spikes: intelligence.grnPriceSpikes(undefined, { ws: reportWs(req) }),
+    hydraulic: (config.hydraulicEnabled && seesHyd) ? intelligence.hydraulicAttentionDetails() : null,
+    thresholds: {
+      consumption_factor: config.anomalyConsumptionFactor,
+      price_spike_factor: config.anomalyPriceSpikeFactor,
+      note: 'Thresholds are business calls — set ANOMALY_CONSUMPTION_FACTOR / ANOMALY_PRICE_SPIKE_FACTOR in .env',
+    },
+  });
+}));
 
 router.get('/integrity', requireModule('attention'), asyncHandler((req, res) => res.json(intelligence.integrityCheck({ ws: reportWs(req) }))));
 
@@ -351,7 +369,8 @@ function jobReport(id) {
     unpriced: received.filter((g) => g.unit_price == null).length,
     outside_labour: r2(dailyWork.reduce((s, w) => s + (Number(w.outside_labour) || 0), 0)),
   };
-  return { job, requested, received, dailyWork, parts, oil, general, totals };
+  const inspections = require('../lib/job_inspections').getJobInspectionData(id, { job, readOnly: true });
+  return { job, requested, received, dailyWork, parts, oil, general, totals, inspections };
 }
 
 router.get('/job/:id/report', requireView('jobs', 'reports'), asyncHandler((req, res) => {
@@ -389,10 +408,19 @@ router.get('/job/:id/report.html', requireView('jobs', 'reports'), asyncHandler(
   .hdr span{color:#555;font-size:10px;text-transform:uppercase;letter-spacing:.05em}
   .tot{display:flex;gap:0;flex-wrap:wrap;border:1px solid #000;margin:8px 0}
   .tot div{padding:6px 10px;border-right:1px solid #ccc;min-width:110px} .tot b{display:block;font-size:14px}
+  .insp-badge{display:inline-block;padding:2px 7px;border-radius:10px;font-size:10px;font-weight:700;border:1px solid #999;margin-right:6px}
+  .insp-done{background:#dcfce7;color:#166534;border-color:#86efac}
+  .insp-pend{background:#fef3c7;color:#92400e;border-color:#fcd34d}
+  .insp-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:6px}
+  .insp-thumbs{display:flex;flex-wrap:wrap;gap:6px;margin-top:4px}
+  .insp-thumb{width:115px;border:1px solid #ccc;border-radius:4px;overflow:hidden;background:#fafafa;page-break-inside:avoid}
+  .insp-thumb img{width:100%;height:78px;object-fit:cover;display:block}
+  .insp-thumb-meta{font-size:9px;color:#444;padding:3px 4px;line-height:1.25}
+  .insp-sec-box{border:1px solid #bbb;border-radius:4px;padding:6px 8px;margin-bottom:8px;page-break-inside:avoid}
   button{padding:8px 14px;font-size:14px;margin:10px 0;cursor:pointer}
   @media print{.noprint{display:none}}
 </style></head><body>
-<button class="noprint" onclick="window.print()">🖨 Print / Save as PDF</button>
+<button class="noprint" data-print>🖨 Print / Save as PDF</button><script src="/js/dom-actions.js"></script>
 <h1>Edward &amp; Christie (Pvt) Ltd — Job Report</h1>
 <div class="sub">Job <b>${esc(j.job_no)}</b> · ${esc(veh)}${j.asset_type ? ' · ' + esc(j.asset_type) : ''}${j.project_name ? ' · ' + esc(j.project_name) : ''}</div>
 <div class="hdr">
@@ -429,6 +457,45 @@ ${s.general.length ? sect(5, 'General / store items issued',
   [{ h: 'Date' }, { h: 'Item' }, { h: 'Qty', num: true }, { h: 'Value', num: true }],
   s.general.map((g) => `<tr><td>${d(g.txn_date)}</td><td>${esc(g.item_name)}</td><td class="num">${Math.abs(Number(g.qty) || 0)}</td><td class="num">${m(Math.abs(Number(g.qty) || 0) * (Number(g.unit_price) || 0))}</td></tr>`).join(''), '') : ''}
 
+${(() => {
+  const insp = s.inspections;
+  if (!insp) return '';
+  const bf = insp.stages.BEFORE_WORK;
+  const af = insp.stages.AFTER_WORK;
+  const activeSections = (insp.section_definitions || []).filter((sec) => {
+    const bSec = bf.sections[sec.key];
+    const aSec = af.sections[sec.key];
+    return (bSec && (bSec.photo_count > 0 || bSec.notes)) || (aSec && (aSec.photo_count > 0 || aSec.notes));
+  });
+  if (!activeSections.length && insp.total_photos === 0) return '';
+  const renderStageCol = (title, secData) => `<div>
+    <div style="font-weight:700;font-size:11px;color:#333;border-bottom:1px solid #ddd;padding-bottom:2px;margin-bottom:4px">${esc(title)} (${secData.photo_count} photo${secData.photo_count === 1 ? '' : 's'})</div>
+    ${secData.notes ? `<div style="font-size:10.5px;margin-bottom:4px;color:#222"><b>Remarks:</b> ${esc(secData.notes)}</div>` : ''}
+    ${secData.photos.length
+      ? `<div class="insp-thumbs">${secData.photos.map((p) => `<div class="insp-thumb">
+          <img src="${esc(p.image_url)}" alt="${esc(p.caption || secData.label)}">
+          <div class="insp-thumb-meta">
+            ${p.caption ? `<div><b>${esc(p.caption)}</b></div>` : ''}
+            <div>${esc(p.uploaded_by_name || '')}</div>
+            <div>${esc(String(p.created_at || '').slice(0, 16).replace('T', ' '))}</div>
+          </div>
+        </div>`).join('')}</div>`
+      : '<div style="font-size:10.5px;color:#777">No photos recorded</div>'}
+  </div>`;
+  return `<h2>6. Vehicle Photo Inspection Summary (Before &amp; After Work)</h2>
+    <div style="margin-bottom:8px">
+      <span class="insp-badge ${bf.status === 'DONE' ? 'insp-done' : 'insp-pend'}">Before Inspection: ${esc(bf.status_label)} (${bf.photo_count} photo${bf.photo_count === 1 ? '' : 's'})</span>
+      <span class="insp-badge ${af.status === 'DONE' ? 'insp-done' : 'insp-pend'}">After Inspection: ${esc(af.status_label)} (${af.photo_count} photo${af.photo_count === 1 ? '' : 's'})</span>
+    </div>
+    ${activeSections.map((sec) => `<div class="insp-sec-box">
+      <div style="font-weight:700;font-size:11.5px;margin-bottom:4px">${esc(sec.label)} <span style="font-weight:400;color:#666">— ${esc(sec.hint)}</span></div>
+      <div class="insp-grid">
+        ${renderStageCol('Before Work', bf.sections[sec.key])}
+        ${renderStageCol('After Work', af.sections[sec.key])}
+      </div>
+    </div>`).join('')}`;
+})()}
+
 <h2>Cost summary</h2>
 <div class="tot">
   <div><span>Labour</span><b>${m(t.labour_cost)}</b></div>
@@ -456,6 +523,232 @@ ${s.general.length ? sect(5, 'General / store items issued',
 // received, and the work done. ?detail=0 gives the one-line-per-job summary only.
 // Current-era jobs (2026 onward — the older imported history is excluded), newest attended
 // first. `from` is optional: give one to show only jobs touched on/after that date.
+function batchJobReports(rows) {
+  if (!rows.length) return [];
+  const idsJson = JSON.stringify(rows.map((r) => r.id));
+  const byJob = (arr) => {
+    const m = new Map();
+    for (const x of arr) {
+      let list = m.get(x.job_id);
+      if (!list) { list = []; m.set(x.job_id, list); }
+      list.push(x);
+    }
+    return m;
+  };
+
+  const dailyAll = all(
+    `SELECT job_id, work_date, mechanic, description, hours, is_external, external_value, outside_labour, travel
+       FROM job_daily_work
+      WHERE job_id IN (SELECT value FROM json_each(?))
+      ORDER BY work_date, id`,
+    idsJson
+  );
+  const partsAll = all(
+    `SELECT * FROM job_parts WHERE job_id IN (SELECT value FROM json_each(?))`,
+    idsJson
+  );
+  const oilAll = all(
+    `SELECT sl.job_id, sl.product_id, sl.txn_date, sl.qty, sl.unit_price, sl.voided, pr.name AS product_name, pr.unit
+       FROM stock_ledger sl JOIN products pr ON pr.id = sl.product_id
+      WHERE sl.job_id IN (SELECT value FROM json_each(?)) AND sl.kind = 'issue'
+      ORDER BY sl.txn_date`,
+    idsJson
+  );
+  const genAll = all(
+    `SELECT t.job_id, t.txn_date, t.qty, t.unit_price, t.source_issue_id, si.name AS item_name, si.unit_cost
+       FROM general_item_txns t LEFT JOIN store_items si ON si.id = t.store_item_id
+      WHERE t.job_id IN (SELECT value FROM json_each(?)) AND t.txn_type = 'issue'
+      ORDER BY t.txn_date`,
+    idsJson
+  );
+  const requestedAll = all(
+    `SELECT DISTINCT sub.job_id, ml.id, m.mrn_no, m.req_date, ml.description, ml.category, ml.qty,
+            COALESCE(ml.qty_received,0) AS qty_received, (ml.qty - COALESCE(ml.qty_received,0)) AS pending,
+            COALESCE(ml.purchase_source, m.purchase_source,
+                     (SELECT g.purchase_source_norm FROM grn g
+                       WHERE g.mrn_line_id = ml.id AND g.purchase_source_norm IS NOT NULL LIMIT 1)) AS source
+       FROM (
+         SELECT m.job_id AS job_id, ml.id AS ml_id
+           FROM mrn_lines ml JOIN mrn m ON m.id = ml.mrn_id
+          WHERE m.job_id IN (SELECT value FROM json_each(?))
+         UNION
+         SELECT jp.job_id AS job_id, jp.mrn_line_id AS ml_id
+           FROM job_parts jp
+          WHERE jp.job_id IN (SELECT value FROM json_each(?)) AND jp.mrn_line_id IS NOT NULL
+       ) sub
+       JOIN mrn_lines ml ON ml.id = sub.ml_id
+       JOIN mrn m ON m.id = ml.mrn_id
+      ORDER BY m.req_date, m.mrn_no, ml.id`,
+    idsJson, idsJson
+  );
+  const receivedAll = all(
+    `SELECT DISTINCT sub.job_id, g.id, g.grn_no, g.description, g.qty, g.unit_price, g.supplier, g.invoice_no,
+            g.delivery_date, COALESCE(g.purchase_source_norm, ml.purchase_source, m.purchase_source) AS source,
+            m.mrn_no
+       FROM (
+         SELECT m.job_id AS job_id, g.id AS g_id
+           FROM grn g JOIN mrn m ON m.id = g.mrn_id
+          WHERE m.job_id IN (SELECT value FROM json_each(?))
+         UNION
+         SELECT jp.job_id AS job_id, jp.source_id AS g_id
+           FROM job_parts jp
+          WHERE jp.job_id IN (SELECT value FROM json_each(?)) AND jp.source_type = 'grn' AND jp.source_id IS NOT NULL
+       ) sub
+       JOIN grn g ON g.id = sub.g_id
+       LEFT JOIN mrn m ON m.id = g.mrn_id
+       LEFT JOIN mrn_lines ml ON ml.id = g.mrn_line_id
+      ORDER BY g.delivery_date, g.id`,
+    idsJson, idsJson
+  );
+
+  const ccomMap = new Map();
+  try {
+    for (const c of all(
+      `SELECT orq.repair_job_id AS job_id, COALESCE(SUM(ocl.amount), 0) AS ccom_cost
+         FROM outsourcing_cost_links ocl
+         JOIN outsourcing_requests orq ON orq.id = ocl.request_id
+        WHERE orq.repair_job_id IN (SELECT value FROM json_each(?)) AND ocl.posted_to_parent = 1
+        GROUP BY orq.repair_job_id`,
+      idsJson
+    )) {
+      ccomMap.set(c.job_id, Number(c.ccom_cost) || 0);
+    }
+  } catch (_) {}
+
+  const dailyMap = byJob(dailyAll);
+  const partsMap = byJob(partsAll);
+  const oilMap = byJob(oilAll);
+  const genMap = byJob(genAll);
+  const reqMap = byJob(requestedAll);
+  const recvMap = byJob(receivedAll);
+
+  const rateMemo = new Map();
+  const prodPriceMemo = new Map();
+  const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+  const today = new Date().toISOString().slice(0, 10);
+
+  return rows.map((j) => {
+    const requested = reqMap.get(j.id) || [];
+    const received = recvMap.get(j.id) || [];
+    const dailyWork = dailyMap.get(j.id) || [];
+    const parts = partsMap.get(j.id) || [];
+    const oilRaw = oilMap.get(j.id) || [];
+    const oil = oilRaw.filter((sl) => !sl.voided);
+    const general = genMap.get(j.id) || [];
+
+    let cost;
+    if (j.type === 'fabrication') {
+      cost = costing.reconciledCost(j.id);
+    } else {
+      const jobDate = (j.requested_at || today).slice(0, 10);
+      const labourLines = [];
+      let labour = 0;
+      if (j.type === 'service') {
+        labour = j.flat_labour != null ? j.flat_labour : 0;
+        if (j.flat_labour != null) {
+          labourLines.push({ mechanic: '(service flat charge)', hours: 0, rate: null, amount: j.flat_labour, work_date: jobDate, flat: true });
+        }
+      } else {
+        for (const w of dailyWork) {
+          if (w.is_external) continue;
+          const wd = (w.work_date || jobDate).slice(0, 10);
+          const hrs = w.hours || 0;
+          const names = mechanics.splitMechanics(w.mechanic);
+          if (!names.length) { labourLines.push({ mechanic: w.mechanic, hours: hrs, rate: null, amount: 0, work_date: w.work_date }); continue; }
+          for (const nm of names) {
+            const rk = `${nm}|${wd}`;
+            let rate = rateMemo.get(rk);
+            if (rate === undefined) {
+              rate = costing.labourRateFor(nm, wd);
+              rateMemo.set(rk, rate);
+            }
+            const amount = rate != null ? hrs * rate : 0;
+            labour += amount;
+            labourLines.push({ mechanic: nm, hours: hrs, rate, amount, work_date: w.work_date, travel: !!w.travel });
+          }
+        }
+      }
+
+      let material = 0;
+      let outside = 0;
+      const lubeParts = [];
+      const issuePartIds = new Set();
+      for (const p of parts) {
+        if (p.source_type === 'issue' && p.source_id != null) issuePartIds.add(p.source_id);
+        if (p.unit_price == null) continue;
+        if (lubricants.isLubricant(p.description, (p.created_at || jobDate || '').slice(0, 10))) { lubeParts.push(p); continue; }
+        material += (p.qty || 0) * p.unit_price;
+        if (p.is_external_repair || p.source_type === 'external') outside += (p.qty || 0) * p.unit_price;
+      }
+
+      let oilCost = 0;
+      for (const p of lubeParts) oilCost += (p.qty || 0) * p.unit_price;
+      for (const l of oilRaw) {
+        const qty = Math.abs(l.qty || 0);
+        let price = l.unit_price;
+        if (price == null) {
+          const od = (l.txn_date || jobDate).slice(0, 10);
+          const pk = `${l.product_id}|${od}`;
+          price = prodPriceMemo.get(pk);
+          if (price === undefined) {
+            price = costing.productPriceOn(l.product_id, od);
+            prodPriceMemo.set(pk, price);
+          }
+        }
+        if (price != null) oilCost += qty * price;
+      }
+
+      let generalCost = 0;
+      for (const g of general) {
+        if (g.source_issue_id != null && issuePartIds.has(g.source_issue_id)) continue;
+        const price = (g.unit_price != null && g.unit_price > 0) ? g.unit_price : (g.unit_cost || 0);
+        generalCost += Math.abs(g.qty || 0) * price;
+      }
+
+      const fieldCost = j.field && j.field_km > 0 && j.field_km_rate != null ? j.field_km * j.field_km_rate : 0;
+      const ccomCost = ccomMap.get(j.id) || 0;
+      const computedTotal = round2(labour + material + oilCost + generalCost + fieldCost + ccomCost);
+
+      let storedTotal = computedTotal;
+      if (j.is_historical) {
+        if (j.recorded_cost != null && j.recorded_cost > 0) storedTotal = j.recorded_cost;
+        else storedTotal = computedTotal > 0 ? computedTotal : (j.total_cost || 0);
+      }
+
+      const travel = labourLines.filter((l) => l.travel);
+      const travelHours = round2(dailyWork.reduce((s, w) => s + (!w.is_external && w.travel ? (w.hours || 0) : 0), 0));
+      const otherCost = round2(storedTotal - (computedTotal - fieldCost));
+      cost = {
+        labour_cost: round2(labour),
+        material_cost: round2(material),
+        outside_cost: round2(outside),
+        oil_cost: round2(oilCost),
+        general_cost: round2(generalCost),
+        external_cost: round2(ccomCost),
+        field_cost: round2(fieldCost),
+        travel_hours: travelHours,
+        travel_cost: round2(travel.reduce((t, l) => t + (l.amount || 0), 0)),
+        other_cost: otherCost,
+        total_cost: storedTotal,
+        labourLines,
+      };
+    }
+
+    const totals = {
+      ...cost,
+      hours: r2(dailyWork.reduce((s, w) => s + (Number(w.hours) || 0), 0)),
+      requested_lines: requested.length,
+      requested_qty: r2(requested.reduce((s, r) => s + (Number(r.qty) || 0), 0)),
+      received_qty: r2(requested.reduce((s, r) => s + (Number(r.qty_received) || 0), 0)),
+      pending_qty: r2(requested.reduce((s, r) => s + Math.max(0, Number(r.pending) || 0), 0)),
+      received_value: r2(received.reduce((s, g) => s + (Number(g.qty) || 0) * (Number(g.unit_price) || 0), 0)),
+      unpriced: received.filter((g) => g.unit_price == null).length,
+      outside_labour: r2(dailyWork.reduce((s, w) => s + (Number(w.outside_labour) || 0), 0)),
+    };
+    return { ...j, detail: { job: j, requested, received, dailyWork, parts, oil, general, totals } };
+  });
+}
+
 function jobsAttended(from, to, ws = null) {
   const params = [];
   let window = '';
@@ -470,6 +763,7 @@ function jobsAttended(from, to, ws = null) {
 
   const rows = all(
     `SELECT j.id, j.job_no, j.status, j.type, j.description, j.requested_at, j.completed_at,
+            j.flat_labour, j.field, j.field_km, j.field_km_rate, j.is_historical, j.recorded_cost, j.total_cost,
             a.registration AS asset_reg, a.code AS asset_code, a.ec_code AS asset_ec, a.type AS asset_type,
             p.name AS project_name,
             (SELECT MAX(w.work_date) FROM job_daily_work w WHERE w.job_id = j.id) AS last_work
@@ -481,7 +775,7 @@ function jobsAttended(from, to, ws = null) {
                last_work DESC,                                        -- …newest attended at the top
                substr(COALESCE(j.completed_at, j.requested_at, j.created_at),1,10) DESC,
                j.id DESC`, ...params);
-  return rows.map((r) => ({ ...r, detail: jobReport(r.id) }));
+  return batchJobReports(rows);
 }
 
 // ---- Ongoing jobs watchlist (delay points) ---------------------------------
@@ -647,7 +941,7 @@ router.get('/ongoing-jobs.html', requireModule('reports', 'view'), asyncHandler(
   button{padding:8px 14px;font-size:14px;margin:10px 0;cursor:pointer}
   @media print{.noprint{display:none}}
 </style></head><body>
-<button class="noprint" onclick="window.print()">🖨 Print / Save as PDF</button>
+<button class="noprint" data-print>🖨 Print / Save as PDF</button><script src="/js/dom-actions.js"></script>
 <h1>Edward &amp; Christie (Pvt) Ltd — Ongoing Jobs &amp; Delay Points${esc(wsTitle(ws))}</h1>
 <div class="sub">All jobs still open, raised since <b>${esc(cut)}</b> (last ${months} months) · as at ${esc(today)} · ${jobs.length} job(s) · older never-closed jobs excluded</div>
 <div class="tot">
@@ -750,7 +1044,7 @@ router.get('/jobs-summary.html', requireModule('reports', 'view'), asyncHandler(
   button{padding:8px 14px;font-size:14px;margin:10px 0;cursor:pointer}
   @media print{.noprint{display:none}}
 </style></head><body>
-<button class="noprint" onclick="window.print()">🖨 Print / Save as PDF</button>
+<button class="noprint" data-print>🖨 Print / Save as PDF</button><script src="/js/dom-actions.js"></script>
 <h1>Edward &amp; Christie (Pvt) Ltd — Jobs Attended${esc(wsTitle(ws))}</h1>
 <div class="sub">${from ? 'From <b>' + esc(from) + '</b>' + (to ? ' to <b>' + esc(to) + '</b>' : ' onward') : 'All current jobs (2026 onward)'} · ${jobs.length} job(s) · most recently attended first</div>
 <div class="tot">
@@ -813,7 +1107,7 @@ router.get('/job/:id/costsheet.html', canViewJobCost, asyncHandler((req, res) =>
   @media print{.noprint{display:none}}
   button{padding:8px 14px;font-size:14px;cursor:pointer;margin-bottom:12px}
 </style></head><body>
-<button class="noprint" onclick="window.print()">Print / Save PDF</button>
+<button class="noprint" data-print>Print / Save PDF</button><script src="/js/dom-actions.js"></script>
 <h1>Job Cost Sheet — ${esc(s.job.job_no)}</h1>
 <div class="meta">
   <b>Asset:</b> ${esc(s.asset_code || '—')} &nbsp; <b>Project:</b> ${esc(s.job.project_name || '—')} &nbsp;
@@ -1117,7 +1411,7 @@ router.get('/daily-progress/print.html', requireModule('daily_progress'), asyncH
   button { padding:8px 14px; font-size:14px; margin:10px 0; cursor:pointer; }
   @media print { .noprint { display:none; } }
 </style></head><body>
-<button class="noprint" onclick="window.print()">🖨 Print / Save as PDF</button>
+<button class="noprint" data-print>🖨 Print / Save as PDF</button><script src="/js/dom-actions.js"></script>
 <h1>Edward &amp; Christie (Pvt) Ltd — Daily Report${wsName ? ` · ${esc(wsName)}` : ''}</h1>
 <div class="sub">Date: <b>${esc(date)}</b> · ${t.jobs} job(s) worked · ${t.hours} mechanic-hours</div>
 <div class="tot">
@@ -1189,8 +1483,25 @@ function assetTeardown(id, ws = null) {
        FROM job_labour jl JOIN job_cards j ON j.id = jl.job_id
       WHERE j.asset_id = ? AND jl.mechanic IS NOT NULL${inWs}
       GROUP BY jl.mechanic ORDER BY amount DESC LIMIT 10`, id);
-  return { asset, buckets, jobs, parts, mechanics, workshop_id: ws };
+
+  // Add Finance-verified lifetime Hydraulic Hose Shop cost bucket (when not filtered to another workshop)
+  let hydraulicHose = { verified_total: 0, verified_count: 0, pending_total: 0, pending_count: 0, total: 0, count: 0 };
+  try {
+    if (config.hydraulicEnabled) {
+      const hydBridge = require('../hydraulic/assetBridge');
+      hydraulicHose = hydBridge.getInternalCostsForAsset(id);
+    }
+  } catch (_) {}
+  const hydVerified = Math.round((Number(hydraulicHose.verified_total) || 0) * 100) / 100;
+  buckets.hydraulic_hose = hydVerified;
+  buckets.hydraulic_hose_pending = Math.round((Number(hydraulicHose.pending_total) || 0) * 100) / 100;
+  buckets.total = Math.round(((Number(buckets.total) || 0) + hydVerified) * 100) / 100;
+
+  return { asset, buckets, jobs, parts, mechanics, hydraulicHose, workshop_id: ws };
 }
+
+// Stage 1 Upgraded Cost Teardown APIs (/api/reports/teardown/summary, /vehicle/:id, /periods, /sections)
+router.use('/teardown', require('./cost_teardown'));
 
 router.get('/teardown/asset/:id', requireModule('cost_teardown'), asyncHandler((req, res) => {
   const t = assetTeardown(toInt(req.params.id), reportWs(req));
@@ -1215,11 +1526,11 @@ router.get('/teardown/asset/:id/print.html', requireModule('cost_teardown'), asy
   td.num, th.num { text-align:right; } button { padding:8px 14px; font-size:14px; margin:10px 0; cursor:pointer; }
   @media print { .noprint { display:none; } }
 </style></head><body>
-<button class="noprint" onclick="window.print()">🖨 Print / Save as PDF</button>
+<button class="noprint" data-print>🖨 Print / Save as PDF</button><script src="/js/dom-actions.js"></script>
 <h1>Edward &amp; Christie (Pvt) Ltd — Cost Teardown${esc(wsTitle(t.workshop_id))}</h1>
 <div class="sub">Vehicle: <b>${esc(veh)}</b> · ${esc([t.asset.brand, t.asset.type].filter(Boolean).join(' '))} · ${b.jobs} job(s) · lifetime <b>${m(b.total)}</b></div>
 <table><thead><tr><th>Cost bucket</th><th class="num">Amount</th><th class="num">Share</th></tr></thead><tbody>
-  ${bucketRow('Labour', b.labour)}${bucketRow('Material', b.material)}${bucketRow('Oil &amp; Lube', b.oil)}${bucketRow('General', b.general)}${bucketRow('External repair', b.external)}${bucketRow('Other', b.other)}
+  ${bucketRow('Labour', b.labour)}${bucketRow('Material', b.material)}${bucketRow('Oil &amp; Lube', b.oil)}${bucketRow('General', b.general)}${bucketRow('External repair', b.external)}${b.hydraulic_hose ? bucketRow('Hydraulic Hose Shop (Verified)', b.hydraulic_hose) : ''}${bucketRow('Other', b.other)}
   <tr><td><b>Total</b></td><td class="num"><b>${m(b.total)}</b></td><td class="num">100%</td></tr></tbody></table>
 ${t.jobs.length ? `<h3>Jobs by cost</h3><table><thead><tr><th>Job No</th><th>Type</th><th class="num">Labour</th><th class="num">Material</th><th class="num">Oil</th><th class="num">External</th><th class="num">Total</th></tr></thead><tbody>${t.jobs.map((j) => `<tr><td>${esc(j.job_no)}</td><td>${esc(j.type)}</td><td class="num">${m(j.labour_cost)}</td><td class="num">${m(j.material_cost)}</td><td class="num">${m(j.oil_cost)}</td><td class="num">${m(j.external_cost)}</td><td class="num"><b>${m(j.total_cost)}</b></td></tr>`).join('')}</tbody></table>` : ''}
 ${t.parts.length ? `<h3>Top parts by value</h3><table><thead><tr><th>Part</th><th class="num">Lines</th><th class="num">Value</th></tr></thead><tbody>${t.parts.map((p) => `<tr><td>${esc(p.description)}</td><td class="num">${p.lines}</td><td class="num">${m(p.value)}</td></tr>`).join('')}</tbody></table>` : ''}
@@ -1530,6 +1841,12 @@ router.post('/monthly-inputs', requireAuth, canEditMonthlyInputs, asyncHandler((
         toNum(ln.amount1) || 0, toNum(ln.amount2) || 0, toNum(ln.amount3) || 0, s(ln.note));
     }
   });
+  audit.record({
+    userId: req.user && req.user.id,
+    entity: 'monthly_report_inputs',
+    action: 'replace',
+    after: { year, month, sheet, workshop_id: target, saved: lines.length },
+  });
   res.json({ ok: true, sheet, saved: lines.length, workshop_id: target });
 }));
 
@@ -1551,6 +1868,7 @@ router.post('/service-outside', requireAuth, canEditServiceOutside, asyncHandler
       saved++;
     }
   });
+  audit.record({ userId: req.user && req.user.id, entity: 'service_outside', action: 'update', after: { saved } });
   res.json({ ok: true, saved });
 }));
 
@@ -1680,7 +1998,7 @@ router.get('/monthly-repair-detail.html', requireAuth, requireModule('reports'),
   .grand table { width:auto; margin-left:auto; border-collapse:collapse; } .grand td { padding:3px 12px; } .grand .tot { font-size:15px; font-weight:bold; border-top:2px solid #333; }
   @media print { .noprint { display:none; } }
 </style></head><body>
-<button class="noprint" onclick="window.print()">🖨 Print / Save as PDF</button>
+<button class="noprint" data-print>🖨 Print / Save as PDF</button><script src="/js/dom-actions.js"></script>
 <h1>Edward &amp; Christie (Pvt) Ltd — ${wsName ? esc(wsName) : 'Badalgama W/S'}</h1>
 <div class="sub">Monthly Repair Detail — <b>${esc(period)}</b> · ${g.jobs} job(s)</div>
 ${closedHtml}
@@ -1773,6 +2091,7 @@ router.post('/repair-sections/sync-labour', requireCap('reports.repair_sections.
   if (!validPeriod(year, month)) return res.status(400).json({ error: 'year (YYYY) and month (1-12) are required' });
   const ym = `${year}-${String(month).padStart(2, '0')}`;
   mechanics.syncJobLabourForMonth(ym);
+  audit.record({ userId: req.user && req.user.id, entity: 'job_labour', action: 'sync_month', after: { ym } });
   res.json({ ok: true, message: `Re-synchronized labour for ${ym}` });
 }));
 
@@ -1784,7 +2103,7 @@ module.exports = router;
 // columns carry forward until the supervisor edits them.
 // ---------------------------------------------------------------------------
 const daily = require('../lib/daily_reports');
-const KINDS = ['pending_parts', 'job_summary', 'pending_price', 'day_tally'];
+const KINDS = ['pending_parts', 'job_summary', 'pending_price', 'day_tally', 'daily_cost'];
 const kindOf = (v) => (KINDS.includes(v) ? v : null);
 // The day tally is attendance: it follows the Daily Work section clearance, like /api/attendance.
 function mayReadKind(req, res, kind) {
@@ -1828,7 +2147,9 @@ router.post('/daily/:kind/save', requireAuth, asyncHandler((req, res) => {
   const kind = kindOf(req.params.kind);
   if (!kind) return res.status(404).json({ error: 'Unknown report' });
   if (!mayReadKind(req, res, kind)) return;
-  const snap = daily.snapshot(kind, { asOf: req.body && req.body.date, userId: req.user.id, ws: reportWs(req) });
+  const ws = reportWs(req);
+  const snap = daily.snapshot(kind, { asOf: req.body && req.body.date, userId: req.user.id, ws });
+  audit.record({ userId: req.user.id, entity: 'daily_report_snapshots', action: 'save', after: { kind, as_of: snap && snap.as_of, ws } });
   res.json({ ok: true, ...snap });
 }));
 
@@ -1850,7 +2171,7 @@ router.get('/daily/:kind/export.xlsx', requireAuth, asyncHandler(async (req, res
   const saved = date ? daily.readSnapshot(kind, date, ws) : null;
   const data = saved && !req.query.live ? saved.data : daily.build(kind, { asOf: date, ws });
   const wb = daily.workbookFor(kind, data);
-  const name = { pending_parts: 'Pending parts', pending_price: 'Pending price', day_tally: 'Day tally' }[kind] || 'Job report';
+  const name = { pending_parts: 'Pending parts', pending_price: 'Pending price', day_tally: 'Day tally', daily_cost: 'Daily Cost Report' }[kind] || 'Job report';
   res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
   res.setHeader('Content-Disposition', `attachment; filename="${name}${wsCode(ws)} ${data.as_of}.xlsx"`);
   await wb.xlsx.write(res);
@@ -1875,7 +2196,9 @@ router.put('/daily/job-summary/notes/:jobId', requireAuth,
            job_status = excluded.job_status, spare_parts = excluded.spare_parts,
            updated_at = datetime('now'), updated_by = excluded.updated_by`,
       id, clean(b.completed_repairs), clean(b.pending_repairs), clean(b.job_status), clean(b.spare_parts), req.user.id);
-    res.json({ ok: true, notes: get('SELECT * FROM job_summary_notes WHERE job_id = ?', id) });
+    const saved = get('SELECT * FROM job_summary_notes WHERE job_id = ?', id);
+    audit.record({ userId: req.user.id, entity: 'job_summary_notes', entityId: id, action: 'upsert', after: saved });
+    res.json({ ok: true, notes: saved });
   }));
 
 router.put('/daily/pending-parts/notes/:lineId', requireAuth,
@@ -1889,6 +2212,7 @@ router.put('/daily/pending-parts/notes/:lineId', requireAuth,
     run(`INSERT INTO pending_part_notes (mrn_line_id, remarks, updated_by) VALUES (?, ?, ?)
          ON CONFLICT(mrn_line_id) DO UPDATE SET remarks = excluded.remarks,
            updated_at = datetime('now'), updated_by = excluded.updated_by`, id, remarks, req.user.id);
+    audit.record({ userId: req.user.id, entity: 'pending_part_notes', entityId: id, action: 'upsert', after: { remarks } });
     res.json({ ok: true });
   }));
 
@@ -1908,6 +2232,7 @@ router.put('/daily/pending-price/notes/:grnId', requireAuth,
     run(`INSERT INTO receipt_price_notes (grn_id, remarks, updated_by) VALUES (?, ?, ?)
          ON CONFLICT(grn_id) DO UPDATE SET remarks = excluded.remarks,
            updated_at = datetime('now'), updated_by = excluded.updated_by`, id, remarks, req.user.id);
+    audit.record({ userId: req.user.id, entity: 'receipt_price_notes', entityId: id, action: 'upsert', after: { remarks } });
     res.json({ ok: true });
   }));
 
@@ -1956,4 +2281,28 @@ router.get('/request-delays/print.html', requireAuth, asyncHandler((req, res) =>
   const html = delayReport.renderRequestDelayPrintHtml(data, wsTitle(ws), req.query || {});
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
   res.send(html);
+}));
+
+// --- Monthly Overheads Management ---
+router.get('/overheads/:yearMonth', requireAuth, asyncHandler((req, res) => {
+  const permissions = require('../lib/permissions');
+  if (!req.user.roles?.includes('admin') && !permissions.meets(permissions.effectiveLevel(req.user, 'reports'), 'view')) {
+    return res.status(403).json({ error: 'Your account has no view access to reports' });
+  }
+  const ws = reportWs(req) || 1;
+  const ym = String(req.params.yearMonth || '').slice(0, 7);
+  const data = require('../lib/daily_cost').getOverheads(ws, ym);
+  res.json(data);
+}));
+
+router.post('/overheads', requireAuth, asyncHandler((req, res) => {
+  const permissions = require('../lib/permissions');
+  if (!req.user.roles?.includes('admin') && !permissions.meets(permissions.effectiveLevel(req.user, 'reports'), 'edit') && !hasCap(req.user, 'reports.monthly_cost.edit')) {
+    return res.status(403).json({ error: 'Permission denied: reports edit required to modify overheads.' });
+  }
+  const ws = toInt(req.body.workshop_id) || reportWs(req) || 1;
+  const ym = String(req.body.year_month || '').slice(0, 7);
+  const updated = require('../lib/daily_cost').saveOverheads(ws, ym, req.body, req.user.id);
+  audit.record({ userId: req.user.id, entity: 'workshop_monthly_overheads', action: 'upsert', after: { workshop_id: ws, year_month: ym } });
+  res.json({ ok: true, overheads: updated });
 }));

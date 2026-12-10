@@ -36,8 +36,11 @@ async function api(path, opts = {}) {
   }
   const method = (opts.method || 'GET').toUpperCase();
   const isRefPath = method === 'GET' && REF_CACHE_PATHS.has(path.split('?')[0]);
+  const refCacheKey = isRefPath
+    ? `${(typeof ME !== 'undefined' && ME && ME.storeLocationId) || '0'}::${path}`
+    : null;
   if (isRefPath) {
-    const hit = refCache.get(path);
+    const hit = refCache.get(refCacheKey);
     if (hit && Date.now() - hit.time < 60000) return JSON.parse(JSON.stringify(hit.data));
   }
   const baseUrl = (window.WORKSHOPONE_API_BASE || '').replace(/\/+$/, '');
@@ -73,7 +76,7 @@ async function api(path, opts = {}) {
     if (res.status === 428 && data && data.mfaSetupRequired && ME) { ME.mfaSetupRequired = true; forceMfaSetup(); }
     throw e;
   }
-  if (isRefPath) refCache.set(path, { time: Date.now(), data });
+  if (isRefPath) refCache.set(refCacheKey, { time: Date.now(), data });
   return data;
 }
 
@@ -119,7 +122,13 @@ function sessionEnded(message, { logout = false } = {}) {
   if (_sessionEnding) return;
   _sessionEnding = true;
   const w = document.getElementById('idle-warn'); if (w) w.remove();
-  const done = () => { live('disconnect'); ME = null; location.hash = ''; _sessionEnding = false; renderLogin(message); };
+  const done = () => {
+    if (typeof window.unmountHydraulicView === 'function') window.unmountHydraulicView();
+    try { window.dispatchEvent(new CustomEvent('wo:logout')); } catch (_) {}
+    live('disconnect'); ME = null; location.hash = ''; _sessionEnding = false;
+    if (window.WONav && typeof window.WONav.resetShell === 'function') window.WONav.resetShell();
+    renderLogin(message);
+  };
   if (!logout) return done();
   const base = (window.WORKSHOPONE_API_BASE || '').replace(/\/+$/, '');
   fetch(base + '/api/auth/logout', { method: 'POST', credentials: 'include' }).catch(() => {}).finally(done);
@@ -263,13 +272,8 @@ function loadChartJs(cb) {
       const s = document.createElement('script');
       s.src = '/js/chart.umd.min.js';
       s.onload = () => resolve(true);
-      s.onerror = () => {
-        const cdn = document.createElement('script');
-        cdn.src = 'https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js';
-        cdn.onload = () => resolve(true);
-        cdn.onerror = () => resolve(false);
-        document.head.appendChild(cdn);
-      };
+      // The bundled copy only: the Content-Security-Policy (script-src 'self') refuses a CDN.
+      s.onerror = () => resolve(false);
       document.head.appendChild(s);
     });
   }
@@ -329,7 +333,7 @@ function wireSignaturePad(root, id, savedUrl) {
 // data URL (kept small so it stores in the DB alongside the record), show a preview.
 function imageUploadHtml(id, existing) {
   return `<div class="imgup" id="${id}">
-    <div class="imgup-preview" style="margin:6px 0">${existing ? `<img src="${existing}" style="max-height:150px;max-width:100%;border:1px solid var(--border);border-radius:6px">` : '<span class="muted">No photo</span>'}</div>
+    <div class="imgup-preview" style="margin:6px 0">${existing ? `<img src="${esc(existing)}" style="max-height:150px;max-width:100%;border:1px solid var(--border);border-radius:6px">` : '<span class="muted">No photo</span>'}</div>
     <label class="btn sm" style="cursor:pointer;margin:0">📷 Choose photo<input type="file" accept="image/png,image/jpeg,image/webp" style="display:none"></label>
     <button type="button" class="btn sm" data-imgclear style="margin-left:6px">Remove</button>
   </div>`;
@@ -339,7 +343,7 @@ function wireImageUpload(root, id, existing) {
   const preview = qs('.imgup-preview', box);
   const fileInput = qs('input[type=file]', box);
   let dataUrl = existing || null;
-  const setPreview = () => { preview.innerHTML = dataUrl ? `<img src="${dataUrl}" style="max-height:150px;max-width:100%;border:1px solid var(--border);border-radius:6px">` : '<span class="muted">No photo</span>'; };
+  const setPreview = () => { preview.innerHTML = dataUrl ? `<img src="${esc(dataUrl)}" style="max-height:150px;max-width:100%;border:1px solid var(--border);border-radius:6px">` : '<span class="muted">No photo</span>'; };
   fileInput.onchange = (e) => {
     const file = e.target.files[0]; if (!file) return;
     const fr = new FileReader();
@@ -402,7 +406,7 @@ function wireMultiImage(root, id, existing) {
   const shots = (existing || []).slice(0, max);
   const draw = () => {
     grid.innerHTML = shots.length ? shots.map((p, i) => `<div style="position:relative">
-        <img src="${p}" style="height:88px;width:88px;object-fit:cover;border:1px solid var(--border);border-radius:6px">
+        <img src="${esc(p)}" style="height:88px;width:88px;object-fit:cover;border:1px solid var(--border);border-radius:6px">
         <button type="button" class="btn sm danger" data-rm="${i}" title="Remove this photo"
           style="position:absolute;top:-6px;right:-6px;padding:0 6px;line-height:18px">✕</button>
       </div>`).join('') : '<span class="muted">No photos yet</span>';
@@ -656,23 +660,75 @@ const LIVE_ENTITY_ROUTES = {
   mechanic: ['mechanics', 'labour', 'workshops'], labour_rate: ['labour', 'mechanics'], mechanic_alias: ['mechanics'],
   workshop: ['workshops', 'access', 'jobs'],
   workshop_tool: ['tools', 'stores'], tool_issue_log: ['tools', 'stores'], tool_scrap_request: ['tools'],
+  fuel_price: ['fuel', 'fuel-prices'],
+  fleet_bill: ['hire-billing'],
+  fleet_rate: ['hire-billing'],
+  fleet_rental_rate: ['hire-billing'],
+  billing_period_lock: ['hire-billing'],
 };
 const LIVE_AGG_ROUTES = ['dashboard', 'attention']; // aggregate views refresh on ANY change
 let _liveWired = false;
+let _pendingLiveRefresh = false;
+let _deferredLiveTimer = null;
+let _modalOpening = 0;
+function isLiveRefreshBlocked() {
+  if (_modalOpening > 0 || document.querySelector('.modal-bg')) return true;
+  if (/^#\/(?:services|filters)\/(?:new|\d+\/edit)\b/.test(location.hash)) return true;
+  const ae = document.activeElement;
+  const content = qs('#content');
+  if (ae && content && content.contains(ae) && typeof ae.matches === 'function'
+      && ae.matches('input, textarea, select, [contenteditable="true"]')) {
+    return true;
+  }
+  return false;
+}
+function scheduleDeferredLiveRefresh() {
+  if (!_pendingLiveRefresh) return;
+  clearTimeout(_deferredLiveTimer);
+  _deferredLiveTimer = setTimeout(() => {
+    if (!_pendingLiveRefresh || !ME || isScreenLocked || isLiveRefreshBlocked()) return;
+    _pendingLiveRefresh = false;
+    render();
+  }, 120);
+}
+async function withModalOpening(fn) {
+  _modalOpening++;
+  try { return await fn(); }
+  finally { _modalOpening = Math.max(0, _modalOpening - 1); }
+}
 function wireLiveUpdates() {
   if (_liveWired || !window.LiveERP) return;
   _liveWired = true;
   let deb;
-  const refresh = () => { clearTimeout(deb); deb = setTimeout(() => { if (ME) render(); }, 300); };
-  const curRoute = () => location.hash.replace('#/', '').split('?')[0].split('/')[0] || 'dashboard';
+  const refresh = () => {
+    clearTimeout(deb);
+    deb = setTimeout(() => {
+      if (!ME || isScreenLocked) return;
+      if (isLiveRefreshBlocked()) {
+        _pendingLiveRefresh = true;
+        return;
+      }
+      _pendingLiveRefresh = false;
+      render();
+    }, 300);
+  };
+  const curRoute = () => (String(location.hash || '').replace(/^#\/*/, '').split('?')[0].split('/').filter(Boolean)[0] || 'dashboard').toLowerCase();
+  let _liveConnectedOnce = false;
   LiveERP.on('data_changed', (p) => {
+    if (p && ['asset', 'asset_alias', 'mechanic', 'product'].includes(p.entity)) {
+      clearRefCache();
+    }
     const cur = curRoute();
     if (LIVE_AGG_ROUTES.includes(cur) || ((p && LIVE_ENTITY_ROUTES[p.entity]) || []).includes(cur)) refresh();
   });
   LiveERP.on('maintenance_alert', (d) => {
     showMaintenanceBanner(d);
   });
-  LiveERP.on('connect', () => { if (ME) render(); }); // reconnect catch-up — never leave a stale view
+  // Only auto-refresh on reconnect after a drop; the initial connect happens right after boot/login already rendered.
+  LiveERP.on('connect', () => {
+    if (_liveConnectedOnce && ME) refresh();
+    _liveConnectedOnce = true;
+  });
 }
 
 function showMaintenanceBanner(d) {
@@ -929,35 +985,73 @@ function setCategoryPicker(root, categoryId) {
 }
 const catPath = (row) => (row.parent_category || row.category || '') + (row.sub_category ? ' › ' + row.sub_category : '');
 
-// Searchable vehicle/asset picker: type to search, click to select. Emits two form
+// Searchable vehicle/asset picker: type to search, click or press Enter to select. Emits two form
 // fields — `asset_id` (selected id) and `asset` (typed text, resolved server-side if
 // no id was picked). Call wireAssetPicker(modalBody) after inserting the HTML.
 function assetPickerHtml(label) {
   return `<label>${esc(label)}</label>
     <div class="apick" style="position:relative">
-      <input type="text" name="asset" class="apick-input" autocomplete="off" placeholder="Type a vehicle code…">
+      <input type="text" name="asset" class="apick-input" autocomplete="off" placeholder="Type code, E&C no, reg no, or brand…">
       <input type="hidden" name="asset_id">
-      <div class="apick-menu" style="position:absolute;z-index:60;left:0;right:0;top:100%;background:var(--surface);border:1px solid var(--border);border-radius:8px;box-shadow:var(--shadow);max-height:220px;overflow:auto;display:none"></div>
+      <div class="apick-menu" style="position:absolute;z-index:60;left:0;right:0;top:100%;background:var(--surface);border:1px solid var(--border);border-radius:8px;box-shadow:var(--shadow);max-height:240px;overflow:auto;display:none"></div>
     </div>`;
 }
 function wireAssetPicker(root, onPick) {
   qsa('.apick', root).forEach((pick) => {
     const input = qs('.apick-input', pick), hidden = qs('input[type=hidden]', pick), menu = qs('.apick-menu', pick);
     let deb;
-    const close = () => { menu.style.display = 'none'; };
+    let reqSeq = 0;
+    let activeIdx = -1;
+    const close = () => { menu.style.display = 'none'; activeIdx = -1; };
+    const markActive = (idx) => {
+      const items = qsa('.apick-item', menu);
+      if (!items.length) { activeIdx = -1; return; }
+      activeIdx = ((idx % items.length) + items.length) % items.length;
+      items.forEach((el, i) => { el.style.background = i === activeIdx ? 'rgba(0,102,255,0.10)' : ''; });
+      if (items[activeIdx] && items[activeIdx].scrollIntoView) items[activeIdx].scrollIntoView({ block: 'nearest' });
+    };
+    const chooseItem = (it) => {
+      if (!it) return;
+      input.value = it.dataset.code;
+      hidden.value = it.dataset.id;
+      close();
+      hidden.dispatchEvent(new Event('change', { bubbles: true }));
+      if (onPick) onPick(it.dataset.id, it.dataset.code);
+    };
     const search = async () => {
       hidden.value = ''; // typing invalidates any prior selection until re-picked
+      const seq = ++reqSeq;
       let rows = [];
       try { rows = await api('/assets/search?q=' + encodeURIComponent(input.value.trim()) + '&limit=25'); } catch (e) { return; }
-      if (!rows.length) { menu.innerHTML = '<div class="muted" style="padding:8px 10px">No match — will be queued for linking</div>'; menu.style.display = 'block'; return; }
-      menu.innerHTML = rows.map((r) => `<div class="apick-item" data-id="${r.id}" data-code="${esc(r.code)}" style="padding:7px 10px;cursor:pointer;border-bottom:1px solid var(--border)">${esc(r.registration || r.code)}${(r.registration && r.code && r.registration !== r.code) ? ` <span class="muted">· ${esc(r.code)}</span>` : ''}</div>`).join('');
+      if (seq !== reqSeq) return;
+      if (!rows.length) { menu.innerHTML = '<div class="muted" style="padding:8px 10px">No match — will be queued for linking</div>'; menu.style.display = 'block'; activeIdx = -1; return; }
+      menu.innerHTML = rows.map((r) => {
+        const primary = r.registration || r.code;
+        const extras = [];
+        if (r.registration && r.code && r.registration !== r.code) extras.push(r.code);
+        if (r.ec_code && r.ec_code !== primary && r.ec_code !== r.code) extras.push('E&C: ' + r.ec_code);
+        const desc = [r.brand, r.type].filter(Boolean).join(' ');
+        if (desc) extras.push(desc);
+        const siteTag = r.current_project_name ? ` <span class="badge" style="font-size:10px;margin-left:4px">${esc(r.current_project_name)}</span>` : '';
+        return `<div class="apick-item" data-id="${r.id}" data-code="${esc(r.code)}" style="padding:7px 10px;cursor:pointer;border-bottom:1px solid var(--border)"><b>${esc(primary)}</b>${extras.length ? ` <span class="muted">· ${esc(extras.join(' · '))}</span>` : ''}${siteTag}</div>`;
+      }).join('');
       menu.style.display = 'block';
+      activeIdx = -1;
       qsa('.apick-item', menu).forEach((it) => {
-        it.onmousedown = (e) => { e.preventDefault(); input.value = it.dataset.code; hidden.value = it.dataset.id; close(); if (onPick) onPick(it.dataset.id, it.dataset.code); };
+        it.onmousedown = (e) => { e.preventDefault(); chooseItem(it); };
       });
     };
-    input.oninput = () => { clearTimeout(deb); deb = setTimeout(search, 200); };
+    input.oninput = () => { clearTimeout(deb); deb = setTimeout(search, 180); };
     input.onfocus = search;
+    input.onkeydown = (e) => {
+      if (menu.style.display === 'none') return;
+      const items = qsa('.apick-item', menu);
+      if (!items.length) return;
+      if (e.key === 'ArrowDown') { e.preventDefault(); markActive(activeIdx + 1); }
+      else if (e.key === 'ArrowUp') { e.preventDefault(); markActive(activeIdx <= 0 ? items.length - 1 : activeIdx - 1); }
+      else if (e.key === 'Enter' && activeIdx >= 0) { e.preventDefault(); chooseItem(items[activeIdx]); }
+      else if (e.key === 'Escape') { close(); }
+    };
     input.onblur = () => setTimeout(close, 150);
   });
 }
@@ -965,18 +1059,29 @@ function wireAssetPicker(root, onPick) {
 function toast(msg, kind = 'ok') {
   const t = document.createElement('div');
   t.textContent = msg;
-  t.style.cssText = `position:fixed;bottom:20px;left:50%;transform:translateX(-50%);z-index:99;padding:10px 18px;border-radius:8px;box-shadow:var(--shadow);font-weight:600;color:#fff;background:${kind === 'err' ? 'var(--red)' : 'var(--green)'}`;
+  const bg = kind === 'err' ? 'var(--red)' : kind === 'warn' ? '#d97706' : kind === 'info' ? '#2563eb' : 'var(--green)';
+  t.style.cssText = `position:fixed;bottom:20px;left:50%;transform:translateX(-50%);z-index:9999;padding:10px 18px;border-radius:8px;box-shadow:var(--shadow);font-weight:600;color:#fff;max-width:92vw;text-align:center;background:${bg}`;
   document.body.appendChild(t);
-  setTimeout(() => t.remove(), 3000);
+  setTimeout(() => t.remove(), kind === 'err' ? 4200 : 3200);
 }
+window.toast = toast;
 
 function modal(title, bodyHtml, onMount, opts = {}) {
   const bg = document.createElement('div');
   bg.className = 'modal-bg';
-  bg.innerHTML = `<div class="modal${opts.wide ? ' wide' : ''}"><h2>${esc(title)}</h2><div class="mbody">${bodyHtml}</div></div>`;
-  if (!opts.persistent) bg.addEventListener('click', (e) => { if (e.target === bg) bg.remove(); });
+  bg.dataset.persistent = opts.persistent ? '1' : '0';
+  const closeBtn = opts.persistent
+    ? ''
+    : '<button type="button" class="sm modal-x" aria-label="Close" title="Close" style="font-size:14px;line-height:1;padding:3px 8px">✕</button>';
+  bg.innerHTML = `<div class="modal${opts.wide ? ' wide' : ''}"><h2 style="display:flex;align-items:center;justify-content:space-between;gap:10px"><span>${esc(title)}</span>${closeBtn}</h2><div class="mbody">${bodyHtml}</div></div>`;
+  const close = () => { bg.remove(); scheduleDeferredLiveRefresh(); };
+  if (!opts.persistent) {
+    bg.addEventListener('click', (e) => { if (e.target === bg) close(); });
+    const xBtn = qs('.modal-x', bg);
+    if (xBtn) xBtn.onclick = close;
+  }
   document.body.appendChild(bg);
-  if (onMount) onMount(qs('.mbody', bg), () => bg.remove());
+  if (onMount) onMount(qs('.mbody', bg), close);
   return bg;
 }
 
@@ -1030,6 +1135,7 @@ function formData(root) {
 const NAV = [
   ['master-dashboard', '⚡', 'Master Cockpit'],
   ['dashboard', '📊', 'Dashboard'],
+  ['transport-fuel', '🚛', 'Transport Fuel & Chart'],
   ['fuel', '⛽', 'Fuel Operations'],
   ['vehicle-costing', '💰', 'Final Vehicle Costing P&L'],
   ['jobs', '🔧', 'Job Cards'],
@@ -1046,6 +1152,7 @@ const NAV = [
   ['stores', '📦', 'Stores'],
   ['fuel-tanks', '🛢️', 'Fuel Tanks & Bowsers'],
   ['fuel-readings', '⏱️', 'Daily Pump Readings'],
+  ['runningcharts', '📈', 'Running Charts'],
   ['fuel-prices', '🏷️', 'Fuel Prices & Tariffs'],
   ['tools', '🧰', 'Tools & Toolboxes'],
   ['serviceplan', '🗓️', 'Service & Filter Plan'],
@@ -1060,54 +1167,106 @@ const NAV = [
   ['reports', '📈', 'Reports'],
   ['fuel-reports', '📋', 'Fuel Efficiency & Norms'],
   ['fuel-alerts', '🚨', 'Fuel Discrepancy Alerts'],
+  ['hydraulic-dashboard', '🔩', 'Hydraulic Overview'],
+  ['hydraulic-invoices', '🧾', 'Hydraulic Invoices'],
+  ['hydraulic-jobs', '🛠️', 'Hydraulic Bench Jobs'],
+  ['hydraulic-inventory', '📦', 'Hydraulic Stock & Rates'],
+  ['hydraulic-profit', '📈', 'Hydraulic Job Profit'],
+  ['hydraulic-labour-bills', '📋', 'Hydraulic Labour Bills'],
+  ['hydraulic-procurement', '🛒', 'Hydraulic Procurement'],
+  ['hydraulic-ledger', '📒', 'Hydraulic Ledger'],
   ['fleet-profitability', '📊', 'Fleet Profitability'],
   ['access', '🔐', 'Access Control', 'admin'],
-  ['auditlogs', '🛡️', 'User Activity Logs', 'audit_admin'],
 ];
 // Which permission module governs each nav item's visibility (dashboard always on).
 const NAV_MODULE = {
   'master-dashboard': 'master_dashboard',
-  fuel: 'fuel', 'fuel-tanks': 'fuel_tanks', 'fuel-readings': 'fuel_readings', 'fuel-prices': 'fuel_prices', 'fuel-reports': 'fuel_reports', 'fuel-alerts': 'fuel_alerts',
+  'transport-fuel': 'fuel_transport', fuel: 'fuel', 'fuel-tanks': 'fuel_tanks', 'fuel-readings': 'fuel_readings', runningcharts: 'running_charts', 'running-charts': 'running_charts', 'fuel-prices': 'fuel_prices', 'fuel-reports': 'fuel_reports', 'fuel-alerts': 'fuel_alerts',
+  'hydraulic-dashboard': 'hydraulic', 'hydraulic-invoices': 'hydraulic_billing', 'hydraulic-jobs': 'hydraulic_jobs', 'hydraulic-inventory': 'hydraulic_inventory', 'hydraulic-profit': 'hydraulic_jobs', 'hydraulic-labour-bills': 'hydraulic_labour_bills', 'hydraulic-procurement': 'hydraulic_procurement', 'hydraulic-ledger': 'hydraulic_ledger',
   'vehicle-costing': 'costing', 'hire-billing': 'hire', 'fleet-profitability': 'finance',
-  assets: 'assets', vehicledocuments: 'assets', jobs: 'jobs', jobrequests: 'jobrequests', field: 'jobs', operations: 'assets', dailywork: 'dailywork', 'mechanics-kpi': 'dailywork', services: 'filters', lubecapacities: 'jobs',
+  assets: 'assets', vehicledocuments: 'vehicle_docs', jobs: 'jobs', jobrequests: 'jobrequests', field: 'field', operations: 'operations', dailywork: 'dailywork', 'mechanics-kpi': 'dailywork', services: 'filters', lubecapacities: 'lubricants',
   labour: 'labour', stores: 'stores', tools: 'tools', stocktake: 'stores', stockcockpit: 'stores', generalstock: 'stores', oil: 'oil', batteries: 'batteries', filters: 'filters', filterstock: 'filters',
-  projects: 'projects', aliases: 'aliases', attention: 'reports', progress: 'reports',
-  teardown: 'reports', reports: 'reports', tyrebattery: 'reports',
+  projects: 'projects', aliases: 'aliases', attention: 'attention', progress: 'daily_progress',
+  teardown: 'cost_teardown', reports: 'reports', tyrebattery: 'reports',
+  // The request screen belongs to whoever may raise one. The ledger above stays on 'reports',
+  // because reading what was issued is a different question from being allowed to issue it.
   tbrequests: 'tb_request',
   purchasing: 'purchasing',
-  matreq: 'stores', stockissues: 'stores', serviceplan: 'filters',
+  matreq: 'stores', stockissues: 'stores', serviceplan: 'service_plan',
 };
 function navVisible(n) {
-  if (n[3] === 'audit_admin') return !!(ME && ME.roles && ME.roles.includes('admin'));
-  if (n[3] === 'admin') return canDo('access.manage', 'users.manage');
-  if (n[0] === 'dashboard') return true;
+  if (n[3] === 'admin') return canDo('access.manage', 'users.manage', 'audit.logs.view');
+  if (n[0] === 'dashboard') return isAdmin() || canView('dashboard') || canDo('dashboard.view');
   if (n[0] === 'master-dashboard') return isAdmin() || canView('master_dashboard') || canDo('master_dashboard.view');
   if (n[0] === 'vehicle-costing') return isAdmin() || canView('costing') || canDo('costing.view');
-  if (n[0] === 'fuel') return isAdmin() || canView('fuel') || canDo('fuel.view');
-  if (n[0] === 'fuel-tanks') return isAdmin() || canView('fuel_tanks') || canView('fuel') || canDo('fuel.tanks.view');
-  if (n[0] === 'fuel-readings') return isAdmin() || canView('fuel_readings') || canView('fuel') || canDo('fuel.readings.view');
-  if (n[0] === 'fuel-prices') return isAdmin() || canView('fuel_prices') || canView('fuel') || canDo('fuel.prices.view');
-  if (n[0] === 'fuel-reports') return isAdmin() || canView('fuel_reports') || canView('fuel') || canDo('fuel.reports.view');
-  if (n[0] === 'fuel-alerts') return isAdmin() || canView('fuel_alerts') || canView('fuel') || canDo('fuel.alerts.view');
+  if (n[0] === 'transport-fuel') return isAdmin() || (canView('fuel_transport') && canDo('fuel.transport.view', 'fuel.transport.request'));
+  if (n[0] === 'fuel') return isAdmin() || (canView('fuel') && canDo('fuel.view', 'fuel.console.view', 'fuel.issue'));
+  if (n[0] === 'fuel-tanks') return isAdmin() || (canView('fuel_tanks') && canDo('fuel.tanks.view', 'fuel.tanks.manage'));
+  if (n[0] === 'fuel-readings') return isAdmin() || (canView('fuel_readings') && canDo('fuel.readings.view', 'fuel.readings.record'));
+  if (n[0] === 'runningcharts' || n[0] === 'running-charts') return isAdmin() || (canView('running_charts') && canDo('running_charts.view'));
+  if (n[0] === 'fuel-prices') return isAdmin() || (canView('fuel_prices') && canDo('fuel.prices.view', 'fuel.prices.manage'));
+  if (n[0] === 'fuel-reports') return isAdmin() || (canView('fuel_reports') && canDo('fuel.reports.view'));
+  if (n[0] === 'fuel-alerts') return isAdmin() || (canView('fuel_alerts') && canDo('fuel.alerts.view'));
+  if (n[0] === 'hydraulic-dashboard') return isAdmin() || (canView('hydraulic') && canDo('hydraulic.view', 'hydraulic.report.operational'));
+  if (n[0] === 'hydraulic-invoices') return isAdmin() || (canView('hydraulic') && canDo('hydraulic.invoice.read'));
+  if (n[0] === 'hydraulic-jobs') return isAdmin() || (canView('hydraulic') && canDo('hydraulic.job.manage'));
+  if (n[0] === 'hydraulic-inventory') return isAdmin() || (canView('hydraulic') && canDo('hydraulic.inventory.read'));
+  if (n[0] === 'hydraulic-profit') return isAdmin() || (canView('hydraulic') && canDo('hydraulic.report.operational'));
+  if (n[0] === 'hydraulic-labour-bills') return isAdmin() || (canView('hydraulic') && canDo('hydraulic.labourbill.view'));
+  if (n[0] === 'hydraulic-procurement') return isAdmin() || (canView('hydraulic') && canDo('hydraulic.procurement.manage'));
+  if (n[0] === 'hydraulic-ledger') return isAdmin() || (canView('hydraulic') && canDo('hydraulic.journal.read', 'hydraulic.report.financial'));
   if (n[0] === 'hire-billing') return isAdmin() || canView('hire') || canDo('hire.billing.view');
   if (n[0] === 'fleet-profitability') return isAdmin() || canView('finance') || canView('costing') || canDo('fleet.profitability.view');
   if (n[0] === 'mechanics-kpi') return canView('dailywork') || canView('labour') || canView('reports');
   // Job Cards holds the job requests too (its Requests tab).
   if (n[0] === 'jobs') return canView('jobs') || canView('jobrequests');
+  if (n[0] === 'field') return canView('field') || canView('jobs');
+  if (n[0] === 'operations') return canView('operations') || canView('assets');
+  if (n[0] === 'vehicledocuments') return canDo('vehicle_docs.view') || canView('vehicle_docs');
   const m = NAV_MODULE[n[0]];
   return !m || canView(m);
 }
 
-// Sidebar grouping — headings shown above each cluster (a group with no visible item is hidden).
-const NAV_GROUP_ORDER = ['Operations', 'Inventory', 'Procurement', 'Fleet', 'Analysis', 'Admin'];
+function defaultHomeHash() {
+  if (ME && ME.fuelScope && ME.fuelScope.isPumpOnly) return '#/fuel?tab=site-console';
+  if (ME && ME.fuelScope && ME.fuelScope.isRequesterOnly) return '#/transport-fuel';
+  const dashNav = NAV.find((x) => x[0] === 'dashboard');
+  if (dashNav && navVisible(dashNav)) return '#/dashboard';
+  const first = NAV.find((x) => navVisible(x));
+  return first ? `#/${first[0]}` : '#/dashboard';
+}
+
+// Sidebar grouping — domain-aligned collapsible clusters (groups with no visible items are hidden).
+const NAV_GROUP_ORDER = [
+  'Overview',
+  'Workshop & Maintenance',
+  'Fuel Management',
+  'Hydraulic Hose Shop',
+  'Stores & Procurement',
+  'Fleet & Master Data',
+  'Finance & Costing',
+  'Reports & Hygiene',
+  'Administration',
+];
 const NAV_GROUP = {
-  'master-dashboard': 'Operations', dashboard: 'Operations', fuel: 'Operations', 'fuel-readings': 'Operations', jobs: 'Operations', jobrequests: 'Operations', field: 'Operations', operations: 'Operations', dailywork: 'Operations', 'mechanics-kpi': 'Operations', services: 'Operations', lubecapacities: 'Operations',
-  stores: 'Inventory', 'fuel-tanks': 'Inventory', 'fuel-prices': 'Inventory', tools: 'Inventory', stocktake: 'Inventory',
-  purchasing: 'Procurement', tbrequests: 'Procurement',
-  assets: 'Fleet', 'vehicle-costing': 'Fleet', 'hire-billing': 'Fleet', vehicledocuments: 'Fleet', serviceplan: 'Fleet',
-  reports: 'Analysis', 'fuel-reports': 'Analysis', 'fuel-alerts': 'Analysis', 'fleet-profitability': 'Analysis', attention: 'Analysis', progress: 'Analysis', teardown: 'Analysis', tyrebattery: 'Analysis', aliases: 'Analysis', projects: 'Analysis', labour: 'Analysis',
-  access: 'Admin', auditlogs: 'Admin',
+  'master-dashboard': 'Overview', dashboard: 'Overview', attention: 'Overview', progress: 'Overview',
+  jobs: 'Workshop & Maintenance', jobrequests: 'Workshop & Maintenance', field: 'Workshop & Maintenance', operations: 'Workshop & Maintenance', dailywork: 'Workshop & Maintenance', 'mechanics-kpi': 'Workshop & Maintenance', mechanicskpi: 'Workshop & Maintenance', jobreview: 'Workshop & Maintenance', serviceplan: 'Workshop & Maintenance', services: 'Workshop & Maintenance', lubecapacities: 'Workshop & Maintenance',
+  fuel: 'Fuel Management', 'transport-fuel': 'Fuel Management', 'fuel-readings': 'Fuel Management', runningcharts: 'Fuel Management', 'running-charts': 'Fuel Management', 'fuel-tanks': 'Fuel Management', 'fuel-prices': 'Fuel Management', 'fuel-reports': 'Fuel Management', 'fuel-alerts': 'Fuel Management',
+  'hydraulic-dashboard': 'Hydraulic Hose Shop', 'hydraulic-invoices': 'Hydraulic Hose Shop', 'hydraulic-jobs': 'Hydraulic Hose Shop', 'hydraulic-inventory': 'Hydraulic Hose Shop', 'hydraulic-profit': 'Hydraulic Hose Shop', 'hydraulic-labour-bills': 'Hydraulic Hose Shop', 'hydraulic-procurement': 'Hydraulic Hose Shop', 'hydraulic-ledger': 'Hydraulic Hose Shop', hydraulic: 'Hydraulic Hose Shop',
+  stores: 'Stores & Procurement', tools: 'Stores & Procurement', stocktake: 'Stores & Procurement', stockcockpit: 'Stores & Procurement', generalstock: 'Stores & Procurement', oil: 'Stores & Procurement', batteries: 'Stores & Procurement', filters: 'Stores & Procurement', filterstock: 'Stores & Procurement', stockissues: 'Stores & Procurement', matreq: 'Stores & Procurement', purchasing: 'Stores & Procurement', tbrequests: 'Stores & Procurement', tyrebattery: 'Stores & Procurement',
+  assets: 'Fleet & Master Data', vehicledocuments: 'Fleet & Master Data', projects: 'Fleet & Master Data', labour: 'Fleet & Master Data',
+  'fleet-profitability': 'Finance & Costing', 'vehicle-costing': 'Finance & Costing', 'hire-billing': 'Finance & Costing', hire: 'Finance & Costing', teardown: 'Finance & Costing',
+  reports: 'Reports & Hygiene', aliases: 'Reports & Hygiene',
+  access: 'Administration', auditlogs: 'Administration', users: 'Administration', workshops: 'Administration',
 };
+if (typeof window !== 'undefined') {
+  window.NAV = NAV;
+  window.NAV_MODULE = NAV_MODULE;
+  window.NAV_GROUP_ORDER = NAV_GROUP_ORDER;
+  window.NAV_GROUP = NAV_GROUP;
+  window.navVisible = navVisible;
+  window.defaultHomeHash = defaultHomeHash;
+}
 
 async function renderStandInBanner() {
   const el = qs('#standin-banner');
@@ -1263,21 +1422,22 @@ function setupIdleLock() {
   });
 }
 
+function removeIdleLockOverlay() {
+  const existing = document.getElementById('idle-lock-overlay');
+  if (existing && existing.parentNode) existing.parentNode.removeChild(existing);
+}
+
 function showIdleLockScreen() {
   isScreenLocked = true;
   try { localStorage.setItem(SCREEN_LOCKED_KEY, '1'); } catch {}
 
-  // Avoid creating multiple overlay elements in DOM
-  let lockEl = document.getElementById('idle-lock-overlay');
-  if (lockEl) {
-    lockEl.style.display = 'flex';
-    return;
-  }
+  const storedUser = (() => { try { return localStorage.getItem('wo_last_user') || ''; } catch { return ''; } })();
+  const uName = (ME && ME.username) || storedUser;
+  const userName = (ME && (ME.fullName || ME.username)) || storedUser || 'your account';
 
-  const userName = (ME && (ME.fullName || ME.username))
-    || (() => { try { return localStorage.getItem('wo_last_user') || 'System Admin'; } catch { return 'System Admin'; } })();
+  removeIdleLockOverlay();
 
-  lockEl = document.createElement('div');
+  const lockEl = document.createElement('div');
   lockEl.id = 'idle-lock-overlay';
   lockEl.style.cssText = 'position:fixed;inset:0;background:rgba(11,20,36,0.96);z-index:999999;display:flex;align-items:center;justify-content:center;backdrop-filter:blur(8px);color:#fff';
   lockEl.innerHTML = `
@@ -1285,6 +1445,7 @@ function showIdleLockScreen() {
       <span style="font-size:40px">🔒</span>
       <h3 style="margin:12px 0 4px;color:#fff;font-size:16px;letter-spacing:0.5px;text-transform:uppercase">Session Locked</h3>
       <p class="muted" style="margin:0 0 16px;font-size:12px;color:#94a3b8">Locked due to 15 minutes of inactivity for ${esc(userName)}.</p>
+      ${uName ? '' : '<input type="text" id="unlock-user" placeholder="Username" autocomplete="username" style="background:#1e293b;border:1px solid #334155;color:#fff;margin-bottom:8px;border-radius:6px;padding:10px 12px;width:100%;box-sizing:border-box">'}
       <input type="password" id="unlock-pass" placeholder="Enter your password to unlock" style="background:#1e293b;border:1px solid #334155;color:#fff;margin-bottom:12px;border-radius:6px;padding:10px 12px;width:100%;box-sizing:border-box">
       <button class="primary" id="btn-unlock-session" style="width:100%;margin-bottom:8px;padding:10px;font-weight:600;border-radius:6px">Unlock Session</button>
       <button class="btn" id="btn-lock-logout" style="width:100%;font-size:12px;padding:8px;background:#fff;color:#0f172a;border-radius:6px">Sign in as different user</button>
@@ -1293,31 +1454,39 @@ function showIdleLockScreen() {
 
   document.body.appendChild(lockEl);
 
+  const userInp = qs('#unlock-user', lockEl);
   const inp = qs('#unlock-pass', lockEl);
-  if (inp) inp.focus();
+  if (userInp) userInp.focus();
+  else if (inp) inp.focus();
 
   const doUnlock = async () => {
+    const loginUser = ((userInp && userInp.value) || (ME && ME.username) || (() => { try { return localStorage.getItem('wo_last_user') || ''; } catch { return ''; } })()).trim();
     const pw = (inp && inp.value) || '';
+    if (!loginUser) return toast('Username required', 'err');
     if (!pw) return toast('Password required', 'err');
-    const uName = (ME && ME.username)
-      || (() => { try { return localStorage.getItem('wo_last_user'); } catch { return ''; } })();
 
     try {
-      await api('/auth/login', { method: 'POST', body: { username: uName, password: pw } });
+      const r = await api('/auth/login', { method: 'POST', body: { username: loginUser, password: pw } });
       isScreenLocked = false;
       try { localStorage.removeItem(SCREEN_LOCKED_KEY); } catch {}
+      removeIdleLockOverlay();
+      if (r && r.mfaRequired) {
+        ME = null;
+        return renderMfaStep(r.challenge, r.username);
+      }
+      ME = r;
+      initActiveContext();
+      try { if (ME && ME.username) localStorage.setItem('wo_last_user', ME.username); } catch {}
       noteActivity();
-      if (lockEl.parentNode) document.body.removeChild(lockEl);
       toast('Session unlocked');
       render();
     } catch (e) {
-      toast('Incorrect password', 'err');
+      toast((e && e.message) || 'Incorrect password', 'err');
     }
   };
 
-  if (inp) {
-    inp.onkeydown = (e) => { if (e.key === 'Enter') doUnlock(); };
-  }
+  if (inp) inp.onkeydown = (e) => { if (e.key === 'Enter') doUnlock(); };
+  if (userInp) userInp.onkeydown = (e) => { if (e.key === 'Enter' && inp) inp.focus(); };
   qs('#btn-unlock-session', lockEl).onclick = doUnlock;
   qs('#btn-lock-logout', lockEl).onclick = async () => {
     isScreenLocked = false;
@@ -1326,8 +1495,8 @@ function showIdleLockScreen() {
       localStorage.removeItem(ACTIVITY_KEY);
       localStorage.removeItem('wo_last_user');
     } catch {}
-    await api('/auth/logout', { method: 'POST' });
-    if (lockEl.parentNode) document.body.removeChild(lockEl);
+    try { await api('/auth/logout', { method: 'POST' }); } catch {}
+    removeIdleLockOverlay();
     ME = null; location.hash = ''; boot();
   };
 }
@@ -1395,8 +1564,8 @@ async function openStoreLocationSwitcherModal() {
               </div>
             </div>
             <div style="display:flex;align-items:center;gap:6px;flex-shrink:0">
-              ${(isAdminUser || isActive) ? `<a href="#/stores?tab=locations&id=${s.id}" class="btn sm" onclick="${close}">Inspect</a>` : ''}
-              ${(isAdminUser || isActive) && canView('stores') ? `<a href="#/stores?tab=onhand&physical_store_id=${s.id}" class="btn sm" onclick="${close}">Stock</a>` : ''}
+              ${(isAdminUser || isActive) ? `<a href="#/stores?tab=locations&id=${s.id}" class="btn sm" data-close-modal>Inspect</a>` : ''}
+              ${(isAdminUser || isActive) && canView('stores') ? `<a href="#/stores?tab=onhand&physical_store_id=${s.id}" class="btn sm" data-close-modal>Stock</a>` : ''}
               ${canSwitch && !isActive ? `<button class="btn sm primary" data-switch-store="${s.id}" data-store-name="${esc(s.name)}">Switch Context</button>` : (!isAdminUser && !isActive ? '<span class="muted" style="font-size:11px">🔒 Locked to site</span>' : '')}
             </div>
           </div>
@@ -1439,9 +1608,11 @@ async function openStoreLocationSwitcherModal() {
           ME.activeWorkshopId = (target && target.workshop_id) || null;
           ME.activeProjectId = (target && target.project_id) || null;
           ME.storeType = target ? target.store_type : null;
+          clearRefCache();
           try { localStorage.setItem('wo_active_store_id', String(sid)); } catch (_) {}
           const topbarBadgeText = qs('#topbar_site_name');
           if (topbarBadgeText) topbarBadgeText.textContent = sname;
+          if (window.WONav && typeof window.WONav.syncStoreLabel === 'function') window.WONav.syncStoreLabel(sname);
           toast(`Active store context switched to ${sname}`);
           close();
           render();
@@ -1453,12 +1624,32 @@ async function openStoreLocationSwitcherModal() {
   });
 }
 
-function renderShell() {
-  const route = (location.hash.replace('#/', '').split('?')[0].split('/')[0]) || 'dashboard';
+function changePasswordModal() {
+  modal('Change password', `
+    <p class="muted">${esc(passwordHint())} Other devices signed in to your account will be signed out.</p>
+    ${field('Current password', 'current_password', { type: 'password' })}
+    ${field('New password', 'new_password', { type: 'password' })}
+    <div style="margin-top:12px;text-align:right"><button class="primary" id="s">Update</button></div>`,
+    (body, close) => {
+      qs('#s', body).onclick = async () => {
+        try { await api('/auth/change-password', { method: 'POST', body: formData(body) }); toast('Password updated'); close(); }
+        catch (e) { toast(e.message, 'err'); }
+      };
+    });
+}
+
+function renderShell(routeOverride, rawHashOverride, detailPartsOverride) {
+  const rawHash = rawHashOverride || location.hash || '';
+  const parsed = parseHashRoute(rawHash);
+  const route = routeOverride || parsed.page || 'dashboard';
+  if (window.WONav && typeof window.WONav.syncShell === 'function') {
+    window.WONav.syncShell(route, rawHash, detailPartsOverride || parsed.params);
+    return;
+  }
   const link = (n, i) => `<a href="${n[4] || '#/' + n[0]}" class="${!n[4] && route === n[0] ? 'active' : ''}"><span class="ico">${n[1]}</span>${n[2]}</a>`;
   let i = 0;
   const nav = NAV_GROUP_ORDER.map((g) => {
-    const items = NAV.filter((n) => (NAV_GROUP[n[0]] || 'Analysis') === g && navVisible(n));
+    const items = NAV.filter((n) => (NAV_GROUP[n[0]] || 'Reports & Hygiene') === g && navVisible(n));
     return items.length ? `<div class="nav-group">${esc(g)}</div>` + items.map((n) => link(n, i++)).join('') : '';
   }).join('');
 
@@ -1584,7 +1775,8 @@ function renderShell() {
         localStorage.removeItem(ACTIVITY_KEY);
         localStorage.removeItem('wo_last_user');
       } catch {}
-      await api('/auth/logout', { method: 'POST' });
+      try { await api('/auth/logout', { method: 'POST' }); } catch {}
+      removeIdleLockOverlay();
       live('disconnect');
       ME = null; location.hash = ''; boot();
     };
@@ -1593,12 +1785,7 @@ function renderShell() {
   if (btnPw) {
     btnPw.onclick = () => {
       if (pop) pop.style.display = 'none';
-      modal('Change password', `
-        <p class="muted">${esc(passwordHint())} Other devices signed in to your account will be signed out.</p>
-        ${field('Current password', 'current_password', { type: 'password' })}
-        ${field('New password', 'new_password', { type: 'password' })}
-        <div style="margin-top:12px;text-align:right"><button class="primary" id="s">Update</button></div>`,
-        (body, close) => { qs('#s', body).onclick = async () => { try { await api('/auth/change-password', { method: 'POST', body: formData(body) }); toast('Password updated'); close(); } catch (e) { toast(e.message, 'err'); } }; });
+      changePasswordModal();
     };
   }
   const btnSig = qs('#pop_sig');
@@ -1852,11 +2039,14 @@ function setupLiveNotifications() {
     clearTimeout(_notifState.refreshTimer);
     _notifState.refreshTimer = setTimeout(() => {
       refreshNotifications({ showToastOnNew: true });
+      if (window.WONav && typeof window.WONav.scheduleBadgeRefresh === 'function') {
+        window.WONav.scheduleBadgeRefresh();
+      }
     }, 650);
   };
 
   if (window.LiveERP && typeof window.LiveERP.on === 'function') {
-    ['data_changed', 'request_updated', 'stock_updated', 'job_updated', 'dashboard_refresh', 'notification_push'].forEach((ev) => {
+    ['data_changed', 'request_updated', 'stock_updated', 'job_updated', 'hydraulic_updated', 'hydraulic_labour_bill_updated', 'dashboard_refresh', 'notification_push'].forEach((ev) => {
       window.LiveERP.on(ev, scheduleLiveRefresh);
     });
   }
@@ -1867,25 +2057,155 @@ function setupLiveNotifications() {
   }, 45000);
 }
 
+if (typeof window !== 'undefined') {
+  window.woShellBridge = {
+    getMe: () => ME,
+    setMe: (val) => { ME = val; },
+    isScreenLocked: () => isScreenLocked,
+    setScreenLocked: (v) => { isScreenLocked = !!v; },
+    clearSessionStorage: () => {
+      try {
+        localStorage.removeItem(SCREEN_LOCKED_KEY);
+        localStorage.removeItem(ACTIVITY_KEY);
+        localStorage.removeItem('wo_last_user');
+      } catch {}
+    },
+    openStoreSwitcher: () => openStoreLocationSwitcherModal(),
+    renderStandInBanner: () => renderStandInBanner(),
+    openSignatureModal: () => mySignatureModal(),
+    openPasswordModal: () => changePasswordModal(),
+    openSecurityModal: () => securityModal(),
+    get notifState() { return _notifState; },
+    renderNotifPopover: () => renderNotifPopover(),
+    refreshNotifications: (opts) => refreshNotifications(opts),
+    setupLiveNotifications: () => setupLiveNotifications(),
+    removeIdleLockOverlay: () => removeIdleLockOverlay(),
+    render: () => render(),
+    boot: () => boot(),
+    live: (m) => live(m),
+    slNowTime: () => slNowTime(),
+  };
+}
+
 // ---------------------------------------------------------------- router
 const routes = window.routes = window.routes || {};
+const ROUTE_ALIAS_TO_NAV = {
+  'running-charts': 'runningcharts',
+  hire: 'hire-billing',
+  hydraulic: 'hydraulic-dashboard',
+  mechanicskpi: 'mechanics-kpi',
+};
+let _renderSeq = 0;
+let _activeViewEl = null;
+let _activeRoutePage = null;
+
+function parseHashRoute(rawHash) {
+  const raw = String(rawHash || '');
+  const pathOnly = raw.replace(/^#/, '').split('?')[0].trim();
+  const parts = pathOnly.replace(/^\/+|\/+$/g, '').split('/').filter(Boolean);
+  const rawPage = parts[0] || '';
+  return {
+    page: rawPage ? rawPage.toLowerCase() : 'dashboard',
+    rawPage,
+    params: parts.slice(1),
+    isEmpty: !parts.length,
+  };
+}
+if (typeof window !== 'undefined') {
+  window.parseHashRoute = parseHashRoute;
+  window.woRenderSeq = () => _renderSeq;
+  window.woIsCurrentRender = (seq) => seq === _renderSeq;
+}
+
 async function render() {
   if (!ME) return;
   if (isScreenLocked) {
     showIdleLockScreen();
     return;
   }
-  renderShell();
-  const parts = location.hash.replace('#/', '').split('?')[0].split('/');
-  const page = parts[0] || 'dashboard';
+  _pendingLiveRefresh = false;
+  clearTimeout(_deferredLiveTimer);
+  qsa('.modal-bg').forEach((el) => { if (el.dataset.persistent !== '1') el.remove(); });
+  const rawHash = location.hash;
+  const parsed = parseHashRoute(rawHash);
+  if (!rawHash || parsed.isEmpty) {
+    location.hash = defaultHomeHash();
+    return;
+  }
+  const page = parsed.page;
+  const canonicalPage = ROUTE_ALIAS_TO_NAV[page] || page;
+  const params = parsed.params;
+  if (!page.startsWith('hydraulic') && typeof window.unmountHydraulicView === 'function') {
+    window.unmountHydraulicView();
+  }
+  const seq = ++_renderSeq;
+  renderShell(canonicalPage, rawHash, params);
   const content = qs('#content');
-  const fn = routes[page] || routes.dashboard;
+  if (!content) return;
+
+  // Give each route render an isolated view container inside #content so an older, slower async
+  // route (e.g., Dashboard / Master Cockpit / Needs Attention) can never overwrite or crash the
+  // newly navigated screen. Preserve #wo-hyd-root across hydraulic-to-hydraulic sub-navigation.
+  const keepHydraulicMount = page.startsWith('hydraulic')
+    && _activeRoutePage && _activeRoutePage.startsWith('hydraulic')
+    && _activeViewEl && _activeViewEl.isConnected
+    && qs('#wo-hyd-root', _activeViewEl);
+
+  let viewEl;
+  if (keepHydraulicMount) {
+    viewEl = _activeViewEl;
+    viewEl.dataset.route = canonicalPage;
+    viewEl.dataset.renderSeq = String(seq);
+  } else {
+    viewEl = document.createElement('div');
+    viewEl.className = 'wo-route-view';
+    viewEl.style.minWidth = '0';
+    viewEl.dataset.route = canonicalPage;
+    viewEl.dataset.renderSeq = String(seq);
+    viewEl.innerHTML = '<div class="card muted" style="padding:24px;text-align:center">Loading…</div>';
+    if (typeof content.replaceChildren === 'function') content.replaceChildren(viewEl);
+    else { content.innerHTML = ''; content.appendChild(viewEl); }
+    _activeViewEl = viewEl;
+  }
+  _activeRoutePage = page;
+
+  // Enforce route-level visibility guard so typing an unauthorized #/route directly cannot leak views
+  const navEntry = NAV.find((x) => x[0] === canonicalPage);
+  if (navEntry && !navVisible(navEntry)) {
+    const home = defaultHomeHash();
+    if (canonicalPage === 'dashboard' && home !== '#/dashboard') {
+      location.hash = home;
+      return;
+    }
+    viewEl.innerHTML = `<div class="card" style="max-width:560px;margin:28px auto;padding:24px;text-align:center">
+      <div style="font-size:32px;margin-bottom:8px">🔒</div>
+      <h2 style="margin:0 0 8px">Access Restricted</h2>
+      <p class="muted" style="margin:0 0 16px">Your account does not have permission to open <b>${esc(navEntry[2])}</b>.</p>
+      <a class="btn primary" href="${esc(home)}">Go to My Workspace</a>
+    </div>`;
+    return;
+  }
+
+  const fn = routes[page] || (canonicalPage !== page ? routes[canonicalPage] : null);
+  if (typeof fn !== 'function') {
+    const home = defaultHomeHash();
+    console.warn(`[WorkshopOne router] Unregistered route "${page}" (hash: ${rawHash})`);
+    viewEl.innerHTML = `<div class="card" style="max-width:560px;margin:28px auto;padding:24px;text-align:center">
+      <div style="font-size:32px;margin-bottom:8px">🧭</div>
+      <h2 style="margin:0 0 8px">Page Not Found</h2>
+      <p class="muted" style="margin:0 0 16px">The requested view <code>${esc(page)}</code> is not registered or failed to load.</p>
+      <a class="btn primary" href="${esc(home)}">Go to My Workspace</a>
+    </div>`;
+    if (typeof toast === 'function') toast(`Route "${page}" not found`, 'err');
+    return;
+  }
   try {
-    await fn(content, parts.slice(1));
+    await fn(viewEl, params);
   } catch (e) {
+    if (seq !== _renderSeq || !viewEl.isConnected) return;
     // Stage 3: a record of another workshop is not an error, just not yours to open.
-    content.innerHTML = e.data && e.data.other_workshop
-      ? `<div class="card"><p><b>${esc(e.message)}</b></p><p class="muted">Each workshop sees its own work. Ask head office if you need it.</p><a class="btn sm" href="javascript:history.back()">← Back</a></div>`
+    viewEl.innerHTML = e.data && e.data.other_workshop
+      ? `<div class="card"><p><b>${esc(e.message)}</b></p><p class="muted">Each workshop sees its own work. Ask head office if you need it.</p><a class="btn sm" href="#" data-back>← Back</a></div>`
       : `<div class="card"><p class="err">Error: ${esc(e.message)}</p></div>`;
   }
 }
@@ -1928,13 +2248,15 @@ routes.dashboard = async (c) => {
 // What is waiting to be bought, and how much of it is theirs. Refreshes itself: the dashboard is
 // in LIVE_AGG_ROUTES, so an MRN approved anywhere in the building lands here without a reload.
 async function dashPurchasing(c) {
+  const seq = _renderSeq;
   c.innerHTML = pageHeader('Purchasing', 'What has been approved and still has to be bought.')
     + '<div id="dp" class="muted">Loading…</div>';
   let counts; let d;
   try {
     counts = await api('/purchasing/counts');
     d = await api('/purchasing/queue?tab=to_buy&limit=12');
-  } catch (e) { qs('#dp', c).innerHTML = `<div class="card err">${esc(e.message)}</div>`; return; }
+  } catch (e) { if (seq !== _renderSeq || !c.isConnected) return; qs('#dp', c).innerHTML = `<div class="card err">${esc(e.message)}</div>`; return; }
+  if (seq !== _renderSeq || !c.isConnected) return;
 
   const mine = d.channels.map((s) => (s === 'head_office' ? 'Head Office' : 'Local Purchase')).join(' + ') || 'none yet';
   qs('#dp', c).innerHTML = `
@@ -1945,7 +2267,7 @@ async function dashPurchasing(c) {
       <div class="card"><div class="stat"><div class="l">You buy</div><div>${esc(mine)}</div></div></div>
     </div>
     <div class="toolbar" style="margin:0 0 8px"><h2 style="margin:0">Waiting to be bought</h2><div class="spacer"></div>
-      <button class="sm primary" onclick="location.hash='#/purchasing'">Open the list</button></div>
+      <button class="sm primary" data-nav="#/purchasing">Open the list</button></div>
     <div id="dpl"></div>`;
 
   qs('#dpl', c).innerHTML = d.rows.length ? tableWrap(
@@ -2284,11 +2606,13 @@ function renderOnHoldWatchboard(oh) {
 }
 
 async function dashMain(c) {
+  const seq = _renderSeq;
   const [d, mc, wm, vdocSum] = await Promise.all([
     api('/reports/dashboard'), canView('reports') ? api('/reports/monthly') : null,
     api('/dashboard/workflow-monitor').catch(() => null),
     api('/vehicle-documents/compliance-summary').catch(() => null),
   ]);
+  if (seq !== _renderSeq || !c.isConnected) return;
   const na = d.needs_attention || {};
   const naTotal = Object.values(na).reduce((a, b) => a + (b || 0), 0);
   const statusRows = d.jobs_by_status.map((s) => `<tr><td>${statusBadge(s.status)}</td><td class="num">${s.count}</td></tr>`);
@@ -2326,7 +2650,7 @@ async function dashMain(c) {
   // 1. Pending Approvals / Certifications card (always shown first if user is an approver/certifier or has pending tasks)
   if ((wm && wm.approvals_process && wm.approvals_process.is_approver) || (kp.total_pending > 0)) {
     kpiCards.push(`
-      <a class="kpi-card" href="#/dashboard" onclick="const el=document.getElementById('dash-approvals-card');if(el){el.scrollIntoView({behavior:'smooth'});return false;}">
+      <a class="kpi-card" href="#/dashboard" data-scroll-to="dash-approvals-card">
         <div class="kpi-card-head">
           <span class="kpi-card-title">Awaiting Your Action</span>
           <span class="kpi-card-icon">⚡</span>
@@ -2424,8 +2748,8 @@ async function dashMain(c) {
   const quickActionsBar = `
     <div class="quick-actions-bar">
       <span class="quick-action-label">Quick Actions:</span>
-      ${canEdit('jobs') ? `<a class="quick-action-btn primary" href="#/jobs?new=1"><span>➕</span> New Job Card</a>` : ''}
-      ${canEdit('jobrequests') ? `<a class="quick-action-btn" href="#/jobrequests?new=1"><span>📋</span> Job Request</a>` : ''}
+      ${canDo('jobs.create') ? `<a class="quick-action-btn primary" href="#/jobs?new=1"><span>➕</span> New Job Card</a>` : ''}
+      ${canDo('jobrequests.create', 'jobrequests.create_fabrication') ? `<a class="quick-action-btn" href="#/jobrequests?new=1"><span>📋</span> Job Request</a>` : ''}
       ${(canView('dailywork') || canView('labour') || canView('reports')) ? `<a class="quick-action-btn" href="#/mechanics-kpi"><span>📊</span> Mechanics KPI</a>` : ''}
       ${canEdit('dailywork') ? `<a class="quick-action-btn" href="#/dailywork"><span>📅</span> Log Daily Work</a>` : ''}
       ${canEdit('stores') ? `<a class="quick-action-btn" href="#/stores?tab=flow&sub=issues"><span>📦</span> Issue Stock</a>` : ''}
@@ -2471,7 +2795,7 @@ async function dashMain(c) {
     </div>
     <div class="card section"><div class="toolbar" style="margin:0 0 8px"><h3 style="margin:0">Monthly Cost History</h3><div class="spacer"></div><span class="muted">click a month to drill in →</span></div>
       ${tableWrap([{ label: 'Month' }, { label: 'Jobs', num: true }, { label: 'Labour', num: true }, { label: 'Head Office', num: true }, { label: 'Local', num: true }, { label: 'Oil', num: true }, { label: 'Service', num: true }, { label: 'Total', num: true }],
-    mc.months.map((m) => `<tr style="cursor:pointer" onclick="location.hash='#/dashboard?month=${m.month}'">
+    mc.months.map((m) => `<tr style="cursor:pointer" data-nav="#/dashboard?month=${m.month}">
           <td><b>${monthName(m.month)}</b></td>
           <td class="num">${m.jobs}</td>
           <td class="num">${money(m.labour)}</td>
@@ -2494,6 +2818,9 @@ async function dashMain(c) {
       </div></div>`);
   }
   if (opStats.length) S.push(`<div class="grid section">${opStats.join('')}</div>`);
+  if (d.hydraulic_summary && window.renderHydraulicDashboardStatusHtml) {
+    S.push(window.renderHydraulicDashboardStatusHtml(d.hydraulic_summary));
+  }
   if (canView('reports')) S.push(`
     <div class="card section" style="border-left:4px solid ${naTotal ? 'var(--amber)' : 'var(--green)'}">
       <div class="toolbar" style="margin:0"><h3 style="margin:0">⚠ Needs Attention</h3><div class="spacer"></div><span class="badge ${naTotal ? 'amber' : 'green'}">${naTotal} flag${naTotal === 1 ? '' : 's'}</span> <a class="btn sm" href="#/attention">See all →</a></div>
@@ -2504,6 +2831,9 @@ async function dashMain(c) {
         <a class="badge ${na.grn_price_spikes ? 'red' : ''}" href="#/attention" style="text-decoration:none">GRN price spikes: ${na.grn_price_spikes || 0}</a>
         <a class="badge ${na.integrity_issues ? 'red' : ''}" href="#/attention" style="text-decoration:none">Integrity issues: ${na.integrity_issues || 0}</a>
         <a class="badge ${na.vehicle_conflicts ? 'amber' : ''}" href="#/attention" style="text-decoration:none">Vehicles with 2+ open jobs: ${na.vehicle_conflicts || 0}</a>
+        ${na.hydraulic_labour_bills != null ? `<a class="badge ${na.hydraulic_labour_bills ? 'red' : ''}" href="#/hydraulic-labour-bills?tab=my_actions" style="text-decoration:none">Hydraulic labour bills: ${na.hydraulic_labour_bills || 0}</a>` : ''}
+        ${na.hydraulic_low_stock != null ? `<a class="badge ${na.hydraulic_low_stock ? 'amber' : ''}" href="#/hydraulic-inventory" style="text-decoration:none">Hydraulic low stock: ${na.hydraulic_low_stock || 0}</a>` : ''}
+        ${na.hydraulic_recon_overlaps != null ? `<a class="badge ${na.hydraulic_recon_overlaps ? 'amber' : ''}" href="#/vehicle-costing?tab=hydraulic-recon" style="text-decoration:none">Hydraulic P&amp;L overlaps: ${na.hydraulic_recon_overlaps || 0}</a>` : ''}
       </div>
     </div>`);
   const G = [];
@@ -2528,17 +2858,20 @@ async function dashMain(c) {
       <div><div class="muted" style="font-size:12px">Top 5 cost vehicles</div><div style="position:relative;height:220px"><canvas id="dc-top5"></canvas></div></div>
     </div><div id="dc-charts-msg" class="muted" style="display:none;padding:8px"></div></div>`);
   S.push(`<div class="card section"><h3 style="margin-top:0">Recent Activity</h3><div id="dc-feed" class="muted">Loading…</div></div>`);
+  if (seq !== _renderSeq || !c.isConnected) return;
   c.innerHTML = S.join('\n');
-  dashRenderOverview();
+  dashRenderOverview(c, seq);
 }
 
 // Charts + activity feed for the dashboard (additive; isolated so a failure never
 // breaks the rest of the page). Powered by /api/dashboard/overview.
 let _dcCharts = {};
-async function dashRenderOverview() {
+async function dashRenderOverview(c, seq) {
   let o;
-  try { o = await api('/dashboard/overview'); } catch (e) { const f = qs('#dc-feed'); if (f) f.innerHTML = '<span class="muted">Overview unavailable</span>'; return; }
-  const feed = qs('#dc-feed');
+  const root = c || document;
+  try { o = await api('/dashboard/overview'); } catch (e) { if ((seq != null && seq !== _renderSeq) || (c && !c.isConnected)) return; const f = qs('#dc-feed', root); if (f) f.innerHTML = '<span class="muted">Overview unavailable</span>'; return; }
+  if ((seq != null && seq !== _renderSeq) || (c && !c.isConnected)) return;
+  const feed = qs('#dc-feed', root);
   if (feed) {
     const acts = o.recent_activity || [];
     feed.innerHTML = acts.length ? acts.map((a) => {
@@ -2547,14 +2880,15 @@ async function dashRenderOverview() {
       return `<div class="cost-line"><span>${ENTITY_ICON[a.entity] || '•'} <b style="text-transform:capitalize">${esc(desc)}</b> <span class="muted">· ${esc(who)}</span></span><span class="muted">${esc(timeAgo(a.created_at))}</span></div>`;
     }).join('') : '<span class="muted">No recent activity</span>';
   }
-  if (!qs('#dc-trend')) return; // reports-gated section absent
+  if (!qs('#dc-trend', root)) return; // reports-gated section absent
   loadChartJs((ok) => {
-    if (!ok) { const m = qs('#dc-charts-msg'); if (m) { m.textContent = 'Charts unavailable (offline).'; m.style.display = ''; } return; }
+    if ((seq != null && seq !== _renderSeq) || (c && !c.isConnected)) return;
+    if (!ok) { const m = qs('#dc-charts-msg', root); if (m) { m.textContent = 'Charts unavailable (offline).'; m.style.display = ''; } return; }
     Object.values(_dcCharts).forEach((ch) => { try { ch.destroy(); } catch (e) { /* detached */ } });
     _dcCharts = {};
     const tr = o.monthly_cost_trend || [];
-    if (qs('#dc-trend') && tr.length) {
-      _dcCharts.trend = new Chart(qs('#dc-trend').getContext('2d'), {
+    if (qs('#dc-trend', root) && tr.length) {
+      _dcCharts.trend = new Chart(qs('#dc-trend', root).getContext('2d'), {
         type: 'bar',
         // Step 2b: one workshop's own figures carry its services (filters are in them) as a bar of their own.
         data: { labels: tr.map((t) => t.month), datasets: [['Parts', 'parts_cost', '#1d5a73'], ['Oil', 'oil_cost', '#f2a900'], ['Filters', 'filter_cost', '#3c7d5a'], ['Labour', 'labour_cost', '#6a7379']]
@@ -2566,16 +2900,16 @@ async function dashRenderOverview() {
     }
     const js = o.job_status_breakdown || [];
     const JC = { REQUESTED: '#f2a900', WORK_COMPLETE: '#3c7d5a', CLOSED: '#6a7379', REJECTED: '#c4392d' };
-    if (qs('#dc-jobs') && js.length) {
-      _dcCharts.jobs = new Chart(qs('#dc-jobs').getContext('2d'), {
+    if (qs('#dc-jobs', root) && js.length) {
+      _dcCharts.jobs = new Chart(qs('#dc-jobs', root).getContext('2d'), {
         type: 'doughnut',
         data: { labels: js.map((b) => b.status), datasets: [{ data: js.map((b) => b.count), backgroundColor: js.map((b) => JC[b.status] || '#1d5a73') }] },
         options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { position: 'bottom', labels: { boxWidth: 12, font: { size: 10 } } } } },
       });
     }
     const t5 = o.top_5_cost_vehicles || [];
-    if (qs('#dc-top5') && t5.length) {
-      _dcCharts.top5 = new Chart(qs('#dc-top5').getContext('2d'), {
+    if (qs('#dc-top5', root) && t5.length) {
+      _dcCharts.top5 = new Chart(qs('#dc-top5', root).getContext('2d'), {
         type: 'bar',
         data: { labels: t5.map((v) => idLabel(v) || v.code || ('#' + v.asset_id)), datasets: [{ data: t5.map((v) => Number(v.total_cost) || 0), backgroundColor: '#1d5a73' }] },
         options: { indexAxis: 'y', responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } }, scales: { x: { beginAtZero: true, ticks: { callback: (v) => moneyC(v) } } } },
@@ -2586,8 +2920,10 @@ async function dashRenderOverview() {
 
 // Drill 1: which vehicles cost the most in a given month.
 async function dashMonthAssets(c, month) {
+  const seq = _renderSeq;
   const data = await api('/reports/monthly/' + month + '/assets');
-  const rows = data.assets.map((a) => `<tr style="cursor:pointer" onclick="location.hash='#/dashboard?month=${month}&asset=${a.asset_id}'">
+  if (seq !== _renderSeq || !c.isConnected) return;
+  const rows = data.assets.map((a) => `<tr style="cursor:pointer" data-nav="#/dashboard?month=${month}&asset=${a.asset_id}">
     <td>${a.asset_code ? `<span class="stamp">${esc(a.asset_code)}</span>` : '—'}</td>
     <td class="num">${money(a.labour)}</td>
     <td class="num">${money(a.material)}</td>
@@ -2601,7 +2937,9 @@ async function dashMonthAssets(c, month) {
 
 // Drill 2: one vehicle's cost for that month, with the line items.
 async function dashVehicleMonth(c, month, assetId) {
+  const seq = _renderSeq;
   const d = await api('/reports/monthly/' + month + '/asset/' + assetId);
+  if (seq !== _renderSeq || !c.isConnected) return;
   const lbl = (idLabel(d) || '(vehicle)');
   const matRows = d.material_lines.map((m) => `<tr>
     <td>${esc((m.delivery_date || '').slice(0, 10))}</td><td>${esc(m.description || '')}</td>
@@ -2633,61 +2971,33 @@ async function dashVehicleMonth(c, month, assetId) {
 }
 
 // ---- Assets
-routes.assets = async (c, params) => {
-  if (params[0]) return assetDetail(c, params[0]);
-  c.innerHTML = `${pageHeader('Assets')}
-    <div class="toolbar">
-      <input id="asearch" type="search" placeholder="Search vehicle no / E&C / brand / type…" style="max-width:280px">
-      <label style="display:flex;gap:6px;align-items:center;flex-direction:row;width:auto"><input type="checkbox" id="aregonly" checked style="width:auto"> Registered fleet only</label>
-      <div class="spacer"></div>
-      <span class="muted" id="acount"></span>
-      <a class="btn sm" href="/api/assets/export.xlsx">⬇ Excel</a>
-      ${canDo('assets.create') ? '<button class="primary" id="newasset">+ New Asset</button>' : ''}
-    </div>
-    <div id="atable"><div class="muted">Loading…</div></div>`;
-  const load = async () => {
-    const regOnly = qs('#aregonly').checked;
-    const list = await api('/assets?limit=10000' + (regOnly ? '&in_register=1' : ''));
-    const rows = list.map((a) => `<tr data-id="${a.id}" style="cursor:pointer">
-      <td><a href="#/assets/${a.id}">${esc(a.registration || a.code)}</a></td>
-      <td>${esc(a.ec_code || '—')}</td>
-      <td><span class="badge">${esc(a.asset_class)}</span></td>
-      <td>${esc([a.brand, a.type].filter(Boolean).join(' ') || '')}</td>
-      <td>${esc(a.current_project || '—')}</td>
-      <td><span class="badge ${a.status === 'active' ? 'green' : a.status === 'under_repair' ? 'amber' : ''}">${esc(a.status)}</span></td>
-      <td class="num">${a.open_jobs}</td>
-      <td class="num">${money(a.lifetime_cost)}</td></tr>`);
-    qs('#acount').textContent = `${list.length}${list.length === 10000 ? '+' : ''} asset${list.length === 1 ? '' : 's'}`;
-    qs('#atable').innerHTML = tableWrap(
-      [{ label: 'Code' }, { label: 'E&C No' }, { label: 'Class' }, { label: 'Type' }, { label: 'Project' }, { label: 'Status' }, { label: 'Open Jobs', num: true }, { label: 'Lifetime Cost', num: true }],
-      rows, { scroll: true });
-    const term = qs('#asearch').value.toLowerCase();
-    if (term) qsa('#atable tbody tr').forEach((tr) => { tr.style.display = tr.textContent.toLowerCase().includes(term) ? '' : 'none'; });
-  };
-  qs('#asearch').oninput = (e) => {
-    const v = e.target.value.toLowerCase();
-    qsa('#atable tbody tr').forEach((tr) => { tr.style.display = tr.textContent.toLowerCase().includes(v) ? '' : 'none'; });
-  };
-  qs('#aregonly').onchange = load;
-  if (qs('#newasset')) qs('#newasset').onclick = newAssetModal;
-  await load();
-};
+// routes.assets, openAssetTriageModal, openAssetMergeModal extracted to public/modules/asset_aliases.js
 
 async function newAssetModal() {
   const projects = await api('/projects');
-  const opts = [{ value: '', label: '—' }, ...projects.map((p) => ({ value: p.id, label: p.name }))];
+  const opts = [{ value: '', label: '— Unassigned / Central Pool —' }, ...projects.map((p) => ({ value: p.id, label: p.name }))];
+  const defaultProjId = (ME && ME.activeProjectId) ? String(ME.activeProjectId) : '';
   modal('New Asset', `
-    <div class="row">${field('Code *', 'code', { placeholder: 'e.g. 28-4314' })}${field('Class', 'asset_class', { type: 'select', options: ['vehicle', 'plant', 'generator', 'tool', 'machine', 'other'].map((v) => ({ value: v, label: v })) })}</div>
+    <div class="row">${field('Code *', 'code', { placeholder: 'e.g. 28-4314 or HEX-49' })}${field('Class', 'asset_class', { type: 'select', options: ['vehicle', 'plant', 'generator', 'tool', 'machine', 'other'].map((v) => ({ value: v, label: v })) })}</div>
     <div class="row">${field('Brand', 'brand')}${field('Type', 'type')}</div>
-    <div class="row">${field('Home Project', 'home_project_id', { type: 'select', options: opts })}${field('Registration', 'registration')}</div>
+    <div class="row">${field('Home Project', 'home_project_id', { type: 'select', options: opts, value: defaultProjId })}${field('Registration', 'registration')}</div>
     <div class="row">${field('E&C No', 'ec_code', { placeholder: 'e.g. EC-102' })}<label style="display:flex;align-items:center;gap:8px;margin-top:20px;cursor:pointer"><input type="checkbox" id="f_in_register" checked style="width:auto"> <span style="font-weight:600">Include in Registered Fleet</span></label></div>
+    <p class="muted" style="font-size:11.5px;margin:4px 0 0">Tip: Select a Home Project if this vehicle belongs to a project site store so it also appears in that site's Asset Register.</p>
     <div style="margin-top:14px;text-align:right"><button class="primary" id="save">Create</button></div>`, (body, close) => {
     qs('#save', body).onclick = async () => {
       const d = formData(body);
+      d.code = String(d.code || '').trim();
+      if (d.registration) d.registration = String(d.registration).trim();
+      if (d.ec_code) d.ec_code = String(d.ec_code).trim();
+      if (!/[A-Za-z0-9]/.test(d.code)) {
+        toast('Please enter a valid asset code containing letters or digits.', 'err');
+        return;
+      }
       d.current_project_id = d.home_project_id;
       d.in_register = qs('#f_in_register', body).checked ? 1 : 0;
       try {
         await api('/assets', { method: 'POST', body: d });
+        clearRefCache();
         toast('Asset created successfully', 'ok');
         close();
         render();
@@ -2773,6 +3083,15 @@ async function assetDetail(c, id) {
       )}
     </div>` : '';
 
+  const fs = a.fuel_summary || null;
+  const hh = a.hydraulic_hose_history || null;
+  const canHydJob = isAdmin() || (canView('hydraulic') && canDo('hydraulic.job.manage'));
+  const canHydBill = isAdmin() || (canView('hydraulic') && canDo('hydraulic.invoice.create'));
+  const canFuelView = isAdmin() || canView('fuel');
+  const fuelLifeCost = Number(fs && fs.lifetime_cost || 0);
+  const hydVerifiedCost = Number(hh && hh.verified_total || 0);
+  const combined3SysTotal = Number(lc.total || 0) + fuelLifeCost + hydVerifiedCost;
+
   const assetHero = `
     <div class="equipment-hero">
       <div class="equipment-hero-photo" style="display:flex;align-items:center;justify-content:center;font-size:36px">
@@ -2789,24 +3108,34 @@ async function assetDetail(c, id) {
           <span><b>Serial:</b> <code>${esc(a.asset.serial_no || '—')}</code></span>
           <span><b>Current Site:</b> 📍 ${esc(a.place && a.place.key ? a.place.label : (a.current_project ? a.current_project.name : 'no project'))}</span>
           <span><b>Hours:</b> ${num(a.asset.running_hours || 0)} hrs</span>
+          ${a.asset.running_km ? `<span><b>Odometer:</b> ${num(a.asset.running_km)} km</span>` : ''}
+          ${a.asset.current_hours ? `<span><b>Latest Meter:</b> ${num(a.asset.current_hours)}</span>` : ''}
         </div>
       </div>
-      <div style="display:flex;gap:6px">
+      <div style="display:flex;gap:6px;flex-wrap:wrap">
+        ${canHydJob ? '<button class="sm primary" id="asset_new_hyd_job">🔧 New Hydraulic Job</button>' : ''}
+        ${canFuelView ? '<a class="btn sm" href="#/fuel">⛽ Fuel Log</a>' : ''}
         ${canDo('assets.move') ? '<button class="sm" id="moveasset">🚚 Move machine…</button>' : ''}
         ${canDo('assets.edit') ? '<button class="sm" id="editasset">✎ Edit</button>' : ''}
       </div>
     </div>`;
 
+  const threeSysPanels = window.renderAsset3SystemPanelsHtml
+    ? window.renderAsset3SystemPanelsHtml(a, { canHydJob, canHydBill, canFuelView })
+    : '';
+
   c.innerHTML = `${pageHeader(idLabel(a.asset), '<a href="#/assets">← Assets</a>')}
     ${assetHero}
     <div class="grid section">
-      <div class="card"><h3>Lifetime Cost</h3>
-        <div class="cost-line"><span>Labour</span><span>${money(lc.labour)}</span></div>
-        <div class="cost-line"><span>Material</span><span>${money(lc.material)}</span></div>
-        <div class="cost-line"><span>Oil</span><span>${money(lc.oil)}</span></div>
-        <div class="cost-line"><span>General</span><span>${money(lc.general)}</span></div>
-        <div class="cost-line"><span>External</span><span>${money(lc.external)}</span></div>
-        <div class="cost-line total"><span>Total</span><span>${money(lc.total)}</span></div>
+      <div class="card"><h3>3-System Lifetime Cost</h3>
+        <div class="cost-line"><span>Workshop — Labour</span><span>${money(lc.labour)}</span></div>
+        <div class="cost-line"><span>Workshop — Material</span><span>${money(lc.material)}</span></div>
+        <div class="cost-line"><span>Workshop — Oil</span><span>${money(lc.oil)}</span></div>
+        <div class="cost-line"><span>Workshop — General &amp; External</span><span>${money(Number(lc.general || 0) + Number(lc.external || 0))}</span></div>
+        <div class="cost-line" style="border-top:1px dashed var(--border);padding-top:4px;margin-top:4px"><span><b>Workshop Subtotal</b></span><span><b>${money(lc.total)}</b></span></div>
+        ${fs ? `<div class="cost-line"><span>⛽ Fuel (Diesel · ${num(fs.lifetime_litres || 0)} L)</span><span>${money(fuelLifeCost)}</span></div>` : ''}
+        ${hh ? `<div class="cost-line"><span>🔩 Hydraulic Hose (Verified P&amp;L)</span><span>${money(hydVerifiedCost)}</span></div>` : ''}
+        <div class="cost-line total"><span>Combined 3-System Total</span><span>${money(combined3SysTotal)}</span></div>
       </div>
       <div class="card"><h3>Current Battery</h3>
         ${a.current_battery ? `<p><b>${esc(a.current_battery.serial_no)}</b><br>${esc(a.current_battery.brand || '')} ${a.current_battery.capacity_ah || ''}Ah<br><span class="muted">Warranty: ${esc(a.current_battery.warranty_date || '—')}</span></p>` : '<span class="muted">No battery installed</span>'}
@@ -2820,6 +3149,7 @@ async function assetDetail(c, id) {
         ${(a.partly_closed_jobs || []).length ? `<div class="muted" style="font-size:12px;margin:8px 0 2px">Partly closed — prices still to come</div>${a.partly_closed_jobs.map(assetJobLine).join('')}` : ''}
       </div>
     </div>
+    ${threeSysPanels}
     <div id="asset-gallery-container"></div>
     ${docsCard}
     <div class="card section"><h3>Moves</h3>
@@ -2827,10 +3157,11 @@ async function assetDetail(c, id) {
     : '<span class="muted">No moves recorded yet.</span>'}
     </div>
     <div class="card"><h3>Unified Timeline</h3>
-      <ul class="timeline">${a.timeline.map((t) => `<li><span class="date">${esc(t.date || '')}</span><span class="badge ${t.kind === 'job' ? 'blue' : ''}">${esc(t.kind)}</span><span>${esc(t.ref ? t.ref + ' · ' : '')}${esc(t.description || '')}</span></li>`).join('') || '<li class="muted">No activity</li>'}</ul>
+      <ul class="timeline">${a.timeline.map((t) => `<li><span class="date">${esc(t.date || '')}</span><span class="badge ${t.kind === 'job' ? 'blue' : (t.kind === 'hydraulic' ? 'amber' : (t.kind === 'fuel' ? 'green' : ''))}">${esc(t.kind)}</span><span>${esc(t.ref ? t.ref + ' · ' : '')}${esc(t.description || '')}</span></li>`).join('') || '<li class="muted">No activity</li>'}</ul>
     </div>`;
 
   renderAssetGallery(qs('#asset-gallery-container', c), id, a.asset.code);
+  if (window.wireAsset3SystemPanels) window.wireAsset3SystemPanels(c, a.asset);
 
   if (qs('#editasset', c)) qs('#editasset', c).onclick = () => editAssetModal(a.asset);
   if (qs('#moveasset', c)) qs('#moveasset', c).onclick = () => moveMachineModal(a.asset, a.place, () => assetDetail(c, id));
@@ -3259,7 +3590,8 @@ async function editAssetModal(asset) {
   modal('Edit ' + asset.code, `
     <div class="row">${field('Brand', 'brand', { value: asset.brand })}${field('Type', 'type', { value: asset.type })}</div>
     <div class="row">${field('Status', 'status', { type: 'select', value: asset.status, options: ['active', 'idle', 'under_repair', 'decommissioned'].map((v) => ({ value: v, label: v })) })}${field('Current Project', 'current_project_id', { type: 'select', value: asset.current_project_id, options: popts })}</div>
-    <div class="row">${field('Running Hours', 'running_hours', { type: 'number', value: asset.running_hours })}${field('Registration', 'registration', { value: asset.registration })}</div>
+    <div class="row">${field('Running Hours', 'running_hours', { type: 'number', value: asset.running_hours })}${field('Odometer (KM)', 'running_km', { type: 'number', value: asset.running_km })}</div>
+    <div class="row">${field('Registration', 'registration', { value: asset.registration })}${field('Meter Type', 'meter_type', { value: asset.meter_type })}</div>
     <div style="margin-top:14px;text-align:right"><button class="primary" id="save">Save</button></div>`, (body, close) => {
     qs('#save', body).onclick = async () => {
       try { await api('/assets/' + asset.id, { method: 'PATCH', body: formData(body) }); toast('Saved'); close(); render(); }
@@ -3268,663 +3600,7 @@ async function editAssetModal(asset) {
   });
 }
 
-// ===========================================================================
-// ---- Vehicle Documents & Statutory Compliance (Phase 4)
-// ===========================================================================
-routes.vehicledocuments = async (c, parts = []) => {
-  const sp = new URLSearchParams(location.hash.split('?')[1] || '');
-  const tab = sp.get('tab') || 'compliance';
-  const TABS = [
-    ['compliance', '📊 Fleet Compliance'],
-    ['upcoming', '⏳ Upcoming Expirations'],
-    ['tasks', '📋 Renewal Tasks']
-  ];
-
-  const tabToolbar = `<div class="toolbar" style="margin-bottom:12px">${TABS
-    .map(([t, l]) => `<button class="sm ${t === tab ? 'primary' : ''}" onclick="location.hash='#/vehicledocuments?tab=${t}'">${l}</button>`).join('')}</div>`;
-
-  c.innerHTML = pageHeader('Vehicle Documents & Statutory Compliance') + tabToolbar + '<div id="vdocbody" class="muted">Loading…</div>';
-  const body = qs('#vdocbody', c);
-
-  if (tab === 'compliance') {
-    return renderVdocCompliance(body, sp);
-  } else if (tab === 'upcoming') {
-    return renderVdocUpcoming(body, sp);
-  } else if (tab === 'tasks') {
-    return renderVdocTasks(body, sp);
-  }
-};
-
-async function renderVdocCompliance(body, sp) {
-  let sum;
-  try {
-    sum = await api('/vehicle-documents/compliance-summary');
-  } catch (e) {
-    body.innerHTML = `<div class="card err">${esc(e.message)}</div>`;
-    return;
-  }
-
-  const kp = sum.kpis || {};
-  const tb = sum.type_breakdown || {};
-  const vehicles = sum.vehicles || [];
-
-  // Traffic-light KPI Ribbon
-  const pctColor = kp.compliance_percentage >= 90 ? 'var(--green)' : (kp.compliance_percentage >= 70 ? 'var(--amber)' : 'var(--red)');
-  const kpiCards = `
-    <div class="grid section" style="grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px;margin-bottom:14px">
-      <div class="card stat"><span class="n">${kp.total_vehicles ?? 0}</span><span class="l">Registered Fleet</span></div>
-      <div class="card stat"><span class="n" style="color:${pctColor}">${kp.compliance_percentage ?? 100}%</span><span class="l">Compliance Rate</span></div>
-      <div class="card stat"><span class="n" style="color:var(--green)">${kp.fully_compliant ?? 0}</span><span class="l">Fully Compliant</span></div>
-      <div class="card stat"><span class="n" style="color:var(--red)">${kp.critical_count ?? 0}</span><span class="l">Critical (≤7d)</span></div>
-      <div class="card stat"><span class="n" style="color:var(--amber)">${kp.warning_count ?? 0}</span><span class="l">Expiring Soon (8-30d)</span></div>
-      <div class="card stat"><span class="n" style="color:var(--red)">${kp.expired_count ?? 0}</span><span class="l">Expired / Overdue</span></div>
-      <div class="card stat"><span class="n">${kp.exempt_count ?? 0}</span><span class="l">Laid-up / Exempt</span></div>
-    </div>`;
-
-  // Category summary pills
-  const typeChips = [
-    { label: 'Revenue Licence (eRL)', key: 'revenue_licence', icon: '🏛️' },
-    { label: 'Vehicle Insurance', key: 'insurance', icon: '🛡️' },
-    { label: 'Emission Test (VET)', key: 'emission', icon: '💨' },
-    { label: 'Fitness Certificate', key: 'fitness', icon: '🩺' },
-  ].map((tc) => {
-    const s = tb[tc.key] || { valid: 0, critical: 0, warning: 0, expired: 0, exempt: 0 };
-    const issueCount = (s.critical || 0) + (s.expired || 0);
-    return `<div class="card" style="padding:10px 14px;display:flex;align-items:center;justify-content:space-between;gap:10px">
-      <div style="font-weight:600">${tc.icon} ${tc.label}</div>
-      <div style="display:flex;gap:6px;font-size:12px">
-        <span class="badge green" title="Valid">${s.valid || 0} valid</span>
-        ${s.warning ? `<span class="badge amber" title="Expiring Soon">${s.warning} soon</span>` : ''}
-        ${issueCount ? `<span class="badge red" title="Critical or Expired">${issueCount} alert</span>` : ''}
-        ${s.exempt ? `<span class="badge" title="Exempt">${s.exempt} exempt</span>` : ''}
-      </div>
-    </div>`;
-  }).join('');
-
-  const typeGrid = `<div class="grid section" style="grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:10px;margin-bottom:14px">${typeChips}</div>`;
-
-  // Filter toolbar
-  const filterToolbar = `
-    <div class="toolbar" style="margin-bottom:10px">
-      <input type="search" id="vdoc-q" placeholder="Search vehicle code / registration / type…" style="max-width:280px">
-      <select id="vdoc-status-filter" style="max-width:200px">
-        <option value="">All Compliance Statuses</option>
-        <option value="compliant">Fully Compliant</option>
-        <option value="critical">Critical (≤7 days)</option>
-        <option value="warning">Expiring Soon (8–30 days)</option>
-        <option value="expired">Expired</option>
-        <option value="missing">Missing Documents</option>
-        <option value="exempt">Laid-up / Exempt</option>
-      </select>
-      <div class="spacer"></div>
-      <a href="/api/vehicle-documents/export.xlsx" class="btn sm" style="text-decoration:none">📊 Export Excel</a>
-      <span class="muted" id="vdoc-count" style="font-size:12px">${vehicles.length} vehicles</span>
-    </div>`;
-
-  body.innerHTML = kpiCards + typeGrid + filterToolbar + '<div id="vdoc-table-container"></div>';
-
-  const container = qs('#vdoc-table-container', body);
-
-  function renderRows() {
-    const q = (qs('#vdoc-q', body).value || '').trim().toLowerCase();
-    const st = qs('#vdoc-status-filter', body).value;
-
-    const filtered = vehicles.filter((v) => {
-      if (st && v.overall_status !== st) return false;
-      if (q) {
-        const text = `${v.code || ''} ${v.registration || ''} ${v.type || ''}`.toLowerCase();
-        if (!text.includes(q)) return false;
-      }
-      return true;
-    });
-
-    qs('#vdoc-count', body).textContent = `${filtered.length} of ${vehicles.length} vehicles`;
-
-    const rows = filtered.map((v) => {
-      const stBadge = v.overall_status === 'compliant'
-        ? '<span class="badge green">Compliant</span>'
-        : (v.overall_status === 'warning'
-            ? '<span class="badge amber">Expiring Soon</span>'
-            : (v.overall_status === 'critical'
-                ? '<span class="badge red">Critical</span>'
-                : (v.overall_status === 'expired'
-                    ? '<span class="badge red">Expired</span>'
-                    : (v.overall_status === 'missing'
-                        ? '<span class="badge red">Missing Docs</span>'
-                        : '<span class="badge">Exempt</span>'))));
-
-      // Mini document chips
-      const docChips = (v.documents || []).filter((d) => ['cr', 'revenue_licence', 'insurance', 'emission', 'fitness'].includes(d.doc_type_code)).map((d) => {
-        const ev = d.evaluation || {};
-        const b = ev.badge || { text: '—', color: 'gray' };
-        const color = b.color === 'green' ? 'green' : (b.color === 'red' ? 'red' : (b.color === 'amber' ? 'amber' : ''));
-        const shortName = d.doc_type_code === 'revenue_licence' ? 'eRL' : (d.doc_type_code === 'insurance' ? 'INS' : (d.doc_type_code === 'emission' ? 'VET' : (d.doc_type_code === 'fitness' ? 'VCR' : 'CR')));
-        return `<span class="badge ${color}" style="font-size:10px;padding:1px 5px" title="${esc(d.doc_type_name)}: ${esc(b.text)}">${shortName}: ${esc(b.text)}</span>`;
-      }).join(' ');
-
-      return `<tr>
-        <td>
-          <a href="#/assets/${v.asset_id}" style="font-weight:700;text-decoration:none">🚜 ${esc(v.code)}</a>
-          ${v.registration ? `<span style="margin-left:6px;font-size:12px;color:var(--text)">[${esc(v.registration)}]</span>` : ''}
-          <div class="muted" style="font-size:11px">${esc(v.type || '—')}</div>
-        </td>
-        <td>${stBadge}</td>
-        <td><div style="display:flex;gap:4px;flex-wrap:wrap">${docChips}</div></td>
-        <td style="white-space:nowrap;text-align:right">
-          <a href="#/assets/${v.asset_id}" class="btn sm" style="text-decoration:none;padding:2px 8px;font-size:11px">Inspect Asset</a>
-          <button class="sm btn-vdoc-erl" data-id="${v.asset_id}" data-name="${esc(v.registration || v.code)}" style="padding:2px 8px;font-size:11px">📋 eRL Check</button>
-        </td>
-      </tr>`;
-    });
-
-    container.innerHTML = tableWrap(
-      [{ label: 'Vehicle / Asset' }, { label: 'Compliance Status' }, { label: 'Statutory Certificates' }, { label: 'Actions', cls: 'num' }],
-      rows,
-      { scroll: true }
-    );
-
-    qsa('.btn-vdoc-erl', container).forEach((btn) => {
-      btn.onclick = () => showErlChecklistModal(btn.dataset.id, btn.dataset.name);
-    });
-  }
-
-  qs('#vdoc-q', body).oninput = renderRows;
-  qs('#vdoc-status-filter', body).onchange = renderRows;
-  renderRows();
-}
-
-async function renderVdocUpcoming(body, sp) {
-  const days = Number(sp.get('days')) || 30;
-  let upcoming;
-  try {
-    upcoming = await api(`/vehicle-documents/upcoming-expirations?daysAhead=${days}`);
-  } catch (e) {
-    body.innerHTML = `<div class="card err">${esc(e.message)}</div>`;
-    return;
-  }
-
-  const horizons = [14, 30, 60, 90];
-  const horizonButtons = horizons.map((h) => `
-    <button class="sm ${h === days ? 'primary' : ''}" onclick="location.hash='#/vehicledocuments?tab=upcoming&days=${h}'">${h} Days</button>
-  `).join('');
-
-  const toolbar = `
-    <div class="toolbar" style="margin-bottom:12px">
-      <span style="font-size:13px;font-weight:600;margin-right:8px">Horizon:</span>
-      ${horizonButtons}
-      <div class="spacer"></div>
-      <a href="/api/vehicle-documents/export.xlsx" class="btn sm" style="text-decoration:none">📊 Export Excel</a>
-      <span class="muted" style="font-size:12px">${upcoming.length} certificates expiring within ${days} days</span>
-    </div>`;
-
-  const rows = upcoming.map((u) => {
-    const badgeColor = u.badge && u.badge.color;
-    const badgeCls = badgeColor === 'green' ? 'green' : (badgeColor === 'red' ? 'red' : (badgeColor === 'amber' ? 'amber' : 'blue'));
-    const attLink = u.version_id
-      ? `<button class="sm btn-up-hist" data-id="${u.document_id}" data-name="${esc(u.doc_type_name)}" style="padding:2px 8px;font-size:11px">History / Scans</button>`
-      : '<span class="muted">—</span>';
-
-    return `<tr>
-      <td>
-        <a href="#/assets/${u.asset_id}" style="font-weight:700;text-decoration:none">🚜 ${esc(u.asset_code)}</a>
-        ${u.registration ? `<span style="margin-left:6px;font-size:12px;color:var(--text)">[${esc(u.registration)}]</span>` : ''}
-        <div class="muted" style="font-size:11px">${esc(u.asset_type || '')}</div>
-      </td>
-      <td><b>${esc(u.doc_type_name)}</b></td>
-      <td><code>${esc(u.doc_number || '—')}</code></td>
-      <td><b>${esc(u.valid_until)}</b></td>
-      <td><span class="badge ${badgeCls}">${esc((u.badge && u.badge.text) || u.days_remaining + 'd')}</span></td>
-      <td>${attLink}</td>
-      <td style="white-space:nowrap;text-align:right">
-        ${canDo('vehicle_docs.renew') ? `<button class="sm btn-up-renew" data-id="${u.document_id}" data-name="${esc(u.doc_type_name)}" style="padding:2px 8px;font-size:11px">+ Renew</button>` : ''}
-        <a href="#/assets/${u.asset_id}" class="btn sm" style="text-decoration:none;padding:2px 8px;font-size:11px">Inspect Asset</a>
-      </td>
-    </tr>`;
-  });
-
-  body.innerHTML = toolbar + tableWrap(
-    [{ label: 'Vehicle' }, { label: 'Document Type' }, { label: 'Certificate No' }, { label: 'Valid Until' }, { label: 'Countdown' }, { label: 'Files' }, { label: 'Actions', cls: 'num' }],
-    rows,
-    { scroll: true }
-  );
-
-  qsa('.btn-up-renew', body).forEach((btn) => {
-    btn.onclick = () => showRenewDocumentModal(btn.dataset.id, btn.dataset.name, () => renderVdocUpcoming(body, sp));
-  });
-  qsa('.btn-up-hist', body).forEach((btn) => {
-    btn.onclick = () => showDocumentHistoryModal(btn.dataset.id, btn.dataset.name);
-  });
-}
-
-async function renderVdocTasks(body, sp) {
-  const activeOnly = sp.get('active_only') !== '0';
-  const stage = sp.get('stage') || '';
-
-  let tasks;
-  try {
-    const qParts = [];
-    if (activeOnly) qParts.push('active_only=1');
-    if (stage) qParts.push('stage=' + encodeURIComponent(stage));
-    tasks = await api('/vehicle-documents/tasks' + (qParts.length ? '?' + qParts.join('&') : ''));
-  } catch (e) {
-    body.innerHTML = `<div class="card err">${esc(e.message)}</div>`;
-    return;
-  }
-
-  const STAGES = [
-    { value: '', label: 'All Stages' },
-    { value: 'assigned', label: 'Assigned' },
-    { value: 'application_submitted', label: 'Application Submitted' },
-    { value: 'pending_verification', label: 'Pending Verification' },
-    { value: 'completed', label: 'Completed' },
-  ];
-
-  const stageOpts = STAGES.map((s) => `<option value="${s.value}" ${s.value === stage ? 'selected' : ''}>${esc(s.label)}</option>`).join('');
-
-  const toolbar = `
-    <div class="toolbar" style="margin-bottom:12px">
-      <label style="display:flex;align-items:center;gap:6px;flex-direction:row;font-size:13px;width:auto">
-        <input type="checkbox" id="task-active-only" ${activeOnly ? 'checked' : ''} style="width:auto"> Active tasks only
-      </label>
-      <select id="task-stage-filter" style="max-width:200px">${stageOpts}</select>
-      <div class="spacer"></div>
-      <span class="muted" style="font-size:12px">${tasks.length} tasks</span>
-    </div>`;
-
-  const rows = tasks.map((t) => {
-    const stageBadge = t.stage === 'completed'
-      ? '<span class="badge green">Completed</span>'
-      : (t.stage === 'application_submitted' || t.stage === 'pending_verification'
-          ? '<span class="badge amber">' + esc(t.stage) + '</span>'
-          : '<span class="badge blue">' + esc(t.stage) + '</span>');
-
-    const costStr = t.actual_cost != null ? money(t.actual_cost) : (t.estimated_cost != null ? money(t.estimated_cost) + ' (est)' : '—');
-
-    return `<tr>
-      <td>#${t.id} <div class="muted" style="font-size:11px">${String(t.created_at || '').slice(0, 10)}</div></td>
-      <td>
-        <a href="#/assets/${t.asset_id}" style="font-weight:700;text-decoration:none">🚜 ${esc(t.asset_code)}</a>
-        ${t.registration ? `<span style="margin-left:6px;font-size:12px;color:var(--text)">[${esc(t.registration)}]</span>` : ''}
-      </td>
-      <td><b>${esc(t.doc_type_name)}</b></td>
-      <td>${stageBadge}${inlineDelayBadgeHtml(m.req_date, l.last_received, remaining > 0 && !l.is_cancelled && m.approval_status !== 'rejected')}</td>
-      <td>${esc(t.target_date || '—')}</td>
-      <td>${costStr}</td>
-      <td>${esc(t.assigned_to_name || '—')}</td>
-      <td>${t.temporary_receipt_no ? `<span class="badge" style="font-size:10px">RCP: ${esc(t.temporary_receipt_no)}</span> ` : ''}${esc(t.notes || '—')}</td>
-      <td style="white-space:nowrap;text-align:right">
-        ${canDo('vehicle_docs.renew') ? `<button class="sm btn-task-edit" data-id="${t.id}" style="padding:2px 8px;font-size:11px">Update</button>` : ''}
-        <button class="sm btn-task-hist" data-id="${t.document_id}" data-name="${esc(t.doc_type_name)}" style="padding:2px 8px;font-size:11px">Doc</button>
-      </td>
-    </tr>`;
-  });
-
-  body.innerHTML = toolbar + tableWrap(
-    [{ label: 'Task' }, { label: 'Vehicle' }, { label: 'Document Type' }, { label: 'Stage' }, { label: 'Target Date' }, { label: 'Fee / Cost' }, { label: 'Assigned To' }, { label: 'Notes / Receipt' }, { label: 'Actions', cls: 'num' }],
-    rows,
-    { scroll: true }
-  );
-
-  qs('#task-active-only', body).onchange = (e) => {
-    location.hash = `#/vehicledocuments?tab=tasks&active_only=${e.target.checked ? '1' : '0'}&stage=${encodeURIComponent(qs('#task-stage-filter', body).value)}`;
-  };
-  qs('#task-stage-filter', body).onchange = (e) => {
-    location.hash = `#/vehicledocuments?tab=tasks&active_only=${qs('#task-active-only', body).checked ? '1' : '0'}&stage=${encodeURIComponent(e.target.value)}`;
-  };
-
-  qsa('.btn-task-edit', body).forEach((btn) => {
-    btn.onclick = () => showUpdateRenewalTaskModal(btn.dataset.id, () => renderVdocTasks(body, sp));
-  });
-  qsa('.btn-task-hist', body).forEach((btn) => {
-    btn.onclick = () => showDocumentHistoryModal(btn.dataset.id, btn.dataset.name);
-  });
-}
-
-async function showErlChecklistModal(assetId, assetName) {
-  let erl;
-  try {
-    erl = await api('/assets/' + assetId + '/erl-checklist');
-  } catch (e) {
-    return toast(e.message, 'err');
-  }
-
-  const alertBox = erl.ready_for_renewal
-    ? `<div style="padding:12px 16px;background:rgba(46,125,50,0.12);border:1px solid var(--green);border-radius:6px;color:var(--green);font-weight:600;margin-bottom:14px">
-        ✅ All prerequisite documents verified! Eligible for DMT Electronic Revenue Licence (eRL) online renewal.
-       </div>`
-    : `<div style="padding:12px 16px;background:rgba(198,40,40,0.1);border:1px solid var(--red);border-radius:6px;color:var(--red);margin-bottom:14px">
-        <div style="font-weight:700">⚠️ eRL Online Renewal Prerequisites Incomplete:</div>
-        <ul style="margin:6px 0 0 18px;font-size:13px">${(erl.blockers || []).map((b) => `<li>${esc(b)}</li>`).join('')}</ul>
-       </div>`;
-
-  const windowBox = `
-    <div class="card" style="margin-bottom:14px;padding:12px 14px;background:var(--surface)">
-      <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px">
-        <div>
-          <b>1-Calendar-Month Renewal Window</b>
-          <div class="muted" style="font-size:12px">Motor Traffic Act: Annual Revenue Licence can only be renewed within one calendar month of expiration.</div>
-        </div>
-        <div>
-          <span class="badge blue">Target Date: ${esc(String(erl.evaluated_at || '').slice(0, 10))}</span>
-        </div>
-      </div>
-    </div>`;
-
-  const rows = (erl.items || []).map((it) => {
-    const badge = it.passed
-      ? '<span class="badge green">Pass</span>'
-      : (it.required ? '<span class="badge red">Action Required</span>' : '<span class="badge">Optional</span>');
-
-    return `<tr>
-      <td><b>${esc(it.label)}</b> ${it.required ? '<span class="badge blue" style="font-size:10px;margin-left:4px">Mandatory</span>' : '<span class="muted" style="font-size:10px">Optional</span>'}</td>
-      <td>${badge}</td>
-      <td style="font-size:13px">${esc(it.details || '—')}</td>
-    </tr>`;
-  });
-
-  const bodyHtml = alertBox + windowBox + tableWrap(
-    [{ label: 'Prerequisite Requirement' }, { label: 'Status' }, { label: 'Verification Details' }],
-    rows,
-    { scroll: true }
-  ) + `<div style="margin-top:16px;text-align:right"><button class="primary" id="btn-erl-close">Close</button></div>`;
-
-  modal(`eRL Renewal Readiness · ${assetName || ('Asset #' + assetId)}`, bodyHtml, (body, close) => {
-    qs('#btn-erl-close', body).onclick = close;
-  }, { wide: true });
-}
-
-async function showRenewDocumentModal(docId, docName, onDone) {
-  let doc;
-  try {
-    doc = await api('/vehicle-documents/' + docId);
-  } catch (e) {
-    return toast(e.message, 'err');
-  }
-
-  const todayStr = new Date().toISOString().slice(0, 10);
-  const nextYear = new Date();
-  nextYear.setFullYear(nextYear.getFullYear() + 1);
-  const nextYearStr = nextYear.toISOString().slice(0, 10);
-
-  const bodyHtml = `
-    <p class="muted" style="margin-top:0">Vehicle: <b>${esc(doc.asset_code || '')}</b> ${doc.registration ? `[${esc(doc.registration)}]` : ''} · Category: <b>${esc(doc.doc_type_category || '')}</b></p>
-    <div class="row">
-      ${field('Document / Certificate No *', 'doc_number', { placeholder: 'e.g. RL-2026-992 or POL-88123' })}
-      ${field('Issuing Authority / Company', 'issuer_name', { placeholder: 'e.g. DMT Western Province / SLIC / DriveGreen' })}
-    </div>
-    <div class="row">
-      ${field('Issue Date', 'issue_date', { type: 'date', value: todayStr })}
-      ${field('Valid From', 'valid_from', { type: 'date', value: todayStr })}
-    </div>
-    <div class="row">
-      ${field('Valid Until *', 'valid_until', { type: 'date', value: nextYearStr })}
-      ${field('Cost / Fee (LKR)', 'cost_amount', { type: 'number', placeholder: '0' })}
-    </div>
-    ${field('Notes / Policy Details', 'notes', { type: 'textarea', placeholder: 'e.g. Annual renewal cover note' })}
-    <div style="margin-top:10px">
-      <label>Certificate / Cover Note Scan (PDF, Image)</label>
-      <input type="file" id="renewal_scan_file" accept=".pdf,image/*" style="margin-top:4px">
-      <div class="muted" style="font-size:11px;margin-top:2px">Supported: PDF, JPG, PNG (Max 15 MB)</div>
-    </div>
-    ${canDo('vehicle_docs.verify') ? `
-      <div style="margin-top:12px;padding:8px 12px;background:rgba(46,125,50,0.08);border-radius:6px">
-        <label style="display:flex;align-items:center;gap:8px;flex-direction:row;font-size:13px;width:auto;cursor:pointer">
-          <input type="checkbox" name="fast_track" checked style="width:auto"> ⚡ Fast-track Manager Verification (immediately promote to active coverage)
-        </label>
-      </div>` : ''}
-    <div style="margin-top:16px;text-align:right">
-      <button class="primary" id="btn-submit-renewal">Submit Renewal</button>
-    </div>`;
-
-  modal(`Submit Renewal · ${docName}`, bodyHtml, (body, close) => {
-    qs('#btn-submit-renewal', body).onclick = async () => {
-      const f = formData(body);
-      if (!f.doc_number || !f.doc_number.trim()) return toast('Document / Certificate number is required', 'err');
-      if (!f.valid_until) return toast('Valid until expiration date is required', 'err');
-
-      const fileInput = qs('#renewal_scan_file', body);
-      const file = fileInput && fileInput.files && fileInput.files[0];
-
-      let filePayload = null;
-      if (file) {
-        if (file.size > 15 * 1024 * 1024) return toast('File size exceeds 15 MB limit', 'err');
-        try {
-          filePayload = await new Promise((res, rej) => {
-            const reader = new FileReader();
-            reader.onload = () => res({ dataUrl: reader.result, originalFilename: file.name, mimeType: file.type });
-            reader.onerror = rej;
-            reader.readAsDataURL(file);
-          });
-        } catch (e) {
-          return toast('Could not read scan file: ' + e.message, 'err');
-        }
-      }
-
-      const payload = {
-        doc_number: f.doc_number.trim(),
-        issuer_name: f.issuer_name ? f.issuer_name.trim() : null,
-        issue_date: f.issue_date || todayStr,
-        valid_from: f.valid_from || todayStr,
-        valid_until: f.valid_until,
-        cost_amount: f.cost_amount ? Number(f.cost_amount) : 0,
-        notes: f.notes ? f.notes.trim() : null,
-      };
-
-      try {
-        const ver = await api(`/vehicle-documents/${docId}/versions`, { method: 'POST', body: payload });
-        if (filePayload && ver && ver.id) {
-          await api(`/vehicle-documents/versions/${ver.id}/attachments`, {
-            method: 'POST',
-            body: {
-              dataUrl: filePayload.dataUrl,
-              originalFilename: filePayload.originalFilename,
-              mimeType: filePayload.mimeType,
-              kind: 'certificate'
-            }
-          });
-        }
-        if (f.fast_track && canDo('vehicle_docs.verify') && ver && ver.id) {
-          await api(`/vehicle-documents/versions/${ver.id}/verify`, {
-            method: 'POST',
-            body: { decision: 'approve', notes: 'Fast-track verification on renewal submission' }
-          });
-        }
-        toast('Renewal version submitted successfully');
-        close();
-        if (onDone) onDone();
-      } catch (err) {
-        toast(err.message, 'err');
-      }
-    };
-  });
-}
-
-async function showDocumentHistoryModal(docId, docName) {
-  let doc, history;
-  try {
-    [doc, history] = await Promise.all([
-      api('/vehicle-documents/' + docId),
-      api('/vehicle-documents/' + docId + '/history'),
-    ]);
-  } catch (e) {
-    return toast(e.message, 'err');
-  }
-
-  const containerInfo = `
-    <div style="margin-bottom:14px;padding:10px 14px;background:var(--surface);border-radius:6px;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px">
-      <div>
-        <b>${esc(doc.doc_type_name || docName)}</b> · Vehicle: <b>${esc(doc.asset_code || '')}</b> ${doc.registration ? `[${esc(doc.registration)}]` : ''}
-        <div class="muted" style="font-size:12px">Category: ${esc(doc.doc_type_category || '')} · Mandatory: ${doc.is_required ? 'Yes' : 'No'}</div>
-      </div>
-      <div>
-        ${doc.is_exempt ? `<span class="badge" style="background:var(--border)">Exempt: ${esc(doc.exemption_reason || 'Off-road / Laid up')}</span>` : '<span class="badge green">Active Tracking</span>'}
-      </div>
-    </div>`;
-
-  const rows = (history || []).map((v) => {
-    const isCurrent = doc.current_version_id === v.id;
-    const stBadge = v.status === 'verified'
-      ? `<span class="badge green">Verified${isCurrent ? ' (Active)' : ''}</span>`
-      : (v.status === 'pending_verification'
-          ? '<span class="badge amber">Pending Verification</span>'
-          : (v.status === 'superseded' ? '<span class="badge">Superseded</span>' : '<span class="badge">' + esc(v.status) + '</span>'));
-
-    const attList = (v.attachments || []).map((att) => `
-      <a href="/api/vehicle-documents/attachments/${att.id}/download" target="_blank" class="btn sm" style="text-decoration:none;padding:2px 8px;font-size:11px;margin:2px" title="SHA-256: ${esc(att.sha256 || '')}">
-        📄 ${esc(att.original_filename)} (${Math.round(att.file_size / 1024)} KB)
-      </a>
-    `).join(' ');
-
-    const verifyActions = (v.status === 'pending_verification' && canDo('vehicle_docs.verify')) ? `
-      <div style="margin-top:4px">
-        <button class="sm green btn-ver-approve" data-id="${v.id}" style="padding:2px 8px;font-size:11px">Approve</button>
-        <button class="sm red btn-ver-reject" data-id="${v.id}" style="padding:2px 8px;font-size:11px">Reject</button>
-      </div>` : '';
-
-    return `<tr>
-      <td><b>v${v.version_no}</b></td>
-      <td><code>${esc(v.doc_number)}</code></td>
-      <td>${esc(v.valid_from || '—')} → <b>${esc(v.valid_until)}</b></td>
-      <td>${esc(v.issuer_name || '—')}</td>
-      <td>
-        ${stBadge}
-        ${v.verified_by_name ? `<div class="muted" style="font-size:11px">By ${esc(v.verified_by_name)} on ${String(v.verified_at || '').slice(0, 10)}</div>` : ''}
-        ${v.verification_notes ? `<div class="muted" style="font-size:11px">Note: ${esc(v.verification_notes)}</div>` : ''}
-        ${verifyActions}
-      </td>
-      <td>${attList || '<span class="muted" style="font-size:11px">No scans attached</span>'}</td>
-      <td>${v.cost_amount ? money(v.cost_amount) : '—'}</td>
-    </tr>`;
-  });
-
-  const bodyHtml = containerInfo + tableWrap(
-    [{ label: 'Ver' }, { label: 'Certificate No' }, { label: 'Validity Period' }, { label: 'Issuer' }, { label: 'Verification Status' }, { label: 'Attached Scans' }, { label: 'Cost' }],
-    rows,
-    { scroll: true }
-  ) + `<div style="margin-top:14px;text-align:right"><button class="primary" id="btn-hist-close">Close</button></div>`;
-
-  modal(`Version History & Audits · ${docName}`, bodyHtml, (body, close) => {
-    qs('#btn-hist-close', body).onclick = close;
-
-    qsa('.btn-ver-approve', body).forEach((btn) => {
-      btn.onclick = async () => {
-        try {
-          await api(`/vehicle-documents/versions/${btn.dataset.id}/verify`, { method: 'POST', body: { decision: 'approve', notes: 'Approved by Manager' } });
-          toast('Version verified and promoted');
-          close();
-          showDocumentHistoryModal(docId, docName);
-        } catch (e) { toast(e.message, 'err'); }
-      };
-    });
-
-    qsa('.btn-ver-reject', body).forEach((btn) => {
-      btn.onclick = async () => {
-        const reason = prompt('Reason for rejection:');
-        if (reason === null) return;
-        try {
-          await api(`/vehicle-documents/versions/${btn.dataset.id}/verify`, { method: 'POST', body: { decision: 'reject', notes: reason } });
-          toast('Version rejected');
-          close();
-          showDocumentHistoryModal(docId, docName);
-        } catch (e) { toast(e.message, 'err'); }
-      };
-    });
-  }, { wide: true });
-}
-
-function showDocumentExemptionModal(docId, docName, isCurrentlyExempt, onDone) {
-  if (isCurrentlyExempt) {
-    modal(`Re-activate Statutory Monitoring · ${docName}`, `
-      <p>This statutory requirement is currently marked <b>EXEMPT</b> (laid-up / off-road fleet).</p>
-      <p>Re-activating will restore statutory compliance tracking, expiration countdowns, and renewal reminders.</p>
-      <div style="margin-top:16px;text-align:right">
-        <button class="primary" id="btn-confirm-unexempt">Confirm Re-activation</button>
-      </div>`, (body, close) => {
-      qs('#btn-confirm-unexempt', body).onclick = async () => {
-        try {
-          await api(`/vehicle-documents/${docId}/exemption`, { method: 'PUT', body: { isExempt: false } });
-          toast('Statutory monitoring re-activated');
-          close();
-          if (onDone) onDone();
-        } catch (e) { toast(e.message, 'err'); }
-      };
-    });
-  } else {
-    modal(`Exempt Statutory Requirement · ${docName}`, `
-      <p class="muted" style="margin-top:0">Exempting this requirement indicates the vehicle is formally laid up in the workshop for major overhaul or operated strictly off-road. Expiration alerts will be paused.</p>
-      ${field('Reason for Exemption *', 'reason', { placeholder: 'e.g. Laid up in workshop for major engine overhaul' })}
-      <div style="margin-top:16px;text-align:right">
-        <button class="primary" id="btn-confirm-exempt">Confirm Exemption</button>
-      </div>`, (body, close) => {
-      qs('#btn-confirm-exempt', body).onclick = async () => {
-        const r = (formData(body).reason || '').trim();
-        if (!r) return toast('Please specify an exemption reason', 'err');
-        try {
-          await api(`/vehicle-documents/${docId}/exemption`, { method: 'PUT', body: { isExempt: true, reason: r } });
-          toast('Vehicle document requirement marked exempt');
-          close();
-          if (onDone) onDone();
-        } catch (e) { toast(e.message, 'err'); }
-      };
-    });
-  }
-}
-
-async function showUpdateRenewalTaskModal(taskId, onDone) {
-  let tasks;
-  try {
-    tasks = await api('/vehicle-documents/tasks');
-  } catch (e) {
-    return toast(e.message, 'err');
-  }
-  const task = tasks.find((t) => String(t.id) === String(taskId));
-  if (!task) return toast('Task not found', 'err');
-
-  const STAGES = [
-    { value: 'assigned', label: 'Assigned' },
-    { value: 'application_submitted', label: 'Application Submitted' },
-    { value: 'pending_verification', label: 'Pending Verification' },
-    { value: 'completed', label: 'Completed' },
-  ];
-
-  const bodyHtml = `
-    <p class="muted" style="margin-top:0">Vehicle: <b>${esc(task.asset_code)}</b> ${task.registration ? `[${esc(task.registration)}]` : ''} · <b>${esc(task.doc_type_name)}</b></p>
-    <div class="row">
-      ${field('Workflow Stage', 'stage', { type: 'select', options: STAGES, value: task.stage })}
-      ${field('Target Completion Date', 'target_date', { type: 'date', value: task.target_date || '' })}
-    </div>
-    <div class="row">
-      ${field('Estimated Cost (LKR)', 'estimated_cost', { type: 'number', value: task.estimated_cost || '' })}
-      ${field('Actual Cost (LKR)', 'actual_cost', { type: 'number', value: task.actual_cost || '' })}
-    </div>
-    ${field('Temporary Receipt No', 'temporary_receipt_no', { placeholder: 'e.g. RCP-DMT-12345', value: task.temporary_receipt_no || '' })}
-    ${field('Notes', 'notes', { type: 'textarea', value: task.notes || '' })}
-    <div style="margin-top:16px;text-align:right">
-      <button class="primary" id="btn-save-task">Update Task</button>
-    </div>`;
-
-  modal(`Update Renewal Task #${taskId}`, bodyHtml, (body, close) => {
-    qs('#btn-save-task', body).onclick = async () => {
-      const f = formData(body);
-      try {
-        await api(`/vehicle-documents/tasks/${taskId}`, {
-          method: 'PUT',
-          body: {
-            stage: f.stage,
-            target_date: f.target_date || null,
-            estimated_cost: f.estimated_cost ? Number(f.estimated_cost) : null,
-            actual_cost: f.actual_cost ? Number(f.actual_cost) : null,
-            temporary_receipt_no: f.temporary_receipt_no ? f.temporary_receipt_no.trim() : null,
-            notes: f.notes ? f.notes.trim() : null,
-          }
-        });
-        toast('Renewal task updated');
-        close();
-        if (onDone) onDone();
-      } catch (e) { toast(e.message, 'err'); }
-    };
-  });
-}
+// Extracted to public/modules/vehicle_documents.js
 
 // ---- Job Cards
 const JOB_STATUSES = ['REQUESTED', 'APPROVED_TRANSPORT', 'APPROVED_OPERATIONS', 'IN_WORKSHOP', 'IN_PROGRESS', 'WORK_COMPLETE', 'PARTIALLY_CLOSED', 'CLOSED', 'REJECTED'];
@@ -3935,8 +3611,8 @@ const MONTHS = [['01', 'Jan'], ['02', 'Feb'], ['03', 'Mar'], ['04', 'Apr'], ['05
 // and all the cards (src/lib/jobs_flow.js). The job request list became the Requests tab; its own
 // pages (#/jobrequests/:id) stay.
 const JOB_TABS = [['monitor', '📊 MONITOR'], ['requests', '📨 REQUESTS'], ['ongoing', '🛠️ ONGOING'], ['finishing', '🧾 FINISHING'],
-  ['ready', '✅ READY TO CLOSE'], ['outsourcing', '⚙️ C.COM OUTSOURCED'], ['all', '🗂️ ALL CARDS']];
-const CARD_TABS = ['ongoing', 'finishing', 'ready', 'all'];
+  ['blockers', '🚧 CLOSURE BLOCKERS'], ['ready', '✅ READY TO CLOSE'], ['outsourcing', '⚙️ C.COM OUTSOURCED'], ['all', '🗂️ ALL CARDS']];
+const CARD_TABS = ['ongoing', 'finishing', 'blockers', 'ready', 'all'];
 routes.jobs = async (c, params) => {
   if (params[0]) return jobDetail(c, params[0]);
   const sp = new URLSearchParams(location.hash.split('?')[1] || '');
@@ -3948,13 +3624,34 @@ routes.jobs = async (c, params) => {
     .map(([t, l]) => `<a class="cockpit-tab ${t === tab ? 'active' : ''}" href="#/jobs?tab=${t}">${l}</a>`).join('')}</div>
     <div id="jobsbody"><div class="muted">Loading…</div></div>`;
   const body = qs('#jobsbody');
-  if (tab === 'requests') return jobsRequests(body, sp);
-  if (tab === 'all') return jobsAllCards(body, sp);
-  if (tab === 'ongoing') return jobsOngoing(body, sp);
-  if (tab === 'finishing') return jobsFinishing(body, sp);
-  if (tab === 'ready') return jobsReady(body, sp);
-  if (tab === 'outsourcing') return jobsOutsourcing(body, sp);
-  return jobsMonitor(body);
+  const wantNew = sp.get('new') === '1';
+  if (wantNew) {
+    const cleanSp = new URLSearchParams(sp);
+    cleanSp.delete('new');
+    const cleanQs = cleanSp.toString();
+    history.replaceState(null, '', '#/jobs' + (cleanQs ? '?' + cleanQs : ''));
+  }
+  let res;
+  if (tab === 'requests') res = await jobsRequests(body, sp);
+  else if (tab === 'all') res = await jobsAllCards(body, sp);
+  else if (tab === 'ongoing') res = await jobsOngoing(body, sp);
+  else if (tab === 'finishing') res = await jobsFinishing(body, sp);
+  else if (tab === 'blockers') res = await jobsBlockers(body, sp);
+  else if (tab === 'ready') res = await jobsReady(body, sp);
+  else if (tab === 'outsourcing') res = await jobsOutsourcing(body, sp);
+  else res = await jobsMonitor(body);
+  if (wantNew) {
+    if (tab === 'requests' && canDo('jobrequests.create', 'jobrequests.create_fabrication')) {
+      newJobRequestModal();
+    } else if (canDo('jobs.create')) {
+      newJobModal(() => {
+        if (tab === 'requests') jobsRequests(body, sp);
+        else if (tab === 'monitor') jobsMonitor(body);
+        else jobsAllCards(body, sp);
+      });
+    }
+  }
+  return res;
 };
 
 const monCard = (n, label, href, tone, note) => `<a class="card stat" href="${href}" style="text-decoration:none">
@@ -3987,6 +3684,7 @@ async function jobsMonitor(body) {
       ${monCard(f.work_done, 'Work done, something missing', F('work_done'), 'amber')}
       ${monCard(f.partly_closed, 'Partly closed — waiting for prices', F('partly_closed'), 'amber')}
       ${monCard(f.ready, 'Ready to close', '#/jobs?tab=ready', 'green', 'nothing missing')}
+      ${monCard((f.work_done || 0) + (f.partly_closed || 0), 'Closure Blocker Dashboard', '#/jobs?tab=blockers', 'red', 'missing price, GRN, work, sign-off')}
     </div>` : ''}
     ${x ? `<h3 style="margin:14px 0 6px">Watch</h3><div class="grid">
       ${x.breakdowns_down != null ? monCard(x.breakdowns_down, 'Breakdowns still down', '#/field', 'red') : ''}
@@ -4011,7 +3709,7 @@ async function jobsRequests(body, sp) {
         <option value="repair" ${cur.type === 'repair' ? 'selected' : ''}>Repair</option><option value="service" ${cur.type === 'service' ? 'selected' : ''}>Service</option><option value="fabrication" ${cur.type === 'fabrication' ? 'selected' : ''}>Fabrication</option></select>
       <a class="btn sm" id="jrf-xls" href="#">⬇ Excel</a>
       <div class="spacer"></div>
-      ${canDo('jobrequests.create') ? '<button class="sm" id="jrf-newjr">+ New job request</button>' : ''}
+      ${canDo('jobrequests.create', 'jobrequests.create_fabrication') ? '<button class="sm" id="jrf-newjr">+ New job request</button>' : ''}
       ${canDo('jobs.create') ? '<button class="sm" id="jrf-newjob" title="A job card is opened against a job request that has been certified and approved">🔧 Open job card from a request</button>' : ''}
     </div>
     <div class="pill-row" id="jrf-steps" style="margin:0 0 10px;flex-wrap:wrap;gap:6px"></div>
@@ -4043,6 +3741,7 @@ async function jobsRequests(body, sp) {
       if (r.can.operations) b.push(`<button class="sm primary" data-act="operations" data-i="${r.kind}:${r.id}">✓ Approve (operations)</button>`);
       if (r.can.reopen) b.push(`<button class="sm primary" data-act="reopen" data-i="${r.kind}:${r.id}">↩ Reopen</button><button class="sm" data-act="refuse" data-i="${r.kind}:${r.id}">Refuse</button>`);
       if (r.can.reject) b.push(`<button class="sm danger" data-act="reject" data-i="${r.kind}:${r.id}">Reject</button>`);
+      if (r.kind === 'jr' && (r.step === 'to_certify' || r.step === 'to_approve') && canDo('jobrequests.edit')) b.push(`<button class="sm" data-act="edit_jr" data-i="${r.kind}:${r.id}">✎ Edit</button>`);
       if (r.can.review) b.push('<a class="btn sm" href="#/jobreview">🧹 Review…</a>');
       if (r.can.open_card) b.push(`<button class="sm primary" data-act="open_card" data-i="${r.kind}:${r.id}">🔧 Open job card</button>`);
       if (r.can.create_service) b.push(`<button class="sm primary" data-act="create_service" data-i="${r.kind}:${r.id}">🛢️ Create service</button>`);
@@ -4085,7 +3784,9 @@ async function jobsRequests(body, sp) {
             ok += res.success_count; bad.push(...(res.failed || []).map((f) => `${f.job_no || f.id}: ${f.error}`));
           } catch (e) { bad.push(e.message); }
         }
-        if (bad.length) alert(`${ok} approved. Not approved:\n${bad.slice(0, 8).join('\n')}`); else toast(`${ok} approved`);
+        if (bad.length) {
+          modal('Partial Bulk Approval', `<p class="muted" style="margin-top:0">${ok} approved. ${bad.length} request(s) could not be approved:</p><ul style="margin:6px 0 0 18px;font-size:12.5px">${bad.slice(0, 10).map((msg) => `<li>${esc(msg)}</li>`).join('')}</ul><div style="margin-top:12px;text-align:right"><button type="button" class="primary" id="ba-ok">OK</button></div>`, (mb, mClose) => { qs('#ba-ok', mb).onclick = mClose; });
+        } else toast(`${ok} approved`);
         load();
       };
     };
@@ -4310,7 +4011,9 @@ async function jobsReady(body, sp) {
       : `<div class="card"><p class="muted">No card is ready to close. <a href="#/jobs?tab=finishing">See what is still missing →</a></p></div>`;
     const report = (res) => {
       const bad = (res.failed || []).map((f) => `${f.job_no || f.id}: ${f.error}`);
-      if (bad.length) alert(`${res.success_count} closed. Not closed:\n${bad.slice(0, 8).join('\n')}`); else toast(`✓ ${plural(res.success_count, 'card')} closed`);
+      if (bad.length) {
+        modal('Partial Bulk Closure', `<p class="muted" style="margin-top:0">${res.success_count} closed. ${bad.length} card(s) could not be closed:</p><ul style="margin:6px 0 0 18px;font-size:12.5px">${bad.slice(0, 10).map((msg) => `<li>${esc(msg)}</li>`).join('')}</ul><div style="margin-top:12px;text-align:right"><button type="button" class="primary" id="bc-ok">OK</button></div>`, (mb, mClose) => { qs('#bc-ok', mb).onclick = mClose; });
+      } else toast(`✓ ${plural(res.success_count, 'card')} closed`);
     };
     qsa('[data-close]', body).forEach((b) => { b.onclick = async () => {
       const r = byId.get(b.dataset.close);
@@ -4344,12 +4047,170 @@ async function jobsReady(body, sp) {
   await load();
 }
 
+// ---- Job Card Closure Blockers Dashboard (Stage C — Pillar 1) ------------------------------------
+const JB_PILLS = [
+  ['all', 'All Open Cards'],
+  ['missing_part_price', 'Missing Part Price'],
+  ['pending_grn', 'Pending GRN'],
+  ['unissued_shelf', 'Unissued Shelf Parts'],
+  ['no_daily_work', 'No Daily Work'],
+  ['awaiting_signoff', 'Awaiting Sign-Off'],
+  ['missing_labour_rate', 'Missing Labour Rate'],
+  ['ready_to_close', 'Ready to Close'],
+];
+
+function blockerHref(kind, r) {
+  const q = encodeURIComponent(r.job_no || '');
+  if (kind === 'missing_part_price' && canView('stores')) return '#/stores?tab=price';
+  if (kind === 'pending_grn' && canView('stores')) return `#/stores?tab=flow&sub=lines&step=open&q=${q}`;
+  if (kind === 'unissued_shelf' && canView('stores')) return `#/stores?tab=flow&sub=lines&step=ready&q=${q}`;
+  if (kind === 'missing_labour_rate' && canView('labour')) return '#/labour';
+  if (kind === 'awaiting_signoff') return '#/jobs?tab=requests';
+  return r.link || `#/jobs/${r.id}`;
+}
+
+function blockerBadgesHtml(r, compact = false) {
+  const list = r.blockers || [];
+  if (!list.length) return '<span class="muted" style="font-size:11px">—</span>';
+  return list.map((b) => {
+    const tone = b.tone === 'red' ? 'red' : (b.tone === 'green' ? 'green' : (b.tone === 'blue' ? 'blue' : 'amber'));
+    const cnt = b.kind !== 'ready_to_close' && b.count > 1 ? ` (${b.count})` : '';
+    const href = blockerHref(b.kind, r);
+    const pad = compact ? 'font-size:10.5px;padding:1px 6px' : '';
+    return `<a href="${href}" style="text-decoration:none"><span class="badge ${tone}" style="${pad}">${esc(b.label)}${cnt}</span></a>`;
+  }).join(' ');
+}
+
+async function jobsBlockers(body, sp) {
+  const cur = {
+    blocker: sp.get('blocker') || 'all',
+    status: sp.get('status') || '',
+    type: sp.get('type') || '',
+    q: sp.get('q') || '',
+    include_historical: sp.get('include_historical') === '0' ? '0' : '1',
+  };
+  const openStatuses = ['PARTIALLY_CLOSED', 'REQUESTED', 'APPROVED_TRANSPORT', 'APPROVED_OPERATIONS', 'IN_WORKSHOP', 'IN_PROGRESS', 'WORK_COMPLETE'];
+  body.innerHTML = `
+    <div id="jb-kpis" class="grid section" style="grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px;margin-bottom:12px"></div>
+    <div class="toolbar">
+      <input id="jb-q" type="search" placeholder="Search job no, vehicle, work…" value="${esc(cur.q)}" style="max-width:250px">
+      <select id="jb-status" style="max-width:190px">
+        <option value="">All Open Statuses</option>
+        ${openStatuses.map((s) => `<option value="${s}" ${cur.status === s ? 'selected' : ''}>${s}</option>`).join('')}
+      </select>
+      <select id="jb-type" style="max-width:140px">
+        <option value="">All Categories</option>
+        <option value="repair" ${cur.type === 'repair' ? 'selected' : ''}>Repair</option>
+        <option value="service" ${cur.type === 'service' ? 'selected' : ''}>Service</option>
+        <option value="fabrication" ${cur.type === 'fabrication' ? 'selected' : ''}>Fabrication</option>
+      </select>
+      <label style="display:flex;align-items:center;gap:6px;width:auto;font-size:12px;margin:0;cursor:pointer">
+        <input type="checkbox" id="jb-hist" ${cur.include_historical !== '0' ? 'checked' : ''} style="width:auto"> Include imported backlog
+      </label>
+      <div class="spacer"></div>
+      <button type="button" class="sm" id="jb-refresh">🔄 Refresh</button>
+    </div>
+    <div class="pill-row" id="jb-pills" style="margin:0 0 10px;flex-wrap:wrap;gap:6px"></div>
+    <div id="jb-table"><div class="muted">Analyzing open job cards…</div></div>`;
+
+  const load = async () => {
+    const p = new URLSearchParams({ tab: 'blockers', blocker: cur.blocker, include_historical: cur.include_historical });
+    if (cur.status) p.set('status', cur.status);
+    if (cur.type) p.set('type', cur.type);
+    if (cur.q) p.set('q', cur.q);
+    history.replaceState(null, '', '#/jobs?' + p.toString());
+    p.delete('tab');
+    let d;
+    try {
+      d = await api('/job-flow/blockers?' + p.toString());
+    } catch (e) {
+      qs('#jb-table', body).innerHTML = `<div class="card err">${esc(e.message)}</div>`;
+      return;
+    }
+
+    const cMap = d.counts || {};
+    const pcCount = (d.by_status && d.by_status.PARTIALLY_CLOSED) || 0;
+    qs('#jb-kpis', body).innerHTML = [
+      [d.total_open || 0, 'Total Open Cards', ''],
+      [pcCount, 'Partially Closed', 'amber'],
+      [cMap.missing_part_price || 0, 'Missing Part Price', 'red'],
+      [cMap.pending_grn || 0, 'Pending GRN', 'amber'],
+      [cMap.unissued_shelf || 0, 'Unissued Shelf Parts', 'amber'],
+      [cMap.no_daily_work || 0, 'No Daily Work', 'amber'],
+      [cMap.awaiting_signoff || 0, 'Awaiting Sign-Off', 'blue'],
+      [d.total_ready || 0, 'Ready to Close', 'green'],
+      [d.pending_job_requests || 0, 'Pending Requests', 'blue'],
+    ].map(([val, lbl, tone]) => `<div class="card stat"><span class="n"${tone && val ? ` style="color:var(--${tone})"` : ''}>${val}</span><span class="l">${esc(lbl)}</span></div>`).join('');
+
+    qs('#jb-pills', body).innerHTML = JB_PILLS.map(([k, l]) => {
+      const cnt = cMap[k] || 0;
+      const cls = k === cur.blocker ? 'primary' : '';
+      const badgeTone = (k === 'missing_part_price' || k === 'missing_labour_rate') && cnt ? 'red' : (k === 'ready_to_close' && cnt ? 'green' : '');
+      return `<button type="button" class="sm ${cls}" data-jb="${k}">${esc(l)} <span class="badge ${badgeTone}">${cnt}</span></button>`;
+    }).join('');
+    qsa('[data-jb]', body).forEach((btn) => {
+      btn.onclick = () => { cur.blocker = btn.dataset.jb; load(); };
+    });
+
+    const rows = d.rows || [];
+    qs('#jb-table', body).innerHTML = rows.length ? tableWrap(
+      [
+        { label: 'Job No', width: '115px' },
+        { label: 'Vehicle', width: '130px' },
+        { label: 'Status', width: '130px' },
+        { label: 'Age', width: '74px', num: true },
+        { label: 'Work', cls: 'desc-col' },
+        { label: 'Closure Blockers (click to resolve)', width: '320px' },
+        { label: '', width: '110px' },
+      ],
+      rows.map((r) => `<tr>
+        <td><a href="${r.link}"><b>${esc(r.job_no)}</b></a>${r.workshop_code ? `<br><span class="badge">${esc(r.workshop_code)}</span>` : ''}${r.is_historical ? ' <span class="badge">imported</span>' : ''}</td>
+        <td>${esc(idLabel(r) || '—')}</td>
+        <td>${statusBadge(r.status)}${r.since ? `<div class="muted" style="font-size:11px">${esc(r.since)}</div>` : ''}</td>
+        <td class="num">${r.days_open != null ? `${r.days_open}d` : '—'}</td>
+        <td class="desc-col"><span class="badge ${r.type === 'service' ? 'blue' : (r.type === 'fabrication' ? 'violet' : '')}">${esc(r.type)}</span> ${esc(String(r.description || '').slice(0, 110))}</td>
+        <td><div style="display:flex;flex-wrap:wrap;gap:4px">${blockerBadgesHtml(r)}</div></td>
+        <td style="white-space:nowrap;text-align:right">
+          ${r.can && r.can.close ? `<button type="button" class="sm primary" data-jbclose="${r.id}" data-jobno="${esc(r.job_no)}" data-cost="${r.total_cost || 0}">🔒 Close</button>` : `<a class="btn sm" href="${r.link}">Open →</a>`}
+        </td>
+      </tr>`),
+      { scroll: true, fit: true, noHScroll: true }
+    ) : '<div class="card"><p class="muted">No open job cards match the selected blocker filter.</p></div>';
+
+    qsa('[data-jbclose]', body).forEach((btn) => {
+      btn.onclick = async () => {
+        const jNo = btn.dataset.jobno;
+        const jCost = Number(btn.dataset.cost || 0);
+        if (!confirm(`Close ${jNo}?\nRecorded total: ${money(jCost)}`)) return;
+        try {
+          await api(`/jobs/${btn.dataset.jbclose}/transition`, { method: 'POST', body: { to: 'CLOSED' } });
+          toast(`✓ ${jNo} closed`);
+          load();
+        } catch (e) {
+          toast(e.message, 'err');
+        }
+      };
+    });
+  };
+
+  let deb;
+  qs('#jb-q', body).oninput = (e) => { cur.q = e.target.value.trim(); clearTimeout(deb); deb = setTimeout(load, 250); };
+  qs('#jb-status', body).onchange = (e) => { cur.status = e.target.value; load(); };
+  qs('#jb-type', body).onchange = (e) => { cur.type = e.target.value; load(); };
+  qs('#jb-hist', body).onchange = (e) => { cur.include_historical = e.target.checked ? '1' : '0'; load(); };
+  qs('#jb-refresh', body).onclick = load;
+  await load();
+}
+
 // One decision on one row: each goes to the route that already makes it.
 function jobReqAction(act, r, done) {
   if (!r) return;
   // The workshop's step: open the card against this approved request.
   if (act === 'open_card') return openJobCardModal(r, done);
   if (act === 'create_service') { location.hash = '#/services/new?job_request_id=' + r.id; return; }
+  if (act === 'edit_jr') {
+    return api('/job-requests/' + r.id).then((d) => editJobRequestModal(d.request, done)).catch((e) => toast(e.message, 'err'));
+  }
   if (r.kind === 'jr') return jobRequestSignModal({ ...r, jr_no: r.no }, act === 'certify' ? 'certify' : (act === 'approve' ? 'approve' : 'reject'), done);
   if (act === 'transport' || act === 'operations') {
     if (!confirm(`Approve ${r.no} (${act})?`)) return;
@@ -4407,6 +4268,7 @@ async function jobsAllCards(c, sp) {
       ${canDo('jobs.create') ? '<button class="primary" id="newjob" title="A job card is opened against a job request that has been certified and approved">🔧 Open Job Card from a Request</button>' : ''}
       ${canDo('jobs.breakdown') ? '<button class="danger" id="newbd" title="A machine stopped at a site: open a field job card now">🚨 Report a breakdown</button>' : ''}
       ${canDo('jobs.triage') ? '<a class="btn sm" href="#/jobreview" title="REQUESTED cards that hold their vehicle but never moved">🧹 Review stuck cards</a>' : ''}
+      <a class="btn sm" href="#/jobs?tab=blockers" title="Filter open job cards by missing prices, GRNs, work, or sign-off">🚧 Closure Blockers</a>
       ${canDo('jobs.settings') ? `<button class="sm" id="jpartial" title="Partial close, full close check and reopen requests">⚙ Partial close: ${partialOn ? 'on' : 'off'}</button>` : ''}
     </div>
     <div id="jbulk-tray" class="card" style="display:none;background:#f0fdf4;border:1px solid #86efac;margin-bottom:12px;padding:10px 14px;align-items:center;gap:10px;flex-wrap:wrap">
@@ -4453,7 +4315,8 @@ async function jobsAllCards(c, sp) {
     const query = p.toString();
     // Keep the URL shareable/bookmarkable without triggering a full re-render.
     history.replaceState(null, '', '#/jobs?tab=all' + (query ? '&' + query : ''));
-    const list = await api('/jobs' + (query ? '?' + query : ''));
+    p.set('include_blockers', '1');
+    const list = await api('/jobs?' + p.toString());
     const canCloseDate = canDo('jobs.close_on_date');
     // The same permission jobstate.canReopen checks on the server.
     const canReopenJob = canDo('jobs.reopen');
@@ -4463,7 +4326,7 @@ async function jobsAllCards(c, sp) {
       <td class="desc-col">${vehText(j) ? `<span class="stamp">${esc(vehText(j))}</span>` : '—'}</td>
       <td class="desc-col" title="${esc(j.description || '')}">${esc(j.description || '')}</td>
       <td><span class="badge ${j.type === 'service' ? 'blue' : (j.type === 'fabrication' ? 'violet' : '')}">${esc(j.type)}</span>${j.fabrication_kind ? ` <span class="badge" title="Kind">${esc(j.fabrication_kind)}</span>` : ''}${j.field ? ` <span class="badge ${j.breakdown ? 'red' : 'amber'}" title="Repaired at the site">${j.breakdown ? 'Breakdown' : 'Field'}</span>` : ''}</td>
-      <td>${statusBadge(j.status)}</td>
+      <td>${statusBadge(j.status)}${(j.blockers && j.blockers.length) ? `<div style="display:flex;flex-wrap:wrap;gap:3px;margin-top:3px">${blockerBadgesHtml(j, true)}</div>` : ''}</td>
       <td class="desc-col">${esc(j.project_name || '')}</td>
       <td class="num">${j.labour_cost ? money(j.labour_cost) : '—'}</td>
       <td class="num">${j.material_cost ? money(j.material_cost) : '—'}</td>
@@ -4543,8 +4406,8 @@ async function jobsAllCards(c, sp) {
       if (res.fail_count === 0) {
         toast(`✓ Transitioned ${res.success_count} job card(s) to ${targetStatus}`, 'ok');
       } else {
-        const failMsgs = (res.failed || []).map((f) => `Job #${f.id}: ${f.error}`).slice(0, 5).join('\n');
-        alert(`Bulk update summary:\n✓ ${res.success_count} updated\n✕ ${res.fail_count} skipped/failed:\n\n${failMsgs}${res.fail_count > 5 ? '\n...' : ''}`);
+        const failList = (res.failed || []).map((f) => `Job #${f.id}: ${f.error}`).slice(0, 10);
+        modal('Bulk Transition Summary', `<p style="margin-top:0"><b>✓ ${res.success_count} updated</b> · <span class="err">✕ ${res.fail_count} skipped/failed</span></p><ul style="margin:6px 0 0 18px;font-size:12.5px">${failList.map((msg) => `<li>${esc(msg)}</li>`).join('')}</ul><div style="margin-top:12px;text-align:right"><button type="button" class="primary" id="bt-ok">OK</button></div>`, (mb, mClose) => { qs('#bt-ok', mb).onclick = mClose; });
       }
       await load();
     } catch (err) {
@@ -4775,12 +4638,13 @@ routes.dailywork = async (c) => {
         const outsideCell = canEdit
           ? `<input type="number" step="0.01" min="0" value="${e.outside_labour == null ? '' : e.outside_labour}" data-mout="${e.id}" data-orig="${e.outside_labour == null ? '' : e.outside_labour}" class="dw-outside-input" placeholder="—" style="width:96px;text-align:right">`
           : (e.outside_labour == null ? '—' : money(e.outside_labour));
+        const adminMoveBtn = isAdmin() ? ` <button class="sm" data-admin-dw-job="${e.id}" title="Admin: Reassign Job Card" style="padding:1px 5px;font-size:11px;border-color:#7c3aed;color:#7c3aed">⇄</button>` : '';
         // No inline nowrap here. It beat every stylesheet rule, so a four-name crew could not wrap
         // inside its column and ran across the Description beside it. Let the stylesheet decide.
         return `<tr>
         <td>${esc(e.work_date || '—')}</td>
         <td>${esc(idLabel(e) || '—')}</td>
-        <td><a href="#/jobs/${e.job_id}">${esc(e.job_no)}</a></td>
+        <td><a href="#/jobs/${e.job_id}">${esc(e.job_no)}</a>${adminMoveBtn}</td>
         <td><b>${esc(e.mechanic || '—')}</b></td>
         <td class="desc-col">${esc(e.description || '')}</td>
         <td class="num">${hoursCell}</td>
@@ -4867,6 +4731,25 @@ routes.dailywork = async (c) => {
           };
         }
       }
+      if (isAdmin()) {
+        const mById = new Map(data.entries.map((x) => [String(x.id), x]));
+        qsa('[data-admin-dw-job]', tableEl).forEach((btn) => {
+          btn.onclick = () => {
+            const e = mById.get(btn.dataset.adminDwJob);
+            if (!e) return;
+            adminReassignItemModal({
+              kind: 'daily_work',
+              itemId: e.id,
+              label: `${e.work_date || ''} · ${e.mechanic || '—'} · ${e.description || ''}`,
+              currentJobId: e.job_id,
+              currentJobNo: e.job_no,
+              assetId: e.asset_id,
+              assetLabel: idLabel(e),
+              onDone: () => { loadMonthEntries(m); load(qs('#ddate').value); loadMonthly(m); },
+            });
+          };
+        });
+      }
     } catch (e) {
       tableEl.innerHTML = `<p class="err">${esc(e.message)}</p>`;
     }
@@ -4936,6 +4819,7 @@ routes.dailywork = async (c) => {
       const jobLink = isSvc
         ? (e.service_id ? `<a href="#/services/${e.service_id}"><b>${esc(e.service_job_no || 'SR #' + e.service_id)}</b></a>` : `<b>${esc(e.job_no)}</b>`)
         : `<a href="#/jobs/${e.job_id}"><b>${esc(e.job_no)}</b></a>`;
+      const admMove = isAdmin() ? ` <button class="sm" data-admin-dw-day="${e.id}" title="Admin: Reassign Job Card" style="border-color:#7c3aed;color:#7c3aed">⇄</button>` : '';
       return `<tr>
       <td>${esc(idLabel(e) || '—')}</td>
       <td>${typeBadge} ${jobLink}</td>
@@ -4944,11 +4828,11 @@ routes.dailywork = async (c) => {
       <td class="num">${hoursCell}</td>
       <td class="num">${costCell}</td>
       <td class="num">${e.outside_labour ? money(e.outside_labour) : '<span class="muted">—</span>'}</td>
-      <td>${canEdit ? `<button class="sm" data-edit="${e.id}" title="Edit this entry">✎</button> <button class="sm danger" data-del="${e.id}" title="Delete this entry">✕</button>` : ''}</td></tr>`;
+      <td>${canEdit ? `<button class="sm" data-edit="${e.id}" title="Edit this entry">✎</button> <button class="sm danger" data-del="${e.id}" title="Delete this entry">✕</button>` : ''}${admMove}</td></tr>`;
     });
     qs('#dsum').textContent = `${data.locked ? '🔒 Signed off — locked · ' : ''}${data.count} entr${data.count === 1 ? 'y' : 'ies'} · ${data.total_hours || 0} hrs · ${money(data.total_labour || 0)} labour`;
     qs('#dtable').innerHTML = data.entries.length
-      ? tableWrap([{ label: 'Vehicle' }, { label: 'Job No' }, { label: 'Mechanic' }, { label: 'Description', cls: 'desc-col' }, { label: 'Hours', num: true }, { label: 'Labour (Rs)', num: true }, { label: 'Outside Labor', num: true }, { label: '', width: '78px' }], rows, { scroll: true, fit: true, noHScroll: true })
+      ? tableWrap([{ label: 'Vehicle' }, { label: 'Job No' }, { label: 'Mechanic' }, { label: 'Description', cls: 'desc-col' }, { label: 'Hours', num: true }, { label: 'Labour (Rs)', num: true }, { label: 'Outside Labor', num: true }, { label: '', width: isAdmin() ? '108px' : '78px' }], rows, { scroll: true, fit: true, noHScroll: true })
       : '<div class="card"><p class="muted">No daily work logged on this day.</p></div>';
 
     // After any change, repaint the day AND the month tables so every total agrees.
@@ -4974,6 +4858,25 @@ routes.dailywork = async (c) => {
           if (!confirm(`Delete this entry?\n\n${e.work_date} · ${idLabel(e) || 'no vehicle'} · ${e.mechanic || 'no mechanic'}\n${e.description || ''}\n${e.hours || 0} hrs\n\nThe job total and the month's labour are recalculated.`)) return;
           try { await api('/daily-work/' + b.dataset.del, { method: 'DELETE' }); toast('Entry deleted'); refreshAll(); }
           catch (err) { toast(err.message, 'err'); }
+        };
+      });
+    }
+    if (isAdmin()) {
+      const dById = new Map(data.entries.map((e) => [String(e.id), e]));
+      qsa('[data-admin-dw-day]', qs('#dtable')).forEach((b) => {
+        b.onclick = () => {
+          const e = dById.get(b.dataset.adminDwDay);
+          if (!e) return;
+          adminReassignItemModal({
+            kind: 'daily_work',
+            itemId: e.id,
+            label: `${e.work_date || ''} · ${e.mechanic || '—'} · ${e.description || ''}`,
+            currentJobId: e.job_id,
+            currentJobNo: e.job_no,
+            assetId: e.asset_id,
+            assetLabel: idLabel(e),
+            onDone: refreshAll,
+          });
         };
       });
     }
@@ -5617,7 +5520,13 @@ async function editWorkDoneModal(entry, onDone) {
   if (!entry) return toast('Entry not found — refresh the day', 'err');
   const curDate = String(entry.work_date || '').slice(0, 10) || today();
   let mechs = [];
-  try { mechs = await api('/mechanics?active=1&date=' + encodeURIComponent(curDate)); } catch (e) { /* falls back to typing names */ }
+  let adminCandidates = [];
+  await withModalOpening(async () => {
+    try { mechs = await api('/mechanics?active=1&date=' + encodeURIComponent(curDate)); } catch (e) { /* falls back to typing names */ }
+    if (isAdmin()) {
+      try { adminCandidates = await api('/jobs/admin/candidates?asset_id=' + encodeURIComponent(entry.asset_id || '') + '&limit=200'); } catch (e) { /* optional */ }
+    }
+  });
   const existingCrew = String(entry.mechanic || '').split(/\s*(?:,|&|\+|\band\b)\s*/i).map((s) => s.trim()).filter(Boolean);
   for (const n of existingCrew) {
     if (!mechs.some((m) => m.name.toLowerCase() === n.toLowerCase())) {
@@ -5625,8 +5534,17 @@ async function editWorkDoneModal(entry, onDone) {
     }
   }
   const mechOpts = mechs.map((m) => `<option value="${esc(m.name)}">${esc(m.name)}${m.rate != null ? ' · Rs ' + m.rate + '/h' : ' · no rate'}${m.status === 'resigned' || !m.active ? ' (Resigned)' : (m.workshop_code ? ' [' + esc(m.workshop_code) + ']' : '')}</option>`).join('');
+  const adminJobSelect = isAdmin() ? `
+    <div style="margin-bottom:8px;padding:8px 10px;border:1px solid #ddd6fe;background:#faf5ff;border-radius:6px">
+      <label style="color:#6d28d9">Assigned Job Card (System Admin)</label>
+      <select name="job_id" id="ewjob">
+        ${!adminCandidates.some((j) => Number(j.id) === Number(entry.job_id)) && entry.job_id ? `<option value="${entry.job_id}" selected>${esc(entry.job_no || ('Job #' + entry.job_id))} (Current)</option>` : ''}
+        ${buildAdminJobCandidateOptions(adminCandidates, entry.job_id)}
+      </select>
+    </div>` : '';
   modal('Edit Work Done', `
     <p class="muted" style="margin-top:0;font-size:12px">Job <b>${esc(entry.job_no || '—')}</b> · ${esc(idLabel(entry) || 'no vehicle')}</p>
+    ${adminJobSelect}
     ${field('Date', 'work_date', { type: 'date', value: String(entry.work_date || '').slice(0, 10) })}
     ${field('Description of work', 'description', { value: entry.description || '' })}
     <label>Mechanic(s)</label>
@@ -5659,12 +5577,14 @@ async function editWorkDoneModal(entry, onDone) {
     qs('#s', body).onclick = async () => {
       const f = formData(body);
       try {
-        await api('/daily-work/' + entry.id, {
-          method: 'PATCH', body: {
-            work_date: f.work_date, description: f.description, mechanic: hidden.value,
-            hours: f.hours, outside_labour: f.outside_labour === '' ? null : f.outside_labour,
-          }
-        });
+        const bodyPayload = {
+          work_date: f.work_date, description: f.description, mechanic: hidden.value,
+          hours: f.hours, outside_labour: f.outside_labour === '' ? null : f.outside_labour,
+        };
+        if (isAdmin() && f.job_id && Number(f.job_id) !== Number(entry.job_id)) {
+          bodyPayload.job_id = Number(f.job_id);
+        }
+        await api('/daily-work/' + entry.id, { method: 'PATCH', body: bodyPayload });
         toast('Entry updated'); close(); if (onDone) onDone();
       } catch (e) { toast(e.message, 'err'); }
     };
@@ -5678,6 +5598,7 @@ routes.labour = async (c) => {
     api('/mechanics/unassigned').catch(() => []),
     api('/workshops').catch(() => ({ workshops: [] })),
   ]);
+  if (!c.isConnected) return;
   const mechs = mechsData || [];
   const unassigned = unassignedData || [];
   const workshops = (wsData && wsData.workshops) || [];
@@ -6481,8 +6402,8 @@ routes['mechanics-kpi'] = async (c) => {
         const isSvc = l.work_type === 'service' || !!l.service_id;
         const typeBadge = isSvc ? '<span class="badge blue" style="font-size:10px">🛢️ Service</span> ' : '<span class="badge" style="font-size:10px">🔧 Repair</span> ';
         const jobLnk = isSvc && l.service_id
-          ? `<a href="#/services/${l.service_id}" onclick="qs('.modal-backdrop')?.remove()"><b>${esc(l.service_job_no || 'SR #' + l.service_id)}</b></a>`
-          : `<a href="#/jobs/${l.job_id}" onclick="qs('.modal-backdrop')?.remove()"><b>${esc(l.job_no)}</b></a>`;
+          ? `<a href="#/services/${l.service_id}" data-close-modal><b>${esc(l.service_job_no || 'SR #' + l.service_id)}</b></a>`
+          : `<a href="#/jobs/${l.job_id}" data-close-modal><b>${esc(l.job_no)}</b></a>`;
         return `<tr>
           <td>${esc(l.work_date)}</td>
           <td>${typeBadge}${jobLnk}</td>
@@ -6577,8 +6498,8 @@ routes['mechanics-kpi'] = async (c) => {
         const roiBadge = m.roi_ratio == null
           ? '<span class="muted">—</span>'
           : `<span class="badge ${m.roi_ratio >= 1.3 ? 'green' : (m.roi_ratio >= 1.0 ? 'blue' : 'red')}">${m.roi_ratio}x</span>`;
-        const priced = m.entries_with_outside_cost != null ? m.entries_with_outside_cost : (m.priced_entries_count || 0);
-        const covBadge = `<span class="badge ${m.coverage_pct >= 80 ? 'green' : (m.coverage_pct >= 40 ? 'amber' : '')}">${m.coverage_pct}% (${priced}/${m.entries_count})</span>`;
+        const pricedLines = m.priced_entries_count ?? m.entries_with_outside_cost ?? 0;
+        const covBadge = `<span class="badge ${m.coverage_pct >= 80 ? 'green' : (m.coverage_pct >= 40 ? 'amber' : '')}">${m.coverage_pct}% (${pricedLines}/${m.entries_count})</span>`;
 
         return `<tr>
           <td><b>${esc(m.mechanic)}</b>${statusBadge}</td>
@@ -7237,11 +7158,15 @@ async function jobDetail(c, id) {
           ${statusBadge(job.status)}
           <span class="badge ${job.type === 'service' ? 'blue' : (job.type === 'fabrication' ? 'violet' : '')}">${esc(job.type)}</span>${job.fabrication_kind ? ` <span class="badge" title="Kind">${esc(job.fabrication_kind)}</span>` : ''}
           ${job.severity ? `<span class="badge red">${esc(job.severity)}</span>` : ''}
+          ${window.renderJobInspectionHeroBadges ? window.renderJobInspectionHeroBadges(j.inspections) : ''}
         </div>
         <div class="equipment-hero-meta">
           <span><b>Project / Site:</b> ${esc(job.project_name || 'Central')}</span>
           ${wsMulti() && job.workshop_name ? `<span><b>Workshop:</b> 🏭 ${esc(job.workshop_name)}</span>` : ''}
           ${job.jr_no ? `<span><b>Auth JR:</b> <a href="#/jobrequests/${job.job_request_id}">📋 ${esc(job.jr_no)}</a></span>` : ''}
+          ${job.driver_name ? `<span><b>Driver / Person:</b> 👤 ${esc(job.driver_name)}</span>` : ''}
+          ${job.contact_no ? `<span><b>Contact:</b> 📞 ${esc(job.contact_no)}</span>` : ''}
+          ${job.meter_reading ? `<span><b>Meter:</b> ⏱️ ${esc(job.meter_reading)}</span>` : ''}
           ${job.description ? `<span><b>Work:</b> ${esc(job.description)}</span>` : ''}
         </div>
       </div>
@@ -7250,7 +7175,8 @@ async function jobDetail(c, id) {
           ${!isClosed && !isPartial && canDo('stores.mrn.create') ? '<button class="sm" id="jobreqmrn">+ Request Parts</button>' : ''}
           ${!isClosed && !isPartial && canDo('stores.stock_issue') ? '<button class="sm primary" id="jobissue">⚡ Issue to Job</button>' : ''}
         </div>
-        <div style="display:flex;gap:6px">
+        <div style="display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end">
+          ${isAdmin() ? '<button class="sm" id="admin-interchange" title="System Admin: move or swap daily work & materials with another job card" style="border-color:#c4b5fd;color:#6d28d9">⇄ Admin: Move / Interchange</button>' : ''}
           ${canDo('jobs.edit') && !isPartial ? '<button class="sm" id="editjob">✎ Edit</button>' : ''}
           ${!fld.field && canField && !isPartial ? '<button class="sm" id="fldmark">📍 In field…</button>' : ''}
           <a class="btn primary sm" href="/api/reports/job/${job.id}/report.html" target="_blank">📋 Job Report</a>
@@ -7268,6 +7194,7 @@ async function jobDetail(c, id) {
     ${(j.handovers || []).map((h) => `<p class="muted" style="font-size:13px;margin:4px 0">🔀 Sent from <b>${esc(h.from_name || '—')}</b> to <b>${esc(h.to_name || '—')}</b> on ${esc(String(h.moved_at || '').slice(0, 10))}${h.moved_by ? ` by ${esc(h.moved_by)}` : ''} — ${esc(h.reason)}</p>`).join('')}
     ${fieldPanel}
     ${attendedPanel(j.attended, job)}
+    ${window.renderJobInspectionsSectionHtml ? window.renderJobInspectionsSectionHtml(job, j.inspections) : ''}
     ${j.continues ? `<p class="muted" style="font-size:13px">↪ Continues ${linkJob(j.continues)} — the vehicle's earlier job, partly closed.</p>` : ''}
     ${isPartial ? `<div class="card section" style="border-left:4px solid var(--violet)">
       <b>◐ Partly closed ${esc(String(job.partial_closed_at || '').slice(0, 10))}</b>${job.partial_note ? ` — ${esc(job.partial_note)}` : ''}
@@ -7340,12 +7267,14 @@ async function jobDetail(c, id) {
       const rows = [];
       let labourTotal = 0;
       for (const w of j.dailyWork) {
+        const mvDw = isAdmin() ? `<button class="sm" data-admin-move-dw="${w.id}" title="System Admin: move this daily work entry to another job card">⇄ Job</button>` : '';
         const del = canDel ? `<button class="sm" data-del-daily="${w.id}" title="Take off this job — the entry goes back to unassigned daily work, it is not deleted">✕</button>` : '';
+        const actCell = [mvDw, del].filter(Boolean).join(' ');
         const date = esc((w.work_date || '').slice(0, 10));
-        if (w.is_external) { rows.push(`<tr><td>${date}</td><td>(external)</td><td>${esc(w.description || '')}</td><td class="num">—</td><td class="num">—</td><td class="num">${money(w.external_value)}</td><td>${del}</td></tr>`); continue; }
+        if (w.is_external) { rows.push(`<tr><td>${date}</td><td>(external)</td><td>${esc(w.description || '')}</td><td class="num">—</td><td class="num">—</td><td class="num">${money(w.external_value)}</td><td style="white-space:nowrap">${actCell}</td></tr>`); continue; }
         const names = splitMechs(w.mechanic);
         const hrs = Number(w.hours) || 0;
-        if (!names.length) { rows.push(`<tr><td>${date}</td><td>—</td><td>${esc(w.description || '')}</td><td class="num">${num(hrs)}</td><td class="num">—</td><td class="num">${money(0)}</td><td>${del}</td></tr>`); continue; }
+        if (!names.length) { rows.push(`<tr><td>${date}</td><td>—</td><td>${esc(w.description || '')}</td><td class="num">${num(hrs)}</td><td class="num">—</td><td class="num">${money(0)}</td><td style="white-space:nowrap">${actCell}</td></tr>`); continue; }
         names.forEach((nm, i) => {
           const rate = rateOf[nm];
           const amount = rate != null ? hrs * rate : 0;
@@ -7357,7 +7286,7 @@ async function jobDetail(c, id) {
               <td class="num">${num(hrs)}</td>
               <td class="num">${rate == null ? '<span class="badge amber">no rate</span>' : money(rate)}</td>
               <td class="num">${money(amount)}</td>
-              <td>${i === 0 ? del : ''}</td></tr>`);
+              <td style="white-space:nowrap">${i === 0 ? actCell : ''}</td></tr>`);
         });
       }
       if (j.dailyWork.length) rows.push(`<tr><td colspan="5" class="num"><b>Labour total</b></td><td class="num"><b>${money(labourTotal)}</b></td><td></td></tr>`);
@@ -7370,7 +7299,7 @@ async function jobDetail(c, id) {
           <td class="num">${num(p.qty)}</td>
           <td class="num">${p.unit_price == null ? '<span class="badge amber">awaiting</span>' : money(p.unit_price)}</td>
           <td class="num">${p.unit_price == null ? '—' : money(p.qty * p.unit_price)}</td>
-          <td>${canDo('jobs.parts') ? `<button class="sm" data-price="${p.id}">Price</button>${isPartial ? '' : ` <button class="sm" data-del-part="${p.id}" title="Take off this job — the item goes back to unassigned parts, it is not deleted">✕</button>`}` : ''}</td></tr>`))}
+          <td style="white-space:nowrap">${canDo('jobs.parts') ? `<button class="sm" data-price="${p.id}">Price</button>${isPartial ? '' : ` <button class="sm" data-del-part="${p.id}" title="Take off this job — the item goes back to unassigned parts, it is not deleted">✕</button>`}` : ''}${isAdmin() ? ` <button class="sm" data-admin-move-part="${p.id}" title="System Admin: move this part / external item to another job card">⇄ Job</button>` : ''}</td></tr>`))}
     </div>
     ${j.mrnItems && j.mrnItems.length ? `<div class="card section"><h3>MRN Items <span class="muted">— requested materials (${j.mrnItems.length})</span></h3>
       ${tableWrap([{ label: 'Priority' }, { label: 'MRN No' }, { label: 'Date' }, { label: 'Item & Urgency Note' }, { label: 'Category' }, { label: 'Qty Req', num: true }, { label: 'Qty Recd', num: true }, { label: 'GRN Price', num: true }, { label: 'Shelf Status' }, { label: 'Action' }],
@@ -7379,12 +7308,17 @@ async function jobDetail(c, id) {
           const recd = Number(m.qty_received) || 0;
           const req = Number(m.qty) || 0;
           let statusBadgeHtml = '';
+          const onGeneralWs = !m.attached_this_job && m.general_ws_part_id;
           if (avail > 0) statusBadgeHtml = `<span class="pipe-badge avail">● ${num(avail)} ready on shelf</span>`;
+          else if (onGeneralWs) statusBadgeHtml = `<span class="badge amber" title="This item was issued onto GENERAL-WS without linking this job card, so its cost is not in Cost Breakdown yet.">⚠ On GENERAL-WS${m.general_ws_min_no ? ' (' + esc(m.general_ws_min_no) + ')' : ''} — not in cost</span>`;
           else if (recd >= req && req > 0) statusBadgeHtml = `<span class="badge green">Fully issued</span>`;
           else if (recd > 0) statusBadgeHtml = `<span class="badge blue">Partial (${num(recd)}/${num(req)})</span>`;
           else statusBadgeHtml = `<span class="pipe-badge pend">Awaiting delivery</span>`;
 
           const btns = [];
+          if (onGeneralWs && !isClosed && !isPartial && canDo('jobs.parts')) {
+            btns.push(`<button class="sm primary" data-claim-gws-part="${m.general_ws_part_id}" title="Claim this GENERAL-WS issued item onto ${esc(job.job_no)} so its price shows in Parts &amp; Cost Breakdown">+ Claim to Job</button>`);
+          }
           if (avail > 0 && !isClosed && canDo('stores.stock_issue')) {
             btns.push(`<button class="sm primary issue-mrn-btn" data-mrn-item='${esc(JSON.stringify({
               job_id: job.id, job_no: job.job_no, asset_id: job.asset_id,
@@ -7394,6 +7328,9 @@ async function jobDetail(c, id) {
           }
           if (!isClosed && recd < req) {
             btns.push(`<button class="sm" data-jc-prio="${m.mrn_line_id}" data-prio-val="${esc(m.buying_priority || 'P3_ROUTINE')}" data-prio-note="${esc(m.priority_note || '')}" title="Adjust daily workshop priority">⚡ Urgency</button>`);
+          }
+          if (isAdmin()) {
+            btns.push(`<button class="sm" data-admin-move-mrn="${m.mrn_id}" data-mrn-line="${m.mrn_line_id}" title="System Admin: move MRN / item to another job card">⇄ Job</button>`);
           }
 
           return `<tr>
@@ -7408,11 +7345,12 @@ async function jobDetail(c, id) {
             <td>${statusBadgeHtml}</td>
             <td><div style="display:flex;gap:4px;flex-wrap:wrap">${btns.length ? btns.join(' ') : '—'}</div></td></tr>`;
         }), { scroll: true })}</div>` : ''}
-    ${j.oilIssues.length ? `<div class="card section"><h3>Oil / Lubricant Issued</h3>${tableWrap([{ label: 'Product' }, { label: 'Qty', num: true }, { label: 'Unit Price', num: true }], j.oilIssues.map((o) => `<tr><td>${esc(o.product_name)}</td><td class="num">${num(Math.abs(o.qty))} ${esc(o.unit)}</td><td class="num">${money(o.unit_price)}</td></tr>`))}</div>` : ''}
+    ${j.oilIssues.length ? `<div class="card section"><h3>Oil / Lubricant Issued</h3>${tableWrap([{ label: 'Product' }, { label: 'Qty', num: true }, { label: 'Unit Price', num: true }].concat(isAdmin() ? [{ label: '' }] : []), j.oilIssues.map((o) => `<tr><td>${esc(o.product_name)}</td><td class="num">${num(Math.abs(o.qty))} ${esc(o.unit)}</td><td class="num">${money(o.unit_price)}</td>${isAdmin() ? `<td class="num"><button class="sm" data-admin-move-oil="${o.id}" title="System Admin: move oil issue to another job card">⇄ Job</button></td>` : ''}</tr>`))}</div>` : ''}
     ${renderOutsourcingJobSectionHtml(job, j.outsourcingRequests || [])}
+    ${window.renderHydraulicJobSectionHtml ? window.renderHydraulicJobSectionHtml(job, j.hydraulicWork) : ''}
     ${j.generalIssues && j.generalIssues.length ? `<div class="card section"><h3>General Items Issued <span class="muted">(${j.generalIssues.length})</span></h3>
-      ${tableWrap([{ label: 'Date' }, { label: 'Item' }, { label: 'Qty', num: true }, { label: 'Unit Price', num: true }, { label: 'Amount', num: true }, { label: 'Ref / MR' }],
-          j.generalIssues.map((g) => `<tr><td>${esc((g.txn_date || '').slice(0, 10))}</td><td>${esc(g.item_name || '')}</td><td class="num">${num(Math.abs(g.qty))}</td><td class="num">${g.unit_price != null ? money(g.unit_price) : '—'}</td><td class="num">${g.unit_price != null ? money(Math.abs(g.qty) * g.unit_price) : '—'}</td><td>${esc(g.ref || '')}</td></tr>`), { scroll: true })}</div>` : ''}`;
+      ${tableWrap([{ label: 'Date' }, { label: 'Item' }, { label: 'Qty', num: true }, { label: 'Unit Price', num: true }, { label: 'Amount', num: true }, { label: 'Ref / MR' }].concat(isAdmin() ? [{ label: '' }] : []),
+          j.generalIssues.map((g) => `<tr><td>${esc((g.txn_date || '').slice(0, 10))}</td><td>${esc(g.item_name || '')}</td><td class="num">${num(Math.abs(g.qty))}</td><td class="num">${g.unit_price != null ? money(g.unit_price) : '—'}</td><td class="num">${g.unit_price != null ? money(Math.abs(g.qty) * g.unit_price) : '—'}</td><td>${esc(g.ref || '')}</td>${isAdmin() ? `<td class="num"><button class="sm" data-admin-move-gen="${g.id}" title="System Admin: move general item issue to another job card">⇄ Job</button></td>` : ''}</tr>`), { scroll: true })}</div>` : ''}`;
 
   // wire actions
   qsa('#transitions button[data-to]').forEach((b) => b.onclick = () => doTransition(job.id, b.dataset.to, job.status));
@@ -7434,6 +7372,8 @@ async function jobDetail(c, id) {
     catch (e) { toast(e.message, 'err'); }
   };
   wireOutsourcingSection(c, { repairJobId: job.id, asset: job, jobNo: job.job_no, site: job.project_name, onRefresh: () => jobDetail(c, id) });
+  if (window.wireHydraulicJobSection) window.wireHydraulicJobSection(c, job, j.hydraulicWork, () => jobDetail(c, id));
+  if (window.wireJobInspectionsSection) window.wireJobInspectionsSection(c, job, j.inspections, () => jobDetail(c, id));
   if (qs('#editjob')) qs('#editjob').onclick = () => editJobModal(job, render);
   qsa('[data-jc-prio]', c).forEach((b) => {
     b.onclick = () => adjustPriorityModal(b.dataset.jcPrio, b.dataset.prioVal, b.dataset.prioNote, render);
@@ -7493,6 +7433,64 @@ async function jobDetail(c, id) {
       qs('#s', body).onclick = async () => { await api(`/jobs/${job.id}/parts/${b.dataset.price}`, { method: 'PATCH', body: formData(body) }); close(); render(); };
     });
   });
+  qsa('[data-claim-gws-part]').forEach((b) => b.onclick = async () => {
+    b.disabled = true;
+    try {
+      const res = await api(`/jobs/${job.id}/parts/attach`, { method: 'POST', body: { parts: [Number(b.dataset.claimGwsPart)] } });
+      toast(`✓ Claimed onto ${job.job_no}${res.value ? ' · ' + money(res.value) : ''}`);
+      render();
+    } catch (e) {
+      b.disabled = false;
+      toast(e.message, 'err');
+    }
+  });
+  if (isAdmin()) {
+    if (qs('#admin-interchange')) qs('#admin-interchange').onclick = () => adminInterchangeModal(job, j, render);
+    qsa('[data-admin-move-dw]').forEach((b) => b.onclick = () => {
+      const w = (j.dailyWork || []).find((x) => String(x.id) === b.dataset.adminMoveDw);
+      if (!w) return;
+      adminReassignItemModal({
+        kind: 'daily_work', itemId: w.id,
+        label: `${String(w.work_date || '').slice(0, 10)} · ${w.is_external ? '(external)' : (w.mechanic || '—')} — ${w.description || ''}`,
+        currentJobId: job.id, currentJobNo: job.job_no, assetId: job.asset_id, assetLabel: idLabel(job), onDone: render,
+      });
+    });
+    qsa('[data-admin-move-part]').forEach((b) => b.onclick = () => {
+      const p = (j.parts || []).find((x) => String(x.id) === b.dataset.adminMovePart);
+      if (!p) return;
+      adminReassignItemModal({
+        kind: 'parts', itemId: p.id,
+        label: `${p.description || 'Part #' + p.id} (Qty ${num(p.qty)})`,
+        currentJobId: job.id, currentJobNo: job.job_no, assetId: job.asset_id, assetLabel: idLabel(job), onDone: render,
+      });
+    });
+    qsa('[data-admin-move-mrn]').forEach((b) => b.onclick = () => {
+      const m = (j.mrnItems || []).find((x) => String(x.mrn_line_id) === b.dataset.mrnLine)
+        || (j.mrnItems || []).find((x) => String(x.mrn_id) === b.dataset.adminMoveMrn);
+      adminReassignItemModal({
+        kind: 'mrns', itemId: Number(b.dataset.adminMoveMrn),
+        mrnLineId: b.dataset.mrnLine ? Number(b.dataset.mrnLine) : null,
+        label: m ? `${m.mrn_no} · ${m.description || ''}` : `MRN #${b.dataset.adminMoveMrn}`,
+        currentJobId: job.id, currentJobNo: job.job_no, assetId: job.asset_id, assetLabel: idLabel(job), onDone: render,
+      });
+    });
+    qsa('[data-admin-move-oil]').forEach((b) => b.onclick = () => {
+      const o = (j.oilIssues || []).find((x) => String(x.id) === b.dataset.adminMoveOil);
+      adminReassignItemModal({
+        kind: 'oil_issues', itemId: Number(b.dataset.adminMoveOil),
+        label: o ? `${o.product_name || 'Oil'} · ${num(Math.abs(o.qty))} ${o.unit || ''}` : `Oil Issue #${b.dataset.adminMoveOil}`,
+        currentJobId: job.id, currentJobNo: job.job_no, assetId: job.asset_id, assetLabel: idLabel(job), onDone: render,
+      });
+    });
+    qsa('[data-admin-move-gen]').forEach((b) => b.onclick = () => {
+      const g = (j.generalIssues || []).find((x) => String(x.id) === b.dataset.adminMoveGen);
+      adminReassignItemModal({
+        kind: 'general_issues', itemId: Number(b.dataset.adminMoveGen),
+        label: g ? `${g.item_name || 'General Item'} · Qty ${num(Math.abs(g.qty))}` : `General Issue #${b.dataset.adminMoveGen}`,
+        currentJobId: job.id, currentJobNo: job.job_no, assetId: job.asset_id, assetLabel: idLabel(job), onDone: render,
+      });
+    });
+  }
 }
 
 async function doTransition(jobId, to, current) {
@@ -7565,6 +7563,331 @@ async function editJobModal(job, onDone) {
       } catch (e) {
         if (e.data && e.data.blocking_job) toast(`Blocked — ${e.data.blocking_job.job_no} is already open for that vehicle`, 'err');
         else toast(e.message, 'err');
+      }
+    };
+  }, { wide: true });
+}
+
+// System Admin: build grouped <option> tags for job card reassignment/interchange selectors.
+function buildAdminJobCandidateOptions(jobs, currentJobId, opts = {}) {
+  const excludeId = opts.excludeId != null ? Number(opts.excludeId) : null;
+  const curId = currentJobId != null ? Number(currentJobId) : null;
+  const list = (jobs || []).filter((j) => excludeId == null || Number(j.id) !== excludeId);
+  const fmt = (j) => {
+    const asset = j.asset_reg || j.asset_code || j.asset_ec || 'General';
+    const dt = String(j.requested_at || '').slice(0, 10);
+    const desc = String(j.description || '').trim().slice(0, 42);
+    return `${j.job_no} [${j.status}] · ${asset}${dt ? ' · ' + dt : ''}${desc ? ' — ' + desc : ''}`;
+  };
+  const optHtml = (j) => `<option value="${j.id}"${curId === Number(j.id) ? ' selected' : ''}>${esc(fmt(j))}</option>`;
+  const same = list.filter((j) => Number(j.same_vehicle) === 1);
+  const other = list.filter((j) => Number(j.same_vehicle) !== 1);
+  const parts = [];
+  if (opts.placeholder) parts.push(`<option value="">${esc(opts.placeholder)}</option>`);
+  if (same.length) parts.push(`<optgroup label="Same Machine Job Cards">${same.map(optHtml).join('')}</optgroup>`);
+  if (other.length) parts.push(`<optgroup label="${same.length ? 'Other Job Cards' : 'Job Cards'}">${other.map(optHtml).join('')}</optgroup>`);
+  return parts.join('');
+}
+
+// System Admin: move one daily-work row, part, MRN / MRN line, issue, oil issue, or general issue to another job card.
+async function adminReassignItemModal({ kind, itemId, mrnLineId = null, label = '', currentJobId = null, currentJobNo = '', assetId = null, assetLabel = '', onDone = null }) {
+  if (!isAdmin()) return;
+  const KIND_LABEL = {
+    daily_work: 'Daily Work Entry',
+    parts: 'Part / External Line',
+    mrns: 'Material Request (MRN)',
+    mrn_lines: 'MRN Item Line',
+    issues: 'Store Issue (MIN)',
+    oil_issues: 'Oil / Lubricant Issue',
+    general_issues: 'General Item Issue',
+  };
+  let candidates = [];
+  const loadCandidates = async (q = '') => {
+    const qsParams = new URLSearchParams({
+      asset_id: assetId || '',
+      exclude_job_id: currentJobId || '',
+      limit: '200',
+    });
+    if (q && q.trim()) qsParams.set('q', q.trim());
+    return api('/jobs/admin/candidates?' + qsParams.toString());
+  };
+  try { candidates = await withModalOpening(() => loadCandidates('')); } catch (e) { return toast(e.message, 'err'); }
+
+  const canChooseWholeMrn = kind === 'mrns' && mrnLineId;
+  modal(`Admin: Move ${KIND_LABEL[kind] || 'Item'}`, `
+    <div style="padding:10px 12px;border:1px solid #ddd6fe;background:#faf5ff;border-radius:6px;margin-bottom:10px">
+      <div style="font-size:12px;color:#6d28d9;font-weight:600">System Admin Reassignment</div>
+      <div style="margin-top:4px"><b>${esc(label || (KIND_LABEL[kind] || 'Item'))}</b></div>
+      <div class="muted" style="font-size:12px;margin-top:2px">
+        Currently on: <b>${esc(currentJobNo || (currentJobId ? 'Job #' + currentJobId : 'Unlinked'))}</b>
+        ${assetLabel ? ' · Machine: <b>' + esc(assetLabel) + '</b>' : ''}
+      </div>
+    </div>
+    <p class="muted" style="font-size:12px;margin:0 0 8px">Reassigning updates linked job costs, closed snapshots, and vehicle monthly costs automatically (works across Open, Partly Closed, and Closed job cards).</p>
+    ${canChooseWholeMrn ? `
+      <label style="display:flex;align-items:center;gap:6px;margin:0 0 10px;font-weight:normal;cursor:pointer">
+        <input type="checkbox" id="ar-whole-mrn" checked style="width:auto">
+        <span>Move the entire MRN and all of its requested lines/GRNs (uncheck to move only this line)</span>
+      </label>` : ''}
+    <label>Search Job Cards (job no, machine, or description)</label>
+    <input type="search" id="ar-q" placeholder="Filter job cards..." style="margin-bottom:8px">
+    <label>Target Job Card *</label>
+    <select id="ar-target">${buildAdminJobCandidateOptions(candidates, null, { excludeId: currentJobId, placeholder: '— select target job card —' })}</select>
+    <label style="margin-top:8px">Audit Reason (optional)</label>
+    <input id="ar-reason" placeholder="e.g. Wrongly linked to earlier closed job card on same machine">
+    <div style="margin-top:14px;text-align:right;display:flex;justify-content:flex-end;gap:8px">
+      <button type="button" id="ar-cancel">Cancel</button>
+      <button type="button" class="primary" id="ar-submit">⇄ Move to Selected Job Card</button>
+    </div>`, (body, close) => {
+    const sel = qs('#ar-target', body);
+    const qInput = qs('#ar-q', body);
+    let deb;
+    qInput.oninput = () => {
+      clearTimeout(deb);
+      deb = setTimeout(async () => {
+        try {
+          const rows = await loadCandidates(qInput.value);
+          const prev = sel.value;
+          sel.innerHTML = buildAdminJobCandidateOptions(rows, prev || null, { excludeId: currentJobId, placeholder: '— select target job card —' });
+        } catch (e) { toast(e.message, 'err'); }
+      }, 250);
+    };
+    qs('#ar-cancel', body).onclick = close;
+    qs('#ar-submit', body).onclick = async () => {
+      const targetId = Number(sel.value);
+      if (!targetId) return toast('Please select a target job card', 'err');
+      const wholeMrnEl = qs('#ar-whole-mrn', body);
+      const effectiveKind = (canChooseWholeMrn && wholeMrnEl && !wholeMrnEl.checked) ? 'mrn_lines' : kind;
+      const effectiveId = effectiveKind === 'mrn_lines' ? Number(mrnLineId) : Number(itemId);
+      const reason = (qs('#ar-reason', body).value || '').trim() || null;
+      const btn = qs('#ar-submit', body);
+      btn.disabled = true;
+      try {
+        await api('/jobs/admin/reassign', {
+          method: 'POST',
+          body: { target_job_id: targetId, items: { [effectiveKind]: [effectiveId] }, reason },
+        });
+        toast('✓ Reassigned to target job card');
+        close();
+        if (onDone) onDone();
+      } catch (e) {
+        btn.disabled = false;
+        toast(e.message, 'err');
+      }
+    };
+  });
+}
+
+// System Admin: two-way move & swap (interchange) of daily work and materials between two job cards.
+async function adminInterchangeModal(job, detail, onDone) {
+  if (!isAdmin()) return;
+  let candidates = [];
+  const loadCandidates = async (q = '') => {
+    const qsParams = new URLSearchParams({
+      asset_id: job.asset_id || '',
+      exclude_job_id: job.id,
+      limit: '200',
+    });
+    if (q && q.trim()) qsParams.set('q', q.trim());
+    return api('/jobs/admin/candidates?' + qsParams.toString());
+  };
+  try { candidates = await withModalOpening(() => loadCandidates('')); } catch (e) { return toast(e.message, 'err'); }
+  if (!candidates.length) return toast('No other job cards found to interchange with', 'err');
+
+  const sameFirst = candidates.find((c) => Number(c.same_vehicle) === 1) || candidates[0];
+  let partnerDetail = null;
+
+  const groupMrns = (mrnItems) => {
+    const map = new Map();
+    for (const m of (mrnItems || [])) {
+      if (!m.mrn_id) continue;
+      if (!map.has(m.mrn_id)) map.set(m.mrn_id, { mrn_id: m.mrn_id, mrn_no: m.mrn_no, req_date: m.req_date, items: [] });
+      map.get(m.mrn_id).items.push(m.description || '');
+    }
+    return [...map.values()];
+  };
+
+  const renderChecklist = (sidePrefix, d) => {
+    if (!d) return '<p class="muted" style="font-size:12px">Select a partner job card above.</p>';
+    const sections = [];
+    const checkRow = (key, id, main, sub) => `
+      <label style="display:flex;align-items:flex-start;gap:6px;padding:4px 6px;border-bottom:1px solid var(--border);font-weight:normal;margin:0;cursor:pointer;font-size:12px">
+        <input type="checkbox" data-ic-side="${sidePrefix}" data-ic-key="${key}" value="${id}" style="width:auto;margin-top:2px">
+        <span><b>${esc(main)}</b>${sub ? `<br><span class="muted" style="font-size:11px">${esc(sub)}</span>` : ''}</span>
+      </label>`;
+
+    if (d.dailyWork && d.dailyWork.length) {
+      sections.push(`<div style="margin-bottom:8px"><div style="font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase;margin-bottom:3px">Daily Work (${d.dailyWork.length})</div>
+        <div style="border:1px solid var(--border);border-radius:4px;background:var(--card)">
+          ${d.dailyWork.map((w) => checkRow('daily_work', w.id, `${String(w.work_date || '').slice(0, 10)} · ${w.is_external ? '(external)' : (w.mechanic || '—')}`, `${w.description || ''}${!w.is_external ? ` (${num(w.hours)}h)` : ` (${money(w.external_value)})`}`)).join('')}
+        </div></div>`);
+    }
+    if (d.parts && d.parts.length) {
+      sections.push(`<div style="margin-bottom:8px"><div style="font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase;margin-bottom:3px">Parts &amp; External (${d.parts.length})</div>
+        <div style="border:1px solid var(--border);border-radius:4px;background:var(--card)">
+          ${d.parts.map((p) => checkRow('parts', p.id, p.description || 'Part #' + p.id, `${p.source_type} · Qty ${num(p.qty)}${p.unit_price != null ? ' · ' + money(p.qty * p.unit_price) : ''}`)).join('')}
+        </div></div>`);
+    }
+    const mrns = groupMrns(d.mrnItems);
+    if (mrns.length) {
+      sections.push(`<div style="margin-bottom:8px"><div style="font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase;margin-bottom:3px">MRNs (${mrns.length})</div>
+        <div style="border:1px solid var(--border);border-radius:4px;background:var(--card)">
+          ${mrns.map((m) => checkRow('mrns', m.mrn_id, `${m.mrn_no} (${String(m.req_date || '').slice(0, 10)})`, m.items.filter(Boolean).join(', '))).join('')}
+        </div></div>`);
+    }
+    if (d.oilIssues && d.oilIssues.length) {
+      sections.push(`<div style="margin-bottom:8px"><div style="font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase;margin-bottom:3px">Oil / Lubricants (${d.oilIssues.length})</div>
+        <div style="border:1px solid var(--border);border-radius:4px;background:var(--card)">
+          ${d.oilIssues.map((o) => checkRow('oil_issues', o.id, o.product_name || 'Oil #' + o.id, `${num(Math.abs(o.qty))} ${o.unit || ''} · ${money(o.unit_price)}`)).join('')}
+        </div></div>`);
+    }
+    if (d.generalIssues && d.generalIssues.length) {
+      sections.push(`<div style="margin-bottom:8px"><div style="font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase;margin-bottom:3px">General Items (${d.generalIssues.length})</div>
+        <div style="border:1px solid var(--border);border-radius:4px;background:var(--card)">
+          ${d.generalIssues.map((g) => checkRow('general_issues', g.id, g.item_name || 'Item #' + g.id, `${String(g.txn_date || '').slice(0, 10)} · Qty ${num(Math.abs(g.qty))}${g.ref ? ' · ' + g.ref : ''}`)).join('')}
+        </div></div>`);
+    }
+    return sections.length ? sections.join('') : '<p class="muted" style="font-size:12px">No daily work or materials on this job card.</p>';
+  };
+
+  const collectSide = (body, sidePrefix) => {
+    const out = { daily_work: [], parts: [], mrns: [], oil_issues: [], general_issues: [] };
+    qsa(`input[type=checkbox][data-ic-side="${sidePrefix}"]:checked`, body).forEach((cb) => {
+      const k = cb.dataset.icKey;
+      const val = Number(cb.value);
+      if (out[k] && val && !out[k].includes(val)) out[k].push(val);
+    });
+    return out;
+  };
+
+  modal(`Admin: Interchange / Move Items — ${esc(job.job_no)}`, `
+    <div style="padding:10px 12px;border:1px solid #ddd6fe;background:#faf5ff;border-radius:6px;margin-bottom:10px">
+      <div style="font-size:12px;color:#6d28d9;font-weight:600">System Admin Interchange (Works Across Closed &amp; Open Job Cards)</div>
+      <div class="muted" style="font-size:12px;margin-top:2px">Move items from <b>${esc(job.job_no)}</b> [${esc(job.status)}] to a partner card, pull items from the partner back into <b>${esc(job.job_no)}</b>, or swap both ways in one transaction.</div>
+    </div>
+    <div class="row" style="margin-bottom:10px">
+      <div>
+        <label>Filter Partner Job Cards</label>
+        <input type="search" id="ai-q" placeholder="Search job no, vehicle, description...">
+      </div>
+      <div>
+        <label>Partner Job Card (B) *</label>
+        <select id="ai-partner">${buildAdminJobCandidateOptions(candidates, sameFirst ? sameFirst.id : null, { excludeId: job.id })}</select>
+      </div>
+    </div>
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:12px;align-items:start">
+      <div style="border:1px solid var(--border);border-radius:6px;padding:10px">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+          <b style="font-size:13px">Move ${esc(job.job_no)} → <span id="ai-b-lbl-a">Partner</span></b>
+          <span style="display:flex;gap:4px"><button type="button" class="sm" id="ai-all-a">All</button><button type="button" class="sm" id="ai-clr-a">Clear</button></span>
+        </div>
+        <div id="ai-list-a" style="max-height:320px;overflow-y:auto">${renderChecklist('a', detail)}</div>
+      </div>
+      <div style="border:1px solid var(--border);border-radius:6px;padding:10px">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+          <b style="font-size:13px">Move <span id="ai-b-lbl-b">Partner</span> → ${esc(job.job_no)}</b>
+          <span style="display:flex;gap:4px"><button type="button" class="sm" id="ai-all-b">All</button><button type="button" class="sm" id="ai-clr-b">Clear</button></span>
+        </div>
+        <div id="ai-list-b" style="max-height:320px;overflow-y:auto"><p class="muted" style="font-size:12px">Loading partner job card...</p></div>
+      </div>
+    </div>
+    <div style="margin-top:10px">
+      <label>Audit Reason (optional)</label>
+      <input id="ai-reason" placeholder="e.g. Swap wrongly linked early job card materials with current repair job card">
+    </div>
+    <div style="margin-top:12px;display:flex;justify-content:space-between;align-items:center;gap:8px">
+      <span id="ai-summary" class="muted" style="font-size:12px">Select items on either side to move or swap.</span>
+      <div style="display:flex;gap:8px">
+        <button type="button" id="ai-cancel">Cancel</button>
+        <button type="button" class="primary" id="ai-submit">⇄ Apply Interchange</button>
+      </div>
+    </div>`, (body, close) => {
+    const partnerSel = qs('#ai-partner', body);
+    const qInput = qs('#ai-q', body);
+    const listBEl = qs('#ai-list-b', body);
+    const summaryEl = qs('#ai-summary', body);
+
+    const updateSummary = () => {
+      const a = collectSide(body, 'a');
+      const b = collectSide(body, 'b');
+      const cntA = Object.values(a).reduce((s, arr) => s + arr.length, 0);
+      const cntB = Object.values(b).reduce((s, arr) => s + arr.length, 0);
+      summaryEl.textContent = (cntA || cntB)
+        ? `${cntA} item(s) ${job.job_no} → Partner · ${cntB} item(s) Partner → ${job.job_no}`
+        : 'Select items on either side to move or swap.';
+    };
+    body.addEventListener('change', (e) => { if (e.target && e.target.dataset && e.target.dataset.icSide) updateSummary(); });
+
+    const toggleSide = (side, checked) => {
+      qsa(`input[type=checkbox][data-ic-side="${side}"]`, body).forEach((cb) => { cb.checked = checked; });
+      updateSummary();
+    };
+    qs('#ai-all-a', body).onclick = () => toggleSide('a', true);
+    qs('#ai-clr-a', body).onclick = () => toggleSide('a', false);
+    qs('#ai-all-b', body).onclick = () => toggleSide('b', true);
+    qs('#ai-clr-b', body).onclick = () => toggleSide('b', false);
+
+    const loadPartner = async () => {
+      const pid = Number(partnerSel.value);
+      if (!pid) {
+        partnerDetail = null;
+        qs('#ai-b-lbl-a', body).textContent = 'Partner';
+        qs('#ai-b-lbl-b', body).textContent = 'Partner';
+        listBEl.innerHTML = '<p class="muted" style="font-size:12px">Select a partner job card.</p>';
+        updateSummary();
+        return;
+      }
+      listBEl.innerHTML = '<p class="muted" style="font-size:12px">Loading partner job card...</p>';
+      try {
+        partnerDetail = await api('/jobs/' + pid);
+        const pJobNo = partnerDetail.job ? partnerDetail.job.job_no : ('Job #' + pid);
+        qs('#ai-b-lbl-a', body).textContent = pJobNo;
+        qs('#ai-b-lbl-b', body).textContent = pJobNo;
+        listBEl.innerHTML = renderChecklist('b', partnerDetail);
+        updateSummary();
+      } catch (e) {
+        listBEl.innerHTML = `<p class="muted" style="font-size:12px">${esc(e.message)}</p>`;
+      }
+    };
+    partnerSel.onchange = loadPartner;
+    loadPartner();
+
+    let deb;
+    qInput.oninput = () => {
+      clearTimeout(deb);
+      deb = setTimeout(async () => {
+        try {
+          const rows = await loadCandidates(qInput.value);
+          const prev = partnerSel.value;
+          partnerSel.innerHTML = buildAdminJobCandidateOptions(rows, prev || null, { excludeId: job.id, placeholder: rows.length ? '' : '— no matching job cards —' });
+          if (partnerSel.value !== prev) loadPartner();
+        } catch (e) { toast(e.message, 'err'); }
+      }, 250);
+    };
+
+    qs('#ai-cancel', body).onclick = close;
+    qs('#ai-submit', body).onclick = async () => {
+      const pid = Number(partnerSel.value);
+      if (!pid) return toast('Please select a partner job card', 'err');
+      const moveAToB = collectSide(body, 'a');
+      const moveBToA = collectSide(body, 'b');
+      const total = Object.values(moveAToB).reduce((s, arr) => s + arr.length, 0)
+        + Object.values(moveBToA).reduce((s, arr) => s + arr.length, 0);
+      if (!total) return toast('Select at least one item to move or swap', 'err');
+      const reason = (qs('#ai-reason', body).value || '').trim() || null;
+      const btn = qs('#ai-submit', body);
+      btn.disabled = true;
+      try {
+        await api('/jobs/admin/interchange', {
+          method: 'POST',
+          body: { job_a_id: job.id, job_b_id: pid, move_a_to_b: moveAToB, move_b_to_a: moveBToA, reason },
+        });
+        toast('✓ Interchange applied');
+        close();
+        if (onDone) onDone();
+      } catch (e) {
+        btn.disabled = false;
+        toast(e.message, 'err');
       }
     };
   }, { wide: true });
@@ -7867,7 +8190,7 @@ async function addPartModal(jobId, assetId) {
             <td class="desc-col">${esc(r.description || '')}</td>
             <td class="num">${num(r.qty)}</td>
             <td class="num">${r.value ? money(r.value) : '<span class="muted">unpriced</span>'}</td>
-            <td>${r.kind === 'receipt' ? `<span class="muted">${esc(r.mrn_no || r.grn_no || '')}</span>` : '<span class="badge">general w/s</span>'}</td></tr>`;
+            <td>${r.kind === 'receipt' ? `<span class="muted">${esc(r.mrn_no || r.grn_no || '')}</span>` : `${[r.min_no, r.mrn_no, r.grn_no].filter(Boolean).length ? `<span class="muted">${esc([r.min_no, r.mrn_no || r.grn_no].filter(Boolean).join(' · '))}</span> ` : ''}<span class="badge">general w/s</span>`}</td></tr>`;
         }), { scroll: true })
         : '<div class="card"><p class="muted">Nothing unassigned — every receipt is already on a job card.</p></div>';
       qsa('[data-pt]', body).forEach((cb) => {
@@ -8474,6 +8797,8 @@ routes.stores = async (c, parts = []) => {
   if (tab === 'pipeline' || tab === 'search') tab = 'lines';
   if (tab === 'paperwork') tab = sp.get('sub') || 'mrn';
   if (tab === 'movements') tab = sp.get('sub') || 'issues';
+  if (tab === 'onhand') tab = 'stock';
+  if (tab === 'transfers') tab = 'mtn';
   const GROUPS = {
     flow: { label: '🔄 REQUESTS → ISSUE',
       subs: [['lines', '📋 Items'], ['mrn', 'Requests (MRN)'], ['grn', 'Receipts (GRN)'], ['issues', 'Issues'], ['workspace', '⚡ Receive & price many'], ['discrepancies', '⚠️ Short Deliveries'], ['trace', '🔍 Universal Trace'], ['rebalance', '⚖️ Rebalance & ROP']] },
@@ -8489,12 +8814,12 @@ routes.stores = async (c, parts = []) => {
 
   const isOn = (t) => (owner ? t === owner : t === tab);
   const primaryBar = `<div class="toolbar" style="margin-bottom:4px">${PRIMARY
-    .map(([t, l]) => `<button class="sm ${isOn(t) ? 'primary' : ''}" onclick="location.hash='#/stores?tab=${t}'">${l}</button>`).join('')}</div>`;
+    .map(([t, l]) => `<button class="sm ${isOn(t) ? 'primary' : ''}" data-nav="#/stores?tab=${t}">${l}</button>`).join('')}</div>`;
   const subBar = owner ? `<div class="toolbar" style="margin:0 0 10px 0">${GROUPS[owner].subs
-    .map(([s, l]) => `<button class="sm ${s === tab ? 'primary' : ''}" onclick="location.hash='#/stores?tab=${owner}&sub=${s}'">${l}</button>`).join('')}</div>` : '';
+    .map(([s, l]) => `<button class="sm ${s === tab ? 'primary' : ''}" data-nav="#/stores?tab=${owner}&sub=${s}">${l}</button>`).join('')}</div>` : '';
 
   c.innerHTML = pageHeader('Stores') + primaryBar + subBar + '<div id="storebody" class="muted">Loading…</div>';
-  const body = qs('#storebody');
+  const body = qs('#storebody', c);
   if (tab === 'cockpit') {
     return storesCockpit(body, sp);
   } else if (tab === 'monitor') {
@@ -8814,6 +9139,9 @@ routes.stores = async (c, parts = []) => {
           if (canReturn && !i.voided && i.qty - (i.returned || 0) > 0.001) {
             minBtns += `<button class="sm" data-ret="${i.id}" data-left="${i.qty - (i.returned || 0)}" data-desc="${esc(i.description)}" title="Parts brought back unused go back into the store">↩ Return</button> `;
           }
+          if (isAdmin()) {
+            minBtns += `<button class="sm" data-admin-issue-job="${i.id}" title="System Admin: reassign this store issue to another job card">⇄ Job</button> `;
+          }
           minBtns += `<button class="sm" data-min-detail="${i.min_id || i.id}">Details</button>`;
 
           return `<tr>
@@ -8852,6 +9180,22 @@ routes.stores = async (c, parts = []) => {
       qsa('[data-min-app]', qs('#itable', body)).forEach((btn) => btn.onclick = () => minSignModal(list.find((x) => String(x.min_id || x.id) === btn.dataset.minApp), 'approve', load));
       qsa('[data-min-rej]', qs('#itable', body)).forEach((btn) => btn.onclick = () => minSignModal(list.find((x) => String(x.min_id || x.id) === btn.dataset.minRej), 'reject', load));
       qsa('[data-min-rec]', qs('#itable', body)).forEach((btn) => btn.onclick = () => minSignModal(list.find((x) => String(x.min_id || x.id) === btn.dataset.minRec), 'receive', load));
+      if (isAdmin()) {
+        qsa('[data-admin-issue-job]', qs('#itable', body)).forEach((btn) => btn.onclick = () => {
+          const row = list.find((x) => String(x.id) === btn.dataset.adminIssueJob);
+          if (!row) return;
+          adminReassignItemModal({
+            kind: 'issues',
+            itemId: row.id,
+            label: `${row.min_no || ('MIN-' + String(row.id).padStart(4, '0'))} · ${row.description || ''} (Qty ${num(row.qty)})`,
+            currentJobId: row.job_id,
+            currentJobNo: row.job_no,
+            assetId: row.asset_id,
+            assetLabel: idLabel(row) || row.asset_code || '',
+            onDone: load,
+          });
+        });
+      }
     };
     let ideb; qs('#iq', body).oninput = () => { clearTimeout(ideb); ideb = setTimeout(load, 250); };
     qsa('[data-istep]', body).forEach((b) => {
@@ -9364,7 +9708,7 @@ async function storeLocationsTab(body) {
           <div style="display:flex;flex-direction:column;gap:14px;padding-left:8px;font-size:13px">
             <!-- Level 1: Central Main Stores -->
             <div style="border-left:3px solid #1e3a8a;padding-left:12px">
-              <div style="display:flex;align-items:center;gap:8px;font-weight:700;flex-wrap:wrap;cursor:pointer" onclick="showStoreLocationStockModal(${ms.id}, '${esc(ms.name)}')">
+              <div style="display:flex;align-items:center;gap:8px;font-weight:700;flex-wrap:wrap;cursor:pointer" data-store-stock="${ms.id}" data-store-name="${esc(ms.name)}">
                 <span style="font-size:16px">🏛️</span>
                 <span style="text-decoration:underline;color:#1e3a8a">${esc(ms.name)}</span>
                 <span class="code" style="font-size:11px">${esc(ms.code)}</span>
@@ -9379,7 +9723,7 @@ async function storeLocationsTab(body) {
                   <div style="font-weight:600;color:#0f766e;margin-bottom:6px">├── 🏗️ General &amp; Project Site Stores (${(ms.site_stores || []).length}):</div>
                   <div style="display:flex;flex-wrap:wrap;gap:8px">
                     ${(ms.site_stores && ms.site_stores.length) ? ms.site_stores.map(ss => `
-                      <div onclick="showStoreLocationStockModal(${ss.id}, '${esc(ss.name)}')" style="cursor:pointer;background:var(--subtle, #f3f4f6);border:1px solid var(--border, #e5e7eb);border-radius:6px;padding:6px 10px;display:flex;align-items:center;gap:6px;transition:transform 0.1s" title="Click to open Site Store Stock & Operations">
+                      <div data-store-stock="${ss.id}" data-store-name="${esc(ss.name)}" style="cursor:pointer;background:var(--subtle, #f3f4f6);border:1px solid var(--border, #e5e7eb);border-radius:6px;padding:6px 10px;display:flex;align-items:center;gap:6px;transition:transform 0.1s" title="Click to open Site Store Stock & Operations">
                         <span>📦</span>
                         <span style="font-weight:600;color:#0f172a">${esc(ss.name)}</span>
                         <span class="code" style="font-size:10px">${esc(ss.code)}</span>
@@ -9393,7 +9737,7 @@ async function storeLocationsTab(body) {
                 <!-- Branch B: Main Workshop Stores -->
                 ${mw ? `
                   <div style="border-left:2px solid #b45309;padding-left:12px">
-                    <div style="display:flex;align-items:center;gap:8px;font-weight:700;margin-bottom:6px;flex-wrap:wrap;cursor:pointer" onclick="showStoreLocationStockModal(${mw.id}, '${esc(mw.name)}')">
+                    <div style="display:flex;align-items:center;gap:8px;font-weight:700;margin-bottom:6px;flex-wrap:wrap;cursor:pointer" data-store-stock="${mw.id}" data-store-name="${esc(mw.name)}">
                       <span>├── 🔧</span>
                       <span style="text-decoration:underline;color:#b45309">${esc(mw.name)}</span>
                       <span class="code" style="font-size:11px">${esc(mw.code)}</span>
@@ -9406,7 +9750,7 @@ async function storeLocationsTab(body) {
                       <div style="font-weight:600;color:#15803d;margin-bottom:6px">└── 🚜 Workshop-Linked Site Stores (${(mw.site_workshop_stores || []).length}):</div>
                       <div style="display:flex;flex-wrap:wrap;gap:8px">
                         ${(mw.site_workshop_stores && mw.site_workshop_stores.length) ? mw.site_workshop_stores.map(sw => `
-                          <div onclick="showStoreLocationStockModal(${sw.id}, '${esc(sw.name)}')" style="cursor:pointer;background:var(--subtle, #f3f4f6);border:1px solid var(--border, #e5e7eb);border-radius:6px;padding:6px 10px;display:flex;align-items:center;gap:6px" title="Click to open Site Store Stock & Operations">
+                          <div data-store-stock="${sw.id}" data-store-name="${esc(sw.name)}" style="cursor:pointer;background:var(--subtle, #f3f4f6);border:1px solid var(--border, #e5e7eb);border-radius:6px;padding:6px 10px;display:flex;align-items:center;gap:6px" title="Click to open Site Store Stock & Operations">
                             <span>🛠️</span>
                             <span style="font-weight:600;color:#0f172a">${esc(sw.name)}</span>
                             <span class="code" style="font-size:10px">${esc(sw.code)}</span>
@@ -9471,9 +9815,9 @@ async function storeLocationsTab(body) {
                   </td>
                   <td style="padding:10px 12px">${s.active ? '<span class="badge green sm">Active</span>' : '<span class="badge red sm">Inactive</span>'}</td>
                   <td style="padding:10px 12px;text-align:right;white-space:nowrap;position:sticky;right:0;background:var(--card-bg, #fff);z-index:1;box-shadow:-2px 0 4px rgba(0,0,0,0.06)">
-                    <button class="sm primary" onclick="showStoreLocationStockModal(${s.id}, '${esc(s.name)}')">📦 Shelf Stock &amp; Ops</button>
-                    ${canManage ? `<button class="sm" onclick="showStoreLocationAccessModal(${s.id})" style="margin-left:4px" title="Manage user access and permissions for this store">🔑 Permissions</button>` : ''}
-                    ${canManage ? `<button class="sm" onclick="showStoreLocationModal(${s.id})" style="margin-left:4px">✏️ Modify</button>` : ''}
+                    <button class="sm primary" data-store-stock="${s.id}" data-store-name="${esc(s.name)}">📦 Shelf Stock &amp; Ops</button>
+                    ${canManage ? `<button class="sm" data-store-access="${s.id}" style="margin-left:4px" title="Manage user access and permissions for this store">🔑 Permissions</button>` : ''}
+                    ${canManage ? `<button class="sm" data-store-edit="${s.id}" style="margin-left:4px">✏️ Modify</button>` : ''}
                   </td>
                 </tr>
               `).join('')}
@@ -10340,6 +10684,16 @@ async function showStoreLocationAccessModal(storeId) {
 window.showStoreLocationModal = showStoreLocationModal;
 window.showStoreLocationStockModal = showStoreLocationStockModal;
 window.showStoreLocationAccessModal = showStoreLocationAccessModal;
+
+// The store-location cards say which store they open with data- attributes (the enforced
+// Content-Security-Policy refuses inline onclick). One listener for every card on every screen.
+document.addEventListener('click', (e) => {
+  const el = e.target.closest && e.target.closest('[data-store-stock],[data-store-access],[data-store-edit]');
+  if (!el) return;
+  if (el.dataset.storeStock) showStoreLocationStockModal(Number(el.dataset.storeStock), el.dataset.storeName || '');
+  else if (el.dataset.storeAccess) showStoreLocationAccessModal(Number(el.dataset.storeAccess));
+  else if (el.dataset.storeEdit) showStoreLocationModal(Number(el.dataset.storeEdit));
+});
 window.storeLocationsTab = storeLocationsTab;
 
 async function storesMonitor(body) {
@@ -10540,21 +10894,44 @@ function flowReceiveModal(r, onDone) {
 async function receivePriceTab(body) {
   const canRx = canDo('stores.grn.receive', 'stores.grn.edit');
   const sp = new URLSearchParams(location.hash.split('?')[1] || '');
-  let mode = sp.get('mode') === 'price' ? 'price' : 'receive';
+  let mode = sp.get('mode') === 'price' ? 'price' : (sp.get('mode') === 'jobparts' ? 'jobparts' : 'receive');
+  let hintOnly = false;
   const edits = new Map();               // row id -> { field: value }
 
   body.innerHTML = `
-    <div class="toolbar" style="margin-top:0">
+    <div id="wsPricingSummary" class="card" style="padding:10px 14px;margin-bottom:10px;display:flex;flex-wrap:wrap;gap:14px;align-items:center;font-size:12.5px">
+      <span class="muted">Loading pricing queue health…</span>
+    </div>
+    <div class="toolbar" style="margin-top:0;flex-wrap:wrap;gap:6px">
       <button class="sm" id="wsRecv">📥 To receive</button>
       <button class="sm" id="wsPrice">💰 Awaiting price</button>
-      <input id="wsq" type="search" placeholder="Search item / MRN / vehicle / supplier…" style="max-width:280px">
+      <button class="sm" id="wsJobParts">🔧 Unpriced Job Parts</button>
+      <input id="wsq" type="search" placeholder="Search item / MRN / Job / vehicle / supplier…" style="max-width:260px">
       <select id="wssrc" style="max-width:150px"><option value="">All sources</option><option value="head_office">Head Office</option><option value="local_purchase">Local Purchase</option></select>
+      <button class="sm" id="wsHintOnly" style="display:none">💡 Has Price Hint</button>
       <div class="spacer"></div>
+      ${canRx ? '<button class="sm" id="wsFillHints" style="display:none">✨ Fill Visible Hints</button>' : ''}
       ${canRx ? '<button class="primary sm" id="wsSave" disabled>💾 Save Changes</button>' : '<span class="muted">read-only</span>'}
     </div>
     <p class="muted" id="wsHint" style="margin:0 0 8px;font-size:12px"></p>
     <div id="wsTable"><div class="muted">Loading…</div></div>
     <div class="toolbar" style="margin-top:8px"><span class="muted" id="wsCount"></span></div>`;
+
+  const loadSummary = async () => {
+    const sumEl = qs('#wsPricingSummary', body);
+    if (!sumEl) return;
+    try {
+      const s = await api('/stores/pricing-queue/summary');
+      sumEl.innerHTML = `
+        <span><b>💰 Pricing Health:</b></span>
+        <span>Unpriced GRNs: <b style="color:${s.unpriced_grns > 0 ? '#b45309' : '#059669'}">${num(s.unpriced_grns)}</b> <span class="muted">(${num(s.unpriced_grns_with_hint)} with last-price hint)</span></span>
+        <span>Unpriced Job Parts: <b style="color:${s.unpriced_job_parts > 0 ? '#b45309' : '#059669'}">${num(s.unpriced_job_parts)}</b> <span class="muted">(${num(s.unpriced_job_parts_with_hint)} hinted · ${num((s.job_parts_by_source || {}).grn || 0)} GRN / ${num((s.job_parts_by_source || {}).issue || 0)} Issue)</span></span>
+        <span>Unpriced General Store Items: <b>${num(s.unpriced_store_items)}</b> <a href="#/stocktake?tab=general" style="margin-left:4px;font-size:11.5px">Open General Stock →</a></span>
+      `;
+    } catch (_) {
+      sumEl.style.display = 'none';
+    }
+  };
 
   const saveBtn = qs('#wsSave', body);
   const paintSave = () => {
@@ -10578,9 +10955,13 @@ async function receivePriceTab(body) {
       return `<td><select data-id="${id}" data-f="${field}" data-orig="${esc(v)}" style="width:100%;font-size:12px">
         ${opts.options.map((o) => `<option value="${esc(o.v)}" ${String(o.v) === String(v) ? 'selected' : ''}>${esc(o.l)}</option>`).join('')}</select></td>`;
     }
+    const hintTitle = opts.hintMeta ? `Last known ${opts.hintMeta.source || 'price'}${opts.hintMeta.date ? ' on ' + opts.hintMeta.date : ''}${opts.hintMeta.supplier ? ' (' + opts.hintMeta.supplier + ')' : ''}` : '';
+    const hintLink = (opts.hintPrice > 0 && canRx)
+      ? `<br><a href="#" class="ws-use-hint muted" data-nolink data-id="${esc(id)}" data-p="${esc(opts.hintPrice)}" title="${esc(hintTitle)}" style="font-size:11px">use ${money(opts.hintPrice)}</a>`
+      : '';
     return `<td class="${opts.num ? 'num' : ''}"><input data-id="${id}" data-f="${field}" data-orig="${esc(v)}"
       type="${opts.type || 'text'}" ${opts.step ? 'step="' + opts.step + '"' : ''} ${opts.min != null ? 'min="' + opts.min + '"' : ''}
-      value="${esc(v)}" placeholder="${esc(opts.ph || '')}" style="width:${opts.w || '92px'};${opts.num ? 'text-align:right;' : ''}font-size:12px"></td>`;
+      value="${esc(v)}" placeholder="${esc(opts.ph || '')}" style="width:${opts.w || '92px'};${opts.num ? 'text-align:right;' : ''}font-size:12px">${hintLink}</td>`;
   };
   const SRC_OPTS = [{ v: '', l: '—' }, { v: 'head_office', l: 'Head Office' }, { v: 'local_purchase', l: 'Local Purchase' }];
 
@@ -10608,18 +10989,61 @@ async function receivePriceTab(body) {
     });
   };
 
+  const wirePriceInteractions = (qtyById) => {
+    qsa('#wsTable input[data-f="unit_price"]', body).forEach((inp) => {
+      inp.addEventListener('input', () => {
+        const cellEl = qs(`[data-val="${inp.dataset.id}"]`, body);
+        if (cellEl) cellEl.textContent = inp.value ? money(Number(inp.value) * (qtyById[inp.dataset.id] || 0)) : '—';
+      });
+    });
+    qsa('.ws-use-hint', qs('#wsTable', body)).forEach((a) => {
+      a.onclick = (ev) => {
+        ev.preventDefault();
+        const inp = qs(`#wsTable input[data-f="unit_price"][data-id="${a.dataset.id}"]`, body);
+        if (inp) {
+          inp.value = a.dataset.p;
+          inp.dispatchEvent(new Event('input', { bubbles: true }));
+          inp.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+      };
+    });
+    const fillBtn = qs('#wsFillHints', body);
+    if (fillBtn) {
+      fillBtn.onclick = () => {
+        let filled = 0;
+        qsa('.ws-use-hint', qs('#wsTable', body)).forEach((a) => {
+          const inp = qs(`#wsTable input[data-f="unit_price"][data-id="${a.dataset.id}"]`, body);
+          if (inp && String(inp.value || '').trim() === '') {
+            inp.value = a.dataset.p;
+            inp.dispatchEvent(new Event('input', { bubbles: true }));
+            inp.dispatchEvent(new Event('change', { bubbles: true }));
+            filled++;
+          }
+        });
+        toast(filled ? `Pre-filled ${filled} hint(s) — review and click Save Changes` : 'No empty visible rows have price hints');
+      };
+    }
+  };
+
   const load = async () => {
     edits.clear(); paintSave();
     const q = qs('#wsq', body).value.trim(), src = qs('#wssrc', body).value;
-    const qstr = (q ? '&q=' + encodeURIComponent(q) : '') + (src ? '&source=' + src : '');
+    const qstr = (q ? '&q=' + encodeURIComponent(q) : '') + (src ? '&source=' + src : '') + (hintOnly ? '&hint=1' : '');
     qs('#wsRecv', body).classList.toggle('primary', mode === 'receive');
     qs('#wsPrice', body).classList.toggle('primary', mode === 'price');
+    qs('#wsJobParts', body).classList.toggle('primary', mode === 'jobparts');
+    qs('#wssrc', body).style.display = mode === 'jobparts' ? 'none' : '';
+    qs('#wsHintOnly', body).style.display = mode === 'receive' ? 'none' : '';
+    qs('#wsHintOnly', body).classList.toggle('primary', hintOnly);
+    const fillBtn = qs('#wsFillHints', body);
+    if (fillBtn) fillBtn.style.display = mode === 'receive' ? 'none' : '';
     history.replaceState(null, '', '#/stores?tab=workspace&mode=' + mode);
     qs('#wsTable', body).innerHTML = '<div class="muted">Loading…</div>';
+    loadSummary();
 
     if (mode === 'receive') {
       qs('#wsHint', body).textContent = 'Items requested but not fully received. Type the quantity that arrived — add the price and invoice now if you have them, or leave blank and price it later on the Awaiting-price tab.';
-      const list = await api('/stores/pending?limit=400' + qstr);
+      const list = await api('/stores/pending?limit=400' + (q ? '&q=' + encodeURIComponent(q) : '') + (src ? '&source=' + src : ''));
       qs('#wsCount', body).textContent = `${list.length}${list.length === 400 ? '+ (showing first 400)' : ''} line(s) awaiting receipt`;
       qs('#wsTable', body).innerHTML = list.length ? tableWrap(
         [{ label: 'MRN' }, { label: 'Req date' }, { label: 'Vehicle' }, { label: 'Item', cls: 'desc-col' },
@@ -10650,8 +11074,8 @@ async function receivePriceTab(body) {
           ${cell(r.id, 'invoice_no', '', { w: '96px' })}
           ${cell(r.id, 'purchase_source', r.source || '', { type: 'select', options: SRC_OPTS })}</tr>`),
         { scroll: true }) : '<div class="card"><p class="muted">Nothing outstanding — every requested item is fully received.</p></div>';
-    } else {
-      qs('#wsHint', body).textContent = 'Stock that arrived without a price. Type the unit price (and invoice details if you have them) straight down the column, then Save — these are missing from job and vehicle costs until priced.';
+    } else if (mode === 'price') {
+      qs('#wsHint', body).textContent = 'Stock that arrived without a price. Use the suggested last-known price hints or enter the invoice unit price, then click Save Changes — cascades immediately into job cards and vehicle costs.';
       const list = await api('/stores/awaiting-price?limit=400' + qstr);
       qs('#wsCount', body).textContent = `${list.length}${list.length === 400 ? '+ (showing first 400)' : ''} receipt(s) awaiting a price`;
       qs('#wsTable', body).innerHTML = list.length ? tableWrap(
@@ -10668,7 +11092,7 @@ async function receivePriceTab(body) {
           <td class="desc-col">${esc(r.description || '')}${r.received_part_no
             ? ` <span class="badge blue" title="a cross-referenced equivalent was supplied against the number requested">received as ${esc(r.received_part_no)}</span>` : ''}</td>
           <td class="num">${num(r.qty)}</td>
-          ${cell(r.id, 'unit_price', '', { type: 'number', num: true, step: '0.01', min: 0, w: '104px' })}
+          ${cell(r.id, 'unit_price', '', { type: 'number', num: true, step: '0.01', min: 0, w: '104px', ph: r.suggested_price || '', hintPrice: r.suggested_price, hintMeta: { source: r.suggested_source, date: r.suggested_date, supplier: r.suggested_supplier } })}
           <td class="num muted" data-val="${r.id}">—</td>
           ${cell(r.id, 'supplier', r.supplier || '', { w: '120px' })}
           ${cell(r.id, 'invoice_no', r.invoice_no || '', { w: '104px' })}
@@ -10678,14 +11102,31 @@ async function receivePriceTab(body) {
       qsa('[data-ws-doc]', qs('#wsTable', body)).forEach((btn) => {
         btn.onclick = () => openGrnDocumentsModal(btn.dataset.wsDoc, btn.dataset.wsGrn, load);
       });
-      // live value = qty × the price being typed
       const qtyById = Object.fromEntries(list.map((r) => [String(r.id), Number(r.qty) || 0]));
-      qsa('#wsTable input[data-f="unit_price"]', body).forEach((inp) => {
-        inp.addEventListener('input', () => {
-          const cellEl = qs(`[data-val="${inp.dataset.id}"]`, body);
-          if (cellEl) cellEl.textContent = inp.value ? money(Number(inp.value) * qtyById[inp.dataset.id]) : '—';
-        });
-      });
+      wirePriceInteractions(qtyById);
+    } else {
+      qs('#wsHint', body).textContent = 'Job card parts that have zero or missing unit price (sourced from store issues or direct GRNs). Pricing these updates the linked issue/GRN, refreshes job card totals, and recalculates monthly vehicle costing.';
+      const jpQ = '?limit=400' + (q ? '&q=' + encodeURIComponent(q) : '') + (hintOnly ? '&hint=1' : '');
+      const list = await api('/stores/unpriced-job-parts' + jpQ);
+      qs('#wsCount', body).textContent = `${list.length}${list.length === 400 ? '+ (showing first 400)' : ''} unpriced job part line(s)`;
+      qs('#wsTable', body).innerHTML = list.length ? tableWrap(
+        [{ label: 'Job No' }, { label: 'Status' }, { label: 'Vehicle' }, { label: 'Source' },
+        { label: 'Description', cls: 'desc-col' }, { label: 'Qty', num: true },
+        { label: 'Unit price', num: true }, { label: 'Value', num: true }, { label: 'Date / Ref' }],
+        list.map((r) => `<tr>
+          <td><a href="#/jobs/${r.job_id}">${esc(r.job_no || ('#' + r.job_id))}</a></td>
+          <td><span class="badge ${r.job_status === 'CLOSED' ? '' : 'amber'}">${esc(r.job_status || '—')}</span></td>
+          <td>${r.asset_code ? `<span class="stamp">${esc(r.asset_code)}</span>` : '—'}</td>
+          <td><span class="badge ${r.source_type === 'grn' ? 'blue' : ''}">${esc(String(r.source_type || 'part').toUpperCase())}</span></td>
+          <td class="desc-col">${esc(r.description || '')}</td>
+          <td class="num">${num(r.qty)}</td>
+          ${cell(r.id, 'unit_price', '', { type: 'number', num: true, step: '0.01', min: 0, w: '104px', ph: r.suggested_price || '', hintPrice: r.suggested_price, hintMeta: { source: r.suggested_source, date: r.suggested_date, supplier: r.suggested_supplier } })}
+          <td class="num muted" data-val="${r.id}">—</td>
+          <td class="muted" style="font-size:11px">${esc(String(r.issue_date || r.delivery_date || r.job_date || '').slice(0, 10))}${r.grn_no ? ' · GRN ' + esc(r.grn_no) : ''}${r.min_no ? ' · MIN ' + esc(r.min_no) : ''}</td>
+        </tr>`),
+        { scroll: true }) : '<div class="card"><p class="muted">Every job card part line is priced. 🎉</p></div>';
+      const qtyById = Object.fromEntries(list.map((r) => [String(r.id), Number(r.qty) || 0]));
+      wirePriceInteractions(qtyById);
     }
     wire();
   };
@@ -10702,9 +11143,14 @@ async function receivePriceTab(body) {
         const res = await api('/stores/grn/bulk-receive', { method: 'POST', body: { rows: payload } });
         toast(`✓ Received ${res.received} line(s) across ${res.mrns} MRN(s)` + (res.skipped && res.skipped.length ? ` · ${res.skipped.length} skipped (over-receipt)` : ''));
         if (res.skipped && res.skipped.length) res.skipped.forEach((s) => toast(`Line ${s.mrn_line_id}: ${s.reason}`, 'err'));
+      } else if (mode === 'jobparts') {
+        const payload = rows.filter((r) => r.unit_price !== undefined && String(r.unit_price).trim() !== '');
+        if (!payload.length) { toast('Enter a unit price on at least one row', 'err'); paintSave(); return; }
+        const res = await api('/stores/job-parts/bulk-price', { method: 'POST', body: { rows: payload } });
+        toast(`✓ Saved ${res.saved} job part price(s) · refreshed ${res.jobs_refreshed || 0} job card(s)`);
       } else {
         const res = await api('/stores/grn/bulk-price', { method: 'POST', body: { rows } });
-        toast(`✓ Saved ${res.saved} price update(s)`);
+        toast(`✓ Saved ${res.saved} price update(s) · refreshed ${res.jobs_refreshed || 0} job card(s)`);
       }
       await load();
     } catch (e) { toast(e.message, 'err'); paintSave(); }
@@ -10712,6 +11158,8 @@ async function receivePriceTab(body) {
 
   qs('#wsRecv', body).onclick = () => { mode = 'receive'; load(); };
   qs('#wsPrice', body).onclick = () => { mode = 'price'; load(); };
+  qs('#wsJobParts', body).onclick = () => { mode = 'jobparts'; load(); };
+  qs('#wsHintOnly', body).onclick = () => { hintOnly = !hintOnly; load(); };
   let wsdeb; qs('#wsq', body).oninput = () => { clearTimeout(wsdeb); wsdeb = setTimeout(load, 250); };
   qs('#wssrc', body).onchange = load;
   await load();
@@ -11202,10 +11650,10 @@ function renderGrnAttachmentsListHtml(attachments = [], { canDelete = false } = 
             ${p.caption ? `<div class="muted" style="font-size:11px;overflow:hidden;text-overflow:ellipsis">${esc(p.caption)}</div>` : ''}
             <div style="margin-top:4px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
               ${isImg
-                ? `<a href="javascript:void(0)" class="grn-att-preview" data-img-url="${esc(p.url)}" data-title="${esc(p.file_name || 'Invoice Image')}" style="font-size:11px;color:var(--primary);font-weight:600">🔍 View</a>`
+                ? `<a href="#" data-nolink class="grn-att-preview" data-img-url="${esc(p.url)}" data-title="${esc(p.file_name || 'Invoice Image')}" style="font-size:11px;color:var(--primary);font-weight:600">🔍 View</a>`
                 : `<a href="${esc(p.url)}" target="_blank" rel="noopener" style="font-size:11px;color:var(--primary);font-weight:600">🔍 Open ${isPdf ? 'PDF' : 'File'}</a>`}
               <a href="${esc(p.url)}${String(p.url || '').includes('?') ? '&' : '?'}download=1" download="${esc(p.file_name || 'document')}" style="font-size:11px;color:var(--muted)">⬇ Download</a>
-              ${canDelete && p.source !== 'mrn_line_invoice' ? `<a href="javascript:void(0)" class="grn-att-del" data-photo-id="${p.id}" style="font-size:11px;color:var(--red, #dc2626)">✕ Delete</a>` : ''}
+              ${canDelete && p.source !== 'mrn_line_invoice' ? `<a href="#" data-nolink class="grn-att-del" data-photo-id="${p.id}" style="font-size:11px;color:var(--red, #dc2626)">✕ Delete</a>` : ''}
             </div>
           </div>
         </div>
@@ -11328,7 +11776,7 @@ function openPhotoLightbox(photoUrl, title = 'Photo Evidence') {
       </div>
     </div>
   `;
-  bg.onclick = (e) => { if (e.target === bg || e.target.id === 'lightbox-close') bg.remove(); };
+  bg.onclick = (e) => { if (e.target === bg || e.target.id === 'lightbox-close') { bg.remove(); scheduleDeferredLiveRefresh(); } };
   document.body.appendChild(bg);
 }
 
@@ -11458,11 +11906,11 @@ function openSideBySidePhotoModal({ mrnLineId = null, grnId = null, description 
             </div>
             <div style="margin-top:4px;display:flex;gap:8px;align-items:center">
               ${isImg
-                ? `<a href="javascript:void(0)" class="photo-thumb-wrap" data-img-url="${esc(p.url)}" style="font-size:11px;color:var(--blue)">🔍 Inspect</a>`
+                ? `<a href="#" data-nolink class="photo-thumb-wrap" data-img-url="${esc(p.url)}" style="font-size:11px;color:var(--blue)">🔍 Inspect</a>`
                 : `<a href="${esc(p.url)}" target="_blank" rel="noopener" style="font-size:11px;color:var(--blue)">🔍 Open ${isPdf ? 'PDF' : 'File'}</a>`}
               <a href="${esc(p.url)}${String(p.url || '').includes('?') ? '&' : '?'}download=1" download="${esc(p.file_name || 'document')}" style="font-size:11px;color:var(--muted)">⬇ Download</a>
               ${(ME && p.source !== 'mrn_line_invoice' && (ME.is_admin || ME.id === p.uploaded_by || canDo('stores.mrn.edit', 'stores.grn.edit'))) ? `
-                <a href="javascript:void(0)" class="photo-del-btn" data-del-id="${p.id}" data-is-req="${isReq ? '1' : '0'}" style="font-size:11px;color:var(--red, #dc2626)">✕ Delete</a>
+                <a href="#" data-nolink class="photo-del-btn" data-del-id="${p.id}" data-is-req="${isReq ? '1' : '0'}" style="font-size:11px;color:var(--red, #dc2626)">✕ Delete</a>
               ` : ''}
             </div>
           </div>
@@ -11939,8 +12387,9 @@ async function storesUniversalTrace(body, sp) {
   const input = qs('#omni-input', body);
   const dropdown = qs('#omni-dropdown', body);
 
+  const emptyTracePrompt = '<div class="card"><p class="muted" style="margin:0">Search for a Chain No (CHN-…), MRN, MTN, GRN, Job Card, or Vehicle above to view its full lifecycle trace.</p></div>';
+
   async function loadTrace(params = {}) {
-    content.innerHTML = '<div class="muted" style="padding:20px;text-align:center">Loading supply chain telemetry...</div>';
     let qStr = '';
     if (params.chain_no) qStr = 'chain_no=' + encodeURIComponent(params.chain_no);
     else if (params.mrn_id) qStr = 'mrn_id=' + encodeURIComponent(params.mrn_id);
@@ -11949,6 +12398,12 @@ async function storesUniversalTrace(body, sp) {
     else if (params.job_id) qStr = 'job_id=' + encodeURIComponent(params.job_id);
     else if (params.q) qStr = 'q=' + encodeURIComponent(params.q);
 
+    if (!qStr) {
+      content.innerHTML = emptyTracePrompt;
+      return;
+    }
+
+    content.innerHTML = '<div class="muted" style="padding:20px;text-align:center">Loading supply chain telemetry...</div>';
     try {
       const data = await api('/stores/pipeline/trace?' + qStr);
       renderTraceView(content, data, {
@@ -13370,6 +13825,7 @@ async function mrnDetail(body, id) {
         <div class="spacer"></div>
         ${canEditReq ? '<button class="sm" id="medit">✎ Edit request</button> <button class="sm" id="maddline">+ Add item</button>' : ''}
         ${adminAmend ? '<button class="sm danger" id="maddline" title="Admin only — the approval stands, and the item is marked as added after it">+ Add item (after approval)</button>' : ''}
+        ${isAdmin() ? '<button class="sm" id="madminjob" title="System Admin: reassign this MRN to another job card" style="border-color:#c4b5fd;color:#6d28d9">⇄ Job Card</button>' : ''}
       </div>
       <p class="muted">Date ${esc((m.req_date || '').slice(0, 10))}${wsMulti() && m.workshop_name ? ` · Workshop ${esc(m.workshop_name)}` : ''} · Vehicle ${esc(idLabel(m) || '—')} · Job ${m.job_no ? `<a href="#/jobs/${m.job_id}">${esc(m.job_no)}</a> <span class="badge ${STATUS_CLASS[m.job_status] || ''}">${esc(m.job_status || '')}</span>` : 'not linked'} · Source ${esc(sourceLabel(m.purchase_source))}${m.purpose ? ' · ' + esc(m.purpose) : ''}${m.requested_by ? ' · by ' + esc(m.requested_by) : ''}</p>
       ${m.status === 'closed' ? `
@@ -13431,6 +13887,16 @@ async function mrnDetail(body, id) {
   const told = (r) => { if (r && r.recertification_required) toast('Saved — certification withdrawn, the Workshop Engineer must certify it again', 'err'); else toast('Saved'); };
 
   if (qs('#medit')) qs('#medit').onclick = () => mrnEditModal(m, reload, told);
+  if (isAdmin() && qs('#madminjob')) qs('#madminjob').onclick = () => adminReassignItemModal({
+    kind: 'mrns',
+    itemId: m.id,
+    label: `MRN ${m.mrn_no}${m.purpose ? ' · ' + m.purpose : ''}`,
+    currentJobId: m.job_id,
+    currentJobNo: m.job_no,
+    assetId: m.asset_id,
+    assetLabel: idLabel(m),
+    onDone: reload,
+  });
   if (qs('#maddline')) qs('#maddline').onclick = () => mrnLineModal(null, m, reload, told);
   qsa('[data-ledit]').forEach((b) => { b.onclick = () => mrnLineModal(d.lines.find((x) => String(x.id) === b.dataset.ledit), m, reload, told); });
   qsa('[data-ldel]').forEach((b) => {
@@ -13596,8 +14062,27 @@ function mrnEditModal(m, onDone, told) {
     type: 'select', value: m.purchase_source || '',
     options: [{ value: '', label: '—' }, { value: 'head_office', label: 'Head Office' }, { value: 'local_purchase', label: 'Local Purchase' }]
   })}
-    <p class="muted" style="font-size:12px;margin:6px 0 0">The machine and job this request is for are set when it is raised — reject and re-raise if those are wrong.</p>
+    ${isAdmin() ? `
+      <div style="margin-top:8px;padding:8px 10px;border:1px solid #ddd6fe;background:#faf5ff;border-radius:6px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+        <span style="font-size:12px;color:#6d28d9">Assigned job: <b>${esc(m.job_no || 'Not linked')}</b></span>
+        <button type="button" class="sm" id="medit-admin-job" style="border-color:#c4b5fd;color:#6d28d9">⇄ Change Assigned Job Card (Admin)</button>
+      </div>` : '<p class="muted" style="font-size:12px;margin:6px 0 0">The machine and job this request is for are set when it is raised — reject and re-raise if those are wrong.</p>'}
     <div style="margin-top:12px;text-align:right"><button class="primary" id="s">Save changes</button></div>`, (b, close) => {
+    if (isAdmin() && qs('#medit-admin-job', b)) {
+      qs('#medit-admin-job', b).onclick = () => {
+        close();
+        adminReassignItemModal({
+          kind: 'mrns',
+          itemId: m.id,
+          label: `MRN ${m.mrn_no}${m.purpose ? ' · ' + m.purpose : ''}`,
+          currentJobId: m.job_id,
+          currentJobNo: m.job_no,
+          assetId: m.asset_id,
+          assetLabel: idLabel(m),
+          onDone,
+        });
+      };
+    }
     qs('#s', b).onclick = async () => {
       const f = formData(b);
       try {
@@ -14481,10 +14966,11 @@ function wireMrnTarget(root, idp, opts) {
     state.job_id = sel ? sel.value : '';
     if (sel) sel.onchange = () => { state.job_id = sel.value; };
   };
-  // The asset picker fills its hidden id on mousedown — hook the same event.
+  // The asset picker fills its hidden id on mousedown or Enter — hook both so open job cards load.
   root.addEventListener('mousedown', (e) => {
     if (e.target.closest && e.target.closest('.apick-item')) setTimeout(loadJobs, 0);
   }, true);
+  if (hidden) hidden.addEventListener('change', () => setTimeout(loadJobs, 0));
   if (input) input.addEventListener('input', () => { state.job_id = ''; jobsEl.innerHTML = 'Any vehicle can be requested for — a job card is optional.'; });
 
   if (opts && opts.asset_id) {
@@ -15095,7 +15581,7 @@ routes.tools = async (c) => {
 
   const tabsBar = `
     <div class="toolbar" style="margin-bottom:12px;gap:6px;flex-wrap:wrap">
-      ${TABS.map(([t, l]) => `<button class="sm ${t === tab ? 'primary' : ''}" onclick="location.hash='#/tools?tab=${t}'">${l}</button>`).join('')}
+      ${TABS.map(([t, l]) => `<button class="sm ${t === tab ? 'primary' : ''}" data-nav="#/tools?tab=${t}">${l}</button>`).join('')}
     </div>
   `;
 
@@ -15574,7 +16060,7 @@ async function toolsLogsTab(body, sp) {
     }
 
     const logs = data.logs || [];
-    qs('#log_count', body).textContent = `${logs.length} log entry${logs.length === 1 ? '' : 'ies'}`;
+    qs('#log_count', body).textContent = `${logs.length} ${logs.length === 1 ? 'log entry' : 'log entries'}`;
 
     if (!logs.length) {
       qs('#log_table', body).innerHTML = '<div class="card"><p class="muted">No tool issue logs recorded.</p></div>';
@@ -16536,7 +17022,11 @@ const jrBadge = (s, hasCard) => (s === 'approved' && hasCard === false
 routes.jobrequests = async (c, params) => {
   if (params[0]) return jobRequestDetail(c, params[0]);
   // The list is the Job Cards page's Requests tab now (job cards plan, Part 1).
-  location.replace('#/jobs?tab=requests' + (/[?&]q=/.test(location.hash) ? '&q=' + encodeURIComponent(new URLSearchParams(location.hash.split('?')[1]).get('q')) : ''));
+  const src = new URLSearchParams(location.hash.split('?')[1] || '');
+  const dst = new URLSearchParams({ tab: 'requests' });
+  if (src.get('q')) dst.set('q', src.get('q'));
+  if (src.get('new')) dst.set('new', src.get('new'));
+  location.replace('#/jobs?' + dst.toString());
 };
 
 async function jobRequestDetail(c, id) {
@@ -16550,6 +17040,8 @@ async function jobRequestDetail(c, id) {
   const mineCertified = !!(certRow && certRow.approver_id === ME.id && !isAdmin());
   const canCertify = canDo('jobrequests.certify') && st === 'requested' && !mineRaised;
   const canApprove = canDo('jobrequests.approve') && st === 'certified' && !mineRaised && !mineCertified;
+  const canEditJr = canDo('jobrequests.edit') && st !== 'approved' && st !== 'rejected' && !r.job_id && !r.service_id;
+  const canDeleteJr = (canDo('jobrequests.delete') || (canEditJr && st === 'requested' && ME && r.requested_by_user === ME.id)) && st !== 'approved' && !r.job_id && !r.service_id;
   const selfNote = (st === 'requested' || st === 'certified') && (mineRaised || (st === 'certified' && mineCertified))
     ? `<p class="muted" style="margin:8px 0 0">${mineRaised ? 'You raised this request. Someone else certifies and approves it.' : 'You certified this request. Another manager approves it.'}</p>` : '';
   const canReject = canDo('jobrequests.reject') && st !== 'approved' && st !== 'rejected';
@@ -16601,11 +17093,24 @@ async function jobRequestDetail(c, id) {
       <h3>Job Request ${esc(r.jr_no)} ${badge}</h3>
       <p class="muted">Date ${esc((r.req_date || '').slice(0, 10))} · Vehicle ${r.asset_id ? esc(idLabel(r)) : `<span class="badge amber">Not allocated</span>`}${vehAllocHtml} · ${esc((r.type || '').toUpperCase())}${r.severity ? ' / ' + esc(r.severity) : ''}${r.fabrication_kind ? ' · Kind <b>' + esc(r.fabrication_kind) + '</b>' : ''}${r.service_type ? ' · Type <b>' + esc(r.service_type) + '</b>' : ''}${r.meter_reading ? ' · Meter <b>' + esc(r.meter_reading) + '</b>' : ''} · Priority ${esc(r.priority || 'normal')}${r.project_name ? ' · ' + esc(r.project_name) : ''}${r.required_date ? ' · required ' + esc((r.required_date || '').slice(0, 10)) : ''}</p>
       <div style="white-space:pre-wrap;border:1px solid var(--border);border-radius:6px;padding:10px;background:var(--surface)">${esc(r.description || '')}</div>
+      ${(canEditJr || canDeleteJr) ? `<div class="toolbar" style="margin:10px 0 0;gap:6px">
+        ${canEditJr ? '<button class="sm" id="jredit">✎ Edit Before Approval</button>' : ''}
+        ${canDeleteJr ? '<button class="sm danger" id="jrdel">🗑 Cancel Request</button>' : ''}
+      </div>` : ''}
       ${r.service_id ? `<p style="margin-top:10px">✅ Approved — service record created: <a href="#/services/${r.service_id}"><b>${esc(r.service_job_no || 'Service Record #' + r.service_id)}</b></a></p>` : ''}
       ${r.job_no ? `<p style="margin-top:10px">✅ Approved — job card opened: <a href="#/jobs/${r.job_id}"><b>${esc(r.job_no)}</b></a>${r.job_status ? ' <span class="badge">' + esc(r.job_status) + '</span>' : ''}</p>` : ''}
       ${awaitingCard ? `<p style="margin-top:10px">✅ Approved — waiting for the workshop to open the job card.${canOpenCard ? '' : '<br><span class="muted" style="font-size:12px">The workshop opens it; this request is its authority for the work.</span>'}</p>` : ''}
       ${awaitingService ? `<p style="margin-top:10px">✅ Approved — waiting for service team to create service record.${canCreateService ? '' : '<br><span class="muted" style="font-size:12px">The service team creates it in Service Records; this request is its authority for the service.</span>'}</p>` : ''}
     </div>`;
+  if (qs('#jredit')) qs('#jredit').onclick = () => editJobRequestModal(r, () => jobRequestDetail(c, id));
+  if (qs('#jrdel')) qs('#jrdel').onclick = async () => {
+    if (!confirm('Cancel and delete unapproved job request ' + r.jr_no + '?')) return;
+    try {
+      await api('/job-requests/' + r.id, { method: 'DELETE' });
+      toast('Job request cancelled');
+      location.hash = '#/jobs?tab=requests';
+    } catch (e) { toast(e.message, 'err'); }
+  };
   if (qs('#jrcertify')) qs('#jrcertify').onclick = () => jobRequestSignModal(r, 'certify', () => jobRequestDetail(c, id));
   if (qs('#jrapprove')) qs('#jrapprove').onclick = () => jobRequestSignModal(r, 'approve', () => jobRequestDetail(c, id));
   if (qs('#jrreject')) qs('#jrreject').onclick = () => jobRequestSignModal(r, 'reject', () => jobRequestDetail(c, id));
@@ -16673,9 +17178,11 @@ function jobRequestSignModal(jr, action, onDone) {
 
 async function newJobRequestModal() {
   let nextNo = '';
-  try { nextNo = (await api('/job-requests/numbers')).next_jr; } catch (e) { /* leave blank -> auto */ }
   let projects = [];
-  try { projects = await api('/projects'); } catch (e) { /* optional */ }
+  await withModalOpening(async () => {
+    try { nextNo = (await api('/job-requests/numbers')).next_jr; } catch (e) { /* leave blank -> auto */ }
+    try { projects = await api('/projects'); } catch (e) { /* optional */ }
+  });
   const projOpts = [{ value: '', label: '—' }].concat(projects.map((p) => ({ value: p.id, label: p.name })));
   modal('New Job Request', `
     <div class="row">${field('JR Number (edit to override)', 'jr_no', { value: nextNo })}${field('Date', 'req_date', { type: 'date', value: new Date().toISOString().slice(0, 10) })}</div>
@@ -16685,13 +17192,25 @@ async function newJobRequestModal() {
       ${field('Request Category *', 'type', { type: 'select', options: [{ value: 'repair', label: '🔧 Repair Request' }, { value: 'service', label: '🛢️ Service Request' }, { value: 'fabrication', label: '🏗️ Fabrication Request' }] })}
       ${field('Severity', 'severity', { type: 'select', options: [{ value: '', label: '—' }, { value: 'major', label: 'Major' }, { value: 'minor', label: 'Minor' }] })}
     </div>
+
+    <!-- Conditional Driver, Contact, Meter fields for Repair, Service, & Fabrication Repair -->
+    <div id="jr_vehicle_driver_fields" style="background:#f8fafc;border:1px solid #cbd5e1;border-radius:6px;padding:8px 12px;margin-bottom:10px">
+      <div class="row">
+        ${field('Driver Name *', 'driver_name', { placeholder: 'e.g. K.A. Dharmasena' })}
+        ${field('Contact Number *', 'contact_no', { placeholder: 'e.g. 077 123 4567' })}
+      </div>
+      <div class="row">
+        ${field('Current Meter / Odometer Reading *', 'meter_reading', { placeholder: 'e.g. 125,400 km or 3,450 hrs' })}
+      </div>
+    </div>
+
     <div id="jr_service_fields" style="display:none;background:rgba(37,99,235,0.06);border:1px solid #bfdbfe;border-radius:6px;padding:8px 12px;margin-bottom:10px">
       <div class="row">
         ${field('Service Interval / Type', 'service_type', { placeholder: 'e.g. 5,000 km, 250 Hrs, 500 Hrs, General' })}
-        ${field('Current Meter / Odometer Reading', 'meter_reading', { placeholder: 'e.g. 125,400 km or 3,450 hrs' })}
       </div>
       <p class="muted" style="font-size:11.5px;margin:2px 0 0">Approved service requests route directly to the Service Records section for service job execution.</p>
     </div>
+
     <div id="jr_fabrication_fields" style="display:none;background:rgba(109,40,217,0.06);border:1px solid #ddd6fe;border-radius:6px;padding:8px 12px;margin-bottom:10px">
       <div class="row">
         ${field('Fabrication Kind *', 'fabrication_kind', { type: 'select', options: [
@@ -16700,8 +17219,16 @@ async function newJobRequestModal() {
           { value: 'service', label: 'Fabrication Modification / Service' }
         ] })}
       </div>
+      <!-- Request person & contact for new fabrication or modifications -->
+      <div id="jr_fab_project_fields" style="margin-top:8px">
+        <div class="row">
+          ${field('Request Person Name *', 'fab_request_person', { placeholder: 'e.g. Project Supervisor / Site Incharge' })}
+          ${field('Contact Number *', 'fab_contact_no', { placeholder: 'e.g. 077 123 4567' })}
+        </div>
+      </div>
       <p class="muted" style="font-size:11.5px;margin:2px 0 0">Materials for fabrication are issued from Central Main Stores. For new builds without an assigned vehicle yet, vehicle selection is optional.</p>
     </div>
+
     <div class="row">${field('Priority', 'priority', { type: 'select', options: [{ value: 'normal', label: 'Normal' }, { value: 'urgent', label: 'Urgent' }] })}${field('Required date', 'required_date', { type: 'date' })}</div>
     ${field('Project', 'project_id', { type: 'select', options: projOpts })}
     ${field('Work requested *', 'description', { type: 'textarea' })}
@@ -16709,13 +17236,27 @@ async function newJobRequestModal() {
     <div style="margin-top:12px;text-align:right"><button class="primary" id="s">Create Job Request</button></div>`, (body, close) => {
     wireAssetPicker(body);
     const typeSel = qs('select[name=type]', body);
+    const fabKindSel = qs('select[name=fabrication_kind]', body);
     const svcFlds = qs('#jr_service_fields', body);
     const fabFlds = qs('#jr_fabrication_fields', body);
+    const driverFlds = qs('#jr_vehicle_driver_fields', body);
+    const fabProjFlds = qs('#jr_fab_project_fields', body);
+
     const syncType = () => {
-      const isSvc = typeSel && typeSel.value === 'service';
-      const isFab = typeSel && typeSel.value === 'fabrication';
+      const type = typeSel ? typeSel.value : 'repair';
+      const isSvc = type === 'service';
+      const isFab = type === 'fabrication';
+      const fabKind = fabKindSel ? fabKindSel.value : 'new';
+
       if (svcFlds) svcFlds.style.display = isSvc ? 'block' : 'none';
       if (fabFlds) fabFlds.style.display = isFab ? 'block' : 'none';
+
+      // Repair, Service, or Fabrication Repair -> Driver Name, Contact Number, Meter Reading
+      // New Fabrication / Modification -> Request Person Name, Contact Number
+      const isVehicleDriverJob = (type === 'repair') || (type === 'service') || (isFab && fabKind === 'repair');
+      if (driverFlds) driverFlds.style.display = isVehicleDriverJob ? 'block' : 'none';
+      if (fabProjFlds) fabProjFlds.style.display = (!isVehicleDriverJob && isFab) ? 'block' : 'none';
+
       const descEl = qs('textarea[name=description]', body);
       if (isSvc && descEl && !descEl.value) {
         descEl.placeholder = 'e.g. Scheduled periodic service maintenance, oil change and filter replacements.';
@@ -16724,11 +17265,35 @@ async function newJobRequestModal() {
       }
     };
     if (typeSel) typeSel.onchange = syncType;
+    if (fabKindSel) fabKindSel.onchange = syncType;
     syncType();
+
     qs('#s', body).onclick = async () => {
       const d = formData(body);
       if (!String(d.description || '').trim()) return toast('Describe the work requested', 'err');
-      if (!d.asset && !d.asset_id && !(d.type === 'fabrication' && d.fabrication_kind === 'new')) return toast('Pick the vehicle / machine', 'err');
+
+      const type = d.type || 'repair';
+      const isFab = type === 'fabrication';
+      const fabKind = d.fabrication_kind || 'new';
+      const isVehicleDriverJob = (type === 'repair') || (type === 'service') || (isFab && fabKind === 'repair');
+
+      if (isVehicleDriverJob) {
+        if (!d.asset && !d.asset_id) return toast('Pick the vehicle / machine', 'err');
+        if (!String(d.driver_name || '').trim()) return toast('Enter driver name', 'err');
+        if (!String(d.contact_no || '').trim()) return toast('Enter driver contact number', 'err');
+        if (!String(d.meter_reading || '').trim()) return toast('Enter current meter reading', 'err');
+      } else {
+        if (!d.asset && !d.asset_id && !(isFab && fabKind === 'new')) return toast('Pick the vehicle / machine', 'err');
+        const reqPerson = String(d.fab_request_person || d.requested_by || '').trim();
+        const contact = String(d.fab_contact_no || d.contact_no || '').trim();
+        if (!reqPerson) return toast('Enter request person name', 'err');
+        if (!contact) return toast('Enter contact number', 'err');
+        d.requested_by = reqPerson;
+        d.driver_name = reqPerson;
+        d.contact_no = contact;
+        d.meter_reading = null;
+      }
+
       try {
         const r = await api('/job-requests', { method: 'POST', body: d });
         close();
@@ -17190,18 +17755,95 @@ async function renderPriceBook(c) {
   await load();
 }
 
+function openVoidServiceModal(serviceId, label, onDone) {
+  modal('Delete / Void Service Record', `
+    <p>Are you sure you want to delete/void <b>${esc(label || ('Service #' + serviceId))}</b>?</p>
+    <p class="muted" style="font-size:12px">
+      This marks the service as <b>VOIDED</b>, removes it from Cost Teardown &amp; active reports, and automatically returns any internally issued lubricants &amp; filters back to store stock.
+    </p>
+    ${field('Reason for deletion / voiding *', 'reason', { placeholder: 'e.g. Duplicate entry / wrong vehicle / cancelled' })}
+    <div style="margin-top:14px;display:flex;justify-content:flex-end;gap:8px">
+      <button type="button" class="btn sm" id="svcVoidCancel">Cancel</button>
+      <button type="button" class="btn sm danger" id="svcVoidConfirm">🗑️ Confirm Delete / Void</button>
+    </div>`, (body, close) => {
+    qs('#svcVoidCancel', body).onclick = close;
+    qs('#svcVoidConfirm', body).onclick = async () => {
+      const reason = (qs('[name=reason]', body).value || '').trim();
+      if (!reason) return toast('Please enter a reason', 'err');
+      const btn = qs('#svcVoidConfirm', body);
+      btn.disabled = true;
+      try {
+        const r = await api(`/filters/services/${serviceId}`, { method: 'DELETE', body: { reason } });
+        const oilMsg = r.reversed_oil_moves ? ` · ${r.reversed_oil_moves} oil stock return(s) posted` : '';
+        toast(`Service voided${oilMsg}`);
+        close();
+        if (onDone) onDone(r);
+      } catch (err) {
+        toast(err.message || 'Delete failed', 'err');
+        btn.disabled = false;
+      }
+    };
+  });
+}
+
 async function renderServiceRecords(c) {
   const editable = canEdit('filters');
+  const MONTH_NAMES_SVC = ['', 'January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+  const refData = await api('/filters/reference').catch(() => ({ sections: [], projects: [], serviceTypes: [] }));
+  const sections = refData.sections || [];
+  const projects = refData.projects || [];
+  const svcTypePresets = refData.serviceTypes || [];
+
   c.innerHTML = `
-    <div class="toolbar" style="gap:8px;flex-wrap:wrap">
-      ${editable ? '<button class="primary" id="nsvc">+ New Service</button>' : ''}
-      <input id="sq" type="search" placeholder="Search vehicle / site / type…" style="max-width:240px">
-      <select id="vselect" style="max-width:220px;background:#fff;border:1px solid var(--border);border-radius:4px;padding:4px 8px;font-size:13px">
-        <option value="">— Quick Vehicle History —</option>
-      </select>
-      <button type="button" class="btn sm" id="btn-toggle-all" title="Expand or collapse all service details on screen">▼ Expand All</button>
-      <div class="spacer"></div>
-      <span class="muted" id="scount"></span>
+    <div id="svc-kpi-strip" class="grid section" style="grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;margin-bottom:12px">
+      <div class="card stat"><span class="n" id="sk-cnt">—</span><span class="l">Services (Internal / Ext)</span></div>
+      <div class="card stat"><span class="n" id="sk-oil">—</span><span class="l">Oils &amp; Lubricants</span></div>
+      <div class="card stat"><span class="n" id="sk-fil">—</span><span class="l">Filters</span></div>
+      <div class="card stat"><span class="n" id="sk-lab">—</span><span class="l">Labour, External &amp; Sundry</span></div>
+      <div class="card stat" style="border-left:3px solid var(--primary,#2563eb)"><span class="n" id="sk-tot">—</span><span class="l">Total Service Cost</span></div>
+    </div>
+
+    <div class="card" style="padding:12px 14px;margin-bottom:12px">
+      <div class="toolbar" style="gap:8px;flex-wrap:wrap;margin:0 0 8px">
+        ${editable ? '<button type="button" class="primary" id="nsvc">+ New Service</button>' : ''}
+        <input id="sq" type="search" placeholder="Search vehicle, job #, invoice #, vendor, site…" style="min-width:220px;flex:1;max-width:300px">
+        <select id="ssec" style="max-width:190px">
+          <option value="">All Fleet Sections</option>
+          ${sections.map((s) => `<option value="${s.id}">${esc(s.name)} (${esc(s.code)})</option>`).join('')}
+        </select>
+        <select id="sproj" style="max-width:205px">
+          <option value="">All Sites / Projects</option>
+          ${projects.map((p) => `<option value="${p.id}">${esc(p.name)}${p.code ? ` [${esc(p.code)}]` : ''}</option>`).join('')}
+        </select>
+        <select id="vselect" style="max-width:210px">
+          <option value="">All Vehicles</option>
+        </select>
+        <select id="syear" style="max-width:110px">
+          <option value="">All Years</option>
+        </select>
+        <select id="smonth" style="max-width:130px" disabled>
+          <option value="">All Months</option>
+          ${Array.from({ length: 12 }, (_, i) => i + 1).map((m) => `<option value="${m}">${MONTH_NAMES_SVC[m]}</option>`).join('')}
+        </select>
+      </div>
+      <div class="toolbar" style="gap:8px;flex-wrap:wrap;margin:0">
+        <select id="sperf" style="max-width:170px">
+          <option value="">Performed By: All</option>
+          <option value="INTERNAL_WORKSHOP">Internal Workshop</option>
+          <option value="EXTERNAL_VENDOR">External Vendor</option>
+        </select>
+        <select id="stype" style="max-width:165px">
+          <option value="">All Service Types</option>
+          ${svcTypePresets.map((t) => `<option value="${esc(t)}">${esc(t)}</option>`).join('')}
+        </select>
+        <label style="display:flex;align-items:center;gap:5px;font-size:12px;margin:0;width:auto;cursor:pointer">
+          <input type="checkbox" id="sshowvoid" style="width:auto;margin:0"> Show voided
+        </label>
+        <button type="button" class="btn sm" id="sclear" style="display:none">✕ Clear Filters</button>
+        <button type="button" class="btn sm" id="btn-toggle-all" title="Expand or collapse all service details on screen">▼ Expand All</button>
+        <div class="spacer"></div>
+        <span class="muted" id="scount" style="font-size:12px"></span>
+      </div>
     </div>
     <div id="stable"><div class="muted">Loading…</div></div>`;
 
@@ -17248,36 +17890,26 @@ async function renderServiceRecords(c) {
     console.warn('Could not load pending service requests:', err);
   }
 
-  // Populate vehicle selector dropdown for 1-click vehicle history
+  // Populate vehicle selector dropdown by asset_id for exact vehicle filtering
   try {
-    const assets = await api('/assets');
+    const assets = await api('/assets?limit=10000');
     if (Array.isArray(assets) && assets.length && qs('#vselect', c)) {
       const items = assets
         .map((a) => {
-          const val = (a.code || a.registration || a.ec_code || '').trim();
-          const label = [a.code, a.registration || a.ec_code].filter(Boolean).join(' · ') || val;
-          return { val, label };
+          const label = [a.code, a.registration && a.registration !== a.code ? a.registration : null, a.ec_code && a.ec_code !== a.code && a.ec_code !== a.registration ? a.ec_code : null].filter(Boolean).join(' · ');
+          return { id: a.id, label: label || `#${a.id}` };
         })
-        .filter((x) => x.val && x.label);
-      const seen = new Set();
-      const unique = [];
-      for (const it of items) {
-        if (!seen.has(it.val.toUpperCase())) {
-          seen.add(it.val.toUpperCase());
-          unique.push(it);
-        }
-      }
-      unique.sort((a, b) => a.label.localeCompare(b.label));
-      qs('#vselect', c).innerHTML = '<option value="">— Quick Vehicle History —</option>' +
-        unique.map((o) => `<option value="${esc(o.val)}">${esc(o.label)}</option>`).join('');
+        .sort((a, b) => a.label.localeCompare(b.label));
+      qs('#vselect', c).innerHTML = '<option value="">All Vehicles</option>' +
+        items.map((o) => `<option value="${o.id}">${esc(o.label)}</option>`).join('');
     }
   } catch (e) {
     console.warn('Could not populate vehicle dropdown:', e && e.message);
   }
 
-  // In-memory cache for loaded service details (instant re-open with 0ms delay)
   const svcCache = new Map();
   let allExpanded = false;
+  let yearsPopulated = false;
 
   const buildServiceHistoryHtml = (s, d) => {
     const filters = d.filters || [];
@@ -17286,18 +17918,25 @@ async function renderServiceRecords(c) {
     const svc = d.service || s;
     const upk = { Good: 'green', Fair: 'amber', Bad: 'red' }[svc.upkeeping] || '';
     const vehLabel = esc(idLabel(svc) || svc.vehicle_label || 'Vehicle');
+    const isExt = svc.performed_by_type === 'EXTERNAL_VENDOR';
+    const isVoid = svc.status === 'VOIDED';
+    const meterText = [svc.meter_reading, svc.meter_unit].filter(Boolean).join(' ');
+    const nextDueText = [svc.next_service_meter, svc.next_service_date ? `Date: ${String(svc.next_service_date).slice(0, 10)}` : ''].filter(Boolean).join(' · ');
 
     const filtersHtml = filters.length ? `
       <table class="table sm" style="margin:0;width:100%;font-size:12px">
         <thead><tr><th>Filter #</th><th>Category</th><th class="num">Qty</th><th>Action</th><th class="num">Price</th></tr></thead>
         <tbody>
-          ${filters.map((f) => `<tr${f.book_price > 0 ? '' : ' style="background:rgba(224,168,0,.08)"'}>
-            <td><b>${esc(f.filter_no || '—')}</b></td>
-            <td>${esc(f.category || '—')}</td>
-            <td class="num">${num(f.qty)}</td>
-            <td><span class="badge ${f.action_type === 'Cleaned' ? 'blue' : 'green'}">${esc(f.action_type || 'Replaced')}</span></td>
-            <td class="num">${f.book_price > 0 ? money(f.book_price) : (f.price > 0 ? money(f.price) : '<span class="badge amber">no price</span>')}</td>
-          </tr>`).join('')}
+          ${filters.map((f) => {
+            const pVal = Number(f.price) > 0 ? Number(f.price) : Number(f.book_price) || 0;
+            return `<tr${pVal > 0 ? '' : ' style="background:rgba(224,168,0,.08)"'}>
+              <td><b>${esc(f.filter_no || '—')}</b></td>
+              <td>${esc(f.category || '—')}</td>
+              <td class="num">${num(f.qty)}</td>
+              <td><span class="badge ${f.action_type === 'Cleaned' ? 'blue' : 'green'}">${esc(f.action_type || 'Replaced')}</span></td>
+              <td class="num">${pVal > 0 ? money(pVal) : '<span class="badge amber">no price</span>'}</td>
+            </tr>`;
+          }).join('')}
         </tbody>
       </table>` : '<p class="muted" style="margin:4px 0;font-size:12px">No filters recorded on this service.</p>';
 
@@ -17316,7 +17955,7 @@ async function renderServiceRecords(c) {
 
     const partsHtml = parts.length ? `
       <div style="margin-top:8px">
-        <div class="muted" style="font-size:11px;font-weight:700;text-transform:uppercase;margin-bottom:4px">Other Spares / Costs</div>
+        <div class="muted" style="font-size:11px;font-weight:700;text-transform:uppercase;margin-bottom:4px">Consumables / Additional Parts</div>
         <table class="table sm" style="margin:0;width:100%;font-size:12px">
           <thead><tr><th>Item</th><th class="num">Qty</th><th class="num">Amount</th></tr></thead>
           <tbody>
@@ -17327,58 +17966,53 @@ async function renderServiceRecords(c) {
 
     return `
       <div class="svc-quick-panel" style="padding:14px 18px;background:var(--card-bg, #fff);border:1px solid #c7d2e0;border-radius:6px;margin:6px 8px 12px;box-shadow:0 3px 10px rgba(0,0,0,0.06)">
-        <!-- Top info bar -->
+        ${isVoid ? `<div style="background:#fee2e2;color:#991b1b;padding:6px 10px;border-radius:5px;font-size:12px;font-weight:700;margin-bottom:10px">VOIDED SERVICE RECORD — ${esc(svc.void_reason || 'Deleted')}</div>` : ''}
         <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap;padding-bottom:10px;border-bottom:1px solid var(--border)">
-          <div><span class="muted" style="font-size:10px;font-weight:700;text-transform:uppercase;display:block">Vehicle</span><b>${vehLabel}</b></div>
+          <div><span class="muted" style="font-size:10px;font-weight:700;text-transform:uppercase;display:block">Vehicle</span><b>${vehLabel}</b>${svc.section_name ? ` <span class="badge" style="font-size:10px">${esc(svc.section_name)}</span>` : ''}</div>
           <div><span class="muted" style="font-size:10px;font-weight:700;text-transform:uppercase;display:block">Service Date</span>${esc((svc.service_date || '').slice(0, 10))}</div>
-          ${svc.job_no ? `<div><span class="muted" style="font-size:10px;font-weight:700;text-transform:uppercase;display:block">Job Card</span><span class="badge blue">#${esc(svc.job_no)}</span></div>` : ''}
+          ${(svc.project_name || svc.site_location) ? `<div><span class="muted" style="font-size:10px;font-weight:700;text-transform:uppercase;display:block">Attributed Site</span><span class="badge">${esc(svc.project_name || svc.site_location)}</span></div>` : ''}
+          <div><span class="muted" style="font-size:10px;font-weight:700;text-transform:uppercase;display:block">Performed By</span><span class="badge ${isExt ? 'amber' : 'blue'}">${isExt ? `External: ${esc(svc.vendor_name || 'Vendor')}` : 'Internal Workshop'}</span></div>
+          ${svc.job_no ? `<div><span class="muted" style="font-size:10px;font-weight:700;text-transform:uppercase;display:block">Job / Ref No</span><span class="badge blue">${esc(svc.job_no)}</span></div>` : ''}
+          ${svc.invoice_no ? `<div><span class="muted" style="font-size:10px;font-weight:700;text-transform:uppercase;display:block">Invoice No</span><span class="badge">${esc(svc.invoice_no)}</span></div>` : ''}
           ${svc.service_type ? `<div><span class="muted" style="font-size:10px;font-weight:700;text-transform:uppercase;display:block">Service Type</span>${esc(svc.service_type)}</div>` : ''}
-          ${svc.site_location ? `<div><span class="muted" style="font-size:10px;font-weight:700;text-transform:uppercase;display:block">Location / Site</span>${esc(svc.site_location)}</div>` : ''}
-          ${svc.meter_reading ? `<div><span class="muted" style="font-size:10px;font-weight:700;text-transform:uppercase;display:block">Meter Reading</span><span class="badge green">⏱️ ${esc(svc.meter_reading)}</span></div>` : ''}
-          ${svc.next_service_meter ? `<div><span class="muted" style="font-size:10px;font-weight:700;text-transform:uppercase;display:block">Next Service Due</span><span class="badge">⏩ ${esc(svc.next_service_meter)}</span></div>` : ''}
+          ${meterText ? `<div><span class="muted" style="font-size:10px;font-weight:700;text-transform:uppercase;display:block">Meter Reading</span><span class="badge green">⏱️ ${esc(meterText)}</span></div>` : ''}
+          ${nextDueText ? `<div><span class="muted" style="font-size:10px;font-weight:700;text-transform:uppercase;display:block">Next Service Due</span><span class="badge">⏩ ${esc(nextDueText)}</span></div>` : ''}
           ${svc.upkeeping ? `<div><span class="muted" style="font-size:10px;font-weight:700;text-transform:uppercase;display:block">Condition</span><span class="badge ${upk}">${esc(svc.upkeeping)}</span></div>` : ''}
           <div style="margin-left:auto;text-align:right">
-            <span class="muted" style="font-size:10px;font-weight:700;text-transform:uppercase;display:block">Total Computed Cost</span>
-            <span style="font-weight:700;font-size:15px;color:var(--text, #111)">${money(svc.computed_cost || svc.grand_total)}</span>
+            <span class="muted" style="font-size:10px;font-weight:700;text-transform:uppercase;display:block">Total Service Cost</span>
+            <span style="font-weight:700;font-size:15px;color:var(--text, #111)">${money(svc.total_service_cost || svc.computed_cost || svc.grand_total)}</span>
           </div>
         </div>
 
-        <!-- Details Grid -->
-        <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(280px, 1fr));gap:14px;margin-top:10px">
-          <!-- Filters Column -->
+        <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(260px, 1fr));gap:14px;margin-top:10px">
           <div style="background:#fafbfc;border:1px solid var(--border);border-radius:6px;padding:8px 10px">
-            <div style="font-weight:700;font-size:12px;color:var(--text);margin-bottom:6px">
-              🧰 Filters Fitted / Serviced (${filters.length})
-            </div>
-            ${filtersHtml}
-          </div>
-
-          <!-- Oils Column -->
-          <div style="background:#fafbfc;border:1px solid var(--border);border-radius:6px;padding:8px 10px">
-            <div style="font-weight:700;font-size:12px;color:var(--text);margin-bottom:6px">
-              🛢️ Oils & Lubricants (${oils.length})
-            </div>
+            <div style="font-weight:700;font-size:12px;color:var(--text);margin-bottom:6px">🛢️ Oils &amp; Lubricants (${oils.length}) · ${money(svc.oils_cost || 0)}</div>
             ${oilsHtml}
           </div>
-
-          <!-- Notes & Spares -->
-          ${(svc.repair_details || parts.length) ? `
           <div style="background:#fafbfc;border:1px solid var(--border);border-radius:6px;padding:8px 10px">
-            <div style="font-weight:700;font-size:12px;color:var(--text);margin-bottom:6px">
-              📝 Repair Notes & Additional Spares
+            <div style="font-weight:700;font-size:12px;color:var(--text);margin-bottom:6px">🧰 Filters (${filters.length}) · ${money(svc.filters_cost || 0)}</div>
+            ${filtersHtml}
+          </div>
+          <div style="background:#fafbfc;border:1px solid var(--border);border-radius:6px;padding:8px 10px">
+            <div style="font-weight:700;font-size:12px;color:var(--text);margin-bottom:6px">💵 Labour, External &amp; Notes</div>
+            <div style="font-size:12px;display:grid;grid-template-columns:1fr auto;gap:3px 10px;margin-bottom:6px">
+              <span class="muted">Labour (${svc.labour_mode === 'FIXED' ? 'Fixed' : `${num(svc.labour_rate)}%`}):</span><b>${money(svc.labour_charge)}</b>
+              ${Number(svc.sundry_amount) > 0 ? `<span class="muted">Sundry:</span><b>${money(svc.sundry_amount)}</b>` : ''}
+              ${Number(svc.external_service_charge) > 0 ? `<span class="muted">External Vendor Charge:</span><b>${money(svc.external_service_charge)}</b>` : ''}
             </div>
             ${svc.repair_details ? `<div style="font-size:12px;white-space:pre-wrap;background:#fff;border:1px solid var(--border);border-radius:4px;padding:6px 8px;margin-bottom:6px">${esc(svc.repair_details)}</div>` : ''}
+            ${svc.notes ? `<div style="font-size:11.5px;color:var(--text-muted);background:#fff;border:1px dashed var(--border);border-radius:4px;padding:5px 8px">${esc(svc.notes)}</div>` : ''}
             ${partsHtml}
-          </div>` : ''}
+          </div>
         </div>
 
-        <!-- Action Toolbar -->
-        <div style="display:flex;align-items:center;gap:8px;margin-top:12px;padding-top:8px;border-top:1px solid var(--border)">
-          <a class="btn sm primary" href="#/services/${s.id}" title="Open the full service details and attachments">📄 Full View →</a>
-          <a class="btn sm" href="/api/filters/services/${s.id}/print.html" target="_blank" title="Print this service sheet">🖨️ Print Sheet</a>
-          ${editable ? `<a class="btn sm" href="#/services/${s.id}/edit" title="Edit this service record">✏️ Edit Service</a>` : ''}
+        <div style="display:flex;align-items:center;gap:8px;margin-top:12px;padding-top:8px;border-top:1px solid var(--border);flex-wrap:wrap">
+          <a class="btn sm primary" href="#/services/${s.id}">📄 Full View →</a>
+          <a class="btn sm" href="/api/filters/services/${s.id}/print.html" target="_blank">🖨️ Print Sheet</a>
+          ${editable && !isVoid ? `<a class="btn sm" href="#/services/${s.id}/edit">✏️ Edit Service</a>` : ''}
+          ${editable && !isVoid ? `<button type="button" class="btn sm danger svc-del-btn" data-id="${s.id}" data-lbl="${esc(idLabel(svc) || svc.vehicle_label || ('#' + s.id))}">🗑️ Delete / Void</button>` : ''}
           <div style="margin-left:auto">
-            <button type="button" class="btn sm ghost svc-close-btn" data-id="${s.id}">▲ Close History</button>
+            <button type="button" class="btn sm ghost svc-close-btn" data-id="${s.id}">▲ Close</button>
           </div>
         </div>
       </div>
@@ -17388,26 +18022,26 @@ async function renderServiceRecords(c) {
   const toggleRow = async (tr, id, forceOpen) => {
     const existing = tr.nextElementSibling && tr.nextElementSibling.classList.contains('svc-detail-tr') ? tr.nextElementSibling : null;
     const btn = qs('.svc-expand-toggle', tr);
-    const colCount = editable ? 11 : 10;
+    const colCount = tr.cells.length || 13;
 
     if (existing && forceOpen !== true) {
       existing.remove();
       tr.classList.remove('svc-open-parent');
       tr.style.background = '';
-      if (btn) { btn.innerHTML = '▶'; btn.title = 'View simple history'; }
+      if (btn) { btn.innerHTML = '▶'; btn.title = 'View details'; }
       return;
     }
 
     if (!existing && forceOpen !== false) {
       tr.classList.add('svc-open-parent');
       tr.style.background = 'rgba(46, 120, 210, 0.05)';
-      if (btn) { btn.innerHTML = '▼'; btn.title = 'Hide simple history'; }
+      if (btn) { btn.innerHTML = '▼'; btn.title = 'Hide details'; }
 
       const detailTr = document.createElement('tr');
       detailTr.className = 'svc-detail-tr';
       detailTr.dataset.for = String(id);
       detailTr.innerHTML = `<td colspan="${colCount}" style="padding:0;background:var(--bg-subtle, #f6f8fa);border-top:none;border-bottom:2px solid #0969da">
-        <div class="svc-detail-box" style="padding:12px;text-align:center"><span class="muted">Loading service history…</span></div>
+        <div class="svc-detail-box" style="padding:12px;text-align:center"><span class="muted">Loading service details…</span></div>
       </td>`;
       detailTr.onclick = (e) => e.stopPropagation();
       tr.parentNode.insertBefore(detailTr, tr.nextSibling);
@@ -17423,6 +18057,11 @@ async function renderServiceRecords(c) {
         box.outerHTML = buildServiceHistoryHtml(s, data);
         const closeBtn = qs(`.svc-close-btn[data-id="${id}"]`, detailTr);
         if (closeBtn) closeBtn.onclick = (e) => { e.stopPropagation(); toggleRow(tr, id, false); };
+        const delBtn = qs(`.svc-del-btn[data-id="${id}"]`, detailTr);
+        if (delBtn) delBtn.onclick = (e) => {
+          e.stopPropagation();
+          openVoidServiceModal(delBtn.dataset.id, delBtn.dataset.lbl, () => { svcCache.delete(id); load(); });
+        };
       } catch (err) {
         box.innerHTML = `<div style="padding:10px;color:var(--err,#cf222e)">Failed to load service details: ${esc(err.message)}</div>`;
       }
@@ -17430,49 +18069,111 @@ async function renderServiceRecords(c) {
   };
 
   const load = async () => {
+    const p = new URLSearchParams();
+    p.set('with_summary', '1');
     const q = qs('#sq', c).value.trim();
+    const secId = qs('#ssec', c).value;
+    const projId = qs('#sproj', c) ? qs('#sproj', c).value : '';
+    const assetId = qs('#vselect', c).value;
+    const year = qs('#syear', c).value;
+    const month = qs('#smonth', c).value;
+    const perf = qs('#sperf', c).value;
+    const stype = qs('#stype', c).value;
+    const showVoid = qs('#sshowvoid', c).checked;
     const CAP = 500;
-    const list = await api('/filters/services?' + (q ? 'q=' + encodeURIComponent(q) + '&' : '') + 'limit=' + CAP);
+
+    if (q) p.set('q', q);
+    if (secId) p.set('section_id', secId);
+    if (projId) p.set('project_id', projId);
+    if (assetId) p.set('asset_id', assetId);
+    if (year) p.set('year', year);
+    if (year && month) p.set('month', month);
+    if (perf) p.set('performed_by_type', perf);
+    if (stype) p.set('service_type', stype);
+    if (showVoid) p.set('include_voided', '1');
+    p.set('limit', String(CAP));
+
+    const hasFilters = Boolean(q || secId || projId || assetId || year || month || perf || stype || showVoid);
+    qs('#sclear', c).style.display = hasFilters ? '' : 'none';
+
+    const resp = await api('/filters/services?' + p.toString());
+    const list = Array.isArray(resp) ? resp : (resp.items || []);
+    const sum = (!Array.isArray(resp) && resp.summary) || {};
+    const availYears = (!Array.isArray(resp) && resp.years) || [];
+
+    if (!yearsPopulated && availYears.length) {
+      yearsPopulated = true;
+      const ySel = qs('#syear', c);
+      const curY = ySel.value;
+      ySel.innerHTML = '<option value="">All Years</option>' +
+        availYears.map((y) => `<option value="${y}">${y}</option>`).join('');
+      if (curY) ySel.value = curY;
+    }
+
+    qs('#sk-cnt', c).textContent = `${num(sum.total_count || list.length)} (${num(sum.internal_count || 0)} / ${num(sum.external_count || 0)})`;
+    qs('#sk-oil', c).textContent = money(sum.oils_cost || 0);
+    qs('#sk-fil', c).textContent = money(sum.filters_cost || 0);
+    qs('#sk-lab', c).textContent = money((Number(sum.labour_cost) || 0) + (Number(sum.external_cost) || 0) + (Number(sum.sundry_cost) || 0));
+    qs('#sk-tot', c).textContent = money(sum.total_service_cost || 0);
+
     window._lastServicesList = list;
-    // Step 2: whose service each one is, once there is more than one workshop.
     const multi = wsMulti();
-    qs('#scount', c).textContent = `${list.length} service${list.length === 1 ? '' : 's'}`
-      + (list.length >= CAP ? ` — showing the newest ${CAP}, search a vehicle to narrow it` : '');
+    qs('#scount', c).textContent = `${list.length} of ${num(sum.total_count || list.length)} service${(sum.total_count || list.length) === 1 ? '' : 's'}`
+      + (list.length >= CAP ? ` (showing newest ${CAP}; filter by Year/Section/Vehicle to narrow)` : '');
 
     qs('#stable', c).innerHTML = tableWrap(
       [
-        { label: '▾', width: '38px' },
-        { label: 'Date', width: '92px' },
-      ].concat(multi ? [{ label: 'Workshop', width: '72px' }] : [], [
-        { label: 'Vehicle', cls: 'desc-col' },
-        { label: 'Type', cls: 'desc-col', width: '90px' },
-        { label: 'Site', cls: 'desc-col' },
-        { label: 'Filters', num: true, width: '58px' },
-        { label: 'Missing', num: true, width: '64px' },
-        { label: 'Labor', num: true, width: '100px' },
-        { label: 'Cost', num: true, width: '112px' },
-        { label: 'Outside Labor Value', num: true, width: '118px' },
-      ]).concat(editable ? [{ label: '', width: '52px' }] : []),
-      list.map((s) => `<tr data-svc="${s.id}" style="cursor:pointer" title="Click row to view simple history">
-        <td style="text-align:center"><button type="button" class="btn sm ghost svc-expand-toggle" data-id="${s.id}" title="View simple history" style="padding:1px 6px;font-size:11px;font-weight:700">▶</button></td>
-        <td>${esc((s.service_date || '').slice(0, 10))}</td>
-        ${multi ? `<td>${esc(s.workshop_code || '')}</td>` : ''}
-        <td class="desc-col"><b>${esc(idLabel(s) || s.vehicle_label || '—')}</b></td>
-        <td class="desc-col">${esc(s.service_type || '')}</td>
-        <td class="desc-col">${esc(s.site_location || '')}</td>
-        <td class="num">${num(s.filter_count)}</td>
-        <td class="num">${s.missing_count > 0 ? `<span class="badge amber">${num(s.missing_count)}</span>` : '<span class="badge green">0</span>'}</td>
-        <td class="num">${money(s.labour_charge)}</td>
-        <td class="num">${money(s.computed_cost)}</td>
-        <td class="num"><input type="number" min="0" step="0.01" class="svc-out" data-id="${s.id}" value="${!s.outside_estimate ? '' : s.outside_estimate}" placeholder="—" style="width:100%;max-width:110px;box-sizing:border-box;text-align:right" ${editable ? '' : 'disabled'}></td>
-        ${editable ? `<td><a class="btn sm svc-edit" href="#/services/${s.id}/edit" title="Edit this service">✏️</a></td>` : ''}</tr>`),
+        { label: '▾', width: '34px' },
+        { label: 'Date', width: '90px' },
+      ].concat(multi ? [{ label: 'WS', width: '56px' }] : [], [
+        { label: 'Vehicle & Section', cls: 'desc-col' },
+        { label: 'Service Type', cls: 'desc-col', width: '112px' },
+        { label: 'Performed By', width: '124px' },
+        { label: 'Ref / Meter', width: '115px' },
+        { label: 'Oils', num: true, width: '92px' },
+        { label: 'Filters', num: true, width: '92px' },
+        { label: 'Lab / Ext', num: true, width: '96px' },
+        { label: 'Total Cost', num: true, width: '108px' },
+        { label: 'Outside Val', num: true, width: '96px' },
+      ]).concat(editable ? [{ label: 'Actions', width: '78px' }] : []),
+      list.map((s) => {
+        const isExt = s.performed_by_type === 'EXTERNAL_VENDOR';
+        const isVoid = s.status === 'VOIDED';
+        const labExt = (Number(s.labour_charge) || 0) + (Number(s.sundry_amount) || 0) + (Number(s.external_service_charge) || 0);
+        const refParts = [s.invoice_no || s.job_no, [s.meter_reading, s.meter_unit].filter(Boolean).join(' ')].filter(Boolean);
+        return `<tr data-svc="${s.id}" style="cursor:pointer;${isVoid ? 'opacity:0.55;text-decoration:line-through;' : ''}" title="Click row to expand service breakdown">
+          <td style="text-align:center"><button type="button" class="btn sm ghost svc-expand-toggle" data-id="${s.id}" style="padding:1px 6px;font-size:11px;font-weight:700">▶</button></td>
+          <td>${esc((s.service_date || '').slice(0, 10))}</td>
+          ${multi ? `<td>${esc(s.workshop_code || '')}</td>` : ''}
+          <td class="desc-col">
+            <b>${esc(idLabel(s) || s.vehicle_label || '—')}</b>
+            ${isVoid ? ' <span class="badge red" style="font-size:10px">VOIDED</span>' : ''}
+            ${(() => {
+              const siteDisp = s.project_name || s.site_location || '';
+              const metaBits = [s.section_name, siteDisp ? `📍 ${siteDisp}` : ''].filter(Boolean);
+              return metaBits.length ? `<div class="muted" style="font-size:11px">${esc(metaBits.join(' · '))}</div>` : '';
+            })()}
+          </td>
+          <td class="desc-col">${esc(s.service_type || '—')}</td>
+          <td>${isExt
+            ? `<span class="badge amber" style="font-size:11px" title="${esc(s.vendor_name || 'External Vendor')}">Ext: ${esc((s.vendor_name || 'Vendor').slice(0, 16))}</span>`
+            : '<span class="badge blue" style="font-size:11px">Internal</span>'}</td>
+          <td style="font-size:11.5px">${refParts.length ? refParts.map((x) => `<div>${esc(x)}</div>`).join('') : '<span class="muted">—</span>'}</td>
+          <td class="num">${money(s.oils_cost || 0)}</td>
+          <td class="num">${money(s.filters_cost || 0)}${s.missing_count > 0 ? `<div style="font-size:10px"><span class="badge amber">${num(s.missing_count)} unpriced</span></div>` : ''}</td>
+          <td class="num">${money(labExt)}</td>
+          <td class="num"><b>${money(s.total_service_cost || s.computed_cost)}</b></td>
+          <td class="num"><input type="number" min="0" step="0.01" class="svc-out" data-id="${s.id}" value="${!s.outside_estimate ? '' : s.outside_estimate}" placeholder="—" style="width:100%;max-width:92px;box-sizing:border-box;text-align:right" ${editable && !isVoid ? '' : 'disabled'}></td>
+          ${editable ? `<td style="white-space:nowrap">${!isVoid
+            ? `<a class="btn sm svc-edit" href="#/services/${s.id}/edit" title="Edit">✏️</a> <button type="button" class="btn sm danger svc-del-row" data-id="${s.id}" data-lbl="${esc(idLabel(s) || s.vehicle_label || ('#' + s.id))}" title="Delete / Void">🗑️</button>`
+            : '<span class="muted" style="font-size:11px">Voided</span>'}</td>` : ''}
+        </tr>`;
+      }),
       { scroll: true, fit: true, noHScroll: true });
 
-    // Wire row click to toggle simple history dropdown
     qsa('tr[data-svc]', c).forEach((tr) => {
       tr.onclick = () => toggleRow(tr, tr.dataset.svc);
     });
-    // The outside-value box saves in place — clicks inside it must not toggle dropdown
     qsa('.svc-out', c).forEach((inp) => {
       inp.onclick = (e) => e.stopPropagation();
       inp.onchange = async (e) => {
@@ -17483,9 +18184,13 @@ async function renderServiceRecords(c) {
         } catch (err) { toast(err.message, 'err'); }
       };
     });
-    // The edit pencil must not toggle dropdown
     qsa('.svc-edit', c).forEach((a) => { a.onclick = (e) => e.stopPropagation(); });
-    // Expand toggle button inside row
+    qsa('.svc-del-row', c).forEach((btn) => {
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        openVoidServiceModal(btn.dataset.id, btn.dataset.lbl, () => { svcCache.delete(btn.dataset.id); load(); });
+      };
+    });
     qsa('.svc-expand-toggle', c).forEach((btn) => {
       btn.onclick = (e) => {
         e.stopPropagation();
@@ -17497,18 +18202,33 @@ async function renderServiceRecords(c) {
 
   if (qs('#nsvc', c)) qs('#nsvc', c).onclick = () => { location.hash = '#/services/new'; };
   let deb;
-  qs('#sq', c).oninput = () => {
-    if (qs('#vselect', c)) qs('#vselect', c).value = '';
-    clearTimeout(deb);
-    deb = setTimeout(load, 250);
+  qs('#sq', c).oninput = () => { clearTimeout(deb); deb = setTimeout(load, 250); };
+  qs('#ssec', c).onchange = load;
+  if (qs('#sproj', c)) qs('#sproj', c).onchange = load;
+  qs('#vselect', c).onchange = load;
+  qs('#syear', c).onchange = () => {
+    const hasY = Boolean(qs('#syear', c).value);
+    qs('#smonth', c).disabled = !hasY;
+    if (!hasY) qs('#smonth', c).value = '';
+    load();
   };
-  if (qs('#vselect', c)) {
-    qs('#vselect', c).onchange = () => {
-      const val = qs('#vselect', c).value;
-      qs('#sq', c).value = val;
-      load();
-    };
-  }
+  qs('#smonth', c).onchange = load;
+  qs('#sperf', c).onchange = load;
+  qs('#stype', c).onchange = load;
+  qs('#sshowvoid', c).onchange = load;
+  qs('#sclear', c).onclick = () => {
+    qs('#sq', c).value = '';
+    qs('#ssec', c).value = '';
+    if (qs('#sproj', c)) qs('#sproj', c).value = '';
+    qs('#vselect', c).value = '';
+    qs('#syear', c).value = '';
+    qs('#smonth', c).value = '';
+    qs('#smonth', c).disabled = true;
+    qs('#sperf', c).value = '';
+    qs('#stype', c).value = '';
+    qs('#sshowvoid', c).checked = false;
+    load();
+  };
   if (qs('#btn-toggle-all', c)) {
     qs('#btn-toggle-all', c).onclick = async () => {
       allExpanded = !allExpanded;
@@ -17635,7 +18355,7 @@ async function renderVehicleCapacitiesList(c, isAdmin) {
         const vehLabel = `<b>${esc(it.ec_no || it.registration || 'Vehicle #' + it.id)}</b>${(it.ec_no && it.registration) ? `<br><span class="muted" style="font-size:11px">${esc(it.registration)}</span>` : ''}`;
 
         return `<tr>
-          <td><a href="javascript:void(0)" class="vlc-view-link" data-id="${it.id}" style="text-decoration:none">${vehLabel}</a></td>
+          <td><a href="#" data-nolink class="vlc-view-link" data-id="${it.id}" style="text-decoration:none">${vehLabel}</a></td>
           <td><span class="badge" style="font-size:11px">${esc(it.category || '—')}</span></td>
           <td><b>${esc(it.brand || '—')}</b> ${esc(it.model || '')}</td>
           <td>${esc(it.year || '—')}</td>
@@ -17863,7 +18583,9 @@ async function renderNewServiceForm(c, existing) {
   const today = new Date().toISOString().slice(0, 10);
   const urlSp = new URLSearchParams(location.hash.split('?')[1] || '');
   const jrIdParam = urlSp.get('job_request_id') || urlSp.get('jr');
+  const assetIdParam = urlSp.get('asset_id');
   let loadedJr = null;
+  let loadedAsset = null;
   if (!edit && jrIdParam) {
     try {
       const jrd = await api('/job-requests/' + jrIdParam);
@@ -17872,7 +18594,16 @@ async function renderNewServiceForm(c, existing) {
       console.warn('Could not load job request for service form:', e);
     }
   }
+  if (!edit && !loadedJr && assetIdParam) {
+    try {
+      const ad = await api('/assets/' + assetIdParam);
+      loadedAsset = ad && ad.asset ? ad.asset : null;
+    } catch (e) {
+      console.warn('Could not preload asset for service form:', e);
+    }
+  }
   const ref = await api('/filters/reference');
+  const svcTypePresets = ref.serviceTypes || ['Full Service', 'Oil & Filter', 'Hydraulic Service', 'Greasing & Wash', '250 Hr PM', '500 Hr PM', '1000 Hr PM', '5,000 km', '10,000 km', 'Other'];
   const oilTypeOpts = '<option value="">—</option>' + ref.oilTypes.map((t) => `<option value="${esc(t.code)}" data-price="${t.unit_price}">${esc(t.code)}</option>`).join('');
   const oilRows = ref.oils.map((o) => `<tr>
       <td>${esc(o.name)}<input type="hidden" class="o_name" value="${esc(o.name)}"></td>
@@ -17887,37 +18618,79 @@ async function renderNewServiceForm(c, existing) {
       <td><input type="number" class="f_qty" value="1" style="width:48px"></td>
       <td><select class="f_xe" style="width:52px"><option value=""></option><option>X</option><option>E</option></select></td>
       <td><input type="number" class="f_price" style="width:96px"></td></tr>`).join('');
+  const initPerfBy = (edit && edit.performed_by_type) || 'INTERNAL_WORKSHOP';
+  const initLabMode = (edit && edit.labour_mode) || 'PERCENT';
   const back = edit ? `<a href="#/services/${edit.id}">← Back to the record</a>` : '<a href="#/services">← Service Records</a>';
-  c.innerHTML = `${pageHeader('Vehicle / Machinery Service Details', back)}
+
+  c.innerHTML = `${pageHeader(edit ? 'Edit Vehicle / Machinery Service' : 'Record Vehicle / Machinery Service', back)}
     ${loadedJr ? `<div class="card" style="border-left:4px solid #16a34a;background:#f0fdf4;margin-bottom:12px;padding:10px 14px">
       <span class="badge green">Fulfilling Job Request ${esc(loadedJr.jr_no)}</span>
       <b style="margin-left:6px">${esc(loadedJr.asset_reg || loadedJr.asset_code || '')}</b> · ${esc(loadedJr.service_type || 'Scheduled Service')}
       ${loadedJr.meter_reading ? ' · Meter: <b>' + esc(loadedJr.meter_reading) + '</b>' : ''}
     </div>` : ''}
     <input type="hidden" name="job_request_id" value="${esc(loadedJr ? loadedJr.id : (edit ? edit.job_request_id || '' : ''))}">
+    <input type="hidden" name="job_card_id" value="${esc(edit && edit.job_card_id ? edit.job_card_id : '')}">
+    <div id="svc_overlap_box"></div>
     <div class="card">
       <div class="mrnsec">
-        <div class="mrnsec-h">Which machine</div>
+        <div class="mrnsec-h">1. Vehicle &amp; Section</div>
         <div class="fgrid">
           <div class="fld" style="grid-column:span 2">${assetPickerHtml('Vehicle / Machine * — type a code and pick it')}</div>
-          <div class="fld">${field('Date', 'service_date', { type: 'date', value: edit ? String(edit.service_date || '').slice(0, 10) : today })}</div>
+          <div class="fld">${field('Service Date *', 'service_date', { type: 'date', value: edit ? String(edit.service_date || '').slice(0, 10) : today })}</div>
         </div>
         <div class="fgrid" style="margin-top:10px">
           <div class="fld">${field('Reg. ID', 'reg_id')}</div>
           <div class="fld">${field('E&C Code', 'ec_code_disp')}</div>
           <div class="fld">${field('Model', 'model_no')}</div>
+          <div class="fld"><label>Fleet Section</label><div id="svc_sec_badge" style="padding:7px 2px;font-size:13px"><span class="muted">— auto-linked from vehicle —</span></div></div>
         </div>
-        <p class="muted" style="font-size:11.5px;margin:6px 0 0">Reg. ID, E&amp;C code and model fill in by themselves once you pick the machine.</p>
       </div>
       <div class="mrnsec" style="margin-bottom:0">
-        <div class="mrnsec-h">This service</div>
+        <div class="mrnsec-h">2. Service Details, Meter &amp; Performer</div>
         <div class="fgrid">
-          <div class="fld">${field('Job / Service No.', 'job_no')}</div>
-          <div class="fld">${field('Service Type', 'service_type', { placeholder: 'e.g. 5000 Hrs' })}</div>
-          <div class="fld">${field('Meter Reading', 'meter_reading')}</div>
-          <div class="fld">${field('Next Service at', 'next_service_meter')}</div>
-          <div class="fld">${field('Location (Site)', 'site_location')}</div>
+          <div class="fld">
+            <label>Service Type</label>
+            <input type="text" name="service_type" list="svc_type_presets" placeholder="e.g. Full Service, 500 Hr PM, Oil &amp; Filter">
+            <datalist id="svc_type_presets">
+              ${svcTypePresets.map((t) => `<option value="${esc(t)}"></option>`).join('')}
+            </datalist>
+          </div>
+          <div class="fld">
+            <label>Performed By *</label>
+            <select name="performed_by_type" id="svc_perf_by">
+              <option value="INTERNAL_WORKSHOP" ${initPerfBy !== 'EXTERNAL_VENDOR' ? 'selected' : ''}>Internal Workshop</option>
+              <option value="EXTERNAL_VENDOR" ${initPerfBy === 'EXTERNAL_VENDOR' ? 'selected' : ''}>External Vendor / Service Station</option>
+            </select>
+          </div>
+          <div class="fld" id="svc_vendor_wrap" style="${initPerfBy === 'EXTERNAL_VENDOR' ? '' : 'display:none'}">
+            ${field('External Vendor Name *', 'vendor_name', { placeholder: 'e.g. Toyota Lanka / Associated Motorways' })}
+          </div>
+          <div class="fld">${field('Job / Service No.', 'job_no', { placeholder: 'e.g. 2026/12/S/010' })}</div>
+          <div class="fld">${field('Invoice / Bill No.', 'invoice_no', { placeholder: 'Vendor or workshop invoice #' })}</div>
+          <div class="fld">${field('Current Meter Reading', 'meter_reading', { placeholder: 'e.g. 125000 or 2500' })}</div>
+          <div class="fld">
+            <label>Meter Unit</label>
+            <select name="meter_unit">
+              <option value="">— Auto / None —</option>
+              <option value="KM">KM (Kilometers)</option>
+              <option value="HRS">HRS (Engine Hours)</option>
+            </select>
+          </div>
+          <div class="fld">${field('Next Service Due (Meter)', 'next_service_meter', { placeholder: 'e.g. 130000 km or 3000 hrs' })}</div>
+          <div class="fld">${field('Next Service Due (Date)', 'next_service_date', { type: 'date' })}</div>
+          <div class="fld">
+            <label for="svc_project_id">Site / Project (Costing Attribution)</label>
+            <select name="project_id" id="svc_project_id">
+              <option value="">— Auto-detect from vehicle site —</option>
+              ${(ref.projects || []).map((p) => `<option value="${p.id}">${esc(p.name)}${p.code ? ` [${esc(p.code)}]` : ''}</option>`).join('')}
+            </select>
+            <div id="svc_site_hint" class="muted" style="font-size:11px;margin-top:2px">Auto-fills from vehicle's active site on Service Date (editable for backdated entries)</div>
+          </div>
+          <div class="fld">${field('Location / Yard Notes', 'site_location', { placeholder: 'Optional sub-location or bay' })}</div>
           <div class="fld">${field('Up-keeping', 'upkeeping', { type: 'select', options: [{ value: '', label: '—' }, { value: 'Good', label: 'Good (G)' }, { value: 'Fair', label: 'Fair (F)' }, { value: 'Bad', label: 'Bad (B)' }] })}</div>
+        </div>
+        <div id="svc_ext_notice" style="display:${initPerfBy === 'EXTERNAL_VENDOR' ? 'block' : 'none'};margin-top:10px;padding:8px 12px;border-radius:6px;background:rgba(217,119,6,0.1);border:1px solid rgba(217,119,6,0.35);font-size:12px;color:#92400e">
+          <b>External Vendor Service:</b> Internal workshop oil &amp; filter warehouse stock will <b>NOT</b> be deducted. Enter vendor-billed oils, filters, consumables, and/or external service charge below.
         </div>
       </div>
     </div>
@@ -17928,7 +18701,7 @@ async function renderNewServiceForm(c, existing) {
           <label class="muted" style="font-size:11.5px;display:flex;align-items:center;gap:4px">
             <input type="checkbox" id="oilOnlyUsed" style="width:auto;margin:0"> only filled</label>
         </div>
-        <div class="table-wrap scroll"><table><thead><tr><th>Oil Name</th><th>Type</th><th>C/V</th><th>Liters</th><th>Price</th></tr></thead>
+        <div class="table-wrap scroll"><table><thead><tr><th>Oil Name</th><th>Type</th><th>C/V</th><th>Liters</th><th>Price (Line Total)</th></tr></thead>
           <tbody id="oilBody">${oilRows}</tbody></table></div>
         <p class="muted" style="font-size:11.5px;margin:6px 0 0" id="oilCount"></p><p class="muted stk-note" style="font-size:11.5px;margin:4px 0 0"></p></div>
       <div class="card"><div class="toolbar" style="margin:0 0 8px">
@@ -17937,28 +18710,58 @@ async function renderNewServiceForm(c, existing) {
           <label class="muted" style="font-size:11.5px;display:flex;align-items:center;gap:4px">
             <input type="checkbox" id="filOnlyUsed" style="width:auto;margin:0"> only filled</label>
         </div>
-        <div class="table-wrap scroll"><table><thead><tr><th>Filter</th><th>Filter No.</th><th>Qty</th><th>X/E</th><th>Price</th></tr></thead>
+        <div class="table-wrap scroll"><table><thead><tr><th>Filter</th><th>Filter No.</th><th>Qty</th><th>X/E</th><th>Unit Price</th></tr></thead>
           <tbody id="filterBody">${filterRows}</tbody></table></div>
         <p class="muted" style="font-size:11.5px;margin:6px 0 0" id="filCount">Type a filter number in the box to search — picking one fills its price.</p><p class="muted stk-note" style="font-size:11.5px;margin:4px 0 0"></p></div>
     </div>
-    <div class="card"><div class="toolbar" style="margin:0 0 8px"><h3 style="margin:0">Other Costs (parts, consumables)</h3><div class="spacer"></div><button type="button" class="sm" id="addpart">+ line</button></div>
+    <div class="card"><div class="toolbar" style="margin:0 0 8px"><h3 style="margin:0">Consumables &amp; Other Service Items</h3><div class="spacer"></div><button type="button" class="sm" id="addpart">+ line</button></div>
       <div class="table-wrap"><table><thead><tr><th>Description</th><th>Unit</th><th>Rate</th><th>Qty</th><th>Amount</th></tr></thead><tbody id="partBody"></tbody></table></div></div>
     ${edit ? renderOutsourcingServiceSectionHtml(edit, (existing && existing.outsourcingRequests) || []) : ''}
-    <div class="grid" style="grid-template-columns:2fr 1fr;align-items:start">
-      <div class="card"><h3 style="margin-top:0">Repair / Service Details</h3>${field('', 'repair_details', { type: 'textarea' })}</div>
-      <div class="card"><h3 style="margin-top:0">Totals</h3>
-        <div class="cost-line"><span>Parts Subtotal</span><span id="t_parts">Rs 0.00</span></div>
-        <div class="cost-line"><span>Labour Charge (<input type="number" id="labourRate" value="${ref.labourRate}" style="width:48px">%)</span><span id="t_labour">Rs 0.00</span></div>
-        <div class="cost-line"><span>Sundry (<input type="number" id="sundryRate" value="${ref.sundryRate}" style="width:44px">%)</span><span id="t_sundry">Rs 0.00</span></div>
-        <div class="cost-line total"><span><b>Grand Total</b></span><span id="t_grand"><b>Rs 0.00</b></span></div>
-        <div style="margin-top:12px;text-align:right"><a class="btn sm" href="${edit ? '#/services/' + edit.id : '#/services'}">Cancel</a> <button class="primary" id="saveService">${edit ? 'Save Changes' : 'Create Service'}</button></div>
+    <div class="grid" style="grid-template-columns:1.5fr 1fr;align-items:start">
+      <div class="card">
+        <h3 style="margin-top:0">Work Done &amp; Notes</h3>
+        ${field('Service / Repair Details', 'repair_details', { type: 'textarea', placeholder: 'Work carried out during service (e.g. engine oil & filter change, greasing, belt check)...' })}
+        <div style="margin-top:8px">${field('Notes / Remarks (optional)', 'notes', { type: 'textarea', placeholder: 'Additional notes, warranty info, or follow-up observations...' })}</div>
+      </div>
+      <div class="card"><h3 style="margin-top:0">Service Cost Summary</h3>
+        <div class="cost-line"><span class="muted">Oils / Lubricants</span><span id="t_oils">Rs 0.00</span></div>
+        <div class="cost-line"><span class="muted">Filters</span><span id="t_filters">Rs 0.00</span></div>
+        <div class="cost-line"><span class="muted">Consumables / Parts</span><span id="t_other_parts">Rs 0.00</span></div>
+        <div class="cost-line" style="border-top:1px solid var(--border);padding-top:5px"><span><b>Materials Subtotal</b></span><span id="t_parts"><b>Rs 0.00</b></span></div>
+
+        <div style="margin:8px 0 4px;display:flex;align-items:center;justify-content:space-between;gap:6px">
+          <span class="muted" style="font-size:11.5px;font-weight:700">Labour &amp; Sundry Mode</span>
+          <select id="svc_lab_mode" style="width:auto;font-size:12px;padding:3px 6px">
+            <option value="PERCENT" ${initLabMode !== 'FIXED' ? 'selected' : ''}>% of Materials</option>
+            <option value="FIXED" ${initLabMode === 'FIXED' ? 'selected' : ''}>Fixed Amount (Rs)</option>
+          </select>
+        </div>
+
+        <div id="svc_lab_pct_box" style="${initLabMode === 'FIXED' ? 'display:none' : ''}">
+          <div class="cost-line"><span>Labour Charge (<input type="number" id="labourRate" value="${ref.labourRate}" style="width:48px" step="0.5">%)</span><span id="t_labour">Rs 0.00</span></div>
+          <div class="cost-line"><span>Sundry (<input type="number" id="sundryRate" value="${ref.sundryRate}" style="width:44px" step="0.5">%)</span><span id="t_sundry">Rs 0.00</span></div>
+        </div>
+        <div id="svc_lab_fix_box" style="${initLabMode === 'FIXED' ? '' : 'display:none'}">
+          <div class="cost-line"><span>Fixed Labour (Rs)</span><input type="number" id="fixedLabour" min="0" step="0.01" value="0" style="width:110px;text-align:right"></div>
+          <div class="cost-line"><span>Fixed Sundry (Rs)</span><input type="number" id="fixedSundry" min="0" step="0.01" value="0" style="width:110px;text-align:right"></div>
+        </div>
+        <div class="cost-line" style="margin-top:4px">
+          <span>External / Vendor Charge (Rs)</span>
+          <input type="number" id="extCharge" min="0" step="0.01" value="0" style="width:110px;text-align:right">
+        </div>
+        <div class="cost-line total" style="margin-top:6px"><span><b>Total Service Cost</b></span><span id="t_grand"><b>Rs 0.00</b></span></div>
+        <div style="margin-top:12px;text-align:right"><a class="btn sm" href="${edit ? '#/services/' + edit.id : '#/services'}">Cancel</a> <button type="button" class="primary" id="saveService">${edit ? 'Save Changes' : 'Create Service'}</button></div>
       </div>
     </div>`;
 
-  // ---- editing: put the record back into the form it was written on -------
-  // Oils and filters are laid out one row per stocked oil / per filter category, which is the
-  // paper sheet's shape — so a service that used two filters of one category, or an oil no
-  // longer on the list, needs a row adding for the surplus rather than quietly losing it.
+  const setSectionBadge = (name, code) => {
+    const el = qs('#svc_sec_badge', c);
+    if (!el) return;
+    el.innerHTML = name
+      ? `<span class="badge blue">${esc(name)}${code ? ' (' + esc(code) + ')' : ''}</span>`
+      : '<span class="muted">Unassigned Section</span>';
+  };
+
   if (loadedJr) {
     qs('.apick-input', c).value = idLabel(loadedJr) || loadedJr.asset_reg || loadedJr.asset_code || '';
     qs('input[name=asset_id]', c).value = loadedJr.asset_id || '';
@@ -17967,21 +18770,46 @@ async function renderNewServiceForm(c, existing) {
     if (loadedJr.description) qs('[name=repair_details]', c).value = loadedJr.description;
     if (loadedJr.asset_reg) qs('[name=reg_id]', c).value = loadedJr.asset_reg;
     if (loadedJr.asset_ec) qs('[name=ec_code_disp]', c).value = loadedJr.asset_ec;
+  } else if (loadedAsset) {
+    qs('.apick-input', c).value = idLabel(loadedAsset) || loadedAsset.code || '';
+    qs('input[name=asset_id]', c).value = loadedAsset.id || '';
+    qs('[name=reg_id]', c).value = loadedAsset.registration || '';
+    qs('[name=ec_code_disp]', c).value = loadedAsset.ec_code || '';
+    qs('[name=model_no]', c).value = loadedAsset.model_no || '';
+    if (loadedAsset.section_id) {
+      const sec = (ref.sections || []).find((x) => Number(x.id) === Number(loadedAsset.section_id));
+      if (sec) setSectionBadge(sec.name, sec.code);
+    }
   }
   if (edit) {
     for (const [name, val] of [
       ['reg_id', edit.reg_id], ['ec_code_disp', edit.asset_ec], ['model_no', edit.model_no],
-      ['job_no', edit.job_no], ['service_type', edit.service_type], ['meter_reading', edit.meter_reading],
-      ['next_service_meter', edit.next_service_meter], ['site_location', edit.site_location],
-      ['upkeeping', edit.upkeeping], ['repair_details', edit.repair_details],
+      ['job_no', edit.job_no], ['invoice_no', edit.invoice_no], ['service_type', edit.service_type],
+      ['meter_reading', edit.meter_reading], ['meter_unit', edit.meter_unit],
+      ['next_service_meter', edit.next_service_meter], ['next_service_date', edit.next_service_date ? String(edit.next_service_date).slice(0, 10) : ''],
+      ['site_location', edit.site_location], ['vendor_name', edit.vendor_name],
+      ['upkeeping', edit.upkeeping], ['repair_details', edit.repair_details], ['notes', edit.notes],
     ]) { const el = qs(`[name=${name}]`, c); if (el) el.value = val == null ? '' : val; }
     qs('.apick-input', c).value = idLabel(edit) || edit.vehicle_label || '';
     qs('input[name=asset_id]', c).value = edit.asset_id || '';
+    if (edit.project_id && qs('#svc_project_id', c)) {
+      qs('#svc_project_id', c).value = String(edit.project_id);
+      const hintEl = qs('#svc_site_hint', c);
+      if (hintEl) {
+        const srcTxt = edit.project_id_source === 'manual' ? 'Manual override' : (edit.project_id_source || 'recorded snapshot');
+        hintEl.textContent = `Attributed site (${srcTxt}) — editable if backdated`;
+      }
+    }
+    if (edit.section_name) setSectionBadge(edit.section_name, edit.section_code);
     if (edit.labour_rate != null) qs('#labourRate', c).value = edit.labour_rate;
     if (edit.sundry_rate != null) qs('#sundryRate', c).value = edit.sundry_rate;
+    if (edit.labour_mode === 'FIXED') {
+      qs('#fixedLabour', c).value = edit.labour_charge || 0;
+      qs('#fixedSundry', c).value = edit.sundry_amount || 0;
+    }
+    qs('#extCharge', c).value = edit.external_service_charge || 0;
 
     const N = (s) => String(s || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
-    // Claim the first free row whose label matches; otherwise append one.
     const claim = (bodyId, matchCls, wantedName, buildRow) => {
       const tbody = qs('#' + bodyId, c);
       const free = [...tbody.rows].find((tr) => {
@@ -18020,8 +18848,6 @@ async function renderNewServiceForm(c, existing) {
       if (f.required_no) { tr.dataset.required = f.required_no; qs('.f_note', tr).textContent = 'equivalent of ' + f.required_no; }
       qs('.f_qty', tr).value = f.qty == null ? 1 : f.qty;
       qs('.f_xe', tr).value = f.action_type || '';
-      // The line's own price is what this service was charged; the book price is the
-      // fallback for a line recorded before the number was priced.
       qs('.f_price', tr).value = f.price != null && f.price > 0 ? f.price : (f.book_price == null ? '' : f.book_price);
     }
     qsa('#oilBody tr, #filterBody tr', c).forEach((tr) => delete tr.dataset.taken);
@@ -18029,10 +18855,127 @@ async function renderNewServiceForm(c, existing) {
 
   wireAssetPicker(c);
 
-  // Stores plan, Part 3: the oil and the filters come off the store's stock (the service's own
-  // store; for a new one, its job card's workshop's, else yours). Show what that store holds, and
-  // whether its "must be in stock" rule has started — the save refuses what is not there.
+  // Historical / Point-in-Time Site Auto-Fill (editable for backdated entries)
+  let siteManuallyOverridden = Boolean(edit && edit.project_id);
+  const renderSiteHint = (msg, showRedetect = false) => {
+    const hintEl = qs('#svc_site_hint', c);
+    if (!hintEl) return;
+    hintEl.innerHTML = `${esc(msg)}${showRedetect ? ' <button type="button" class="btn sm ghost" id="svc_site_redetect" style="padding:0 5px;font-size:10.5px">↺ Re-detect</button>' : ''}`;
+    const rd = qs('#svc_site_redetect', hintEl);
+    if (rd) {
+      rd.onclick = () => {
+        siteManuallyOverridden = false;
+        resolveServiceSite({ force: true });
+      };
+    }
+  };
+
+  const resolveServiceSite = async ({ force = false } = {}) => {
+    if (siteManuallyOverridden && !force) return;
+    const aid = qs('input[name=asset_id]', c).value;
+    const dt = qs('[name=service_date]', c).value;
+    const sel = qs('#svc_project_id', c);
+    if (!sel || !aid) return;
+    try {
+      const qp = new URLSearchParams({ asset_id: aid });
+      if (dt) qp.set('date', dt);
+      const jcid = qs('input[name=job_card_id]', c) && qs('input[name=job_card_id]', c).value;
+      const jrid = qs('input[name=job_request_id]', c) && qs('input[name=job_request_id]', c).value;
+      if (jcid) qp.set('job_card_id', jcid);
+      if (jrid) qp.set('job_request_id', jrid);
+      const r = await api('/filters/resolve-site?' + qp.toString());
+      if (r && r.project_id) {
+        sel.value = String(r.project_id);
+        const locInp = qs('[name=site_location]', c);
+        if (locInp && (!locInp.value.trim() || locInp.dataset.autoSite === '1')) {
+          locInp.value = r.project_name || '';
+          locInp.dataset.autoSite = '1';
+        }
+        const srcMap = {
+          assignment_history: `Auto-filled from site assignment history for ${dt || 'selected date'}`,
+          deployment_history: `Auto-filled from site deployment history for ${dt || 'selected date'}`,
+          job_card: 'Auto-filled from linked Job Card site',
+          job_request: 'Auto-filled from linked Job Request site',
+          asset_current: 'Auto-filled from vehicle\'s current site assignment',
+        };
+        renderSiteHint(srcMap[r.project_id_source] || `Auto-filled (${r.project_id_source || 'site history'})`, false);
+      } else {
+        sel.value = '';
+        renderSiteHint('No active site found for this vehicle on selected date — select manually if needed', false);
+      }
+    } catch (_) {
+      /* ignore lookup error */
+    }
+  };
+
+  const siteSelEl = qs('#svc_project_id', c);
+  if (siteSelEl) {
+    siteSelEl.onchange = () => {
+      siteManuallyOverridden = true;
+      const opt = siteSelEl.selectedOptions[0];
+      const locInp = qs('[name=site_location]', c);
+      if (locInp && siteSelEl.value && (!locInp.value.trim() || locInp.dataset.autoSite === '1')) {
+        locInp.value = opt ? opt.textContent.replace(/\s*\[[^\]]+\]\s*$/, '').trim() : '';
+        locInp.dataset.autoSite = '1';
+      }
+      renderSiteHint(siteSelEl.value ? 'Manual site override (saved to transaction site snapshot)' : 'Cleared — server will auto-resolve on save', true);
+    };
+  }
+  const locInputEl = qs('[name=site_location]', c);
+  if (locInputEl) {
+    locInputEl.addEventListener('input', () => { delete locInputEl.dataset.autoSite; });
+  }
+
+  // Double-Counting & Overlap Advisory Checker (runs automatically on vehicle/date selection)
+  const checkOverlaps = async () => {
+    const aid = qs('input[name=asset_id]', c).value;
+    const dt = qs('[name=service_date]', c).value;
+    const box = qs('#svc_overlap_box', c);
+    if (!box || !aid || !dt) { if (box) box.innerHTML = ''; return; }
+    try {
+      const p = new URLSearchParams({ asset_id: aid, service_date: dt });
+      if (edit) p.set('exclude_service_id', String(edit.id));
+      const ov = await api('/filters/services/overlap-check?' + p.toString());
+      if (!ov || !ov.has_warnings) { box.innerHTML = ''; return; }
+      const lines = [];
+      if (ov.duplicate_services && ov.duplicate_services.length) {
+        lines.push(`<div><b>Duplicate Service Check:</b> ${ov.duplicate_services.length} other service record(s) already exist within &plusmn;2 days (${ov.duplicate_services.map((x) => `<a href="#/services/${x.id}">#${x.id} on ${esc(String(x.service_date).slice(0, 10))} (${money(x.grand_total)})</a>`).join(', ')}).</div>`);
+      }
+      if (ov.direct_oil_issues && ov.direct_oil_issues.length) {
+        lines.push(`<div><b>Direct Oil Issue Nearby:</b> ${ov.direct_oil_issues.length} non-service oil issue(s) totalling <b>${money(ov.direct_oil_issues.reduce((a, x) => a + (Number(x.total_cost) || 0), 0))}</b> within &plusmn;2 days — verify you are not re-entering the same oil here.</div>`);
+      }
+      if (ov.direct_filter_issues && ov.direct_filter_issues.length) {
+        lines.push(`<div><b>Direct Store Issue Nearby:</b> ${ov.direct_filter_issues.length} direct filter/lubricant store issue(s) within &plusmn;2 days on this vehicle.</div>`);
+      }
+      if (ov.service_job_cards && ov.service_job_cards.length) {
+        const curLink = qs('input[name=job_card_id]', c).value;
+        lines.push(`<div><b>Service Job Card Detected (&plusmn;5 days):</b> ${ov.service_job_cards.map((jc) => {
+          const isLinked = String(curLink) === String(jc.id);
+          return `<span><b>${esc(jc.job_no)}</b> (${esc(jc.eff_date)}, ${money(jc.total_cost)}) ${isLinked
+            ? '<span class="badge green">Linked — no double-count</span>'
+            : `<button type="button" class="btn sm svc-link-jc" data-jcid="${jc.id}" data-jcno="${esc(jc.job_no)}">🔗 Link to prevent double-count</button>`}</span>`;
+        }).join(' · ')}</div>`);
+      }
+      box.innerHTML = `
+        <div class="card" style="border-left:4px solid #d97706;background:rgba(217,119,6,0.08);padding:10px 14px;margin-bottom:12px;font-size:12.5px">
+          <div style="font-weight:700;color:#92400e;margin-bottom:4px">⚠️ Double-Counting &amp; Overlap Advisory</div>
+          ${lines.join('')}
+        </div>`;
+      qsa('.svc-link-jc', box).forEach((b) => {
+        b.onclick = () => {
+          qs('input[name=job_card_id]', c).value = b.dataset.jcid;
+          if (!qs('[name=job_no]', c).value.trim()) qs('[name=job_no]', c).value = b.dataset.jcno;
+          toast(`Linked to Job Card ${b.dataset.jcno} — Cost Teardown will not double-count`);
+          checkOverlaps();
+        };
+      });
+    } catch (_) {
+      box.innerHTML = '';
+    }
+  };
+
   let STK = null;
+  const isExternalMode = () => qs('#svc_perf_by', c).value === 'EXTERNAL_VENDOR';
   const stkQuery = (extra = {}) => {
     const p = new URLSearchParams(extra);
     if (edit) p.set('service_id', edit.id);
@@ -18041,16 +18984,17 @@ async function renderNewServiceForm(c, existing) {
     return p.toString();
   };
   const oilStock = (tr) => {
-    if (!STK) return null;
+    if (!STK || isExternalMode()) return null;
     const type = qs('.o_type', tr).value, name = qs('.o_name', tr).value;
     return (type && STK.types[type]) || STK.names[name] || null;
   };
   const paintOil = (tr) => {
     const el = qs('.o_stock', tr);
     if (!el) return;
+    el.style.color = '';
+    if (isExternalMode()) { el.textContent = 'vendor-supplied'; return; }
     const lit = Number(qs('.o_lit', tr).value) || 0;
     const p = oilStock(tr);
-    el.style.color = '';
     if (!STK) { el.textContent = ''; return; }
     if (!p) {
       el.textContent = lit > 0 && STK.rule.oil ? 'not in the oil book — choose the type' : '';
@@ -18064,19 +19008,29 @@ async function renderNewServiceForm(c, existing) {
     try { STK = await api('/filters/stock-context?' + stkQuery()); } catch (e) { STK = null; }
     qsa('#oilBody tr', c).forEach(paintOil);
     const notes = qsa('.stk-note', c);
+    if (isExternalMode()) {
+      if (notes[0]) notes[0].textContent = 'External Vendor mode — internal oil stock is NOT deducted.';
+      if (notes[1]) notes[1].textContent = 'External Vendor mode — internal filter stock is NOT deducted.';
+      return;
+    }
     const say = (rule) => (!STK || !STK.store ? ''
       : `From ${STK.store.name} stock. ` + (rule ? `Must be in stock (since ${rule}).` : 'Not blocked yet: this starts after the store\'s first full stock take.'));
     if (notes[0]) notes[0].textContent = say(STK && STK.rule.oil);
     if (notes[1]) notes[1].textContent = say(STK && STK.rule.filter);
   };
   let stkDeb;
-  for (const n of ['job_no', 'service_date']) qs(`[name=${n}]`, c).addEventListener('change', () => { clearTimeout(stkDeb); stkDeb = setTimeout(loadStock, 200); });
+  for (const n of ['job_no', 'service_date']) {
+    qs(`[name=${n}]`, c).addEventListener('change', () => {
+      clearTimeout(stkDeb);
+      stkDeb = setTimeout(loadStock, 200);
+      if (n === 'service_date') {
+        checkOverlaps();
+        resolveServiceSite();
+      }
+    });
+  }
   loadStock();
 
-  // Both lists show every oil and every filter category the workshop stocks, because any of
-  // them might be part of this service. That is a lot to read past when you only need two or
-  // three, so each list gets a find box and a "only filled" toggle to collapse it down to the
-  // lines actually being recorded.
   const listFilter = (bodyId, findId, onlyId, countId, noun) => {
     const tbody = qs('#' + bodyId, c), find = qs('#' + findId, c);
     const only = qs('#' + onlyId, c), count = qs('#' + countId, c);
@@ -18098,34 +19052,88 @@ async function renderNewServiceForm(c, existing) {
     };
     find.oninput = apply;
     only.onchange = apply;
-    // Re-count as the user types into the rows, so "only filled" stays honest.
     tbody.addEventListener('input', () => { if (only.checked || count.textContent) apply(); });
     apply();
   };
   listFilter('oilBody', 'oilFind', 'oilOnlyUsed', 'oilCount', 'oils');
   listFilter('filterBody', 'filFind', 'filOnlyUsed', 'filCount', 'filters');
 
-  // Fill Reg/E&C/Model when a vehicle is picked.
+  // Fill Reg/E&C/Model/Section and check overlaps when a vehicle is picked.
   c.addEventListener('mousedown', (e) => {
     const it = e.target.closest && e.target.closest('.apick-item');
     if (it && it.dataset.id) setTimeout(async () => {
-      try { const a = (await api('/assets/' + it.dataset.id)).asset; if (a) { qs('[name=reg_id]', c).value = a.registration || ''; qs('[name=ec_code_disp]', c).value = a.ec_code || ''; qs('[name=model_no]', c).value = a.model_no || ''; } } catch (err) { /* ignore */ }
+      try {
+        const a = (await api('/assets/' + it.dataset.id)).asset;
+        if (a) {
+          qs('[name=reg_id]', c).value = a.registration || '';
+          qs('[name=ec_code_disp]', c).value = a.ec_code || '';
+          qs('[name=model_no]', c).value = a.model_no || '';
+          if (a.meter_type && !qs('[name=meter_unit]', c).value) {
+            qs('[name=meter_unit]', c).value = String(a.meter_type).toUpperCase().includes('HR') ? 'HRS' : 'KM';
+          }
+          const sec = (ref.sections || []).find((x) => Number(x.id) === Number(a.section_id));
+          setSectionBadge(sec ? sec.name : null, sec ? sec.code : null);
+        }
+      } catch (err) { /* ignore */ }
+      checkOverlaps();
+      resolveServiceSite();
     }, 80);
   }, true);
+
   const money0 = (n) => 'Rs ' + (Number(n) || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   const recalc = () => {
-    let sub = 0;
-    qsa('#oilBody tr', c).forEach((tr) => { sub += Number(qs('.o_price', tr).value) || 0; });
-    qsa('#filterBody tr', c).forEach((tr) => { sub += (Number(qs('.f_price', tr).value) || 0) * (Number(qs('.f_qty', tr).value) || 1); });
-    qsa('#partBody tr', c).forEach((tr) => { sub += Number(qs('.p_amount', tr).value) || 0; });
-    const lr = Number(qs('#labourRate', c).value) || 0, sr = Number(qs('#sundryRate', c).value) || 0;
-    const lab = sub * lr / 100, sun = sub * sr / 100;
-    qs('#t_parts', c).textContent = money0(sub);
+    let oilsSub = 0, filSub = 0, partsSub = 0;
+    qsa('#oilBody tr', c).forEach((tr) => { oilsSub += Number(qs('.o_price', tr).value) || 0; });
+    qsa('#filterBody tr', c).forEach((tr) => { filSub += (Number(qs('.f_price', tr).value) || 0) * (Number(qs('.f_qty', tr).value) || 1); });
+    qsa('#partBody tr', c).forEach((tr) => { partsSub += Number(qs('.p_amount', tr).value) || 0; });
+    const matSub = oilsSub + filSub + partsSub;
+    const mode = qs('#svc_lab_mode', c).value;
+    let lab = 0, sun = 0;
+    if (mode === 'FIXED') {
+      lab = Number(qs('#fixedLabour', c).value) || 0;
+      sun = Number(qs('#fixedSundry', c).value) || 0;
+    } else {
+      const lr = Number(qs('#labourRate', c).value) || 0;
+      const sr = Number(qs('#sundryRate', c).value) || 0;
+      lab = matSub * lr / 100;
+      sun = matSub * sr / 100;
+    }
+    const ext = Number(qs('#extCharge', c).value) || 0;
+    qs('#t_oils', c).textContent = money0(oilsSub);
+    qs('#t_filters', c).textContent = money0(filSub);
+    qs('#t_other_parts', c).textContent = money0(partsSub);
+    qs('#t_parts', c).innerHTML = '<b>' + money0(matSub) + '</b>';
     qs('#t_labour', c).textContent = money0(lab);
     qs('#t_sundry', c).textContent = money0(sun);
-    qs('#t_grand', c).innerHTML = '<b>' + money0(sub + lab + sun) + '</b>';
+    qs('#t_grand', c).innerHTML = '<b>' + money0(matSub + lab + sun + ext) + '</b>';
   };
-  // Oil rows: type auto-fills unit price; liters × unit price → line price.
+
+  qs('#svc_perf_by', c).onchange = () => {
+    const ext = isExternalMode();
+    qs('#svc_vendor_wrap', c).style.display = ext ? '' : 'none';
+    qs('#svc_ext_notice', c).style.display = ext ? 'block' : 'none';
+    if (!edit) {
+      if (ext) {
+        qs('#svc_lab_mode', c).value = 'FIXED';
+        qs('#svc_lab_pct_box', c).style.display = 'none';
+        qs('#svc_lab_fix_box', c).style.display = '';
+      } else {
+        qs('#svc_lab_mode', c).value = 'PERCENT';
+        qs('#svc_lab_pct_box', c).style.display = '';
+        qs('#svc_lab_fix_box', c).style.display = 'none';
+      }
+    }
+    loadStock();
+    recalc();
+  };
+
+  qs('#svc_lab_mode', c).onchange = () => {
+    const isFixed = qs('#svc_lab_mode', c).value === 'FIXED';
+    qs('#svc_lab_pct_box', c).style.display = isFixed ? 'none' : '';
+    qs('#svc_lab_fix_box', c).style.display = isFixed ? '' : 'none';
+    recalc();
+  };
+
   qsa('#oilBody tr', c).forEach((tr) => {
     const typeSel = qs('.o_type', tr), lit = qs('.o_lit', tr), price = qs('.o_price', tr);
     const fill = () => { const up = Number(typeSel.selectedOptions[0] && typeSel.selectedOptions[0].dataset.price) || 0; if (up && lit.value) price.value = Math.round(up * Number(lit.value) * 100) / 100; recalc(); };
@@ -18133,9 +19141,7 @@ async function renderNewServiceForm(c, existing) {
     typeSel.addEventListener('change', () => paintOil(tr));
     lit.addEventListener('input', () => paintOil(tr));
   });
-  // Filter rows: type a number → suggestions from the price book / catalogue / cross-refs.
-  // Picking one fills the number AND its price; ↑/↓ + Enter work, and leaving the box still
-  // falls back to the exact-match book price for a number typed in full.
+
   qsa('#filterBody tr', c).forEach((tr) => {
     const noIn = qs('.f_no', tr), price = qs('.f_price', tr), menu = qs('.f_menu', tr);
     let items = [], active = -1, deb;
@@ -18146,12 +19152,11 @@ async function renderNewServiceForm(c, existing) {
       const it = items[i]; if (!it) return;
       noIn.value = it.filter_no;
       if (it.unit_price != null) price.value = it.unit_price;
-      // An equivalent fitted in place of the vehicle's own number keeps both (ST-D15).
       if (it.equivalent_of) { tr.dataset.required = it.equivalent_of; note.textContent = `equivalent of ${it.equivalent_of} · ${num(it.in_stock)} in stock`; }
-      else { delete tr.dataset.required; note.textContent = it.in_stock != null ? `${num(it.in_stock)} in stock` : ''; }
+      else { delete tr.dataset.required; note.textContent = it.in_stock != null && !isExternalMode() ? `${num(it.in_stock)} in stock` : ''; }
       close(); recalc(); price.focus();
     };
-    const stockBadge = (it) => (it.in_stock == null ? ''
+    const stockBadge = (it) => (it.in_stock == null || isExternalMode() ? ''
       : it.in_stock > 0 ? ` <span class="badge green">${num(it.in_stock)} in stock</span>`
         : ` <span class="badge ${STK && STK.rule.filter ? 'red' : 'amber'}">none in stock</span>`);
     const paint = () => {
@@ -18166,17 +19171,12 @@ async function renderNewServiceForm(c, existing) {
       });
       menu.style.display = items.length ? 'block' : 'none';
     };
-    // Search from the first character. With the box empty it lists this row's own filter
-    // category (click into "Engine Oil Filter" and you see the engine oil filters we stock).
     const rowCat = (qs('.f_cat', tr) || {}).value || '';
-    // Part 3: with what the service's store holds of each, and — when the number asked for is not
-    // on the shelf — the equivalents that are.
     const search = async () => {
       const q = noIn.value.trim();
       try {
         const r = await api('/filters/stock-search?' + stkQuery({ q, category: rowCat, limit: 20 }));
         items = r.items.concat(r.equivalents.map((e) => ({ ...e, equivalent_of: q })));
-        // An equivalent in stock comes first when the number asked for has none.
         if (r.equivalents.length) items.sort((a, b) => (b.in_stock > 0) - (a.in_stock > 0));
       } catch (e) { items = []; }
       active = items.length ? 0 : -1;
@@ -18199,6 +19199,7 @@ async function renderNewServiceForm(c, existing) {
     };
     price.oninput = recalc; qs('.f_qty', tr).oninput = recalc;
   });
+
   const addPart = (v) => {
     const tr = document.createElement('tr');
     tr.innerHTML = `<td><input type="text" class="p_desc" style="width:100%"></td><td><input type="text" class="p_unit" style="width:60px"></td><td><input type="number" class="p_rate" style="width:80px"></td><td><input type="number" class="p_qty" style="width:56px"></td><td><input type="number" class="p_amount" style="width:96px"></td>`;
@@ -18217,22 +19218,53 @@ async function renderNewServiceForm(c, existing) {
   };
   qs('#addpart', c).onclick = () => addPart();
   if (edit && existing.parts.length) existing.parts.forEach(addPart);
-  addPart();   // always one blank line ready at the bottom
-  qs('#labourRate', c).oninput = recalc; qs('#sundryRate', c).oninput = recalc;
+  addPart();
+  qs('#labourRate', c).oninput = recalc;
+  qs('#sundryRate', c).oninput = recalc;
+  qs('#fixedLabour', c).oninput = recalc;
+  qs('#fixedSundry', c).oninput = recalc;
+  qs('#extCharge', c).oninput = recalc;
+
   qs('#saveService', c).onclick = async () => {
     const assetInput = qs('.apick-input', c), assetId = qs('input[name=asset_id]', c).value;
     if (!assetInput.value && !assetId) return toast('Pick the vehicle / machine', 'err');
+    const perfBy = qs('#svc_perf_by', c).value;
+    const vendorName = (qs('[name=vendor_name]', c).value || '').trim();
+    if (perfBy === 'EXTERNAL_VENDOR' && !vendorName) return toast('Enter the External Vendor name', 'err');
+
     const oils = qsa('#oilBody tr', c).map((tr) => ({ oil_name: qs('.o_name', tr).value, oil_type: qs('.o_type', tr).value, cv: qs('.o_cv', tr).value, qty: qs('.o_lit', tr).value, price: qs('.o_price', tr).value })).filter((o) => Number(o.qty) > 0 || Number(o.price) > 0);
     const filters = qsa('#filterBody tr', c).map((tr) => ({ category: qs('.f_cat', tr).value, filter_no: qs('.f_no', tr).value.trim(), required_no: tr.dataset.required || '', qty: qs('.f_qty', tr).value, xe: qs('.f_xe', tr).value, price: qs('.f_price', tr).value })).filter((f) => f.filter_no);
     const parts = qsa('#partBody tr', c).map((tr) => ({ description: qs('.p_desc', tr).value.trim(), unit: qs('.p_unit', tr).value, rate: qs('.p_rate', tr).value, qty: qs('.p_qty', tr).value, amount: qs('.p_amount', tr).value })).filter((p) => p.description);
+
+    const labMode = qs('#svc_lab_mode', c).value;
     const payload = {
-      asset: assetInput.value, asset_id: assetId, service_date: qs('[name=service_date]', c).value,
-      job_no: qs('[name=job_no]', c).value, reg_id: qs('[name=reg_id]', c).value, model_no: qs('[name=model_no]', c).value,
-      meter_reading: qs('[name=meter_reading]', c).value, next_service_meter: qs('[name=next_service_meter]', c).value,
-      service_type: qs('[name=service_type]', c).value, site_location: qs('[name=site_location]', c).value,
-      upkeeping: qs('[name=upkeeping]', c).value, repair_details: qs('[name=repair_details]', c).value,
-      labour_rate: qs('#labourRate', c).value, sundry_rate: qs('#sundryRate', c).value,
+      asset: assetInput.value,
+      asset_id: assetId,
+      service_date: qs('[name=service_date]', c).value,
+      job_no: qs('[name=job_no]', c).value,
+      invoice_no: qs('[name=invoice_no]', c).value,
+      reg_id: qs('[name=reg_id]', c).value,
+      model_no: qs('[name=model_no]', c).value,
+      meter_reading: qs('[name=meter_reading]', c).value,
+      meter_unit: qs('[name=meter_unit]', c).value,
+      next_service_meter: qs('[name=next_service_meter]', c).value,
+      next_service_date: qs('[name=next_service_date]', c).value,
+      service_type: qs('[name=service_type]', c).value,
+      project_id: qs('#svc_project_id', c) && qs('#svc_project_id', c).value ? Number(qs('#svc_project_id', c).value) : null,
+      site_location: qs('[name=site_location]', c).value,
+      performed_by_type: perfBy,
+      vendor_name: vendorName,
+      upkeeping: qs('[name=upkeeping]', c).value,
+      repair_details: qs('[name=repair_details]', c).value,
+      notes: qs('[name=notes]', c).value,
+      labour_mode: labMode,
+      labour_rate: qs('#labourRate', c).value,
+      sundry_rate: qs('#sundryRate', c).value,
+      labour_charge: labMode === 'FIXED' ? qs('#fixedLabour', c).value : undefined,
+      sundry_amount: labMode === 'FIXED' ? qs('#fixedSundry', c).value : undefined,
+      external_service_charge: qs('#extCharge', c).value,
       job_request_id: qs('input[name=job_request_id]', c) ? qs('input[name=job_request_id]', c).value : (edit ? edit.job_request_id : null),
+      job_card_id: qs('input[name=job_card_id]', c) ? qs('input[name=job_card_id]', c).value : (edit ? edit.job_card_id : null),
       oils, filters, parts,
     };
     const btn = qs('#saveService', c);
@@ -18240,9 +19272,7 @@ async function renderNewServiceForm(c, existing) {
     try {
       if (edit) {
         const r = await api('/filters/services/' + edit.id, { method: 'PUT', body: payload });
-        // The shelf is settled by difference, so say plainly whether anything moved — an edit
-        // that only fixed a date must not look like it consumed oil again.
-        toast('Service updated' + (r.stock_moves ? ' · ' + r.stock_moves + ' oil correction(s) posted to Lubricants' : ''));
+        toast('Service updated' + (r.stock_moves ? ' · ' + r.stock_moves + ' oil stock adjustment(s) posted' : ''));
         location.hash = '#/services/' + edit.id;
       } else {
         const r = await api('/filters/services', { method: 'POST', body: payload });
@@ -18252,6 +19282,10 @@ async function renderNewServiceForm(c, existing) {
     } catch (e) { toast(e.message, 'err'); btn.disabled = false; }
   };
   recalc();
+  if (qs('input[name=asset_id]', c).value) {
+    checkOverlaps();
+    if (!edit) resolveServiceSite();
+  }
 }
 
 async function serviceDetail(c, id) {
@@ -18260,46 +19294,79 @@ async function serviceDetail(c, id) {
   const editable = canEdit('filters');
   const cats = await api('/filters/categories').catch(() => []);
   const upk = { Good: 'green', Fair: 'amber', Bad: 'red' }[s.upkeeping] || '';
+  const isExt = s.performed_by_type === 'EXTERNAL_VENDOR';
+  const isVoid = s.status === 'VOIDED';
+  const meterStr = [s.meter_reading, s.meter_unit].filter(Boolean).join(' ');
+  const nextStr = [s.next_service_meter, s.next_service_date ? `Date ${String(s.next_service_date).slice(0, 10)}` : ''].filter(Boolean).join(' · ');
+
   c.innerHTML = `${pageHeader('Vehicle / Machinery Service Details', '<a href="#/services">← Service Records</a>')}
+    ${isVoid ? `<div class="card" style="border-left:4px solid #dc2626;background:#fef2f2;color:#991b1b;padding:10px 14px;margin-bottom:12px">
+      <b>VOIDED SERVICE RECORD</b> — ${esc(s.void_reason || 'Deleted')}${s.voided_at ? ' (' + esc(String(s.voided_at).slice(0, 16)) + ')' : ''}. Excluded from Cost Teardown &amp; active reports.
+    </div>` : ''}
     <div class="toolbar"><a class="btn sm" href="#/services">← Service Records</a><div class="spacer"></div>
+      <span class="badge ${isExt ? 'amber' : 'blue'}">${isExt ? `External: ${esc(s.vendor_name || 'Vendor')}` : 'Internal Workshop'}</span>
+      ${s.section_name ? `<span class="badge">${esc(s.section_name)}</span>` : ''}
+      ${s.project_name ? `<a class="badge" href="#/teardown?group_by=project&project_id=${s.project_id}" title="View this site in Cost Teardown">📍 ${esc(s.project_name)}</a>` : (s.site_location ? `<span class="badge">📍 ${esc(s.site_location)}</span>` : '')}
       ${s.upkeeping ? `<span class="badge ${upk}">Up-keeping: ${esc(s.upkeeping)}</span>` : ''}
-      <span class="badge amber">Cost ${money(s.computed_cost)}</span>
-      ${editable ? `<a class="btn sm primary" href="#/services/${s.id}/edit">✏️ Edit</a>` : ''}
+      <span class="badge amber">Total ${money(s.total_service_cost || s.computed_cost || s.grand_total)}</span>
+      ${editable && !isVoid ? `<a class="btn sm primary" href="#/services/${s.id}/edit">✏️ Edit</a>` : ''}
+      ${editable && !isVoid ? `<button type="button" class="btn sm danger" id="svcDetailDelete">🗑️ Delete / Void</button>` : ''}
       <a class="btn sm" href="/api/filters/services/${s.id}/print.html" target="_blank">🖨 Print</a></div>
     <div class="card"><h3 style="margin-top:0">${esc(idLabel(s) || s.vehicle_label || 'Vehicle')}</h3>
-      <p class="muted">${esc((s.service_date || '').slice(0, 10))}${s.jr_no ? ' · Request <a href="#/jobrequests/' + s.job_request_id + '"><b>' + esc(s.jr_no) + '</b></a>' : ''}${s.job_no ? ' · Job ' + esc(s.job_no) : ''}${s.service_type ? ' · type ' + esc(s.service_type) : ''}${s.site_location ? ' · ' + esc(s.site_location) : ''}${s.meter_reading ? ' · meter ' + esc(s.meter_reading) : ''}${s.next_service_meter ? ' · next ' + esc(s.next_service_meter) : ''}</p>
-      ${s.repair_details ? `<div style="white-space:pre-wrap;border:1px solid var(--border);border-radius:6px;padding:8px">${esc(s.repair_details)}</div>` : ''}</div>
+      <p class="muted">
+        <b>Date:</b> ${esc((s.service_date || '').slice(0, 10))}
+        ${s.jr_no ? ' · Request <a href="#/jobrequests/' + s.job_request_id + '"><b>' + esc(s.jr_no) + '</b></a>' : ''}
+        ${s.linked_job_no ? ' · Linked Job <span class="badge green">' + esc(s.linked_job_no) + '</span>' : (s.job_no ? ' · Job ' + esc(s.job_no) : '')}
+        ${s.invoice_no ? ' · Invoice <b>' + esc(s.invoice_no) + '</b>' : ''}
+        ${s.service_type ? ' · Type <b>' + esc(s.service_type) + '</b>' : ''}
+        ${s.site_location ? ' · Site ' + esc(s.site_location) : ''}
+        ${meterStr ? ' · Meter <b>' + esc(meterStr) + '</b>' : ''}
+        ${nextStr ? ' · Next Due: <b>' + esc(nextStr) + '</b>' : ''}
+      </p>
+      ${s.repair_details ? `<div style="white-space:pre-wrap;border:1px solid var(--border);border-radius:6px;padding:8px;margin-bottom:6px">${esc(s.repair_details)}</div>` : ''}
+      ${s.notes ? `<div class="muted" style="white-space:pre-wrap;border:1px dashed var(--border);border-radius:6px;padding:7px;font-size:12.5px"><b>Notes:</b> ${esc(s.notes)}</div>` : ''}
+    </div>
     <div class="grid" style="grid-template-columns:1fr 1fr;align-items:start">
-      <div class="card"><h3 style="margin-top:0">Oils / Lubricants <span class="muted" style="font-weight:400">(${d.oils.length})</span></h3>
+      <div class="card"><h3 style="margin-top:0">Oils / Lubricants <span class="muted" style="font-weight:400">(${d.oils.length} · ${money(s.oils_cost || 0)})</span></h3>
         ${d.oils.length ? tableWrap([{ label: 'Oil' }, { label: 'Type' }, { label: 'C/V' }, { label: 'Liters', num: true }, { label: 'Price', num: true }],
     d.oils.map((o) => `<tr><td>${esc(o.oil_name || '')}</td><td>${esc(o.oil_type || '')}</td><td>${esc(o.action_type || '')}</td><td class="num">${num(o.qty)}</td><td class="num">${o.price > 0 ? money(o.price) : '—'}</td></tr>`), { scroll: true }) : '<p class="muted">None.</p>'}</div>
-      <div class="card"><h3 style="margin-top:0">Filters <span class="muted" style="font-weight:400">(${d.filters.length})</span></h3>
+      <div class="card"><h3 style="margin-top:0">Filters <span class="muted" style="font-weight:400">(${d.filters.length} · ${money(s.filters_cost || 0)})</span></h3>
         ${d.filters.length ? tableWrap([{ label: 'Filter No' }, { label: 'Category' }, { label: 'Qty', num: true }, { label: 'X/E' }, { label: 'Price', num: true }].concat(editable ? [{ label: '' }] : []),
-      d.filters.map((f) => `<tr${(f.book_price > 0) ? '' : ' style="background:rgba(224,168,0,.06)"'}>
+      d.filters.map((f) => {
+        const effP = Number(f.price) > 0 ? Number(f.price) : Number(f.book_price) || 0;
+        return `<tr${effP > 0 ? '' : ' style="background:rgba(224,168,0,.06)"'}>
             <td><b>${esc(f.filter_no || '')}</b>${f.required_no ? `<div class="muted" style="font-size:11px">equivalent of ${esc(f.required_no)}</div>` : ''}</td><td>${esc(f.category || '')}</td><td class="num">${num(f.qty)}</td><td>${esc(f.action_type || '')}</td>
-            <td class="num">${f.book_price > 0 ? money(f.book_price) : '<span class="badge amber">no price</span>'}</td>
-            ${editable ? `<td class="num"><button class="sm ${f.book_price > 0 ? '' : 'primary'}" data-price="${esc(f.filter_no || '')}" data-cat="${esc(f.category || '')}" data-val="${f.book_price == null ? '' : f.book_price}">${f.book_price > 0 ? 'Edit' : 'Add price'}</button></td>` : ''}
-          </tr>`), { scroll: true }) : '<p class="muted">None.</p>'}</div>
+            <td class="num">${effP > 0 ? money(effP) : '<span class="badge amber">no price</span>'}</td>
+            ${editable ? `<td class="num"><button type="button" class="sm ${f.book_price > 0 ? '' : 'primary'}" data-price="${esc(f.filter_no || '')}" data-cat="${esc(f.category || '')}" data-val="${f.book_price == null ? '' : f.book_price}">${f.book_price > 0 ? 'Edit' : 'Add price'}</button></td>` : ''}
+          </tr>`;
+      }), { scroll: true }) : '<p class="muted">None.</p>'}</div>
     </div>
     <div class="card"><div class="toolbar" style="margin:0 0 8px">
         <h3 style="margin:0">Service Sheet / Documents <span class="muted" style="font-weight:400">(${(d.attachments || []).length})</span></h3>
         <div class="spacer"></div>
-        ${editable ? '<button class="sm primary" id="attachBtn">📎 Attach PDF</button><input type="file" id="attachFile" accept="application/pdf,.pdf" multiple style="display:none">' : ''}
+        ${editable ? '<button type="button" class="sm primary" id="attachBtn">📎 Attach PDF</button><input type="file" id="attachFile" accept="application/pdf,.pdf" multiple style="display:none">' : ''}
       </div>
       <div id="attachList"></div></div>
     ${renderOutsourcingServiceSectionHtml(s, d.outsourcingRequests || [])}
-    ${(d.parts && d.parts.length) ? `<div class="card"><h3 style="margin-top:0">Other Costs</h3>
+    ${(d.parts && d.parts.length) ? `<div class="card"><h3 style="margin-top:0">Consumables &amp; Other Service Costs</h3>
       ${tableWrap([{ label: 'Description' }, { label: 'Unit' }, { label: 'Rate', num: true }, { label: 'Qty', num: true }, { label: 'Amount', num: true }],
         d.parts.map((p) => `<tr><td>${esc(p.description || '')}</td><td>${esc(p.unit || '')}</td><td class="num">${money(p.rate)}</td><td class="num">${num(p.qty)}</td><td class="num">${money(p.amount)}</td></tr>`))}</div>` : ''}
     <div class="grid" style="grid-template-columns:2fr 1fr;align-items:start">
       <div></div>
-      <div class="card"><h3 style="margin-top:0">Totals</h3>
-        <div class="cost-line"><span>Parts Subtotal</span><span>${money(s.parts_subtotal)}</span></div>
-        <div class="cost-line"><span>Labour Charge (${num(s.labour_rate)}%)</span><span>${money(s.labour_charge)}</span></div>
-        <div class="cost-line"><span>Sundry (${num(s.sundry_rate)}%)</span><span>${money(s.sundry_amount)}</span></div>
-        <div class="cost-line total"><span><b>Grand Total</b></span><span><b>${money(s.grand_total || s.computed_cost)}</b></span></div>
+      <div class="card"><h3 style="margin-top:0">Cost Totals</h3>
+        <div class="cost-line"><span>Oils &amp; Lubricants</span><span>${money(s.oils_cost || 0)}</span></div>
+        <div class="cost-line"><span>Filters</span><span>${money(s.filters_cost || 0)}</span></div>
+        ${Number(s.parts_cost) > 0 ? `<div class="cost-line"><span>Consumables / Parts</span><span>${money(s.parts_cost)}</span></div>` : ''}
+        <div class="cost-line"><span>Labour Charge ${s.labour_mode === 'FIXED' ? '(Fixed)' : `(${num(s.labour_rate)}%)`}</span><span>${money(s.labour_charge)}</span></div>
+        ${Number(s.sundry_amount) > 0 ? `<div class="cost-line"><span>Sundry ${s.labour_mode === 'FIXED' ? '(Fixed)' : `(${num(s.sundry_rate)}%)`}</span><span>${money(s.sundry_amount)}</span></div>` : ''}
+        ${Number(s.external_service_charge) > 0 ? `<div class="cost-line"><span>External Vendor Charge</span><span>${money(s.external_service_charge)}</span></div>` : ''}
+        <div class="cost-line total"><span><b>Total Service Cost</b></span><span><b>${money(s.total_service_cost || s.grand_total || s.computed_cost)}</b></span></div>
       </div>
     </div>`;
+  const delBtn = qs('#svcDetailDelete', c);
+  if (delBtn) {
+    delBtn.onclick = () => openVoidServiceModal(s.id, idLabel(s) || s.vehicle_label || ('#' + s.id), () => serviceDetail(c, id));
+  }
   wireOutsourcingSection(c, { serviceRecordId: s.id, asset: s, jobNo: s.job_no || s.jr_no, site: s.site_location, onRefresh: () => serviceDetail(c, id) });
   qsa('[data-price]', c).forEach((b) => b.onclick = () => filterPriceModal(b.dataset.price, b.dataset.cat, b.dataset.val, cats, () => serviceDetail(c, id)));
 
@@ -18367,672 +19434,245 @@ const fileSize = (n) => {
   return (b / 1024 / 1024).toFixed(1) + ' MB';
 };
 
+async function editJobRequestModal(r, onDone) {
+  const projects = await withModalOpening(() => api('/projects').catch(() => []));
+  const popts = [{ value: '', label: '—' }, ...projects.map((p) => ({ value: p.id, label: p.name }))];
+  const typeOpts = [
+    { value: 'repair', label: 'Repair' },
+    { value: 'service', label: 'Service' },
+    ...(canDo('jobrequests.create_fabrication') || r.type === 'fabrication' ? [{ value: 'fabrication', label: 'Fabrication' }] : []),
+  ];
+  const isCert = r.approval_status === 'certified';
+  const fld = (...a) => `<div class="fld">${field(...a)}</div>`;
+  modal('Edit Job Request — ' + r.jr_no, `
+    ${isCert ? `<div class="card" style="background:#fef3c7;border-color:#f59e0b;padding:8px 12px;margin-bottom:10px;font-size:12.5px">
+      ⚠ Already certified${r.certified_by ? ' by <b>' + esc(r.certified_by) + '</b>' : ''}. Saving changes withdraws certification so it must be re-certified before approval.
+    </div>` : ''}
+    <div class="fgrid">
+      ${fld('JR Number', 'jr_no', { value: r.jr_no || '' })}
+      ${fld('Request Date', 'req_date', { type: 'date', value: (r.req_date || '').slice(0, 10) })}
+      ${fld('Required Date', 'required_date', { type: 'date', value: (r.required_date || '').slice(0, 10) })}
+      <div class="fld">${assetPickerHtml('Vehicle / Machine')}</div>
+      ${fld('Project', 'project_id', { type: 'select', options: popts, value: r.project_id || '' })}
+      ${fld('Type', 'type', { type: 'select', options: typeOpts, value: r.type || 'repair' })}
+      <div id="ejr-svc" style="${r.type === 'service' ? '' : 'display:none'}">${fld('Service Type', 'service_type', { placeholder: 'e.g. 5000km Service / Full Service', value: r.service_type || '' })}</div>
+      ${fld('Severity', 'severity', { type: 'select', options: [{ value: '', label: '—' }, { value: 'minor', label: 'Minor' }, { value: 'major', label: 'Major' }], value: r.severity || '' })}
+      ${fld('Priority', 'priority', { type: 'select', options: [{ value: 'normal', label: 'Normal' }, { value: 'urgent', label: 'Urgent' }], value: r.priority || 'normal' })}
+      ${fld('Meter Reading (km / hr)', 'meter_reading', { value: r.meter_reading || '' })}
+      ${fld('Driver / Operator Name', 'driver_name', { value: r.driver_name || '' })}
+      ${fld('Driver Contact No', 'contact_no', { value: r.contact_no || '' })}
+      ${fld('Requested By', 'requested_by', { value: r.requested_by || '' })}
+    </div>
+    <div style="margin-top:8px">${field('Work Requested / Description *', 'description', { type: 'textarea', value: r.description || '' })}</div>
+    <div style="margin-top:14px;display:flex;gap:8px;justify-content:flex-end">
+      <button class="sm" id="ejr-cancel" type="button">Cancel</button>
+      <button class="primary" id="ejr-save" type="button">Save Changes</button>
+    </div>`, (body, close) => {
+    wireAssetPicker(body);
+    const inp = qs('.apick-input', body);
+    const hid = qs('.apick input[type=hidden]', body);
+    if (inp && r.asset_id) {
+      inp.value = r.asset_reg || r.asset_code || '';
+      if (hid) hid.value = String(r.asset_id);
+    }
+    const typeSel = qs('[name=type]', body);
+    const svcBox = qs('#ejr-svc', body);
+    if (typeSel && svcBox) {
+      typeSel.onchange = () => { svcBox.style.display = typeSel.value === 'service' ? '' : 'none'; };
+    }
+    qs('#ejr-cancel', body).onclick = close;
+    qs('#ejr-save', body).onclick = async () => {
+      const d = formData(body);
+      if (!String(d.description || '').trim()) return toast('Description is required', 'err');
+      const payload = {
+        jr_no: d.jr_no,
+        req_date: d.req_date,
+        required_date: d.required_date || null,
+        asset_id: d.asset_id || null,
+        asset: d.asset_id ? undefined : d.asset,
+        project_id: d.project_id || null,
+        type: d.type,
+        service_type: d.type === 'service' ? d.service_type : null,
+        severity: d.severity || null,
+        priority: d.priority,
+        meter_reading: d.meter_reading,
+        driver_name: d.driver_name,
+        contact_no: d.contact_no,
+        requested_by: d.requested_by,
+        description: d.description,
+      };
+      try {
+        const res = await api('/job-requests/' + r.id, { method: 'PATCH', body: payload });
+        toast(res.recertification_required ? 'Job request updated — certification withdrawn for re-certification' : 'Job request updated');
+        close();
+        if (onDone) onDone(); else render();
+      } catch (e) { toast(e.message, 'err'); }
+    };
+  });
+}
+
 // ---- Projects
 routes.projects = async (c, params) => {
+  const openEditProject = (proj, onDone) => {
+    modal('Edit Project — ' + (proj.name || proj.code || '#' + proj.id), `
+      <div class="fgrid">
+        ${field('Code', 'code', { value: proj.code || '' })}
+        ${field('Name *', 'name', { value: proj.name || '' })}
+        ${field('Location', 'location', { value: proj.location || '' })}
+        ${field('Status', 'active', { type: 'select', value: String(proj.active === 0 ? 0 : 1), options: [{ value: '1', label: 'Active' }, { value: '0', label: 'Inactive' }] })}
+      </div>
+      <div style="margin-top:14px;display:flex;gap:8px;justify-content:flex-end">
+        <button class="sm" id="ep-cancel" type="button">Cancel</button>
+        <button class="primary" id="ep-save" type="button">Save Changes</button>
+      </div>`, (body, close) => {
+      qs('#ep-cancel', body).onclick = close;
+      qs('#ep-save', body).onclick = async () => {
+        const d = formData(body);
+        if (!String(d.name || '').trim()) return toast('Project name is required', 'err');
+        try {
+          await api('/projects/' + proj.id, {
+            method: 'PATCH',
+            body: { code: d.code, name: d.name, location: d.location, active: Number(d.active) },
+          });
+          toast('Project updated');
+          close();
+          if (onDone) onDone(); else render();
+        } catch (e) { toast(e.message, 'err'); }
+      };
+    });
+  };
+
   if (params[0]) {
-    const p = await api('/projects/' + params[0]);
-    c.innerHTML = `${pageHeader(p.project.name, '<a href="#/projects">← Projects</a>')}
+    const [p, sites] = await Promise.all([
+      api('/projects/' + params[0]),
+      api('/projects/' + params[0] + '/sites').catch(() => []),
+    ]);
+    const canManage = canDo('projects.manage');
+    const scs = p.site_cost_summary || null;
+    const histAssets = p.historical_assets || [];
+    const curAssets = p.assets || [];
+    const teardownSiteHref = `#/teardown?group_by=project&project_id=${p.project.id}&mode=year`;
+    const hdrActions = [
+      `<a class="btn sm primary" href="${teardownSiteHref}">📊 View in Cost Teardown →</a>`,
+      canManage ? '<button class="sm" id="editpr">✎ Edit Project</button>' : '',
+      '<a href="#/projects">← Projects</a>',
+    ].filter(Boolean).join(' ');
+    const isEmptyWithHistory = curAssets.length === 0 && histAssets.length > 0;
+    c.innerHTML = `${pageHeader(p.project.name, hdrActions)}
+      <p class="muted">${p.project.code ? `Code <b>${esc(p.project.code)}</b> · ` : ''}${p.project.location ? `Location <b>${esc(p.project.location)}</b> · ` : ''}Status ${p.project.active === 0 ? '<span class="badge red">Inactive</span>' : '<span class="badge green">Active</span>'}</p>
+      ${isEmptyWithHistory ? `
+        <div class="ct-site-banner amber">
+          <div>
+            <span class="ct-site-badge empty" style="margin-right:6px">Empty Site Today (0 Current)</span>
+            <b>${esc(p.project.name)}</b> currently has <b>0</b> assigned vehicles, but retains historical transaction-level costs/revenue from <b>${histAssets.length}</b> Transferred-Out vehicle${histAssets.length === 1 ? '' : 's'}.
+          </div>
+          <div class="ct-site-banner-actions">
+            <a class="btn sm primary" href="${teardownSiteHref}">📊 Inspect Historical Teardown →</a>
+          </div>
+        </div>
+      ` : ''}
       <div class="grid section">
-        <div class="card"><h3>Cost Roll-up</h3>
-          ${['labour', 'material', 'oil', 'general', 'external'].map((k) => `<div class="cost-line"><span>${k}</span><span>${money(p.cost[k])}</span></div>`).join('')}
-          <div class="cost-line total"><span>Total</span><span>${money(p.cost.total)}</span></div>
-          <a class="btn sm" style="margin-top:10px" href="/api/projects/${params[0]}/cost?format=xlsx">⬇ Monthly Excel</a></div>
-        <div class="card"><h3>Assets (${p.assets.length})</h3>${p.assets.map((a) => `<div class="cost-line"><a href="#/assets/${a.id}">${esc(a.code)}</a><span class="muted">${esc(a.type || '')}</span></div>`).join('') || '<span class="muted">none</span>'}</div>
+        ${scs ? `
+          <div class="card">
+            <h3 style="margin-top:0">Site Financial Summary (All-Time · Excl. Fuel)</h3>
+            <div class="cost-line"><span>Job Cards</span><span>${money(scs.job_cards_cost)}</span></div>
+            <div class="cost-line"><span>Direct Store Issues</span><span>${money(scs.direct_issues_cost)}</span></div>
+            <div class="cost-line"><span>Service Cost (Dedicated)</span><span class="ct-svc">${money(scs.service_cost)}</span></div>
+            <div class="cost-line"><span>Hydraulic Hose</span><span class="ct-hose">${money(scs.hose_cost)}</span></div>
+            <div class="cost-line"><span>Tyre &amp; Battery</span><span>${money(scs.tyre_battery_cost)}</span></div>
+            <div class="cost-line total"><span><b>Total Maintenance</b></span><span><b>${money(scs.total_maintenance_cost)}</b></span></div>
+            <div class="cost-line"><span>Hiring Revenue</span><span class="ct-rev"><b>${money(scs.hiring_revenue)}</b></span></div>
+            <div class="cost-line"><span><b>Net P/L (Excl. Fuel)</b></span><span class="${(scs.net_excl_fuel || 0) >= 0 ? 'ct-pos' : 'ct-neg'}"><b>${money(scs.net_excl_fuel)}</b></span></div>
+            <div class="ct-donut-fuel-sep" style="margin-top:8px">
+              <span>⛽ Separate Fuel (${num(scs.fuel_litres || 0)} L · Not Deducted)</span>
+              <span><b>${money(scs.fuel_cost_separate)}</b></span>
+            </div>
+            <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap">
+              <a class="btn sm primary" href="${teardownSiteHref}">📊 Full Site Cost Teardown</a>
+              <a class="btn sm" href="/api/projects/${params[0]}/cost?format=xlsx">⬇ Job-Card Excel</a>
+            </div>
+          </div>
+        ` : `
+          <div class="card"><h3>Cost Roll-up</h3>
+            ${['labour', 'material', 'oil', 'general', 'external'].map((k) => `<div class="cost-line"><span>${k}</span><span>${money(p.cost[k])}</span></div>`).join('')}
+            <div class="cost-line total"><span>Total</span><span>${money(p.cost.total)}</span></div>
+            <a class="btn sm" style="margin-top:10px" href="/api/projects/${params[0]}/cost?format=xlsx">⬇ Monthly Excel</a></div>
+        `}
+        <div class="card">
+          <h3 style="margin-top:0">Current Vehicles at Site (${curAssets.length})</h3>
+          <div style="max-height:280px;overflow-y:auto">
+            ${curAssets.map((a) => `<div class="cost-line"><span><a href="#/assets/${a.id}"><b>${esc(a.code)}</b></a> <span class="ct-site-badge current">Current</span></span><span class="muted">${esc(a.type || '')}</span></div>`).join('') || `<span class="muted">${histAssets.length ? '0 vehicles currently parked here (see Transferred-Out Vehicles).' : 'No vehicles assigned.'}</span>`}
+          </div>
+        </div>
+        <div class="card">
+          <h3 style="margin-top:0">Historical / Transferred-Out Vehicles (${histAssets.length})</h3>
+          <div style="max-height:280px;overflow-y:auto">
+            ${histAssets.map((a) => `
+              <div class="cost-line" style="align-items:flex-start;gap:8px">
+                <div>
+                  <a href="#/teardown?asset=${a.id}&project_id=${p.project.id}&mode=year" title="View this vehicle's historical costs at ${esc(p.project.name)}"><b>${esc(a.code)}</b></a>
+                  <span class="ct-site-badge transferred" style="margin-left:4px">↗ Transferred Out</span>
+                  <div class="muted" style="font-size:11px">Now at: <b>${esc(a.current_project_name || 'Unassigned')}</b>${a.type ? ` · ${esc(a.type)}` : ''}</div>
+                </div>
+                <a class="btn sm" href="#/teardown?asset=${a.id}&project_id=${p.project.id}&mode=year" style="white-space:nowrap">🔍 Costs</a>
+              </div>
+            `).join('') || '<span class="muted">No transferred-out vehicles with historical transactions at this site.</span>'}
+          </div>
+        </div>
+        <div class="card"><div class="toolbar" style="margin:0 0 8px"><h3 style="margin:0">Project Sites (${sites.length})</h3><div class="spacer"></div>${canManage ? '<button class="sm" id="addsite">+ Add Site</button>' : ''}</div>
+          ${sites.map((s) => `<div class="cost-line"><span>${esc(s.name)}</span><span class="muted">${esc(s.location || '')}</span></div>`).join('') || '<span class="muted">No sites added</span>'}
+        </div>
       </div>`;
+    if (qs('#editpr', c)) qs('#editpr', c).onclick = () => openEditProject(p.project, () => routes.projects(c, params));
+    if (qs('#addsite', c)) qs('#addsite', c).onclick = () => {
+      modal('Add Site to ' + (p.project.name || ''), `
+        ${field('Site Name *', 'name', { placeholder: 'e.g. Borella Yard' })}
+        ${field('Location', 'location', { placeholder: 'Optional address / area' })}
+        <div style="margin-top:14px;text-align:right"><button class="primary" id="ssave" type="button">Add Site</button></div>`, (body, close) => {
+        qs('#ssave', body).onclick = async () => {
+          const d = formData(body);
+          if (!String(d.name || '').trim()) return toast('Site name is required', 'err');
+          try {
+            await api('/projects/' + params[0] + '/sites', { method: 'POST', body: d });
+            toast('Site added');
+            close();
+            routes.projects(c, params);
+          } catch (e) { toast(e.message, 'err'); }
+        };
+      });
+    };
     return;
   }
   const list = await api('/projects');
-  c.innerHTML = `${pageHeader('Projects')}${canDo('projects.manage') ? '<div class="toolbar"><button class="primary" id="npr">+ New Project</button></div>' : ''}
-    ${tableWrap([{ label: 'Code' }, { label: 'Name' }, { label: 'Location' }, { label: 'Assets', num: true }, { label: 'This-Month Cost', num: true }],
-    list.map((p) => `<tr><td>${esc(p.code || '')}</td><td><a href="#/projects/${p.id}">${esc(p.name)}</a></td><td>${esc(p.location || '')}</td><td class="num">${p.asset_count}</td><td class="num">${money(p.month_cost)}</td></tr>`), { scroll: true })}`;
-  if (qs('#npr')) qs('#npr').onclick = () => simpleCreateModal('New Project', '/projects', [['Code', 'code'], ['Name *', 'name'], ['Location', 'location']]);
-};
-
-// ---- Alias queue (assets + mechanics) with Section Division & Missing Vehicle Allocation
-routes.aliases = async (c) => {
-  const [pending, all, assets, mPending, mechs, audit] = await Promise.all([
-    api('/aliases?resolved=0'),
-    api('/aliases?resolved=1&limit=500'),
-    api('/assets?limit=10000'),
-    api('/mechanics/aliases?resolved=0'),
-    api('/mechanics'),
-    api('/aliases/sections-audit').catch(() => ({ missingJobs: [], missingJobRequests: [], missingServices: [], missingIssues: [], missingMrn: [], counts: { jobs: 0, jobRequests: 0, services: 0, issues: 0, mrn: 0, totalMissing: 0 } })),
-  ]);
-
-  const aopts = assets.map((a) => {
-    const regPart = (a.registration && a.registration !== a.code) ? ` (${a.registration})` : '';
-    const descPart = [a.brand, a.type].filter(Boolean).join(' ');
-    return `<option value="${a.id}">${esc(a.code)}${esc(regPart)}${descPart ? ' — ' + esc(descPart) : ''}</option>`;
-  }).join('');
-  const mopts = mechs.map((m) => `<option value="${m.id}">${esc(m.name)}${m.rate ? ' (Rs ' + m.rate + '/h)' : ''}</option>`).join('');
-
-  // Local state
-  let pendingList = [...pending];
-  let missingJobs = [...(audit.missingJobs || [])];
-  let missingJobRequests = [...(audit.missingJobRequests || [])];
-  let missingServices = [...(audit.missingServices || [])];
-  let missingIssues = [...(audit.missingIssues || [])];
-  let missingMrn = [...(audit.missingMrn || [])];
-
-  let currentMainTab = 'aliases';
-  let currentSecFilter = 'all';
-  let currentAllocTab = 'jobs';
-  let vehSearchQuery = '';
-  let allocSearchQuery = '';
-
-  const secMeta = {
-    oilbook: { label: 'Oil & Fuel', icon: '🛢️', badgeCls: 'blue' },
-    stores: { label: 'Stores & Requisitions', icon: '📦', badgeCls: 'green' },
-    battery: { label: 'Tyres & Batteries', icon: '🔋', badgeCls: 'amber' },
-    daily_work: { label: 'Daily Work', icon: '🚜', badgeCls: 'violet' },
-    fleet: { label: 'Fleet Register', icon: '🚚', badgeCls: '' },
-    general: { label: 'General / Other', icon: '🏷️', badgeCls: '' },
-  };
-  const getSecBadge = (s) => {
-    const meta = secMeta[s] || secMeta.general;
-    return `<span class="badge ${meta.badgeCls}">${meta.icon} ${esc(meta.label)}</span>`;
-  };
-
-  const getSecCounts = () => {
-    const counts = { all: pendingList.length, oilbook: 0, stores: 0, battery: 0, daily_work: 0, other: 0 };
-    for (const item of pendingList) {
-      if (item.source === 'oilbook') counts.oilbook++;
-      else if (item.source === 'stores') counts.stores++;
-      else if (item.source === 'battery') counts.battery++;
-      else if (item.source === 'daily_work') counts.daily_work++;
-      else counts.other++;
-    }
-    return counts;
-  };
-  const getTotalMissing = () => missingJobs.length + missingJobRequests.length + missingServices.length + missingIssues.length + missingMrn.length;
-
-  const updateHeaderCounters = () => {
-    const sc = getSecCounts();
-    const totMis = getTotalMissing();
-    const valAliases = qs('#kpi-val-aliases', c); if (valAliases) valAliases.textContent = pendingList.length;
-    const subAliases = qs('#kpi-sub-aliases', c); if (subAliases) subAliases.textContent = `Oil ${sc.oilbook} · Stores ${sc.stores} · Tyre ${sc.battery} · Daily ${sc.daily_work}`;
-    const valJobs = qs('#kpi-val-jobs', c); if (valJobs) valJobs.textContent = missingJobs.length;
-    const valJR = qs('#kpi-val-jobrequests', c); if (valJR) valJR.textContent = missingJobRequests.length;
-    const valSvc = qs('#kpi-val-services', c); if (valSvc) valSvc.textContent = missingServices.length;
-    const valIss = qs('#kpi-val-issues', c); if (valIss) valIss.textContent = missingIssues.length;
-    const valMrn = qs('#kpi-val-mrn', c); if (valMrn) valMrn.textContent = missingMrn.length;
-
-    const tabAliases = qs('#tab-cnt-aliases', c); if (tabAliases) tabAliases.textContent = pendingList.length;
-    const tabMissing = qs('#tab-cnt-missing', c); if (tabMissing) tabMissing.textContent = totMis;
-
-    const cntSecAll = qs('#cnt-sec-all', c); if (cntSecAll) cntSecAll.textContent = sc.all;
-    const cntSecOil = qs('#cnt-sec-oilbook', c); if (cntSecOil) cntSecOil.textContent = sc.oilbook;
-    const cntSecSto = qs('#cnt-sec-stores', c); if (cntSecSto) cntSecSto.textContent = sc.stores;
-    const cntSecBat = qs('#cnt-sec-battery', c); if (cntSecBat) cntSecBat.textContent = sc.battery;
-    const cntSecDai = qs('#cnt-sec-daily', c); if (cntSecDai) cntSecDai.textContent = sc.daily_work;
-    const cntSecOth = qs('#cnt-sec-other', c); if (cntSecOth) cntSecOth.textContent = sc.other;
-
-    const cntAlJobs = qs('#cnt-alloc-jobs', c); if (cntAlJobs) cntAlJobs.textContent = missingJobs.length;
-    const cntAlJR = qs('#cnt-alloc-jobrequests', c); if (cntAlJR) cntAlJR.textContent = missingJobRequests.length;
-    const cntAlSvc = qs('#cnt-alloc-services', c); if (cntAlSvc) cntAlSvc.textContent = missingServices.length;
-    const cntAlIss = qs('#cnt-alloc-issues', c); if (cntAlIss) cntAlIss.textContent = missingIssues.length;
-    const cntAlMrn = qs('#cnt-alloc-mrn', c); if (cntAlMrn) cntAlMrn.textContent = missingMrn.length;
-  };
-
-  const sc = getSecCounts();
-  const totMis = getTotalMissing();
-
-  c.innerHTML = `${pageHeader('Resolver Queues & Vehicle Allocation', 'Divided by section: unrecognised vehicle & mechanic text, plus missing vehicle allocations across jobs, job requests, services, issues, and stores.')}
-    <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(180px, 1fr));gap:10px;margin-bottom:14px">
-      <div class="card" id="kpi-aliases" style="cursor:pointer;padding:12px;border-left:4px solid var(--primary);transition:transform .15s">
-        <div class="muted" style="font-size:11px;text-transform:uppercase;font-weight:600">Pending Vehicle Aliases</div>
-        <div style="font-size:22px;font-weight:700;margin:4px 0" id="kpi-val-aliases">${pendingList.length}</div>
-        <div class="muted" style="font-size:11px" id="kpi-sub-aliases">Oil ${sc.oilbook} · Stores ${sc.stores} · Tyre ${sc.battery} · Daily ${sc.daily_work}</div>
-      </div>
-      <div class="card" id="kpi-jobs" style="cursor:pointer;padding:12px;border-left:4px solid ${missingJobs.length ? 'var(--amber,#f2a900)' : 'var(--green,#3c7d5a)'}">
-        <div class="muted" style="font-size:11px;text-transform:uppercase;font-weight:600">Job Cards Missing Vehicle</div>
-        <div style="font-size:22px;font-weight:700;margin:4px 0;color:${missingJobs.length ? 'var(--amber,#d9822b)' : 'inherit'}" id="kpi-val-jobs">${missingJobs.length}</div>
-        <div class="muted" style="font-size:11px">${missingJobs.length ? 'Needs vehicle allocation' : 'All jobs allocated'}</div>
-      </div>
-      <div class="card" id="kpi-jobrequests" style="cursor:pointer;padding:12px;border-left:4px solid ${missingJobRequests.length ? 'var(--amber,#f2a900)' : 'var(--green,#3c7d5a)'}">
-        <div class="muted" style="font-size:11px;text-transform:uppercase;font-weight:600">Job Requests Missing Vehicle</div>
-        <div style="font-size:22px;font-weight:700;margin:4px 0;color:${missingJobRequests.length ? 'var(--amber,#d9822b)' : 'inherit'}" id="kpi-val-jobrequests">${missingJobRequests.length}</div>
-        <div class="muted" style="font-size:11px">${missingJobRequests.length ? 'Needs vehicle allocation' : 'All requests allocated'}</div>
-      </div>
-      <div class="card" id="kpi-services" style="cursor:pointer;padding:12px;border-left:4px solid ${missingServices.length ? 'var(--amber,#f2a900)' : 'var(--green,#3c7d5a)'}">
-        <div class="muted" style="font-size:11px;text-transform:uppercase;font-weight:600">Services Missing Vehicle</div>
-        <div style="font-size:22px;font-weight:700;margin:4px 0;color:${missingServices.length ? 'var(--amber,#d9822b)' : 'inherit'}" id="kpi-val-services">${missingServices.length}</div>
-        <div class="muted" style="font-size:11px">${missingServices.length ? 'Needs vehicle allocation' : 'All services allocated'}</div>
-      </div>
-      <div class="card" id="kpi-issues" style="cursor:pointer;padding:12px;border-left:4px solid ${missingIssues.length ? 'var(--amber,#f2a900)' : 'var(--green,#3c7d5a)'}">
-        <div class="muted" style="font-size:11px;text-transform:uppercase;font-weight:600">Store Issues Missing Vehicle</div>
-        <div style="font-size:22px;font-weight:700;margin:4px 0;color:${missingIssues.length ? 'var(--amber,#d9822b)' : 'inherit'}" id="kpi-val-issues">${missingIssues.length}</div>
-        <div class="muted" style="font-size:11px">${missingIssues.length ? 'Unassigned issue lines' : 'All issues allocated'}</div>
-      </div>
-      <div class="card" id="kpi-mrn" style="cursor:pointer;padding:12px;border-left:4px solid ${missingMrn.length ? 'var(--primary)' : 'var(--green,#3c7d5a)'}">
-        <div class="muted" style="font-size:11px;text-transform:uppercase;font-weight:600">MRN Requisitions</div>
-        <div style="font-size:22px;font-weight:700;margin:4px 0" id="kpi-val-mrn">${missingMrn.length}</div>
-        <div class="muted" style="font-size:11px">${missingMrn.length ? 'General / unassigned vehicle' : 'All MRNs assigned'}</div>
-      </div>
-    </div>
-
-    <div class="toolbar" style="margin:0 0 12px;gap:8px;flex-wrap:wrap">
-      <div class="pill-row" id="alias_main_tabs" style="margin:0">
-        <button class="sm primary" data-tab="aliases">🏷️ Pending Aliases (<span id="tab-cnt-aliases">${pendingList.length}</span>)</button>
-        <button class="sm" data-tab="missing">⚠️ Missing Vehicle Allocations (<span id="tab-cnt-missing">${totMis}</span>)</button>
-        <button class="sm" data-tab="mechanics">👨‍🔧 Mechanic Names (${mPending.length})</button>
-        <button class="sm" data-tab="resolved">📜 Resolved History &amp; Rates</button>
-      </div>
-    </div>
-
-    <!-- Tab 1: Pending Vehicle Aliases Divided by Section -->
-    <div id="pane_aliases" class="card section">
-      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:10px">
-        <div class="pill-row" id="alias_sec_filters" style="margin:0">
-          <button class="sm primary" data-sec="all">All Sections (<span id="cnt-sec-all">${sc.all}</span>)</button>
-          <button class="sm" data-sec="oilbook">🛢️ Oil &amp; Fuel (<span id="cnt-sec-oilbook">${sc.oilbook}</span>)</button>
-          <button class="sm" data-sec="stores">📦 Stores (<span id="cnt-sec-stores">${sc.stores}</span>)</button>
-          <button class="sm" data-sec="battery">🔋 Tyres &amp; Battery (<span id="cnt-sec-battery">${sc.battery}</span>)</button>
-          <button class="sm" data-sec="daily_work">🚜 Daily Work (<span id="cnt-sec-daily">${sc.daily_work}</span>)</button>
-          ${sc.other ? `<button class="sm" data-sec="other">Other (<span id="cnt-sec-other">${sc.other}</span>)</button>` : ''}
-        </div>
-        <input id="alias_veh_filter" type="search" placeholder="Search text or section…" style="max-width:240px;margin:0;font-size:12px;padding:4px 8px">
-      </div>
-      <div id="alias_veh_table_wrap"></div>
-    </div>
-
-    <!-- Tab 2: Missing Vehicle Allocations Across Sections -->
-    <div id="pane_missing" class="card section" style="display:none">
-      <p class="muted" style="margin-top:0;font-size:12px">Records where vehicle was not specified upon entry. Assigning a vehicle here directly links costs, stock moves, and workshop logs to the selected vehicle register.</p>
-      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:10px">
-        <div class="pill-row" id="alloc_sub_tabs" style="margin:0">
-          <button class="sm primary" data-alloc="jobs">🔧 Job Cards (<span id="cnt-alloc-jobs">${missingJobs.length}</span>)</button>
-          <button class="sm" data-alloc="jobrequests">📋 Job Requests (<span id="cnt-alloc-jobrequests">${missingJobRequests.length}</span>)</button>
-          <button class="sm" data-alloc="services">⚙️ Service Records (<span id="cnt-alloc-services">${missingServices.length}</span>)</button>
-          <button class="sm" data-alloc="issues">📦 Store Issues (<span id="cnt-alloc-issues">${missingIssues.length}</span>)</button>
-          <button class="sm" data-alloc="mrn">📄 Material Requisitions (<span id="cnt-alloc-mrn">${missingMrn.length}</span>)</button>
-        </div>
-        <input id="alloc_filter" type="search" placeholder="Search records…" style="max-width:240px;margin:0;font-size:12px;padding:4px 8px">
-      </div>
-      <div id="alloc_table_wrap"></div>
-    </div>
-
-    <!-- Tab 3: Mechanic Aliases -->
-    <div id="pane_mechanics" class="card section" style="display:none">
-      <h3 style="margin-top:0">Mechanic names — pending link (${mPending.length})</h3>
-      ${mPending.length ? tableWrap([
-        { label: 'Raw Text' },
-        { label: 'Hits', num: true, width: '70px' },
-        { label: 'Source', width: '110px' },
-        { label: 'Link to Mechanic', width: '340px' }
-      ],
-      mPending.map((a) => `<tr><td>${esc(a.raw_text)}</td><td class="num">${a.hit_count}</td><td>${esc(a.source || '')}</td>
-          <td style="white-space:nowrap">${(canDo('aliases.mechanic.resolve') || isAdmin()) ? `<select data-malias="${a.id}" style="width:auto;display:inline-block;max-width:260px"><option value="">— pick —</option>${mopts}</select> <button class="sm primary" data-mlink="${a.id}" style="margin-left:6px">Link</button>` : '<span class="muted">read-only</span>'}</td></tr>`), { fit: true }) : '<span class="muted">Queue empty — every mechanic name resolves.</span>'}
-    </div>
-
-    <!-- Tab 4: Resolved History & Rates -->
-    <div id="pane_resolved" style="display:none">
-      <div class="grid">
-        <div class="card"><h3>Resolved vehicle aliases (${all.length})</h3>
-          ${tableWrap([{ label: 'Raw Text' }, { label: 'Asset' }, { label: 'Hits', num: true }], all.map((a) => `<tr><td>${esc(a.raw_text)}</td><td>${esc(a.asset_code || '')}</td><td class="num">${a.hit_count}</td></tr>`), { scroll: true })}</div>
-        <div class="card"><h3>Mechanics &amp; rates</h3>
-          ${tableWrap([{ label: 'Mechanic' }, { label: 'Rate/h', num: true }], mechs.map((m) => `<tr><td>${esc(m.name)}</td><td class="num">${m.rate == null ? '<span class="badge amber">no rate</span>' : money(m.rate)}</td></tr>`), { scroll: true })}</div>
-      </div>
-    </div>`;
-
-  const canResolve = canDo('aliases.vehicle.resolve') || isAdmin();
-
-  const renderAliasesTable = () => {
-    const wrap = qs('#alias_veh_table_wrap', c);
-    if (!wrap) return;
-    let filtered = pendingList;
-    if (currentSecFilter !== 'all') {
-      if (currentSecFilter === 'other') {
-        filtered = filtered.filter((a) => !['oilbook', 'stores', 'battery', 'daily_work'].includes(a.source));
-      } else {
-        filtered = filtered.filter((a) => a.source === currentSecFilter);
-      }
-    }
-    if (vehSearchQuery) {
-      filtered = filtered.filter((a) =>
-        (a.raw_text && a.raw_text.toLowerCase().includes(vehSearchQuery)) ||
-        (a.source && a.source.toLowerCase().includes(vehSearchQuery))
-      );
-    }
-
-    if (!filtered.length) {
-      wrap.innerHTML = `<div class="muted" style="text-align:center;padding:24px">No pending aliases found${currentSecFilter !== 'all' ? ' for ' + esc(secMeta[currentSecFilter]?.label || currentSecFilter) : ''}.</div>`;
-      return;
-    }
-
-    wrap.innerHTML = tableWrap([
-      { label: 'Raw Unrecognised Text', cls: 'desc-col', width: '220px' },
-      { label: 'Link to Registered Asset', width: '290px' },
-      { label: 'Section / Source', width: '150px' },
-      { label: 'Hits', num: true, width: '70px' }
+  const canManage = canDo('projects.manage');
+  c.innerHTML = `${pageHeader('Projects')}${canManage ? '<div class="toolbar"><button class="primary" id="npr">+ New Project</button></div>' : ''}
+    ${tableWrap([
+      { label: 'Code' }, { label: 'Name' }, { label: 'Location' }, { label: 'Status' },
+      { label: 'Assets', num: true }, { label: 'This-Month Cost', num: true },
+      ...(canManage ? [{ label: 'Actions' }] : []),
     ],
-    filtered.map((a) => `<tr data-alias-row="${a.id}">
-      <td class="desc-col"><b>${esc(a.raw_text)}</b></td>
-      <td style="white-space:nowrap">
-        ${canResolve ? `
-          <div style="display:flex;align-items:center;gap:6px">
-            <select data-alias="${a.id}" style="width:190px;max-width:210px;font-size:12px;padding:3px 6px;margin:0">
-              <option value="">— pick asset —</option>${aopts}
-            </select>
-            <button class="sm primary" data-link="${a.id}" style="padding:3px 10px;font-size:12px;flex-shrink:0">Link</button>
-            ${isAdmin() ? `<button class="sm" data-del-alias="${a.id}" style="padding:3px 6px;font-size:12px;flex-shrink:0" title="Ignore / Delete raw alias">✕</button>` : ''}
-          </div>
-        ` : '<span class="muted">read-only</span>'}
-      </td>
-      <td>${getSecBadge(a.source)}</td>
-      <td class="num">${a.hit_count}</td>
-    </tr>`), { fit: true, scroll: true });
-
-    qsa('[data-link]', wrap).forEach((b) => {
-      b.onclick = async () => {
-        const id = b.dataset.link;
-        const sel = qs(`[data-alias="${id}"]`, wrap);
-        if (!sel || !sel.value) return toast('Pick an asset first', 'err');
-        try {
-          await api(`/aliases/${id}/link`, { method: 'POST', body: { asset_id: sel.value } });
-          toast('Linked asset & cascaded to matching records', 'ok');
-          pendingList = pendingList.filter((x) => String(x.id) !== String(id));
-          updateHeaderCounters();
-          renderAliasesTable();
-        } catch (e) { toast(e.message, 'err'); }
+    list.map((p) => `<tr>
+      <td>${p.code ? esc(p.code) : '<span class="muted">—</span>'}</td>
+      <td><a href="#/projects/${p.id}">${esc(p.name)}</a></td>
+      <td>${p.location ? esc(p.location) : '<span class="muted">—</span>'}</td>
+      <td>${p.active === 0 ? '<span class="badge red">Inactive</span>' : '<span class="badge green">Active</span>'}</td>
+      <td class="num">${p.asset_count}</td>
+      <td class="num">${money(p.month_cost)}</td>
+      ${canManage ? `<td><button class="sm" data-editpr="${p.id}">✎ Edit</button></td>` : ''}
+    </tr>`), { scroll: true })}`;
+  if (qs('#npr', c)) qs('#npr', c).onclick = () => simpleCreateModal('New Project', '/projects', [['Code', 'code'], ['Name *', 'name'], ['Location', 'location']]);
+  if (canManage) {
+    const byId = new Map(list.map((p) => [String(p.id), p]));
+    qsa('[data-editpr]', c).forEach((btn) => {
+      btn.onclick = () => {
+        const proj = byId.get(btn.dataset.editpr);
+        if (proj) openEditProject(proj, () => routes.projects(c, []));
       };
     });
-
-    qsa('[data-del-alias]', wrap).forEach((b) => {
-      b.onclick = async () => {
-        const id = b.dataset.delAlias;
-        if (!confirm('Remove this unrecognized text entry from the alias queue?')) return;
-        try {
-          await api(`/aliases/${id}`, { method: 'DELETE' });
-          toast('Alias removed', 'ok');
-          pendingList = pendingList.filter((x) => String(x.id) !== String(id));
-          updateHeaderCounters();
-          renderAliasesTable();
-        } catch (e) { toast(e.message, 'err'); }
-      };
-    });
-  };
-
-  const renderAllocTable = () => {
-    const wrap = qs('#alloc_table_wrap', c);
-    if (!wrap) return;
-
-    if (currentAllocTab === 'jobs') {
-      let list = missingJobs;
-      if (allocSearchQuery) {
-        list = list.filter((j) =>
-          (j.job_no && j.job_no.toLowerCase().includes(allocSearchQuery)) ||
-          (j.description && j.description.toLowerCase().includes(allocSearchQuery)) ||
-          (j.workshop_name && j.workshop_name.toLowerCase().includes(allocSearchQuery))
-        );
-      }
-      if (!list.length) {
-        wrap.innerHTML = '<div class="muted" style="text-align:center;padding:24px">All job cards have vehicles allocated! No unassigned jobs found.</div>';
-        return;
-      }
-      wrap.innerHTML = tableWrap([
-        { label: 'Job Card', width: '130px' },
-        { label: 'Allocate Vehicle', width: '280px' },
-        { label: 'Date', width: '95px' },
-        { label: 'Workshop', width: '150px' },
-        { label: 'Type', width: '80px' },
-        { label: 'Description / Task', cls: 'desc-col' }
-      ],
-      list.map((j) => `<tr data-job-row="${j.id}">
-        <td><a href="#/jobs/${j.id}"><b>${esc(j.job_no)}</b></a></td>
-        <td style="white-space:nowrap">
-          ${canResolve ? `
-            <div style="display:flex;align-items:center;gap:6px">
-              <select data-job-sel="${j.id}" style="width:190px;max-width:210px;font-size:12px;padding:3px 6px;margin:0">
-                <option value="">— pick vehicle —</option>${aopts}
-              </select>
-              <button class="sm primary" data-job-btn="${j.id}" style="padding:3px 10px;font-size:12px;flex-shrink:0">Allocate</button>
-            </div>
-          ` : '<span class="muted">read-only</span>'}
-        </td>
-        <td>${esc(j.requested_at ? j.requested_at.slice(0, 10) : '-')}</td>
-        <td style="font-size:12px;white-space:normal;max-width:150px;line-height:1.3">${esc(j.workshop_name)}</td>
-        <td><span class="badge ${j.type === 'repair' ? 'amber' : 'blue'}">${esc(j.type || 'job')}</span></td>
-        <td class="desc-col">${esc(j.description || '-')}</td>
-      </tr>`), { fit: true, scroll: true });
-
-      qsa('[data-job-btn]', wrap).forEach((btn) => {
-        btn.onclick = async () => {
-          const id = btn.dataset.jobBtn;
-          const sel = qs(`[data-job-sel="${id}"]`, wrap);
-          if (!sel || !sel.value) return toast('Pick an asset first', 'err');
-          try {
-            await api('/aliases/allocate-job', { method: 'POST', body: { job_id: id, asset_id: sel.value } });
-            toast('Vehicle allocated to Job Card', 'ok');
-            missingJobs = missingJobs.filter((x) => String(x.id) !== String(id));
-            updateHeaderCounters();
-            renderAllocTable();
-          } catch (e) { toast(e.message, 'err'); }
-        };
-      });
-
-    } else if (currentAllocTab === 'jobrequests') {
-      let list = missingJobRequests;
-      if (allocSearchQuery) {
-        list = list.filter((r) =>
-          (r.jr_no && r.jr_no.toLowerCase().includes(allocSearchQuery)) ||
-          (r.description && r.description.toLowerCase().includes(allocSearchQuery)) ||
-          (r.requested_by && r.requested_by.toLowerCase().includes(allocSearchQuery)) ||
-          (r.workshop_name && r.workshop_name.toLowerCase().includes(allocSearchQuery))
-        );
-      }
-      if (!list.length) {
-        wrap.innerHTML = '<div class="muted" style="text-align:center;padding:24px">All job requests have vehicles allocated! No unassigned job requests found.</div>';
-        return;
-      }
-      wrap.innerHTML = tableWrap([
-        { label: 'Job Request', width: '130px' },
-        { label: 'Allocate Vehicle', width: '280px' },
-        { label: 'Date', width: '95px' },
-        { label: 'Workshop', width: '150px' },
-        { label: 'Status', width: '90px' },
-        { label: 'Requested By', width: '120px' },
-        { label: 'Work Description', cls: 'desc-col' }
-      ],
-      list.map((r) => `<tr data-jr-row="${r.id}">
-        <td><a href="#/jobrequests/${r.id}"><b>${esc(r.jr_no)}</b></a></td>
-        <td style="white-space:nowrap">
-          ${canResolve ? `
-            <div style="display:flex;align-items:center;gap:6px">
-              <select data-jr-sel="${r.id}" style="width:190px;max-width:210px;font-size:12px;padding:3px 6px;margin:0">
-                <option value="">— pick vehicle —</option>${aopts}
-              </select>
-              <button class="sm primary" data-jr-btn="${r.id}" style="padding:3px 10px;font-size:12px;flex-shrink:0">Allocate</button>
-            </div>
-          ` : '<span class="muted">read-only</span>'}
-        </td>
-        <td>${esc(r.req_date ? r.req_date.slice(0, 10) : '-')}</td>
-        <td style="font-size:12px;white-space:normal;max-width:150px;line-height:1.3">${esc(r.workshop_name)}</td>
-        <td><span class="badge ${r.approval_status === 'approved' ? 'green' : (r.approval_status === 'rejected' ? 'red' : 'amber')}">${esc(r.approval_status || 'requested')}</span></td>
-        <td>${esc(r.requested_by || '-')}</td>
-        <td class="desc-col">${esc(r.description || '-')}</td>
-      </tr>`), { fit: true, scroll: true });
-
-      qsa('[data-jr-btn]', wrap).forEach((btn) => {
-        btn.onclick = async () => {
-          const id = btn.dataset.jrBtn;
-          const sel = qs(`[data-jr-sel="${id}"]`, wrap);
-          if (!sel || !sel.value) return toast('Pick an asset first', 'err');
-          try {
-            await api('/aliases/allocate-job-request', { method: 'POST', body: { job_request_id: id, asset_id: sel.value } });
-            toast('Vehicle allocated to Job Request', 'ok');
-            missingJobRequests = missingJobRequests.filter((x) => String(x.id) !== String(id));
-            updateHeaderCounters();
-            renderAllocTable();
-          } catch (e) { toast(e.message, 'err'); }
-        };
-      });
-
-    } else if (currentAllocTab === 'services') {
-      let list = missingServices;
-      if (allocSearchQuery) {
-        list = list.filter((s) =>
-          (s.vehicle_label && s.vehicle_label.toLowerCase().includes(allocSearchQuery)) ||
-          (s.repair_details && s.repair_details.toLowerCase().includes(allocSearchQuery)) ||
-          (s.site_location && s.site_location.toLowerCase().includes(allocSearchQuery))
-        );
-      }
-      if (!list.length) {
-        wrap.innerHTML = '<div class="muted" style="text-align:center;padding:24px">All service records have vehicles allocated! No unassigned services found.</div>';
-        return;
-      }
-      wrap.innerHTML = tableWrap([
-        { label: 'Service Date', width: '100px' },
-        { label: 'Allocate Vehicle', width: '280px' },
-        { label: 'Recorded Label', width: '120px' },
-        { label: 'Site / Location', width: '130px' },
-        { label: 'Repair Details', cls: 'desc-col' },
-        { label: 'Total (Rs)', num: true, width: '100px' }
-      ],
-      list.map((s) => `<tr data-svc-row="${s.id}">
-        <td>${esc(s.service_date || '-')}</td>
-        <td style="white-space:nowrap">
-          ${canResolve ? `
-            <div style="display:flex;align-items:center;gap:6px">
-              <select data-svc-sel="${s.id}" style="width:190px;max-width:210px;font-size:12px;padding:3px 6px;margin:0">
-                <option value="">— pick vehicle —</option>${aopts}
-              </select>
-              <button class="sm primary" data-svc-btn="${s.id}" style="padding:3px 10px;font-size:12px;flex-shrink:0">Allocate</button>
-            </div>
-          ` : '<span class="muted">read-only</span>'}
-        </td>
-        <td><code>${esc(s.vehicle_label || '(blank)')}</code></td>
-        <td style="font-size:12px;white-space:normal;max-width:130px">${esc(s.site_location || '-')}</td>
-        <td class="desc-col">${esc(s.repair_details || '-')}</td>
-        <td class="num">${money(s.grand_total || 0)}</td>
-      </tr>`), { fit: true, scroll: true });
-
-      qsa('[data-svc-btn]', wrap).forEach((btn) => {
-        btn.onclick = async () => {
-          const id = btn.dataset.svcBtn;
-          const sel = qs(`[data-svc-sel="${id}"]`, wrap);
-          if (!sel || !sel.value) return toast('Pick an asset first', 'err');
-          try {
-            await api('/aliases/allocate-service', { method: 'POST', body: { service_id: id, asset_id: sel.value } });
-            toast('Vehicle allocated to Service record', 'ok');
-            missingServices = missingServices.filter((x) => String(x.id) !== String(id));
-            updateHeaderCounters();
-            renderAllocTable();
-          } catch (e) { toast(e.message, 'err'); }
-        };
-      });
-
-    } else if (currentAllocTab === 'issues') {
-      let list = missingIssues;
-      if (allocSearchQuery) {
-        list = list.filter((i) =>
-          (i.min_no && i.min_no.toLowerCase().includes(allocSearchQuery)) ||
-          (i.description && i.description.toLowerCase().includes(allocSearchQuery)) ||
-          (i.purpose && i.purpose.toLowerCase().includes(allocSearchQuery))
-        );
-      }
-      if (!list.length) {
-        wrap.innerHTML = '<div class="muted" style="text-align:center;padding:24px">All store issues have vehicles allocated! No unassigned issue lines found.</div>';
-        return;
-      }
-      wrap.innerHTML = tableWrap([
-        { label: 'Issue Date', width: '100px' },
-        { label: 'MIN No', width: '130px' },
-        { label: 'Allocate Vehicle', width: '280px' },
-        { label: 'Item / Spares Description', cls: 'desc-col' },
-        { label: 'Qty', num: true, width: '70px' },
-        { label: 'Purpose / Job', cls: 'desc-col' },
-        { label: 'Store', width: '140px' }
-      ],
-      list.map((i) => `<tr data-issue-row="${i.id}">
-        <td>${esc(i.issue_date || '-')}</td>
-        <td><b>${esc(i.min_no || '-')}</b></td>
-        <td style="white-space:nowrap">
-          ${canResolve ? `
-            <div style="display:flex;align-items:center;gap:6px">
-              <select data-issue-sel="${i.id}" style="width:190px;max-width:210px;font-size:12px;padding:3px 6px;margin:0">
-                <option value="">— pick vehicle —</option>${aopts}
-              </select>
-              <button class="sm primary" data-issue-btn="${i.id}" style="padding:3px 10px;font-size:12px;flex-shrink:0">Allocate</button>
-            </div>
-          ` : '<span class="muted">read-only</span>'}
-        </td>
-        <td class="desc-col">${esc(i.description || '-')}</td>
-        <td class="num">${i.qty} ${esc(i.unit || '')}</td>
-        <td class="desc-col">${esc(i.purpose || '-')}</td>
-        <td style="font-size:12px;white-space:normal;max-width:140px">${esc(i.store_name)}</td>
-      </tr>`), { fit: true, scroll: true });
-
-      qsa('[data-issue-btn]', wrap).forEach((btn) => {
-        btn.onclick = async () => {
-          const id = btn.dataset.issueBtn;
-          const sel = qs(`[data-issue-sel="${id}"]`, wrap);
-          if (!sel || !sel.value) return toast('Pick an asset first', 'err');
-          try {
-            await api('/aliases/allocate-issue', { method: 'POST', body: { issue_id: id, asset_id: sel.value } });
-            toast('Vehicle allocated to Store Issue', 'ok');
-            missingIssues = missingIssues.filter((x) => String(x.id) !== String(id));
-            updateHeaderCounters();
-            renderAllocTable();
-          } catch (e) { toast(e.message, 'err'); }
-        };
-      });
-
-    } else if (currentAllocTab === 'mrn') {
-      let list = missingMrn;
-      if (allocSearchQuery) {
-        list = list.filter((m) =>
-          (m.mrn_no && m.mrn_no.toLowerCase().includes(allocSearchQuery)) ||
-          (m.purpose && m.purpose.toLowerCase().includes(allocSearchQuery)) ||
-          (m.requested_by && m.requested_by.toLowerCase().includes(allocSearchQuery))
-        );
-      }
-      if (!list.length) {
-        wrap.innerHTML = '<div class="muted" style="text-align:center;padding:24px">All MRNs have vehicles allocated!</div>';
-        return;
-      }
-      wrap.innerHTML = tableWrap([
-        { label: 'MRN No', width: '110px' },
-        { label: 'Allocate Vehicle', width: '280px' },
-        { label: 'Date', width: '95px' },
-        { label: 'Requested By', width: '120px' },
-        { label: 'Purpose / Notes', cls: 'desc-col' },
-        { label: 'Workshop', width: '150px' },
-        { label: 'Status', width: '80px' }
-      ],
-      list.map((m) => `<tr data-mrn-row="${m.id}">
-        <td><a href="#/stores/mrn/${m.id}"><b>${esc(m.mrn_no || m.id)}</b></a></td>
-        <td style="white-space:nowrap">
-          ${canResolve ? `
-            <div style="display:flex;align-items:center;gap:6px">
-              <select data-mrn-sel="${m.id}" style="width:190px;max-width:210px;font-size:12px;padding:3px 6px;margin:0">
-                <option value="">— pick vehicle —</option>${aopts}
-              </select>
-              <button class="sm primary" data-mrn-btn="${m.id}" style="padding:3px 10px;font-size:12px;flex-shrink:0">Allocate</button>
-            </div>
-          ` : '<span class="muted">read-only</span>'}
-        </td>
-        <td>${esc(m.req_date || '-')}</td>
-        <td>${esc(m.requested_by || '-')}</td>
-        <td class="desc-col">${esc(m.purpose || '-')}</td>
-        <td style="font-size:12px;white-space:normal;max-width:150px">${esc(m.workshop_name)}</td>
-        <td><span class="badge ${m.status === 'open' ? 'blue' : ''}">${esc(m.status || '')}</span></td>
-      </tr>`), { fit: true, scroll: true });
-
-      qsa('[data-mrn-btn]', wrap).forEach((btn) => {
-        btn.onclick = async () => {
-          const id = btn.dataset.mrnBtn;
-          const sel = qs(`[data-mrn-sel="${id}"]`, wrap);
-          if (!sel || !sel.value) return toast('Pick an asset first', 'err');
-          try {
-            await api('/aliases/allocate-mrn', { method: 'POST', body: { mrn_id: id, asset_id: sel.value } });
-            toast('Vehicle allocated to MRN', 'ok');
-            missingMrn = missingMrn.filter((x) => String(x.id) !== String(id));
-            updateHeaderCounters();
-            renderAllocTable();
-          } catch (e) { toast(e.message, 'err'); }
-        };
-      });
-    }
-  };
-
-  const switchMainTab = (tab) => {
-    currentMainTab = tab;
-    qsa('#alias_main_tabs button', c).forEach((b) => b.classList.toggle('primary', b.dataset.tab === tab));
-    const pAliases = qs('#pane_aliases', c); if (pAliases) pAliases.style.display = tab === 'aliases' ? '' : 'none';
-    const pMissing = qs('#pane_missing', c); if (pMissing) pMissing.style.display = tab === 'missing' ? '' : 'none';
-    const pMechs = qs('#pane_mechanics', c); if (pMechs) pMechs.style.display = tab === 'mechanics' ? '' : 'none';
-    const pResolved = qs('#pane_resolved', c); if (pResolved) pResolved.style.display = tab === 'resolved' ? '' : 'none';
-    if (tab === 'aliases') renderAliasesTable();
-    if (tab === 'missing') renderAllocTable();
-  };
-
-  qsa('#alias_main_tabs button', c).forEach((b) => {
-    b.onclick = () => switchMainTab(b.dataset.tab);
-  });
-
-  const kpiAliases = qs('#kpi-aliases', c);
-  if (kpiAliases) kpiAliases.onclick = () => switchMainTab('aliases');
-  const kpiJobs = qs('#kpi-jobs', c);
-  if (kpiJobs) kpiJobs.onclick = () => {
-    switchMainTab('missing');
-    currentAllocTab = 'jobs';
-    qsa('#alloc_sub_tabs button', c).forEach((b) => b.classList.toggle('primary', b.dataset.alloc === 'jobs'));
-    renderAllocTable();
-  };
-  const kpiJR = qs('#kpi-jobrequests', c);
-  if (kpiJR) kpiJR.onclick = () => {
-    switchMainTab('missing');
-    currentAllocTab = 'jobrequests';
-    qsa('#alloc_sub_tabs button', c).forEach((b) => b.classList.toggle('primary', b.dataset.alloc === 'jobrequests'));
-    renderAllocTable();
-  };
-  const kpiSvc = qs('#kpi-services', c);
-  if (kpiSvc) kpiSvc.onclick = () => {
-    switchMainTab('missing');
-    currentAllocTab = 'services';
-    qsa('#alloc_sub_tabs button', c).forEach((b) => b.classList.toggle('primary', b.dataset.alloc === 'services'));
-    renderAllocTable();
-  };
-  const kpiIss = qs('#kpi-issues', c);
-  if (kpiIss) kpiIss.onclick = () => {
-    switchMainTab('missing');
-    currentAllocTab = 'issues';
-    qsa('#alloc_sub_tabs button', c).forEach((b) => b.classList.toggle('primary', b.dataset.alloc === 'issues'));
-    renderAllocTable();
-  };
-  const kpiMrn = qs('#kpi-mrn', c);
-  if (kpiMrn) kpiMrn.onclick = () => {
-    switchMainTab('missing');
-    currentAllocTab = 'mrn';
-    qsa('#alloc_sub_tabs button', c).forEach((b) => b.classList.toggle('primary', b.dataset.alloc === 'mrn'));
-    renderAllocTable();
-  };
-
-  qsa('#alias_sec_filters button', c).forEach((b) => {
-    b.onclick = () => {
-      currentSecFilter = b.dataset.sec;
-      qsa('#alias_sec_filters button', c).forEach((btn) => btn.classList.toggle('primary', btn.dataset.sec === currentSecFilter));
-      renderAliasesTable();
-    };
-  });
-
-  qsa('#alloc_sub_tabs button', c).forEach((b) => {
-    b.onclick = () => {
-      currentAllocTab = b.dataset.alloc;
-      qsa('#alloc_sub_tabs button', c).forEach((btn) => btn.classList.toggle('primary', btn.dataset.alloc === currentAllocTab));
-      renderAllocTable();
-    };
-  });
-
-  const vehFilterInp = qs('#alias_veh_filter', c);
-  if (vehFilterInp) {
-    vehFilterInp.oninput = (e) => {
-      vehSearchQuery = e.target.value.toLowerCase().trim();
-      renderAliasesTable();
-    };
   }
-  const allocFilterInp = qs('#alloc_filter', c);
-  if (allocFilterInp) {
-    allocFilterInp.oninput = (e) => {
-      allocSearchQuery = e.target.value.toLowerCase().trim();
-      renderAllocTable();
-    };
-  }
-
-  qsa('[data-mlink]', c).forEach((b) => b.onclick = async () => {
-    const sel = qs(`[data-malias="${b.dataset.mlink}"]`, c);
-    if (!sel || !sel.value) return toast('Pick a mechanic', 'err');
-    try {
-      await api(`/mechanics/aliases/${b.dataset.mlink}/link`, { method: 'POST', body: { mechanic_id: sel.value } });
-      toast('Linked mechanic', 'ok');
-      routes.aliases(c);
-    } catch (e) { toast(e.message, 'err'); }
-  });
-
-  renderAliasesTable();
-  renderAllocTable();
 };
+
+// Extracted to public/modules/asset_aliases.js
 
 // ---- Reports
 // ---- Monthly Cost Report — manual inputs editor (Tyre/Battery/Fuel/Other/Staff salaries)
@@ -19077,7 +19717,7 @@ async function openMonthlyInputs(year, month, onSaved) {
       <button class="primary sm" id="mri-save">Save all &amp; close</button>
     </div>`, (body) => {
     const grid = qs('#mri-grid', body);
-    const close = () => bg.remove();
+    const close = () => { bg.remove(); scheduleDeferredLiveRefresh(); };
     const paintTabs = () => qsa('#mri-tabs button', body).forEach((b) => b.classList.toggle('primary', b.dataset.k === active));
     const cellHtml = (r, cd) => {
       if (cd[2] === 'ro') return `<td style="padding:3px 6px;color:#555;white-space:nowrap">${esc(r[cd[0]] ?? '')}</td>`;
@@ -19276,7 +19916,7 @@ async function openRepairSectionsReconciler(year, month, onSync) {
           { label: 'External (Rs)', num: true, width: '95px' },
           { label: 'Total (Rs)', num: true, width: '110px' }
         ], rows.map(r => `<tr>
-          <td><a href="#/jobcards/${esc(r.id || '')}" style="font-weight:600">Job ${esc(r.job_no || '')}</a></td>
+          <td><a href="#/jobs/${esc(r.id || '')}" style="font-weight:600">Job ${esc(r.job_no || '')}</a></td>
           <td><b>${esc(r.vehicle || '')}</b></td>
           <td>${esc(String(r.completed_at || '').slice(0, 10))}</td>
           <td class="desc-col">${esc(r.description || '')}</td>
@@ -19302,7 +19942,7 @@ async function openRepairSectionsReconciler(year, month, onSync) {
           { label: 'Month Oil (Rs)', num: true, width: '100px' },
           { label: 'Month Total (Rs)', num: true, width: '120px' }
         ], rows.map(r => `<tr>
-          <td><a href="#/jobcards/${esc(r.id || '')}" style="font-weight:600">Job ${esc(r.job_no || '')}</a></td>
+          <td><a href="#/jobs/${esc(r.id || '')}" style="font-weight:600">Job ${esc(r.job_no || '')}</a></td>
           <td><b>${esc(r.vehicle || '')}</b></td>
           <td><span class="badge ${r.status === 'in_progress' ? 'amber' : 'gray'}">${esc(r.status || '')}</span></td>
           <td class="desc-col">${esc(r.description || '')}</td>
@@ -19420,8 +20060,8 @@ routes.purchasing = async (c) => {
   c.innerHTML = pageHeader('Procurement & Purchasing',
     'What has been approved and needs to be bought. Workshop urgency ranks priority; both Head Office and Local buyers can reassign channels.') + `
     <div class="tabs" style="margin:0 0 12px 0">
-      <button class="${tab === 'monitor' ? 'active' : ''}" onclick="location.hash='#/purchasing?tab=monitor'">📊 Monitor Cockpit</button>
-      <button class="${tab !== 'monitor' ? 'active' : ''}" onclick="location.hash='#/purchasing?tab=to_buy'">📋 Work Queues</button>
+      <button class="${tab === 'monitor' ? 'active' : ''}" data-nav="#/purchasing?tab=monitor">📊 Monitor Cockpit</button>
+      <button class="${tab !== 'monitor' ? 'active' : ''}" data-nav="#/purchasing?tab=to_buy">📋 Work Queues</button>
     </div>
     <div id="pu-content"></div>`;
 
@@ -19599,7 +20239,7 @@ async function purchasingQueue(body, sp) {
             <div style="font-size:11px;margin-top:3px;display:flex;align-items:center;gap:3px">
               <span class="muted" title="Receiving Destination Store">📍</span>
               <span class="mono" style="font-size:10.5px" title="${esc(r.target_store_name || '')}">${esc(r.target_store_code || (r.purchase_source === 'head_office' ? 'MAIN-STORES' : 'MAIN-WORKSHOP'))}</span>
-              ${cur.tab !== 'bought' ? `<a href="javascript:void(0)" data-dest="${r.id}" data-cur-store="${r.target_store_location_id || ''}" style="font-size:11px;text-decoration:none;margin-left:2px" title="Change delivery destination store">✎</a>` : ''}
+              ${cur.tab !== 'bought' ? `<a href="#" data-nolink data-dest="${r.id}" data-cur-store="${r.target_store_location_id || ''}" style="font-size:11px;text-decoration:none;margin-left:2px" title="Change delivery destination store">✎</a>` : ''}
             </div>
           </td>`,
           `<td>${roadBar(r)}</td>`,
@@ -19871,19 +20511,19 @@ routes.tbrequests = async (c) => {
   const sp = new URLSearchParams(location.hash.split('?')[1] || '');
   const kind = sp.get('kind') === 'battery' ? 'battery' : 'tyre';
   const tab = sp.get('tab') || 'requests';
-  const go = (t, k) => `location.hash='#/tbrequests?tab=${t}&kind=${k || kind}'`;
+  const go = (t, k) => `#/tbrequests?tab=${t}&kind=${k || kind}`;
 
   c.innerHTML = pageHeader('Tyre & Battery Requests',
     'Ask for one, have it approved, issue it against the request, and record what came off.') + `
     <div class="toolbar" style="margin-bottom:4px">
-      <button class="sm ${kind === 'tyre' ? 'primary' : ''}" onclick="${go(tab, 'tyre')}">🛞 Tyre</button>
-      <button class="sm ${kind === 'battery' ? 'primary' : ''}" onclick="${go(tab, 'battery')}">🔋 Battery</button>
+      <button class="sm ${kind === 'tyre' ? 'primary' : ''}" data-nav="${go(tab, 'tyre')}">🛞 Tyre</button>
+      <button class="sm ${kind === 'battery' ? 'primary' : ''}" data-nav="${go(tab, 'battery')}">🔋 Battery</button>
       <div class="spacer"></div>
       ${canEdit('tb_request') ? '<button class="primary sm" id="tb-new">+ New request</button>' : ''}
     </div>
     <div class="toolbar" style="margin:0 0 10px 0">
       ${[['requests', 'Requests'], ['purchase', 'To purchase'], ['issue', 'Ready to issue'], ['returns', 'Old units due'], ['specs', 'Sizes &amp; prices']]
-      .map(([t, l]) => `<button class="sm ${t === tab ? 'primary' : ''}" onclick="${go(t)}">${l}</button>`).join('')}
+      .map(([t, l]) => `<button class="sm ${t === tab ? 'primary' : ''}" data-nav="${go(t)}">${l}</button>`).join('')}
     </div>
     <div id="tb-body" class="muted">Loading…</div>`;
 
@@ -20043,7 +20683,7 @@ async function tbRequestModal(kind, done) {
             : `<input data-old="${i}" value="${esc(r.old_serial || '')}" placeholder="if known">`}</td>
           <td class="r"><button type="button" class="sm" data-del="${i}">✕</button></td></tr>`).join('')}
         </tbody></table>`
-          : '<p class="muted" style="margin:4px 0">Nothing on the request yet — add the tyre, and its tube if it takes one.</p>';
+          : `<p class="muted" style="margin:4px 0">${kind === 'tyre' ? 'Nothing on the request yet — add the tyre, and its tube if it takes one.' : 'Nothing on the request yet — add the battery needed for this vehicle.'}</p>`;
         qsa('[data-spec]', host).forEach((el) => { el.onchange = () => { rows[+el.dataset.spec].spec_id = el.value; }; });
         qsa('[data-qty]', host).forEach((el) => { el.oninput = () => { rows[+el.dataset.qty].qty = el.value; }; });
         qsa('[data-pos]', host).forEach((el) => { el.onchange = () => { rows[+el.dataset.pos].position = el.value; }; });
@@ -20315,7 +20955,7 @@ routes.reports = async (c) => {
     <div class="card section">
       <div class="toolbar" style="margin-top:0">
         <h3 style="margin:0">Daily Reports</h3>
-        <span class="muted" style="font-weight:400">— Pending Parts and the Maintenance Summery, saved every day</span>
+        <span class="muted" style="font-weight:400">— Pending Parts and the Maintenance Summary, saved every day</span>
         <div class="spacer"></div>
         <div class="fld"><label>Day</label><input type="date" id="dr-date" value="${new Date().toISOString().slice(0, 10)}"></div>
       </div>
@@ -20323,6 +20963,7 @@ routes.reports = async (c) => {
         <button class="sm primary" id="dr-t-pending">📦 Pending Parts</button>
         <button class="sm" id="dr-t-price">💰 Pending Price</button>
         <button class="sm" id="dr-t-jobs">🔧 Job Record Summary</button>
+        <button class="sm" id="dr-t-cost">💵 Daily Cost</button>
         <button class="sm" id="dr-t-tally" style="display:none">⏱ Day Tally</button>
         <div class="spacer"></div>
         <span class="muted" id="dr-stamp" style="font-size:12px"></span>
@@ -20429,7 +21070,14 @@ routes.reports = async (c) => {
   // ---- Daily Reports: the two sheets the office used to type by hand.
   // Today reads live so it is always current; an earlier day reads its frozen copy, so a sheet
   // printed last week still says what it said then.
+  const DR_INIT_LIMIT = 80;
   let drKind = 'pending_parts';
+  let drShowAll = false;
+  let drLastData = null;
+  const drSlice = (rows, showAll = drShowAll) => (showAll || rows.length <= DR_INIT_LIMIT ? rows : rows.slice(0, DR_INIT_LIMIT));
+  const drCapBanner = (shown, total, btnCls, extra = '') => total > shown
+    ? `<div style="display:flex;align-items:center;flex-wrap:wrap;gap:10px;margin:8px 0 0"><span class="muted" style="font-size:12px">Showing first ${num(shown)} of ${num(total)} rows${extra}.</span><button type="button" class="sm ${btnCls}">Show all ${num(total)}</button></div>`
+    : '';
   const drDate = qs('#dr-date', c), drBody = qs('#dr-body', c), drStamp = qs('#dr-stamp', c);
   const drCanEdit = canDo('reports.daily.notes');
 
@@ -20439,6 +21087,7 @@ routes.reports = async (c) => {
     : esc(value || '');
 
   const drRender = (d) => {
+    drLastData = d;
     drStamp.textContent = d.saved
       ? `frozen copy of that day · saved ${String(d.generated_at || '').slice(0, 16)}`
       : (d.last_saved_at ? `live · last saved ${String(d.last_saved_at).slice(0, 16)}` : 'live · not saved yet');
@@ -20459,43 +21108,258 @@ routes.reports = async (c) => {
         + (d.unmatched && d.unmatched.length ? `<p class="muted" style="margin-top:8px"><b>Names not matched to a mechanic:</b> ${d.unmatched.map((u) => `${esc(u.name)} (${fmtH(u.hours)}, ${esc(u.jobs)})`).join(' · ')}</p>` : '');
       return;
     }
+    if (drKind === 'daily_cost') {
+      const s = d.summary || {};
+      const ov = d.overheads || { monthly: {}, daily: {} };
+      const m = ov.monthly || {};
+      const oDaily = ov.daily || {};
+
+      drBody.innerHTML = `
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:12px;margin-bottom:16px">
+          <div class="card" style="padding:12px;border-left:4px solid #2563eb">
+            <div class="muted" style="font-size:11px;text-transform:uppercase;font-weight:600">Our Labour Value</div>
+            <div style="font-size:20px;font-weight:700;color:#1e3a8a;margin-top:2px">${money(s.internal_labour_value)}</div>
+            <div class="muted" style="font-size:11.5px;margin-top:2px">${num(s.internal_labour_hours)} hrs actual work logged</div>
+          </div>
+          <div class="card" style="padding:12px;border-left:4px solid #7c3aed">
+            <div class="muted" style="font-size:11px;text-transform:uppercase;font-weight:600">Outside Value</div>
+            <div style="font-size:20px;font-weight:700;color:#5b21b6;margin-top:2px">${money(s.outside_value)}</div>
+            <div class="muted" style="font-size:11.5px;margin-top:2px">${(d.outside && d.outside.lines) ? d.outside.lines.length : 0} external charge(s)</div>
+          </div>
+          <div class="card" style="padding:12px;border-left:4px solid #059669">
+            <div class="muted" style="font-size:11px;text-transform:uppercase;font-weight:600">Spares Cost (Same Day)</div>
+            <div style="font-size:20px;font-weight:700;color:#065f46;margin-top:2px">${money(s.spares_total_value)}</div>
+            <div class="muted" style="font-size:11.5px;margin-top:2px">Local: ${money(s.spares_local_value)} · HO: ${money(s.spares_head_office_value)} · Gen: ${money(s.spares_general_value)}</div>
+          </div>
+          <div class="card" style="padding:12px;border-left:4px solid #d97706">
+            <div style="display:flex;justify-content:space-between;align-items:center">
+              <div class="muted" style="font-size:11px;text-transform:uppercase;font-weight:600">Daily Overheads</div>
+              ${canEdit('reports') || canDo('reports.monthly_cost.edit') ? '<button class="sm" id="btn-edit-overheads" style="padding:1px 6px;font-size:10.5px">⚙️ Overheads</button>' : ''}
+            </div>
+            <div style="font-size:20px;font-weight:700;color:#92400e;margin-top:2px">${money(s.daily_overheads_value)}</div>
+            <div class="muted" style="font-size:11.5px;margin-top:2px">1/${d.days_in_month} of monthly overheads</div>
+          </div>
+        </div>
+
+        <div style="background:#1e3a8a;color:#ffffff;padding:14px 18px;border-radius:8px;margin-bottom:18px;display:flex;align-items:center;justify-content:space-between;box-shadow:0 2px 4px rgba(0,0,0,0.1)">
+          <div>
+            <div style="font-size:12px;text-transform:uppercase;letter-spacing:0.5px;opacity:0.85">Grand Total Daily Operating Cost</div>
+            <div style="font-size:24px;font-weight:800;margin-top:2px">${money(s.grand_total)}</div>
+          </div>
+          <div style="text-align:right;font-size:12px;opacity:0.9">
+            <div><b>Workshop:</b> ${esc(d.workshop_name)}</div>
+            <div><b>Report Date:</b> ${esc(d.as_of)} (${d.year_month})</div>
+          </div>
+        </div>
+
+        <!-- 1. OUR LABOUR DETAIL -->
+        <div style="margin-bottom:20px">
+          <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px">
+            <h4 style="margin:0;font-size:14px;color:#1e3a8a">1. Our Labour Actual Work Value (${money(s.internal_labour_value)} · ${num(s.internal_labour_hours)} hrs)</h4>
+          </div>
+          ${!(d.labour && d.labour.lines && d.labour.lines.length) ? '<p class="muted" style="font-size:12px">No internal mechanics labour recorded on this date.</p>' :
+            tableWrap([
+              { label: 'Mechanic', width: '150px' },
+              { label: 'Vehicle', width: '110px' },
+              { label: 'Job No', width: '100px' },
+              { label: 'Work Description', cls: 'desc-col' },
+              { label: 'Hours', num: true, width: '70px' },
+              { label: 'Rate (Rs)', num: true, width: '100px' },
+              { label: 'Amount (Rs)', num: true, width: '120px' }
+            ],
+            d.labour.lines.map(l => `<tr>
+              <td><b>${esc(l.mechanic)}</b>${l.travel ? ' <span class="badge blue">travel</span>' : ''}</td>
+              <td>${esc(l.vehicle)}</td>
+              <td>${l.job_id ? `<a href="#/jobs/${l.job_id}"><b>${esc(l.job_no)}</b></a>` : esc(l.job_no)}</td>
+              <td class="desc-col">${esc(l.description || '—')}</td>
+              <td class="num">${num(l.hours)}</td>
+              <td class="num">${l.rate ? money(l.rate) : '<span class="badge amber">no rate</span>'}</td>
+              <td class="num"><b>${money(l.amount)}</b></td>
+            </tr>`), { scroll: true })}
+        </div>
+
+        <!-- 2. OUTSIDE VALUE DETAIL -->
+        <div style="margin-bottom:20px">
+          <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px">
+            <h4 style="margin:0;font-size:14px;color:#5b21b6">2. Outside Labour &amp; External Repairs (${money(s.outside_value)})</h4>
+          </div>
+          ${!(d.outside && d.outside.lines && d.outside.lines.length) ? '<p class="muted" style="font-size:12px">No outside labour or repair charges on this date.</p>' :
+            tableWrap([
+              { label: 'Provider / Mechanic', width: '160px' },
+              { label: 'Vehicle', width: '110px' },
+              { label: 'Job No', width: '100px' },
+              { label: 'Work / Charge Description', cls: 'desc-col' },
+              { label: 'Source', width: '110px' },
+              { label: 'Value (Rs)', num: true, width: '120px' }
+            ],
+            d.outside.lines.map(o => `<tr>
+              <td><b>${esc(o.mechanic)}</b></td>
+              <td>${esc(o.vehicle)}</td>
+              <td>${o.job_id ? `<a href="#/jobs/${o.job_id}"><b>${esc(o.job_no)}</b></a>` : esc(o.job_no)}</td>
+              <td class="desc-col">${esc(o.description || '—')}</td>
+              <td><span class="badge ${o.source === 'external_repair' ? 'violet' : ''}">${esc(o.source === 'external_repair' ? 'Job Part' : 'Daily Work')}</span></td>
+              <td class="num"><b>${money(o.amount)}</b></td>
+            </tr>`), { scroll: true })}
+        </div>
+
+        <!-- 3. SPARES COST DETAIL -->
+        <div style="margin-bottom:20px">
+          <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px">
+            <h4 style="margin:0;font-size:14px;color:#065f46">3. Spares Issued on this Date (${money(s.spares_total_value)})</h4>
+          </div>
+          ${!(d.spares && (d.spares.local_purchase.lines.length + d.spares.head_office.lines.length + d.spares.general_items.lines.length)) ?
+            '<p class="muted" style="font-size:12px">No store items or spares issued on this date.</p>' :
+            tableWrap([
+              { label: 'Category', width: '130px' },
+              { label: 'Description', cls: 'desc-col' },
+              { label: 'Part / Item No', width: '120px' },
+              { label: 'Vehicle', width: '100px' },
+              { label: 'Job No', width: '90px' },
+              { label: 'Qty', num: true, width: '70px' },
+              { label: 'Unit Price (Rs)', num: true, width: '110px' },
+              { label: 'Amount (Rs)', num: true, width: '120px' }
+            ],
+            [
+              ...d.spares.local_purchase.lines.map(x => ({ ...x, cat: 'Local Purchase', badgeCls: 'blue' })),
+              ...d.spares.head_office.lines.map(x => ({ ...x, cat: 'Head Office', badgeCls: 'green' })),
+              ...d.spares.general_items.lines.map(x => ({ ...x, cat: 'General Store', badgeCls: 'amber' }))
+            ].map(sp => `<tr>
+              <td><span class="badge ${sp.badgeCls}">${esc(sp.cat)}</span></td>
+              <td class="desc-col">${esc(sp.description)}</td>
+              <td><code>${esc(sp.part_no)}</code></td>
+              <td>${esc(sp.vehicle)}</td>
+              <td>${sp.job_no !== '—' ? `<b>${esc(sp.job_no)}</b>` : '—'}</td>
+              <td class="num">${num(sp.qty)} ${esc(sp.unit || '')}</td>
+              <td class="num">${sp.is_unpriced ? '<span class="badge amber">awaiting price</span>' : money(sp.unit_price)}</td>
+              <td class="num"><b>${money(sp.amount)}</b></td>
+            </tr>`), { scroll: true })}
+        </div>
+
+        <!-- 4. ALLOCATED OVERHEADS DETAIL -->
+        <div style="margin-bottom:20px">
+          <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px">
+            <h4 style="margin:0;font-size:14px;color:#92400e">4. Allocated Monthly Overheads (${money(s.daily_overheads_value)} / day)</h4>
+            ${canEdit('reports') || canDo('reports.monthly_cost.edit') ? '<button class="sm" id="btn-edit-overheads-2" style="font-size:11px">⚙️ Edit Settings</button>' : ''}
+          </div>
+          ${tableWrap([
+            { label: 'Expense Item' },
+            { label: 'Basis / Description' },
+            { label: 'Monthly Budget (Rs)', num: true },
+            { label: 'Days in Month', num: true },
+            { label: 'Prorated Daily Cost (Rs)', num: true }
+          ], [
+            `<tr><td><b>Electricity</b></td><td class="muted">Approx. Rs 60,000 per month (prorated per day)</td><td class="num">${money(m.electricity_cost)}</td><td class="num">${d.days_in_month}</td><td class="num"><b>${money(oDaily.electricity)}</b></td></tr>`,
+            `<tr><td><b>Internet Bill</b></td><td class="muted">Monthly internet connection fee</td><td class="num">${money(m.internet_bill)}</td><td class="num">${d.days_in_month}</td><td class="num"><b>${money(oDaily.internet)}</b></td></tr>`,
+            `<tr><td><b>Telephone Allowance</b></td><td class="muted">Staff communication allowance</td><td class="num">${money(m.telephone_allowance)}</td><td class="num">${d.days_in_month}</td><td class="num"><b>${money(oDaily.telephone)}</b></td></tr>`,
+            `<tr><td><b>Travelling Allowance</b></td><td class="muted">Outside repair service vehicle allowance</td><td class="num">${money(m.travelling_allowance)}</td><td class="num">${d.days_in_month}</td><td class="num"><b>${money(oDaily.travelling)}</b></td></tr>`,
+            `<tr><td><b>Other Expenses</b></td><td class="muted">${esc(m.notes || 'General miscellaneous overheads')}</td><td class="num">${money(m.other_expenses)}</td><td class="num">${d.days_in_month}</td><td class="num"><b>${money(oDaily.other)}</b></td></tr>`,
+            `<tr style="background:#fef3c7;font-weight:700"><td>Total Daily Overheads</td><td>Sum of all prorated daily overhead categories</td><td class="num">${money((m.electricity_cost || 0) + (m.internet_bill || 0) + (m.telephone_allowance || 0) + (m.travelling_allowance || 0) + (m.other_expenses || 0))}</td><td class="num">${d.days_in_month}</td><td class="num" style="color:#92400e">${money(s.daily_overheads_value)}</td></tr>`
+          ])}
+        </div>
+
+        <!-- 5. DEFERRED MODULES -->
+        <div style="background:#f8fafc;border:1px dashed #cbd5e1;border-radius:6px;padding:12px;margin-bottom:10px">
+          <div style="font-weight:600;font-size:12px;color:#475569;margin-bottom:4px">⏸️ Deferred Future Modules (Under Development)</div>
+          <div class="muted" style="font-size:11.5px">
+            <b>Fuel Cost:</b> Complex module scheduled for future implementation (Current: Rs 0.00)<br>
+            <b>Vehicle Rental Cost:</b> Complex module scheduled for future implementation (Current: Rs 0.00)
+          </div>
+        </div>
+      `;
+
+      // Wire Edit Overheads button
+      const openOverheadsModal = () => {
+        modal(`Monthly Overheads Setting (${d.year_month})`, `
+          <p class="muted" style="font-size:12px;margin-top:0">Set monthly overhead figures for <b>${esc(d.workshop_name)}</b>. Daily operating cost will automatically prorate each value by the number of days in the month (${d.days_in_month} days).</p>
+          <div class="row">
+            ${field('Electricity Cost (Monthly Rs)', 'electricity_cost', { type: 'number', value: m.electricity_cost })}
+            ${field('Internet Bill (Monthly Rs)', 'internet_bill', { type: 'number', value: m.internet_bill })}
+          </div>
+          <div class="row">
+            ${field('Telephone Allowance (Monthly Rs)', 'telephone_allowance', { type: 'number', value: m.telephone_allowance })}
+            ${field('Travelling Allowance (Service Vehicle Rs)', 'travelling_allowance', { type: 'number', value: m.travelling_allowance })}
+          </div>
+          <div class="row">
+            ${field('Other General Overheads (Monthly Rs)', 'other_expenses', { type: 'number', value: m.other_expenses })}
+          </div>
+          ${field('Notes / Basis of Allocation', 'notes', { type: 'textarea', value: m.notes || '' })}
+          <div style="margin-top:12px;text-align:right">
+            <button class="primary" id="save-ov-btn">💾 Save Overheads</button>
+          </div>
+        `, (modalBody, modalClose) => {
+          qs('#save-ov-btn', modalBody).onclick = async () => {
+            const formDataObj = formData(modalBody);
+            formDataObj.workshop_id = d.workshop_id || 1;
+            formDataObj.year_month = d.year_month;
+            try {
+              await api('/reports/overheads', { method: 'POST', body: formDataObj });
+              toast('Monthly overheads updated successfully', 'ok');
+              modalClose();
+              drLoad();
+            } catch (err) {
+              toast(err.message, 'err');
+            }
+          };
+        });
+      };
+
+      const btn1 = qs('#btn-edit-overheads', drBody);
+      if (btn1) btn1.onclick = openOverheadsModal;
+      const btn2 = qs('#btn-edit-overheads-2', drBody);
+      if (btn2) btn2.onclick = openOverheadsModal;
+
+      return;
+    }
     if (drKind === 'pending_price') {
       if (!d.sections.length) { drBody.innerHTML = '<p class="muted">Everything received has a price. 🎉</p>'; return; }
-      drBody.innerHTML = d.sections.map((s) => `
+      let shown = 0, total = 0;
+      drBody.innerHTML = d.sections.map((s) => {
+        const vis = drSlice(s.rows);
+        shown += vis.length;
+        total += s.rows.length;
+        return `
         <div class="mrnsec"><div class="mrnsec-h">${esc(s.label)} — ${s.requests} request(s), ${s.rows.length} receipt(s) awaiting a price</div>
         ${tableWrap([{ label: 'NO', width: '48px' }, { label: 'Received', width: '92px' }, { label: 'GRN No', width: '80px' },
       { label: 'MR No', width: '80px' }, { label: 'Vehicle no', width: '104px' }, { label: 'Description', cls: 'desc-col' },
       { label: 'Unit', width: '54px' }, { label: 'Qty', num: true, width: '56px' }, { label: 'Supplier', width: '130px' },
       { label: 'Invoice No', width: '96px' }, { label: 'Site', width: '104px' }, { label: 'Remarks', width: '180px' }],
-        s.rows.map((r) => `<tr>
+        vis.map((r) => `<tr>
             <td>${esc(r.no)}</td><td>${esc(r.recv_date)}</td><td>${esc(r.grn_no)}</td><td>${esc(r.mrn_no)}</td>
             <td>${esc(r.vehicle)}</td><td class="desc-col">${esc(r.description)}</td><td>${esc(r.unit)}</td>
             <td class="num">${num(r.qty)}</td><td>${esc(r.supplier)}</td><td>${esc(r.invoice_no)}</td><td>${esc(r.site)}</td>
             <td>${d.saved ? esc(r.remarks) : drNote(r.grn_id, 'remarks', r.remarks, 'invoice chased…')}</td></tr>`),
-        { scroll: true })}</div>`).join('');
+        { scroll: true })}</div>`;
+      }).join('') + drCapBanner(shown, total, 'dr-show-all');
     } else if (drKind === 'pending_parts') {
       if (!d.sections.length) { drBody.innerHTML = '<p class="muted">Nothing outstanding.</p>'; return; }
-      drBody.innerHTML = d.sections.map((s) => `
+      let shown = 0, total = 0;
+      drBody.innerHTML = d.sections.map((s) => {
+        const vis = drSlice(s.rows);
+        shown += vis.length;
+        total += s.rows.length;
+        return `
         <div class="mrnsec"><div class="mrnsec-h">${esc(s.label)} — ${s.requests} request(s), ${s.rows.length} item(s)</div>
         ${tableWrap([{ label: 'NO', width: '48px' }, { label: 'Date', width: '92px' }, { label: 'MR No', width: '80px' },
       { label: 'Vehicle no', width: '104px' }, { label: 'Description', cls: 'desc-col' }, { label: 'Unit', width: '54px' },
       { label: 'Qty', num: true, width: '56px' }, { label: 'Site', width: '110px' }, { label: 'Remarks', width: '190px' }],
-        s.rows.map((r) => `<tr>
+        vis.map((r) => `<tr>
             <td>${esc(r.no)}</td><td>${esc(r.date)}</td><td>${esc(r.mrn_no)}</td><td>${esc(r.vehicle)}</td>
             <td class="desc-col">${esc(r.description)}</td><td>${esc(r.unit)}</td><td class="num">${num(r.qty)}</td>
             <td>${esc(r.site)}</td>
             <td>${d.saved ? esc(r.remarks) : drNote(r.line_id, 'remarks', r.remarks, 'remark…')}
               ${r.note ? `<div class="muted" style="font-size:11px;margin-top:2px">${esc(r.note)}</div>` : ''}</td></tr>`),
-        { scroll: true })}</div>`).join('');
+        { scroll: true })}</div>`;
+      }).join('') + drCapBanner(shown, total, 'dr-show-all');
     } else {
       if (!d.rows.length) { drBody.innerHTML = '<p class="muted">No jobs attended in the last 30 days.</p>'; return; }
+      const vis = drSlice(d.rows);
       drBody.innerHTML = tableWrap(
         [{ label: 'No', width: '44px' }, { label: 'Machine No', width: '104px' }, { label: 'Type', width: '140px' },
         { label: 'Site', width: '110px' }, { label: 'Start date', width: '92px' },
         { label: 'Job Card Description', cls: 'desc-col', width: '190px' },
         { label: 'Completed Repairs', width: '200px' }, { label: 'Pending Repairs', width: '190px' },
         { label: 'Overall Job status', width: '130px' }, { label: 'Spare parts', width: '170px' }],
-        d.rows.map((r) => `<tr>
+        vis.map((r) => `<tr>
           <td>${r.no}</td>
           <td><a href="#/jobs/${r.job_id}">${esc(r.machine)}</a></td>
           <td>${esc(r.type)}</td><td>${esc(r.site)}</td><td>${esc(r.start_date)}</td>
@@ -20504,8 +21368,11 @@ routes.reports = async (c) => {
           <td>${d.saved ? esc(r.pending_repairs) : drNote(r.job_id, 'pending_repairs', r.pending_repairs, 'what is still to do…')}</td>
           <td>${d.saved ? esc(r.job_status) : drNote(r.job_id, 'job_status', r.job_status, 'Ongoing / No Technicians…')}</td>
           <td>${d.saved ? esc(r.spare_parts) : drNote(r.job_id, 'spare_parts', r.spare_parts, 'parts requested but not received')}</td></tr>`),
-        { scroll: true });
+        { scroll: true }) + drCapBanner(vis.length, d.rows.length, 'dr-show-all');
     }
+    qsa('.dr-show-all', drBody).forEach((b) => {
+      b.onclick = () => { drShowAll = true; if (drLastData) drRender(drLastData); };
+    });
     // Notes save as you leave the box and carry into every later day.
     qsa('.dr-note', drBody).forEach((el) => {
       el.onchange = async () => {
@@ -20525,11 +21392,13 @@ routes.reports = async (c) => {
   };
 
   const drLoad = async () => {
+    drShowAll = false;
     const date = drDate.value;
     qs('#dr-dl', c).href = `/api/reports/daily/${drKind}/export.xlsx?date=${date}${repWsQ()}`;
     qs('#dr-t-pending', c).classList.toggle('primary', drKind === 'pending_parts');
     qs('#dr-t-price', c).classList.toggle('primary', drKind === 'pending_price');
     qs('#dr-t-jobs', c).classList.toggle('primary', drKind === 'job_summary');
+    if (qs('#dr-t-cost', c)) qs('#dr-t-cost', c).classList.toggle('primary', drKind === 'daily_cost');
     qs('#dr-t-tally', c).classList.toggle('primary', drKind === 'day_tally');
     drBody.innerHTML = '<div class="muted">Loading…</div>';
     try { drRender(await api(`/reports/daily/${drKind}?date=${date}${repWsQ()}`)); }
@@ -20547,6 +21416,7 @@ routes.reports = async (c) => {
   qs('#dr-t-pending', c).onclick = () => { drKind = 'pending_parts'; drLoad(); };
   qs('#dr-t-price', c).onclick = () => { drKind = 'pending_price'; drLoad(); };
   qs('#dr-t-jobs', c).onclick = () => { drKind = 'job_summary'; drLoad(); };
+  if (qs('#dr-t-cost', c)) qs('#dr-t-cost', c).onclick = () => { drKind = 'daily_cost'; drLoad(); };
   qs('#dr-t-tally', c).onclick = () => { drKind = 'day_tally'; drLoad(); };
   // The Day Tally tab is there only while attendance is on, and for those who may read Daily Work.
   if (canView('dailywork')) {
@@ -20601,8 +21471,8 @@ routes.reports = async (c) => {
       <a class="btn primary sm" href="/api/reports/monthly-cost.xlsx?year=${y}&month=${mo}${repWsQ()}">⬇ Download 14-Sheet Bill</a>
     </div>` : `<div style="background:${pl.is_profit ? '#e6f4ea' : '#fce8e6'};border:1px solid ${pl.is_profit ? '#a8dab5' : '#f5c6cb'};padding:12px;border-radius:6px;margin-bottom:12px;display:flex;align-items:center;justify-content:space-between">
       <div>
-        <div style="font-weight:700;font-size:15px;color:${pl.is_profit ? '#137333' : '#c5221f'}">${pl.is_profit ? 'PROFIT' : 'LOSS'}: Rs ${money(pl.saving_amount)}</div>
-        <div style="font-size:12px;color:#3c4043">In-house absorbed cost: <b>Rs ${money(pl.in_house_cost)}</b> vs Outside estimate: <b>Rs ${money(pl.outside_cost)}</b> (${(pl.saving_pct * 100).toFixed(1)}% ${pl.is_profit ? 'cheaper than outside' : 'more expensive than outside'})</div>
+        <div style="font-weight:700;font-size:15px;color:${pl.is_profit ? '#137333' : '#c5221f'}">${pl.is_profit ? 'PROFIT' : 'LOSS'}: ${money(pl.saving_amount)}</div>
+        <div style="font-size:12px;color:#3c4043">In-house absorbed cost: <b>${money(pl.in_house_cost)}</b> vs Outside estimate: <b>${money(pl.outside_cost)}</b> (${(pl.saving_pct * 100).toFixed(1)}% ${pl.is_profit ? 'cheaper than outside' : 'more expensive than outside'})</div>
       </div>
       <a class="btn primary sm" href="/api/reports/monthly-cost.xlsx?year=${y}&month=${mo}${repWsQ()}">⬇ Download 14-Sheet Bill</a>
     </div>`) : '';
@@ -20610,7 +21480,7 @@ routes.reports = async (c) => {
     const line = (label, count, total, warn) => `<tr><td>${esc(label)}</td><td class="num">${count}</td><td class="num">${money(total)}</td><td>${warn ? '<span class="badge amber">enter inputs</span>' : ''}</td></tr>`;
     const rows = [
       line('1. PROFIT OR LOSS', 'Headline', pl ? (isZero ? 0 : (pl.is_profit ? pl.saving_amount : -pl.saving_amount)) : 0),
-      `<tr><td><a href="javascript:void(0)" id="mcr-row-repsec" style="font-weight:600;color:inherit;text-decoration:underline" title="Click to view Repair Cost Sections Reconciler">2. Repair cost (Closed + Pending + Other Labour + Spares)</a> <button class="sm" style="padding:1px 6px;margin-left:6px;font-size:11px" onclick="document.getElementById('mcr-reconcile').click()">Reconcile ⚖️</button></td><td class="num">${(p.repair.closed_count + p.repair.pending_count)} jobs</td><td class="num">${money(p.repair.closed_total + p.repair.pending_total + p.repair.other_labour_total + p.repair.spares_supply_total)}</td><td></td></tr>`,
+      `<tr><td><a href="#" data-nolink id="mcr-row-repsec" style="font-weight:600;color:inherit;text-decoration:underline" title="Click to view Repair Cost Sections Reconciler">2. Repair cost (Closed + Pending + Other Labour + Spares)</a> <button class="sm" style="padding:1px 6px;margin-left:6px;font-size:11px" data-click-target="mcr-reconcile">Reconcile ⚖️</button></td><td class="num">${(p.repair.closed_count + p.repair.pending_count)} jobs</td><td class="num">${money(p.repair.closed_total + p.repair.pending_total + p.repair.other_labour_total + p.repair.spares_supply_total)}</td><td></td></tr>`,
       line('3. Service cost', p.service.count, p.service.total),
       line('4. Battery cost', p.battery.count, p.battery.total),
       line('5. Tyre work cost', p.tyre.count, p.tyre.total),
@@ -20778,46 +21648,53 @@ routes.reports = async (c) => {
         return;
       }
 
-      rddBody.innerHTML = tableWrap(
-        [
-          { label: 'MRN No', width: '78px' },
-          { label: 'Vehicle / Job', width: '115px' },
-          { label: 'Item Description', cls: 'desc-col' },
-          { label: 'Source', width: '105px' },
-          { label: 'Req / Recv', num: true, width: '82px' },
-          { label: 'Request Date', width: '92px' },
-          { label: 'Approved Date', width: '92px' },
-          { label: 'Received Date', width: '96px' },
-          { label: 'GRN & Supplier', width: '165px' },
-          { label: 'Appr Days', num: true, width: '68px' },
-          { label: 'Buying Days', num: true, width: '74px' },
-          { label: 'Delay / Wait Time', width: '125px' },
-        ],
-        rows.map((r) => {
-          const delayHtml = r.delay_days != null
-            ? `<span class="badge ${r.delay_badge || 'blue'}" title="Requested: ${esc(r.req_date)} → Received: ${esc(r.received_date)}">⏱ ${r.delay_days} day${r.delay_days === 1 ? '' : 's'}</span>`
-            : (r.waiting_days != null
-              ? `<span class="badge ${r.delay_badge || 'amber'}" title="Requested on ${esc(r.req_date)} — still awaiting delivery">⏳ Waiting ${r.waiting_days}d</span>`
-              : '<span class="muted">—</span>');
+      const renderRddTable = (showAll = false) => {
+        const vis = drSlice(rows, showAll);
+        rddBody.innerHTML = tableWrap(
+          [
+            { label: 'MRN No', width: '78px' },
+            { label: 'Vehicle / Job', width: '115px' },
+            { label: 'Item Description', cls: 'desc-col' },
+            { label: 'Source', width: '105px' },
+            { label: 'Req / Recv', num: true, width: '82px' },
+            { label: 'Request Date', width: '92px' },
+            { label: 'Approved Date', width: '92px' },
+            { label: 'Received Date', width: '96px' },
+            { label: 'GRN & Supplier', width: '165px' },
+            { label: 'Appr Days', num: true, width: '68px' },
+            { label: 'Buying Days', num: true, width: '74px' },
+            { label: 'Delay / Wait Time', width: '125px' },
+          ],
+          vis.map((r) => {
+            const delayHtml = r.delay_days != null
+              ? `<span class="badge ${r.delay_badge || 'blue'}" title="Requested: ${esc(r.req_date)} → Received: ${esc(r.received_date)}">⏱ ${r.delay_days} day${r.delay_days === 1 ? '' : 's'}</span>`
+              : (r.waiting_days != null
+                ? `<span class="badge ${r.delay_badge || 'amber'}" title="Requested on ${esc(r.req_date)} — still awaiting delivery">⏳ Waiting ${r.waiting_days}d</span>`
+                : '<span class="muted">—</span>');
 
-          return `<tr>
-            <td><a href="#/stores?tab=mrn&id=${r.mrn_id}"><b>${esc(r.mrn_no)}</b></a>${wsMulti() && r.workshop_code ? `<br><span class="muted" style="font-size:10px">${esc(r.workshop_code)}</span>` : ''}</td>
-            <td>${r.asset_id ? `<a href="#/assets/${r.asset_id}">${esc(r.vehicle)}</a>` : esc(r.vehicle || '—')}${r.job_no ? `<br><a href="#/jobs/${r.job_id}" style="font-size:11px">${esc(r.job_no)}</a>` : ''}</td>
-            <td class="desc-col"><b>${esc(r.description)}</b> <span class="muted" style="font-size:11px">(${esc(r.unit)})</span>
-              ${r.buying_priority && r.buying_priority !== 'P3_ROUTINE' ? ` <span class="badge sm ${r.buying_priority === 'P1_CRITICAL' ? 'red' : 'amber'}">${esc(r.buying_priority === 'P1_CRITICAL' ? 'P1 Breakdown' : (r.buying_priority === 'P2_URGENT' ? 'P2 Urgent' : r.buying_priority))}</span>` : ''}</td>
-            <td><span class="badge ${r.source === 'head_office' ? 'blue' : (r.source === 'local_purchase' ? 'teal' : '')}">${esc(r.source_label)}</span></td>
-            <td class="num">${num(r.qty_requested)} / <b style="color:${r.qty_received >= r.qty_requested ? 'var(--green)' : 'var(--amber)'}">${num(r.qty_received)}</b></td>
-            <td>${esc(r.req_date || '—')}</td>
-            <td>${esc(r.approved_date || '—')}</td>
-            <td><b>${esc(r.received_date || (r.fulfillment_status === 'pending' ? 'Pending' : '—'))}</b>${r.receipt_days > 1 ? `<br><span class="muted" style="font-size:10.5px" title="Delivered across ${r.receipt_days} dates (first batch on ${esc(r.first_received_date)})">1st: ${esc(r.first_received_date)} (${r.receipt_days} drops)</span>` : ''}</td>
-            <td>${r.grn_nos ? `<b>GRN ${esc(r.grn_nos)}</b>` : '<span class="muted">—</span>'}${r.supplier ? `<br><span class="muted" style="font-size:11px">${esc(r.supplier)}</span>` : ''}</td>
-            <td class="num">${r.approval_days != null ? r.approval_days + 'd' : '<span class="muted">—</span>'}</td>
-            <td class="num">${r.procurement_days != null ? r.procurement_days + 'd' : '<span class="muted">—</span>'}</td>
-            <td>${delayHtml}</td>
-          </tr>`;
-        }),
-        { scroll: true }
-      ) + (d.total_matching > rows.length ? `<p class="muted" style="font-size:12px;margin:6px 0 0">Showing top ${rows.length} of ${num(d.total_matching)} matching items. Use <b>⬇ Export Excel (.xlsx)</b> to download all ${num(d.total_matching)} rows.</p>` : '');
+            return `<tr>
+              <td><a href="#/stores?tab=mrn&id=${r.mrn_id}"><b>${esc(r.mrn_no)}</b></a>${wsMulti() && r.workshop_code ? `<br><span class="muted" style="font-size:10px">${esc(r.workshop_code)}</span>` : ''}</td>
+              <td>${r.asset_id ? `<a href="#/assets/${r.asset_id}">${esc(r.vehicle)}</a>` : esc(r.vehicle || '—')}${r.job_no ? `<br><a href="#/jobs/${r.job_id}" style="font-size:11px">${esc(r.job_no)}</a>` : ''}</td>
+              <td class="desc-col"><b>${esc(r.description)}</b> <span class="muted" style="font-size:11px">(${esc(r.unit)})</span>
+                ${r.buying_priority && r.buying_priority !== 'P3_ROUTINE' ? ` <span class="badge sm ${r.buying_priority === 'P1_CRITICAL' ? 'red' : 'amber'}">${esc(r.buying_priority === 'P1_CRITICAL' ? 'P1 Breakdown' : (r.buying_priority === 'P2_URGENT' ? 'P2 Urgent' : r.buying_priority))}</span>` : ''}</td>
+              <td><span class="badge ${r.source === 'head_office' ? 'blue' : (r.source === 'local_purchase' ? 'teal' : '')}">${esc(r.source_label)}</span></td>
+              <td class="num">${num(r.qty_requested)} / <b style="color:${r.qty_received >= r.qty_requested ? 'var(--green)' : 'var(--amber)'}">${num(r.qty_received)}</b></td>
+              <td>${esc(r.req_date || '—')}</td>
+              <td>${esc(r.approved_date || '—')}</td>
+              <td><b>${esc(r.received_date || (r.fulfillment_status === 'pending' ? 'Pending' : '—'))}</b>${r.receipt_days > 1 ? `<br><span class="muted" style="font-size:10.5px" title="Delivered across ${r.receipt_days} dates (first batch on ${esc(r.first_received_date)})">1st: ${esc(r.first_received_date)} (${r.receipt_days} drops)</span>` : ''}</td>
+              <td>${r.grn_nos ? `<b>GRN ${esc(r.grn_nos)}</b>` : '<span class="muted">—</span>'}${r.supplier ? `<br><span class="muted" style="font-size:11px">${esc(r.supplier)}</span>` : ''}</td>
+              <td class="num">${r.approval_days != null ? r.approval_days + 'd' : '<span class="muted">—</span>'}</td>
+              <td class="num">${r.procurement_days != null ? r.procurement_days + 'd' : '<span class="muted">—</span>'}</td>
+              <td>${delayHtml}</td>
+            </tr>`;
+          }),
+          { scroll: true }
+        ) + drCapBanner(vis.length, rows.length, 'rdd-show-all', d.total_matching > rows.length ? ` (of ${num(d.total_matching)} total matching)` : '')
+          + (d.total_matching > rows.length && (showAll || rows.length <= DR_INIT_LIMIT) ? `<p class="muted" style="font-size:12px;margin:6px 0 0">Showing top ${rows.length} of ${num(d.total_matching)} matching items. Use <b>⬇ Export Excel (.xlsx)</b> to download all ${num(d.total_matching)} rows.</p>` : '');
+        const btn = qs('.rdd-show-all', rddBody);
+        if (btn) btn.onclick = () => renderRddTable(true);
+      };
+      renderRddTable(false);
     } catch (e) {
       rddBody.innerHTML = `<p class="err">${esc(e.message)}</p>`;
     }
@@ -20849,6 +21726,7 @@ routes.attention = async (c) => {
   const [due, anom, integ] = await Promise.all([
     api('/reports/service-due'), api('/reports/anomalies'), api('/reports/integrity'),
   ]);
+  if (!c.isConnected) return;
   const dueList = due.filter((s) => s.due);
   c.innerHTML = `${pageHeader('Needs Attention', 'Advisory only — the system flags, you decide. Nothing here is auto-corrected.')}
     <div class="card section"><h3>Service due / overdue (${dueList.length})</h3>
@@ -20870,8 +21748,9 @@ routes.attention = async (c) => {
       ${anom.duplicate_mrn.likely_double_entries.map((d) => `<div class="cost-line"><span>${esc(d.asset_code || '?')} · ${esc(d.description)} × ${num(d.qty)} on ${esc(d.req_date)} (${esc(d.mrn_nos)})</span><span class="badge amber">×${d.c}</span></div>`).join('')}
       ${anom.duplicate_mrn.duplicate_numbers.length + anom.duplicate_mrn.likely_double_entries.length === 0 ? '<span class="muted">No duplicates.</span>' : ''}</div>
 
-    <div class="card"><h3>Integrity check (${integ.count})</h3>
-      ${integ.count ? integ.issues.map((i) => `<div class="cost-line"><span>${esc(i.detail)}</span><span class="badge red">${esc(i.type)}</span></div>`).join('') : '<span class="ok">✓ No integrity problems found.</span>'}</div>`;
+    <div class="card section"><h3>Integrity check (${integ.count})</h3>
+      ${integ.count ? integ.issues.map((i) => `<div class="cost-line"><span>${esc(i.detail)}</span><span class="badge red">${esc(i.type)}</span></div>`).join('') : '<span class="ok">✓ No integrity problems found.</span>'}</div>
+    ${anom.hydraulic && window.renderHydraulicAttentionHtml ? window.renderHydraulicAttentionHtml(anom.hydraulic) : ''}`;
 };
 
 // ---- Users (admin)
@@ -20901,15 +21780,20 @@ routes.progress = async (c) => {
     </div>
     <div id="pgbody"><div class="muted">Loading…</div></div>`;
   const load = async () => {
-    const dt = qs('#pgdate').value || today;
+    if (!c.isConnected) return;
+    const dt = (qs('#pgdate', c) && qs('#pgdate', c).value) || today;
     history.replaceState(null, '', '#/progress?date=' + dt);
-    qs('#pgprint').href = '/api/reports/daily-progress/print.html?date=' + encodeURIComponent(dt) + repWsQ();
-    qs('#pgjobs').href = '/api/reports/jobs-summary.html?from=' + encodeURIComponent(dt) + repWsQ();
+    if (qs('#pgprint', c)) qs('#pgprint', c).href = '/api/reports/daily-progress/print.html?date=' + encodeURIComponent(dt) + repWsQ();
+    if (qs('#pgjobs', c)) qs('#pgjobs', c).href = '/api/reports/jobs-summary.html?from=' + encodeURIComponent(dt) + repWsQ();
     // Step 2b: the ongoing-jobs list is the workshop picked above, like the day's report.
-    for (const id of ['#pgongx', '#pgong']) qs(id).href = qs(id).getAttribute('href').split('?')[0] + (REP_WS ? '?workshop_id=' + encodeURIComponent(REP_WS) : '');
+    for (const id of ['#pgongx', '#pgong']) {
+      const el = qs(id, c);
+      if (el) el.href = el.getAttribute('href').split('?')[0] + (REP_WS ? '?workshop_id=' + encodeURIComponent(REP_WS) : '');
+    }
     let rep;
     try { rep = await api('/reports/daily-progress?date=' + encodeURIComponent(dt) + repWsQ()); }
-    catch (e) { qs('#pgbody').innerHTML = `<div class="card err">${esc(e.message)}</div>`; return; }
+    catch (e) { if (!c.isConnected) return; qs('#pgbody', c).innerHTML = `<div class="card err">${esc(e.message)}</div>`; return; }
+    if (!c.isConnected) return;
     const t = rep.totals;
     const jobRows = rep.jobs.map((j) => `<tr>
         <td><a href="#/jobs/${j.job_id}">${esc(j.job_no)}</a></td>
@@ -21142,31 +22026,43 @@ routes.workshops = async (c) => {
 // you hold, only an admin touches the admin role, there is always an admin); these screens just
 // make the rules visible before someone runs into them.
 routes.access = async (c) => {
-  if (!canDo('access.manage', 'users.manage')) { c.innerHTML = '<div class="card err">You do not have access to this page.</div>'; return; }
-  const tabs = [];
-  if (canDo('access.manage')) {
-    tabs.push(['people', '👤 People (By Person)']);
-    tabs.push(['matrix', '👥 All-Persons Matrix (Quick Grid)']);
-    tabs.push(['sections', '🔍 Sections Audit']);
-    tabs.push(['roles', '🎭 Role Templates']);
-    tabs.push(['board', '📋 Clearance Board']);
-    tabs.push(['limits', '💰 Approval Limits']);
-  }
-  tabs.push(['stand_ins', '🤝 Stand-in Approvals']);
-  if (canDo('users.manage')) tabs.push(['users', '🔑 User Accounts']);
-  if (canDo('access.manage')) tabs.push(['history', '📜 Audit Trail']);
-  if (ME && ME.roles && ME.roles.includes('admin')) tabs.push(['auditlogs', '🛡️ User Activity Logs']);
-
   const sp = new URLSearchParams(location.hash.split('?')[1] || '');
-  const tab = tabs.some((t) => t[0] === sp.get('tab')) ? sp.get('tab') : tabs[0][0];
-  c.innerHTML = `${pageHeader('Access Control & All-Persons Governance', 'Manage person-by-person roles, 28 canonical sections, Site Bowser & Project scopes, All-Persons Quick Grid & audit compliance.')}
+  const rawTab = sp.get('tab') || '';
+  if (!canDo('access.manage', 'users.manage', 'audit.logs.view') && rawTab !== 'stand_ins' && rawTab !== 'governance') {
+    c.innerHTML = '<div class="card err">You do not have access to this page.</div>';
+    return;
+  }
+
+  const tabs = [];
+  if (canDo('access.manage', 'users.manage')) tabs.push(['people', '👥 Users & Access']);
+  if (canDo('access.manage')) tabs.push(['roles', '🛡️ Roles, Matrix & Limits']);
+  tabs.push(['governance', '🔍 Inspector & Hand-overs']);
+  if (isAdmin() || canDo('audit.logs.view', 'access.manage')) tabs.push(['auditlogs', '📜 Security & Audit Trail']);
+  if (canDo('access.manage', 'users.manage')) tabs.push(['security', '🔒 Security & Hardening']);
+
+  const tabAlias = {
+    users: 'people',
+    board: 'roles',
+    limits: 'roles',
+    sections: 'governance',
+    stand_ins: 'governance',
+    history: 'auditlogs',
+  };
+  const mappedTab = tabAlias[rawTab] || rawTab;
+  const tab = tabs.some((t) => t[0] === mappedTab) ? mappedTab : tabs[0][0];
+
+  const rolesMode = sp.get('mode') || ((rawTab === 'board' || rawTab === 'limits') ? rawTab : 'editor');
+  const govView = sp.get('view') || (rawTab === 'stand_ins' ? 'stand_ins' : (rawTab === 'sections' ? 'sections' : ''));
+  const auditPreset = sp.get('preset') || (rawTab === 'history' ? 'access' : '');
+
+  c.innerHTML = `${pageHeader('Access Control', 'Unified user accounts, 28 canonical sections, role profiles, Site Bowser & Project scopes, approval limits, hand-overs & security audit trail.')}
     <div id="admin-warn"></div>
     <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:12px">
       <div class="pill-row">
         ${tabs.map(([k, label]) => `<button class="btn sm ${tab === k ? 'primary' : ''}" data-atab="${k}">${esc(label)}</button>`).join('')}
       </div>
       <div>
-        <button class="btn sm" id="btn-access-report">📥 Access Report (Excel)</button>
+        ${canDo('access.manage') ? '<button class="btn sm" id="btn-access-report">📥 Access Report (Excel)</button>' : ''}
       </div>
     </div>
     <div id="apane"><div class="muted">Loading…</div></div>`;
@@ -21177,2959 +22073,25 @@ routes.access = async (c) => {
   }
   // One admin is a single point of failure: if that account is lost, only someone with a shell on
   // the server can get the system back (scripts/admin.js).
-  api('/access/roles').then((r) => {
-    if (r.active_admins < 2) {
-      qs('#admin-warn', c).innerHTML = `<div class="card" style="border-left:4px solid #d97706;margin-bottom:12px"><b>Only ${r.active_admins} active admin.</b>
-        If that account is lost or locked, nobody can manage users without logging in to the server. Give a second trusted person the admin role.</div>`;
-    }
-  }).catch(() => {});
+  if (canDo('access.manage')) {
+    api('/access/roles').then((r) => {
+      if (r.active_admins < 2) {
+        const w = qs('#admin-warn', c);
+        if (w) w.innerHTML = `<div class="card" style="border-left:4px solid #d97706;margin-bottom:12px"><b>Only ${r.active_admins} active admin.</b>
+          If that account is lost or locked, nobody can manage users without logging in to the server. Give a second trusted person the admin role.</div>`;
+      }
+    }).catch(() => {});
+  }
   const pane = qs('#apane', c);
   if (tab === 'people') await renderPeopleAccess(pane, sp.get('user'));
-  else if (tab === 'matrix') await renderAllPersonsMatrix(pane);
-  else if (tab === 'sections') await renderSectionsAudit(pane, sp.get('section'));
-  else if (tab === 'users') await renderUsersManager(pane);
-  else if (tab === 'board') await renderClearanceBoard(pane);
-  else if (tab === 'limits') await renderApprovalLimits(pane);
-  else if (tab === 'stand_ins') await renderStandIns(pane);
-  else if (tab === 'history') await renderAccessHistory(pane);
-  else if (tab === 'auditlogs') await renderAuditLogs(pane);
-  else await renderRolesManager(pane, sp.get('role'));
+  else if (tab === 'roles') await renderRolesManager(pane, sp.get('role'), rolesMode);
+  else if (tab === 'governance') await renderGovernanceTab(pane, sp, govView);
+  else if (tab === 'auditlogs') await renderAuditLogs(pane, { embedded: true, preset: auditPreset });
+  else if (tab === 'security') await renderSecurityHardeningTab(pane);
 };
-routes.users = async () => { location.hash = '#/access?tab=users'; };
+routes.users = async () => { location.hash = '#/access?tab=people'; };
 
-// Approval limits: the most money each role may sign off on its own. Empty = no limit, which is
-// how every role starts, so nothing changes until an amount is typed in. Saved on leaving the box.
-async function renderApprovalLimits(c) {
-  const d = await api('/access/approval-limits');
-  const mine = new Set(ME.roles || []);
-  const cell = (r, k) => {
-    if (!r.gives[k.key] && r.limits[k.key] == null) return '<td class="muted">—</td>';
-    const v = r.limits[k.key];
-    const locked = !isAdmin() && mine.has(r.name);
-    return `<td><input type="number" min="0" step="1" style="max-width:160px" placeholder="No limit" data-lrole="${esc(r.name)}" data-lkind="${esc(k.key)}"
-      value="${v == null ? '' : esc(v)}" data-was="${v == null ? '' : esc(v)}" ${locked ? 'disabled title="Your own role — ask an admin"' : ''}></td>`;
-  };
-  c.innerHTML = `<div class="card">
-    <h3 style="margin:0 0 6px">Approval limits</h3>
-    <p class="muted" style="margin:0 0 10px">The most money (Rs) a role may sign off on its own. Leave a box empty for <b>no limit</b>.
-      Above the limit, the approval waits for someone with a higher limit. Admin never has a limit.
-      A person with two roles gets the higher limit.</p>
-    ${d.roles.length ? tableWrap([{ label: 'Role' }].concat(d.kinds.map((k) => ({ label: k.label }))),
-      d.roles.map((r) => `<tr><td><b>${esc(r.label)}</b>${r.active ? '' : ' <span class="badge">retired</span>'}</td>${d.kinds.map((k) => cell(r, k)).join('')}</tr>`))
-      : '<p class="muted">No role gives these approvals yet.</p>'}
-    <ul class="muted" style="font-size:12px;margin:10px 0 0">${d.kinds.map((k) => `<li><b>${esc(k.label)}</b> — ${esc(k.measure)}.</li>`).join('')}
-      <li>Job cards and job requests have no amount when they are approved, so the limit for a job is checked when it is closed fully.</li></ul>
-  </div>`;
-  qsa('[data-lrole]', c).forEach((inp) => {
-    inp.onchange = async () => {
-      const val = inp.value.trim();
-      if (val === inp.dataset.was) return;
-      try {
-        await api('/access/approval-limits', { method: 'PUT', body: { role: inp.dataset.lrole, kind: inp.dataset.lkind, max_amount: val === '' ? null : val } });
-        inp.dataset.was = val;
-        toast(val === '' ? 'No limit' : `Limit saved: ${money(val)}`);
-      } catch (e) { inp.value = inp.dataset.was; toast(e.message, 'err'); }
-    };
-  });
-}
-
-// Stand-in Approvals (Step 3b, Decision D9)
-async function renderStandIns(c) {
-  const [data, usersResp] = await Promise.all([
-    api('/access/stand-ins'),
-    api('/access/report').catch(() => ({ users: [] }))
-  ]);
-  const delegations = (data && data.delegations) || [];
-  const activeUsers = (usersResp && (usersResp.users || usersResp.people)) || [];
-  const today = new Date().toISOString().slice(0, 10);
-
-  c.innerHTML = `<div class="card">
-    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;flex-wrap:wrap">
-      <div>
-        <h3 style="margin:0 0 4px">Stand-in Approvals (Hand-overs)</h3>
-        <p class="muted" style="margin:0">When away or on leave, delegate approval authority to a stand-in for up to 30 days (Decision D9). Only certify and approve capabilities pass.</p>
-      </div>
-      <button class="btn sm primary" id="btn-new-standin">+ Hand over approvals</button>
-    </div>
-
-    <div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:6px;padding:12px;margin-bottom:14px;font-size:12px;line-height:1.5" class="muted">
-      <b>Delegation rules (Decision D9):</b>
-      • The manager keeps their own signing rights during the hand-over.
-      • The manager's approval limit applies to the stand-in.
-      • Maximum duration is strictly 30 days. No delegation chains (a stand-in cannot re-delegate).
-      • Normal segregation of duties applies: a stand-in cannot approve their own requests or both certify and approve.
-      • All records, approvals and printed forms show both names (e.g. <i>"Ruwan for Nimal"</i>).
-    </div>
-
-    ${tableWrap([
-      { label: 'Granter (Manager)' },
-      { label: 'Stand-in' },
-      { label: 'Period' },
-      { label: 'Reason' },
-      { label: 'Status' },
-      { label: 'Set up by' },
-      { label: 'Actions' }
-    ], delegations.map(d => {
-      const isPast = d.end_date < today;
-      const isFuture = d.start_date > today;
-      const isRevoked = !d.active || !!d.revoked_at;
-      let badge = '<span class="badge" style="background:#dcfce7;color:#166534">Active</span>';
-      if (isRevoked) badge = '<span class="badge" style="background:#fee2e2;color:#991b1b">Revoked</span>';
-      else if (isPast) badge = '<span class="badge" style="background:#f1f5f9;color:#475569">Expired</span>';
-      else if (isFuture) badge = '<span class="badge" style="background:#e0f2fe;color:#075985">Upcoming</span>';
-
-      const canRevoke = !isRevoked && !isPast && (isAdmin() || d.granter_id === ME.id || d.stand_in_id === ME.id);
-      const revokeBtn = canRevoke
-        ? `<button class="btn sm danger" data-revoke="${d.id}" style="padding:2px 6px;font-size:11px">End early</button>`
-        : '<span class="muted">—</span>';
-
-      return `<tr>
-        <td><b>${esc(d.granter_full_name || d.granter_username)}</b></td>
-        <td><b>${esc(d.stand_in_full_name || d.stand_in_username)}</b></td>
-        <td><code>${esc(d.start_date)}</code> to <code>${esc(d.end_date)}</code></td>
-        <td>${esc(d.reason || '')}</td>
-        <td>${badge}</td>
-        <td class="muted" style="font-size:11px">${esc(d.created_by_full_name || d.created_by_username || '')}</td>
-        <td>${revokeBtn}</td>
-      </tr>`;
-    }))}
-  </div>`;
-
-  // Bind revoke buttons
-  qsa('[data-revoke]', c).forEach(btn => {
-    btn.onclick = () => {
-      const id = btn.dataset.revoke;
-      modal('End Hand-over Early', `
-        <p>Are you sure you want to revoke this delegation early?</p>
-        ${field('Reason for ending early', 'revoke_reason', { placeholder: 'e.g. Returned from leave early' })}
-        <div style="margin-top:12px;text-align:right"><button class="btn danger" id="btn-confirm-revoke">End delegation</button></div>
-      `, (body, close) => {
-        qs('#btn-confirm-revoke', body).onclick = async () => {
-          try {
-            const reason = qs('[name="revoke_reason"]', body).value.trim();
-            await api('/access/stand-ins/' + id + '/revoke', { method: 'POST', body: { reason } });
-            toast('Delegation ended');
-            close();
-            renderStandIns(c);
-            renderStandInBanner();
-          } catch (e) {
-            toast(e.message, 'err');
-          }
-        };
-      });
-    };
-  });
-
-  // Bind new delegation button
-  const newBtn = qs('#btn-new-standin', c);
-  if (newBtn) {
-    newBtn.onclick = () => {
-      const isAdm = isAdmin();
-      const granterOpts = activeUsers.map(u =>
-        `<option value="${u.id}" ${u.id === ME.id ? 'selected' : ''}>${esc(u.full_name || u.username)} (${esc(u.roles || '')})</option>`
-      ).join('');
-
-      const standInOpts = activeUsers.filter(u => u.id !== ME.id).map(u =>
-        `<option value="${u.id}">${esc(u.full_name || u.username)} (${esc(u.roles || '')})</option>`
-      ).join('');
-
-      const defaultEnd = new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10);
-
-      modal('Hand Over Approvals to Stand-in', `
-        <p class="muted" style="font-size:12px">Delegate your certifying and approving authority while away (maximum 30 days).</p>
-        ${isAdm ? `<div class="field"><label>Manager (Granter)</label><select name="granter_id" class="input">${granterOpts}</select></div>` : `<input type="hidden" name="granter_id" value="${ME.id}">`}
-        <div class="field"><label>Stand-in Person</label><select name="stand_in_id" class="input">${standInOpts}</select></div>
-        <div class="row" style="display:flex;gap:10px">
-          <div style="flex:1">${field('Start Date', 'start_date', { type: 'date', value: today })}</div>
-          <div style="flex:1">${field('End Date', 'end_date', { type: 'date', value: defaultEnd })}</div>
-        </div>
-        ${field('Reason', 'reason', { placeholder: 'e.g. Annual leave, Medical leave, Site visit' })}
-        <div style="margin-top:14px;text-align:right"><button class="btn primary" id="btn-save-standin">Create Hand-over</button></div>
-      `, (body, close) => {
-        qs('#btn-save-standin', body).onclick = async () => {
-          try {
-            const granter_id = isAdm ? qs('[name="granter_id"]', body).value : ME.id;
-            const stand_in_id = qs('[name="stand_in_id"]', body).value;
-            const start_date = qs('[name="start_date"]', body).value;
-            const end_date = qs('[name="end_date"]', body).value;
-            const reason = qs('[name="reason"]', body).value.trim();
-
-            await api('/access/stand-ins', {
-              method: 'POST',
-              body: { granter_id, stand_in_id, start_date, end_date, reason }
-            });
-            toast('Approvals handed over successfully');
-            close();
-            renderStandIns(c);
-            renderStandInBanner();
-          } catch (e) {
-            toast(e.message, 'err');
-          }
-        };
-      });
-    };
-  }
-}
-
-const lvlChip = (lvl) => {
-  const cls = lvl === 'full' ? 'amber' : lvl === 'edit' ? 'green' : lvl === 'add' ? 'blue' : '';
-  const txt = lvl === 'none' ? '—' : String(lvl).toUpperCase();
-  return `<span class="badge ${cls}"${lvl === 'none' ? ' style="opacity:.4"' : ''}>${txt}</span>`;
-};
-
-// ---- Tab 1: People & Overrides ------------------------------------------------
-async function renderPeopleAccess(c, wantedUserId) {
-  const [data, storeLocsList, wsd] = await Promise.all([
-    api('/access/people'),
-    api('/store-locations?active_only=true').catch(() => []),
-    workshopsData(true).catch(() => ({ workshops: [] }))
-  ]);
-  const people = data.people || [];
-  if (!people.length) {
-    c.innerHTML = '<div class="card muted">No users found.</div>';
-    return;
-  }
-
-  let sel = people.find((u) => u.id == wantedUserId) || people[0];
-  const details = await api('/access/people/' + sel.id);
-  const u = details.user;
-  const sections = details.sections;
-  const allRoles = details.all_roles || data.all_roles || [];
-  const allProjects = details.all_projects || data.all_projects || [];
-  const allTanks = details.all_tanks || data.all_tanks || [];
-
-  // Local state for edits
-  const sectionEdits = {};
-  const capEdits = {};
-  const selectedRolesSet = new Set((u.roles || []).map((r) => r.name));
-  let rolesChanged = false;
-
-  const canEditTarget = !isAdmin() && u.roles.some((r) => r.name === 'admin') ? false : true;
-  const isSelf = ME && ME.id == u.id;
-  const canEditScope = canEditTarget && (!isSelf || isAdmin());
-
-  const renderAll = () => {
-    const q = (qs('#person-search', c) ? qs('#person-search', c).value : '').toLowerCase().trim();
-    const filtered = people.filter((p) => {
-      if (!q) return true;
-      return (p.full_name || '').toLowerCase().includes(q) ||
-             (p.username || '').toLowerCase().includes(q) ||
-             (p.project_name || '').toLowerCase().includes(q) ||
-             (p.bulk_tank_name || '').toLowerCase().includes(q) ||
-             p.roles.some((r) => (r.label || r.name).toLowerCase().includes(q));
-    });
-
-    const listHtml = filtered.map((p) => {
-      const isSel = p.id == u.id;
-      const roleStr = p.roles.map((r) => r.label || r.name).join(', ') || 'No roles';
-      const siteTag = p.project_name ? ` · <span style="color:#0284c7">🏗️ ${esc(p.project_name)}</span>` : '';
-      const tankTag = p.bulk_tank_name ? ` · <span style="color:#d97706">⛽ ${esc(p.bulk_tank_name)}</span>` : '';
-      return `<tr data-pick-user="${p.id}" style="cursor:pointer;${isSel ? 'background:var(--bg-active, #eef2ff);font-weight:600;' : ''}${p.active ? '' : 'opacity:.55;'}">
-        <td>
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
-            <span>${esc(p.full_name || p.username)}</span>
-            ${p.overrides_count > 0 ? `<span class="badge amber" style="font-size:10px" title="${p.overrides_count} custom overrides">${p.overrides_count} custom</span>` : ''}
-          </div>
-          <div class="muted" style="font-size:11px;font-weight:normal">${esc(p.username)} · ${esc(roleStr)}${p.primary_store_name ? ` · <span style="color:var(--primary,#0066ff)">📍 ${esc(p.primary_store_name)}</span>` : ''}${siteTag}${tankTag}</div>
-        </td>
-      </tr>`;
-    }).join('') || '<tr><td class="muted" style="text-align:center">No matching people</td></tr>';
-
-    const GROUPS = [
-      { id: 'Operations', name: 'Operations & Execution', icon: '⚙️' },
-      { id: 'Fleet', name: 'Fleet, Fuel & Hire Management', icon: '🚛' },
-      { id: 'Inventory', name: 'Inventory & Warehousing', icon: '📦' },
-      { id: 'Procurement', name: 'Procurement & Purchasing', icon: '🛒' },
-      { id: 'Analysis', name: 'Analysis, Costing & Intelligence', icon: '📊' },
-      { id: 'Admin', name: 'Governance & Administration', icon: '🛡️' },
-    ];
-
-    const ACTVT_MAP = {
-      '01': { label: '01 · Create', cls: 'badge teal' },
-      '02': { label: '02 · Change', cls: 'badge blue' },
-      '03': { label: '03 · Display', cls: 'badge' },
-      '06': { label: '06 · Delete', cls: 'badge red' },
-      '08': { label: '08 · Export', cls: 'badge purple' },
-      '10': { label: '10 · Approve', cls: 'badge green' },
-      'A1': { label: 'A1 · Certify', cls: 'badge amber' },
-    };
-
-    const LV_BTN = [
-      { key: 'none', label: 'None' },
-      { key: 'view', label: 'View' },
-      { key: 'add', label: 'Add' },
-      { key: 'edit', label: 'Edit' },
-      { key: 'full', label: 'Full' },
-    ];
-
-    const groupCards = GROUPS.map((grp) => {
-      const grpSections = sections.filter((s) => (s.group || '').toLowerCase() === grp.id.toLowerCase());
-      if (!grpSections.length) return '';
-
-      const secHtml = grpSections.map((sec) => {
-        const curLevel = sectionEdits[sec.key] !== undefined ? sectionEdits[sec.key] : (sec.override_level !== null ? sec.override_level : sec.role_level);
-        const isCustom = sectionEdits[sec.key] !== undefined ? (sectionEdits[sec.key] !== sec.role_level) : (sec.override_level !== null && sec.override_level !== sec.role_level);
-
-        const lvlButtons = LV_BTN.map((b) => {
-          const isSelected = curLevel === b.key;
-          const cls = isSelected
-            ? (b.key === 'full' ? 'primary' : (b.key === 'edit' ? 'badge green' : (b.key === 'add' ? 'badge blue' : (b.key === 'view' ? 'badge' : 'badge amber'))))
-            : 'btn sm';
-          const style = isSelected ? 'font-weight:bold;padding:4px 10px;font-size:12px' : 'opacity:.7;padding:4px 10px;font-size:12px';
-          const disabled = isSelf || !canEditTarget ? 'disabled' : '';
-          return `<button class="${cls}" style="${style}" data-sec-lvl="${esc(sec.key)}:${b.key}" ${disabled}>${b.label}</button>`;
-        }).join(' ');
-
-        let capsHtml = '';
-        if (sec.capabilities && sec.capabilities.length > 0) {
-          const capItems = sec.capabilities.map((c) => {
-            const hasCap = capEdits[c.key] !== undefined ? capEdits[c.key] : c.effective_granted;
-            const isCapOverridden = capEdits[c.key] !== undefined ? (capEdits[c.key] !== c.role_granted) : c.is_override;
-            const disabled = isSelf || !canEditTarget ? 'disabled' : '';
-            const actvt = ACTVT_MAP[c.actvt] || { label: c.actvt || '02', cls: 'badge' };
-            const dualBadge = c.dualAuth ? `<span class="badge amber" style="font-size:9px;font-weight:600" title="Mandatory 4-Eyes Dual Authorization">👥 4-Eyes Dual Auth</span> ` : '';
-            return `<label style="display:flex;align-items:flex-start;gap:8px;margin:5px 0;font-weight:normal;font-size:12px">
-              <input type="checkbox" style="width:auto;margin-top:2px" data-pcap="${esc(c.key)}" ${hasCap ? 'checked' : ''} ${disabled}>
-              <div>
-                <div style="display:flex;align-items:center;gap:4px;flex-wrap:wrap">
-                  <span class="${actvt.cls}" style="font-size:9px;font-family:monospace">${actvt.label}</span>
-                  ${dualBadge}
-                  <span style="font-weight:500">${esc(c.label)}</span>
-                  ${isCapOverridden ? `<span class="badge amber" style="font-size:9px;margin-left:4px">Custom override</span>` : `<span class="muted" style="font-size:10px;margin-left:4px">(${c.role_granted ? 'Granted by role' : 'Not in role'})</span>`}
-                </div>
-                <div class="muted" style="font-size:10px;font-family:monospace">${esc(c.key)}</div>
-              </div>
-            </label>`;
-          }).join('');
-
-          capsHtml = `<details style="margin-top:8px;border-top:1px dashed var(--border-light, #eee);padding-top:6px">
-            <summary style="cursor:pointer;font-size:11px;font-weight:600;color:var(--text-muted, #666)">
-              Special Capabilities & Approvals (${sec.capabilities.length})
-            </summary>
-            <div style="margin-top:6px;padding-left:4px">
-              ${capItems}
-            </div>
-          </details>`;
-        }
-
-        return `<div class="card" style="margin-bottom:10px;padding:12px;background:var(--card-sub-bg, #fff);border:1px solid var(--border-light, #e2e8f0);border-radius:6px">
-          <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:8px">
-            <div style="display:flex;align-items:center;gap:8px">
-              <span style="font-size:18px">${sec.icon}</span>
-              <div>
-                <b style="font-size:14px">${esc(sec.label)}</b>
-                <div class="muted" style="font-size:11px">${esc(sec.description || '')}</div>
-              </div>
-            </div>
-            <div style="display:flex;align-items:center;gap:6px">
-              ${isCustom
-                ? `<span class="badge amber" style="font-weight:600">⚡ Custom Override</span> <button class="btn sm" style="font-size:10px;padding:2px 6px" data-reset-sec="${esc(sec.key)}" title="Revert this section to role template">Reset</button>`
-                : `<span class="badge blue" style="font-weight:500">Role Default (${sec.role_level.toUpperCase()})</span>`}
-            </div>
-          </div>
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;background:var(--bg-muted, #f8fafc);padding:6px 10px;border-radius:6px">
-            <span class="muted" style="font-size:11px;font-weight:600;text-transform:uppercase">Clearance:</span>
-            <div style="display:flex;gap:4px;flex-wrap:wrap">${lvlButtons}</div>
-          </div>
-          ${capsHtml}
-        </div>`;
-      }).join('');
-
-      return `<div style="margin-bottom:18px">
-        <div style="display:flex;align-items:center;justify-content:space-between;margin:0 0 8px">
-          <h3 style="margin:0;font-size:14px;color:var(--text-muted, #475569);display:flex;align-items:center;gap:6px">
-            <span>${grp.icon}</span> <span>${esc(grp.name)}</span>
-          </h3>
-          ${!isSelf && canEditTarget ? `<div style="display:flex;gap:4px">
-            <button class="btn sm" style="font-size:10px;padding:2px 6px" data-grp-set="${grp.id}:view">All View</button>
-            <button class="btn sm" style="font-size:10px;padding:2px 6px" data-grp-set="${grp.id}:edit">All Edit</button>
-            <button class="btn sm" style="font-size:10px;padding:2px 6px" data-grp-set="${grp.id}:full">All Full</button>
-          </div>` : ''}
-        </div>
-        ${secHtml}
-      </div>`;
-    }).join('');
-
-    const mainStores = (storeLocsList || []).filter((s) => s.store_type === 'MAIN_STORE');
-    const mainWsStores = (storeLocsList || []).filter((s) => s.store_type === 'MAIN_WORKSHOP_STORE');
-    const siteStores = (storeLocsList || []).filter((s) => s.store_type === 'SITE_STORE');
-    const otherStores = (storeLocsList || []).filter((s) => !['MAIN_STORE', 'MAIN_WORKSHOP_STORE', 'SITE_STORE'].includes(s.store_type));
-
-    const selectedStoreId = String(u.primary_store_id || (u.store_locations && u.store_locations[0] && u.store_locations[0].store_location_id) || '');
-    const curProjVal = qs('#user-project-id', c) ? qs('#user-project-id', c).value : String(u.project_id || '');
-    const curTankVal = qs('#user-bulk-tank-id', c) ? qs('#user-bulk-tank-id', c).value : String(u.bulk_tank_id || '');
-    const curFuelRoleVal = qs('#user-fuel-role', c) ? qs('#user-fuel-role', c).value : String(u.fuel_role || '');
-    const curHideStockVal = qs('#user-hide-stock', c) ? qs('#user-hide-stock', c).checked : !!u.hide_stock;
-
-    const rolesChipsHtml = allRoles.map((r) => {
-      const hasRole = selectedRolesSet.has(r.name);
-      const dis = (isSelf || !canEditTarget || (r.name === 'admin' && !isAdmin())) ? 'disabled' : '';
-      return `<label style="display:inline-flex;align-items:center;gap:5px;padding:4px 9px;border-radius:16px;border:1px solid ${hasRole ? '#2563eb' : '#cbd5e1'};background:${hasRole ? '#eff6ff' : '#fff'};font-size:11.5px;font-weight:${hasRole ? '600' : '400'};cursor:${dis ? 'not-allowed' : 'pointer'}">
-        <input type="checkbox" style="width:auto;margin:0" data-person-role="${esc(r.name)}" ${hasRole ? 'checked' : ''} ${dis}>
-        <span>${esc(r.label || r.name)}</span>
-      </label>`;
-    }).join(' ');
-
-    c.innerHTML = `<div style="display:grid;grid-template-columns:minmax(240px,310px) 1fr;gap:14px;align-items:start">
-      <div class="card" style="padding:12px">
-        <div style="margin-bottom:8px">
-          <input type="text" id="person-search" placeholder="Search person, role, site, tank..." value="${esc(q)}" style="width:100%;box-sizing:border-box">
-        </div>
-        <div class="table-wrap scroll" style="max-height:calc(100vh - 250px)">
-          <table><tbody>${listHtml}</tbody></table>
-        </div>
-      </div>
-
-      <div>
-        <div class="card" style="margin-bottom:12px;border-top:3px solid var(--accent, #2563eb)">
-          <div style="display:flex;align-items:flex-start;justify-content:space-between;flex-wrap:wrap;gap:12px;margin-bottom:12px">
-            <div>
-              <h2 style="margin:0;display:flex;align-items:center;gap:8px">
-                <span>${esc(u.full_name || u.username)}</span>
-                ${u.active ? '<span class="badge green">Active</span>' : '<span class="badge">Inactive</span>'}
-              </h2>
-              <div class="muted" style="font-size:12px;margin-top:2px">
-                Username: <code>${esc(u.username)}</code>
-                ${u.project_name ? ` · Site: <span class="badge blue">🏗️ ${esc(u.project_name)}</span>` : ''}
-                ${u.bulk_tank_name ? ` · Bowser: <span class="badge amber">⛽ ${esc(u.bulk_tank_name)}</span>` : ''}
-              </div>
-            </div>
-            <div style="display:flex;gap:6px;flex-wrap:wrap">
-              <button class="btn sm" id="btn-compare" title="Compare this person's access with another person or role">🔍 Compare</button>
-              <button class="btn sm" id="btn-copy-from" ${isSelf || !canEditTarget ? 'disabled' : ''} title="Copy all overrides from another person">📋 Copy From...</button>
-              <button class="btn sm" id="btn-reset-user" ${isSelf || !canEditTarget ? 'disabled' : ''} title="Remove all personal overrides and revert to role template">↺ Reset to Role</button>
-              <button class="primary sm" id="btn-save-access" ${!canEditScope ? 'disabled' : ''}>💾 Save Access & Scope</button>
-            </div>
-          </div>
-
-          ${isSelf && !isAdmin() ? '<div class="card" style="background:#fffbeb;border-left:4px solid #f59e0b;padding:8px 12px;margin-bottom:10px;font-size:12px">⚠️ <b>Safety Rule:</b> You cannot modify your own access permissions. Have another administrator change them if needed.</div>' : ''}
-          ${!canEditTarget ? '<div class="card err" style="padding:8px 12px;margin-bottom:10px;font-size:12px">⛔ Only an administrator can modify an administrator account.</div>' : ''}
-
-          <!-- Multi-Role Assignment -->
-          <div style="background:#f8fafc;border:1px solid #e2e8f0;padding:10px 12px;border-radius:6px;margin-bottom:10px">
-            <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;flex-wrap:wrap;gap:6px">
-              <label style="font-size:11.5px;font-weight:700;color:#1e293b;margin:0">🎭 Assigned Roles (Click to toggle roles for this person):</label>
-              ${rolesChanged ? '<span class="badge amber">Unsaved role changes — click Save Access & Scope</span>' : ''}
-            </div>
-            <div style="display:flex;gap:6px;flex-wrap:wrap">${rolesChipsHtml}</div>
-          </div>
-
-          <!-- Store, Project Site, Site Bowser & Limits -->
-          <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(195px, 1fr));gap:10px;background:var(--bg-muted, #f8fafc);padding:10px;border-radius:6px;margin-bottom:10px">
-            <div>
-              <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:4px">
-                <label style="font-size:11px;font-weight:600">Primary Store Location:</label>
-                <button class="btn sm" id="btn-user-store-perms" type="button" title="Configure granular view/receive/issue/count permissions across all store locations" style="padding:2px 7px;font-size:11px">🏪 Stores</button>
-              </div>
-              <select id="user-store-loc" style="width:100%" ${!canEditScope ? 'disabled' : ''}>
-                <option value="">— Unassigned (Enterprise Access) —</option>
-                ${mainStores.length ? `<optgroup label="🏢 Central Main Store">${mainStores.map((s) => `<option value="${s.id}" ${selectedStoreId === String(s.id) ? 'selected' : ''}>${esc(s.name)} (${esc(s.code)})</option>`).join('')}</optgroup>` : ''}
-                ${mainWsStores.length ? `<optgroup label="🔧 Central Main Workshop Store">${mainWsStores.map((s) => `<option value="${s.id}" ${selectedStoreId === String(s.id) ? 'selected' : ''}>${esc(s.name)} (${esc(s.code)})</option>`).join('')}</optgroup>` : ''}
-                ${siteStores.length ? `<optgroup label="🏗️ Project Site Stores">${siteStores.map((s) => `<option value="${s.id}" ${selectedStoreId === String(s.id) ? 'selected' : ''}>${esc(s.name)} (${esc(s.code)})</option>`).join('')}</optgroup>` : ''}
-                ${otherStores.length ? `<optgroup label="📦 Other Store Locations">${otherStores.map((s) => `<option value="${s.id}" ${selectedStoreId === String(s.id) ? 'selected' : ''}>${esc(s.name)} (${esc(s.code)})</option>`).join('')}</optgroup>` : ''}
-              </select>
-            </div>
-            <div>
-              <label style="font-size:11px;font-weight:600;margin-bottom:4px;display:block">🏗️ Assigned Project Site (Fuel/Site Scope):</label>
-              <select id="user-project-id" style="width:100%" ${!canEditScope ? 'disabled' : ''}>
-                <option value="">— All Projects / Head Office —</option>
-                ${allProjects.map((p) => `<option value="${p.id}" ${curProjVal === String(p.id) ? 'selected' : ''}>${esc(p.name)} (${esc(p.code || p.id)})</option>`).join('')}
-              </select>
-            </div>
-            <div>
-              <label style="font-size:11px;font-weight:600;margin-bottom:4px;display:block">⛽ Assigned Site Bowser / Bulk Tank:</label>
-              <select id="user-bulk-tank-id" style="width:100%" ${!canEditScope ? 'disabled' : ''}>
-                <option value="">— Any / Workshop Pump —</option>
-                ${allTanks.map((t) => `<option value="${esc(t.id)}" ${curTankVal === String(t.id) ? 'selected' : ''}>${esc(t.name)} (${esc(t.code || t.id)})</option>`).join('')}
-              </select>
-            </div>
-            <div>
-              <label style="font-size:11px;font-weight:600;margin-bottom:4px;display:block">🛢️ Fuel Console Role & Blind Stock:</label>
-              <div style="display:flex;gap:6px;align-items:center">
-                <select id="user-fuel-role" style="flex:1" ${!canEditScope ? 'disabled' : ''}>
-                  <option value="">— Auto from Role —</option>
-                  <option value="SITE_OPERATOR" ${curFuelRoleVal === 'SITE_OPERATOR' ? 'selected' : ''}>Site Fuel Operator</option>
-                  <option value="WORKSHOP_FUEL" ${curFuelRoleVal === 'WORKSHOP_FUEL' ? 'selected' : ''}>Workshop Fuel Attendant</option>
-                  <option value="FUEL_MANAGER" ${curFuelRoleVal === 'FUEL_MANAGER' ? 'selected' : ''}>Fuel Manager</option>
-                  <option value="APPROVER" ${curFuelRoleVal === 'APPROVER' ? 'selected' : ''}>Fuel Approver</option>
-                  <option value="VIEWER" ${curFuelRoleVal === 'VIEWER' ? 'selected' : ''}>Fuel Viewer</option>
-                </select>
-                <label style="display:flex;align-items:center;gap:4px;font-size:11px;white-space:nowrap;margin:0" title="Hide running tank balance from this Site Fuel Operator">
-                  <input type="checkbox" id="user-hide-stock" style="width:auto;margin:0" ${curHideStockVal ? 'checked' : ''} ${!canEditScope ? 'disabled' : ''}>
-                  Hide Stock
-                </label>
-              </div>
-            </div>
-            <div>
-              <label style="font-size:11px;font-weight:600;margin-bottom:4px;display:block">Personal Approval Limit (Rs):</label>
-              <input type="number" id="user-limit" placeholder="Role template default" value="${u.approval_limit != null ? esc(u.approval_limit) : ''}" style="width:100%" ${!canEditScope ? 'disabled' : ''}>
-            </div>
-            <div>
-              <label style="font-size:11px;font-weight:600;margin-bottom:4px;display:block">Temporary Access Until (Date):</label>
-              <input type="date" id="user-until" value="${u.access_until ? esc(u.access_until.slice(0, 10)) : ''}" style="width:100%" ${!canEditScope ? 'disabled' : ''}>
-            </div>
-          </div>
-
-          <!-- 1-Click Quick Domain Presets -->
-          ${!isSelf && canEditTarget ? `<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding-top:4px">
-            <span class="muted" style="font-size:11px;font-weight:600">⚡ Quick Presets:</span>
-            <button class="btn sm" style="font-size:11px" data-quick-preset="all_full">Grant All 28 Full</button>
-            <button class="btn sm" style="font-size:11px" data-quick-preset="all_view">Grant All 28 View</button>
-            <button class="btn sm" style="font-size:11px" data-quick-preset="fuel_suite">⛽ Fuel, Meters & Hire Full</button>
-            <button class="btn sm" style="font-size:11px" data-quick-preset="workshop_suite">🔧 Workshop & Stores Full</button>
-            <button class="btn sm" style="font-size:11px" data-quick-preset="costing_suite">📊 Costing, KPI & Reports Full</button>
-          </div>` : ''}
-          <div style="margin-top:8px;padding:8px 10px;background:#f8fafc;border-radius:6px;border:1px dashed var(--border, #cbd5e1)">
-            <label style="font-size:11px;font-weight:600;margin-bottom:4px;display:flex;align-items:center;gap:6px">
-              <span>🛡️ Emergency Dual Clearance / SoD Justification (optional):</span>
-              <span class="muted" style="font-weight:normal">(min 10 chars, required only when authorizing toxic combinations)</span>
-            </label>
-            <input type="text" id="user-sod-reason" placeholder="e.g. Approved temporary dual clearance during stockkeeper leave (Ref: SEC-2026-01)" style="width:100%;font-size:12px;box-sizing:border-box" ${isSelf || !canEditTarget ? 'disabled' : ''}>
-          </div>
-        </div>
-
-        ${groupCards}
-      </div>
-    </div>`;
-
-    const searchInp = qs('#person-search', c);
-    if (searchInp) {
-      searchInp.oninput = () => renderAll();
-    }
-
-    qsa('[data-pick-user]', c).forEach((tr) => {
-      tr.onclick = async () => {
-        const uid = tr.dataset.pickUser;
-        await renderPeopleAccess(c, uid);
-      };
-    });
-
-    qsa('[data-person-role]', c).forEach((chk) => {
-      chk.onchange = () => {
-        const rName = chk.dataset.personRole;
-        if (chk.checked) selectedRolesSet.add(rName);
-        else selectedRolesSet.delete(rName);
-        rolesChanged = true;
-        renderAll();
-      };
-    });
-
-    qsa('[data-grp-set]', c).forEach((btn) => {
-      btn.onclick = () => {
-        const [grpId, lvl] = btn.dataset.grpSet.split(':');
-        sections.filter((s) => (s.group || '').toLowerCase() === grpId.toLowerCase()).forEach((s) => {
-          sectionEdits[s.key] = lvl;
-        });
-        renderAll();
-      };
-    });
-
-    qsa('[data-quick-preset]', c).forEach((btn) => {
-      btn.onclick = () => {
-        const p = btn.dataset.quickPreset;
-        if (p === 'all_full') sections.forEach((s) => { sectionEdits[s.key] = 'full'; });
-        else if (p === 'all_view') sections.forEach((s) => { sectionEdits[s.key] = 'view'; });
-        else if (p === 'fuel_suite') ['fuel', 'meters', 'hire', 'assets', 'services', 'filters', 'oil'].forEach((k) => { sectionEdits[k] = 'full'; });
-        else if (p === 'workshop_suite') ['jobrequests', 'jobs', 'fabrication', 'outsourcing', 'services', 'stores', 'mrn', 'grn', 'issues'].forEach((k) => { sectionEdits[k] = 'full'; });
-        else if (p === 'costing_suite') ['dashboard', 'master_dashboard', 'costing', 'finance', 'hire', 'kpi', 'reports'].forEach((k) => { sectionEdits[k] = 'full'; });
-        toast('Preset staged — click Save Access & Scope to apply');
-        renderAll();
-      };
-    });
-
-    qsa('[data-sec-lvl]', c).forEach((btn) => {
-      btn.onclick = () => {
-        const [secKey, lvl] = btn.dataset.secLvl.split(':');
-        sectionEdits[secKey] = lvl;
-        renderAll();
-      };
-    });
-
-    qsa('[data-reset-sec]', c).forEach((btn) => {
-      btn.onclick = () => {
-        const secKey = btn.dataset.resetSec;
-        sectionEdits[secKey] = null;
-        renderAll();
-      };
-    });
-
-    qsa('[data-pcap]', c).forEach((box) => {
-      box.onchange = () => {
-        capEdits[box.dataset.pcap] = box.checked;
-        renderAll();
-      };
-    });
-
-    const btnStorePerms = qs('#btn-user-store-perms', c);
-    if (btnStorePerms) {
-      btnStorePerms.onclick = () => {
-        userStoreAccessModal(u, async () => {
-          await renderPeopleAccess(c, u.id);
-        });
-      };
-    }
-
-    const saveBtn = qs('#btn-save-access', c);
-    if (saveBtn) {
-      saveBtn.onclick = async () => {
-        const storeLocVal = qs('#user-store-loc', c) ? qs('#user-store-loc', c).value : '';
-        const projVal = qs('#user-project-id', c) ? qs('#user-project-id', c).value : '';
-        const tankVal = qs('#user-bulk-tank-id', c) ? qs('#user-bulk-tank-id', c).value : '';
-        const fuelRoleVal = qs('#user-fuel-role', c) ? qs('#user-fuel-role', c).value : '';
-        const hideStockVal = qs('#user-hide-stock', c) ? qs('#user-hide-stock', c).checked : false;
-        const limitVal = qs('#user-limit', c).value.trim();
-        const untilVal = qs('#user-until', c).value.trim();
-        const sodReasonVal = qs('#user-sod-reason', c) ? qs('#user-sod-reason', c).value.trim() : '';
-
-        const payload = {
-          sections: sectionEdits,
-          capabilities: capEdits,
-          roles: rolesChanged ? Array.from(selectedRolesSet) : undefined,
-          store_location_id: storeLocVal || null,
-          project_id: projVal || null,
-          bulk_tank_id: tankVal || null,
-          fuel_role: fuelRoleVal || null,
-          hide_stock: hideStockVal,
-          approval_limit: limitVal === '' ? null : Number(limitVal),
-          access_until: untilVal || null,
-          override_reason: sodReasonVal || null,
-        };
-
-        const executeSave = async (extraPayload = {}) => {
-          try {
-            saveBtn.disabled = true;
-            saveBtn.innerText = 'Saving…';
-            await api('/access/people/' + u.id + '/save', { method: 'POST', body: { ...payload, ...extraPayload } });
-            toast(`Access & operational scope saved for ${u.full_name || u.username}`);
-            await renderPeopleAccess(c, u.id);
-          } catch (e) {
-            saveBtn.disabled = false;
-            saveBtn.innerText = '💾 Save Access & Scope';
-            if (e.message && (e.message.includes('Segregation of Duties') || e.message.includes('SoD Conflict') || e.message.includes('SOD-'))) {
-              modal('Emergency Dual Clearance Authorization', `
-                <div style="margin-bottom:12px;padding:10px;background:#fef2f2;border:1px solid #fecaca;border-radius:6px;color:#991b1b;font-size:13px">
-                  <b>⚠️ Segregation of Duties (SoD) Conflict Detected:</b>
-                  <p style="margin:6px 0 0;font-size:12px;white-space:pre-wrap">${esc(e.message)}</p>
-                </div>
-                <p style="font-size:13px;margin:0 0 8px">To authorize emergency dual clearance under SOX/GRC compliance, please provide an approved justification reason (minimum 10 characters):</p>
-                <div style="margin-bottom:12px">
-                  <textarea id="modal-sod-justification" rows="3" style="width:100%;box-sizing:border-box" placeholder="e.g. Approved temporary dual clearance during stockkeeper leave by Operations Manager (Ref: SEC-2026-42)"></textarea>
-                </div>
-                <div style="display:flex;justify-content:flex-end;gap:8px">
-                  <button class="btn" id="modal-sod-cancel">Cancel</button>
-                  <button class="primary" id="modal-sod-submit">Authorize &amp; Save</button>
-                </div>`,
-                (mbody, close) => {
-                  qs('#modal-sod-cancel', mbody).onclick = close;
-                  qs('#modal-sod-submit', mbody).onclick = async () => {
-                    const reason = (qs('#modal-sod-justification', mbody).value || '').trim();
-                    if (reason.length < 10) {
-                      return toast('Justification reason must be at least 10 characters', 'err');
-                    }
-                    close();
-                    await executeSave({ override_reason: reason });
-                  };
-                }
-              );
-            } else {
-              toast(e.message, 'err');
-            }
-          }
-        };
-
-        await executeSave();
-      };
-    }
-
-    const resetBtn = qs('#btn-reset-user', c);
-    if (resetBtn) {
-      resetBtn.onclick = async () => {
-        if (!confirm(`Reset all personal overrides for ${u.full_name || u.username} back to their role template defaults?`)) return;
-        try {
-          await api('/access/people/' + u.id + '/reset', { method: 'POST' });
-          toast(`Reset ${u.username} to role template.`);
-          await renderPeopleAccess(c, u.id);
-        } catch (e) { toast(e.message, 'err'); }
-      };
-    }
-
-    const copyBtn = qs('#btn-copy-from', c);
-    if (copyBtn) {
-      copyBtn.onclick = () => {
-        const others = people.filter((p) => p.id != u.id && p.active);
-        modal('Copy Access Overrides', `
-          <p class="muted" style="margin-top:0">Copy all section clearance and capability overrides from another person to <b>${esc(u.full_name || u.username)}</b>.</p>
-          <div style="margin-bottom:12px">
-            <label style="font-size:12px;font-weight:600;display:block;margin-bottom:4px">Copy From Person:</label>
-            <select id="source-user-select" style="width:100%">
-              ${others.map((p) => `<option value="${p.id}">${esc(p.full_name || p.username)} (${esc(p.username)}) — ${p.overrides_count} override(s)</option>`).join('')}
-            </select>
-          </div>
-          <div style="text-align:right">
-            <button class="primary" id="btn-do-copy">Copy Overrides</button>
-          </div>`,
-          (body, close) => {
-            qs('#btn-do-copy', body).onclick = async () => {
-              const srcId = qs('#source-user-select', body).value;
-              try {
-                await api('/access/people/' + u.id + '/copy-from', {
-                  method: 'POST',
-                  body: { source_user_id: srcId },
-                });
-                close();
-                toast('Access overrides copied');
-                await renderPeopleAccess(c, u.id);
-              } catch (e) { toast(e.message, 'err'); }
-            };
-          }
-        );
-      };
-    }
-
-    const compareBtn = qs('#btn-compare', c);
-    if (compareBtn) {
-      compareBtn.onclick = () => openCompareModal(u, people);
-    }
-  };
-
-  renderAll();
-}
-
-// ---- Tab 1b: All-Persons Access Matrix (Quick Grid across all 31 users × 28 sections) ----
-async function renderAllPersonsMatrix(c) {
-  const data = await api('/access/people');
-  const people = data.people || [];
-  const sections = data.sections || [];
-  const allRoles = data.all_roles || [];
-  const allProjects = data.all_projects || [];
-  const allTanks = data.all_tanks || [];
-  const selectedIds = new Set();
-
-  let searchQ = '';
-  let roleFilter = '';
-  let domainFilter = 'ALL';
-
-  const NEXT_LVL = { none: 'view', view: 'add', add: 'edit', edit: 'full', full: 'none' };
-
-  const draw = () => {
-    const filteredPeople = people.filter((p) => {
-      if (roleFilter && !p.roles.some((r) => r.name === roleFilter)) return false;
-      if (searchQ) {
-        const hay = `${p.full_name || ''} ${p.username || ''} ${p.project_name || ''} ${p.bulk_tank_name || ''} ${p.roles.map((r) => r.label || r.name).join(' ')}`.toLowerCase();
-        if (!hay.includes(searchQ)) return false;
-      }
-      return true;
-    });
-
-    const visibleSections = domainFilter === 'ALL'
-      ? sections
-      : sections.filter((s) => (s.group || '').toLowerCase() === domainFilter.toLowerCase());
-
-    const rowsHtml = filteredPeople.map((p) => {
-      const isSelf = ME && ME.id == p.id;
-      const isTargetAdmin = p.roles.some((r) => r.name === 'admin');
-      const canModify = (!isSelf && (isAdmin() || !isTargetAdmin));
-      const checked = selectedIds.has(p.id) ? 'checked' : '';
-      const roleBadges = p.roles.map((r) => `<span class="badge blue" style="font-size:9.5px">${esc(r.label || r.name)}</span>`).join(' ');
-      const scopeBadges = [
-        p.project_name ? `<span class="badge" style="font-size:9.5px;background:#e0f2fe;color:#0369a1">🏗️ ${esc(p.project_name)}</span>` : '',
-        p.bulk_tank_name ? `<span class="badge amber" style="font-size:9.5px">⛽ ${esc(p.bulk_tank_name)}</span>` : '',
-        p.hide_stock ? `<span class="badge red" style="font-size:9px">🙈 Blind Stock</span>` : ''
-      ].filter(Boolean).join(' ');
-
-      const cells = visibleSections.map((s) => {
-        const eff = (p.permissions && p.permissions[s.key]) || 'none';
-        const isOv = p.user_overrides && p.user_overrides[s.key] !== undefined;
-        return `<td style="text-align:center;padding:4px 3px;cursor:${canModify ? 'pointer' : 'not-allowed'};${isOv ? 'background:rgba(245,158,11,0.09);' : ''}"
-          data-mcell="${p.id}:${esc(s.key)}:${eff}" title="${esc(p.full_name || p.username)} · ${esc(s.label)}: ${eff.toUpperCase()}${isOv ? ' (Custom Override)' : ' (Role Default)'} — Click to cycle">
-          ${lvlChip(eff)}${isOv ? '<sup style="color:#d97706;font-weight:bold">*</sup>' : ''}
-        </td>`;
-      }).join('');
-
-      return `<tr style="${p.active ? '' : 'opacity:.55'}">
-        <td style="text-align:center"><input type="checkbox" style="width:auto" data-msel="${p.id}" ${checked} ${canModify ? '' : 'disabled'}></td>
-        <td style="position:sticky;left:0;background:var(--surface,#fff);z-index:2;min-width:210px;border-right:2px solid var(--border,#e2e8f0)">
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:4px">
-            <a href="#/access?tab=people&user=${p.id}" style="font-weight:600;text-decoration:none">${esc(p.full_name || p.username)}</a>
-            <span class="muted" style="font-size:10px">${esc(p.username)}</span>
-          </div>
-          <div style="margin-top:2px;display:flex;gap:3px;flex-wrap:wrap">${roleBadges} ${scopeBadges}</div>
-        </td>
-        ${cells}
-      </tr>`;
-    }).join('');
-
-    c.innerHTML = `
-      <div class="card" style="margin-bottom:12px">
-        <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;margin-bottom:10px">
-          <div>
-            <h3 style="margin:0">👥 All-Persons Access Matrix (${filteredPeople.length} of ${people.length} People × ${visibleSections.length} Sections)</h3>
-            <p class="muted" style="margin:2px 0 0;font-size:12px">Click any cell to cycle clearance (<b>None → View → Add → Edit → Full</b>), or select multiple people below to bulk-assign Roles, Project Sites, Bowsers, or Domain clearances.</p>
-          </div>
-          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-            <input type="search" id="mat-search" placeholder="Search person, role, site..." value="${esc(searchQ)}" style="width:200px">
-            <select id="mat-role">
-              <option value="">All Roles</option>
-              ${allRoles.map((r) => `<option value="${esc(r.name)}" ${roleFilter === r.name ? 'selected' : ''}>${esc(r.label || r.name)}</option>`).join('')}
-            </select>
-            <select id="mat-domain">
-              <option value="ALL" ${domainFilter === 'ALL' ? 'selected' : ''}>All 28 Sections</option>
-              <option value="Operations" ${domainFilter === 'Operations' ? 'selected' : ''}>⚙️ Operations</option>
-              <option value="Fleet" ${domainFilter === 'Fleet' ? 'selected' : ''}>🚛 Fleet, Fuel & Hire</option>
-              <option value="Inventory" ${domainFilter === 'Inventory' ? 'selected' : ''}>📦 Inventory & Stores</option>
-              <option value="Procurement" ${domainFilter === 'Procurement' ? 'selected' : ''}>🛒 Procurement</option>
-              <option value="Analysis" ${domainFilter === 'Analysis' ? 'selected' : ''}>📊 Analysis & Costing</option>
-              <option value="Admin" ${domainFilter === 'Admin' ? 'selected' : ''}>🛡️ Admin</option>
-            </select>
-          </div>
-        </div>
-
-        <!-- Bulk Action Toolbar -->
-        <div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:6px;padding:10px;display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-          <span style="font-size:12px;font-weight:700;color:#1e293b">☑️ Selected (${selectedIds.size}):</span>
-          <select id="bulk-add-role" style="font-size:12px">
-            <option value="">+ Add Role…</option>
-            ${allRoles.map((r) => `<option value="${esc(r.name)}">+ ${esc(r.label || r.name)}</option>`).join('')}
-          </select>
-          <select id="bulk-project" style="font-size:12px">
-            <option value="__KEEP__">🏗️ Project Site (No change)</option>
-            <option value="">— Clear Project Site —</option>
-            ${allProjects.map((p) => `<option value="${p.id}">🏗️ ${esc(p.name)}</option>`).join('')}
-          </select>
-          <select id="bulk-tank" style="font-size:12px">
-            <option value="__KEEP__">⛽ Site Bowser (No change)</option>
-            <option value="">— Clear Bowser —</option>
-            ${allTanks.map((t) => `<option value="${esc(t.id)}">⛽ ${esc(t.name)}</option>`).join('')}
-          </select>
-          <select id="bulk-domain" style="font-size:12px">
-            <option value="">📂 Domain Preset…</option>
-            <option value="ALL">All 28 Sections</option>
-            <option value="Operations">⚙️ Operations</option>
-            <option value="Fleet">🚛 Fleet, Fuel & Hire</option>
-            <option value="Inventory">📦 Inventory & Stores</option>
-            <option value="Procurement">🛒 Procurement</option>
-            <option value="Analysis">📊 Analysis & Costing</option>
-          </select>
-          <select id="bulk-level" style="font-size:12px">
-            <option value="">Level…</option>
-            <option value="full">FULL</option>
-            <option value="edit">EDIT</option>
-            <option value="add">ADD</option>
-            <option value="view">VIEW</option>
-            <option value="none">NONE</option>
-          </select>
-          <button class="primary sm" id="btn-bulk-apply" ${selectedIds.size === 0 ? 'disabled' : ''}>⚡ Apply to ${selectedIds.size} Selected</button>
-        </div>
-      </div>
-
-      <div class="card" style="padding:0;overflow:hidden">
-        <div class="table-wrap scroll" style="max-height:calc(100vh - 280px)">
-          <table style="font-size:11.5px">
-            <thead>
-              <tr>
-                <th style="width:32px;text-align:center"><input type="checkbox" id="mat-sel-all" style="width:auto"></th>
-                <th style="position:sticky;left:0;background:var(--surface,#f8fafc);z-index:3;min-width:210px;border-right:2px solid var(--border,#e2e8f0)">Person / Roles / Site Scope</th>
-                ${visibleSections.map((s) => `<th style="text-align:center;min-width:68px;white-space:nowrap" title="${esc(s.description || s.label)}"><div>${s.icon}</div><div style="font-size:10px">${esc(s.label)}</div></th>`).join('')}
-              </tr>
-            </thead>
-            <tbody>${rowsHtml}</tbody>
-          </table>
-        </div>
-      </div>
-    `;
-
-    qs('#mat-search', c).oninput = (e) => { searchQ = e.target.value.toLowerCase().trim(); draw(); };
-    qs('#mat-role', c).onchange = (e) => { roleFilter = e.target.value; draw(); };
-    qs('#mat-domain', c).onchange = (e) => { domainFilter = e.target.value; draw(); };
-
-    const selAll = qs('#mat-sel-all', c);
-    if (selAll) {
-      selAll.onchange = () => {
-        filteredPeople.forEach((p) => {
-          const isSelf = ME && ME.id == p.id;
-          const isTargetAdmin = p.roles.some((r) => r.name === 'admin');
-          if (!isSelf && (isAdmin() || !isTargetAdmin)) {
-            if (selAll.checked) selectedIds.add(p.id);
-            else selectedIds.delete(p.id);
-          }
-        });
-        draw();
-      };
-    }
-
-    qsa('[data-msel]', c).forEach((chk) => {
-      chk.onchange = () => {
-        const uid = Number(chk.dataset.msel);
-        if (chk.checked) selectedIds.add(uid);
-        else selectedIds.delete(uid);
-        draw();
-      };
-    });
-
-    qsa('[data-mcell]', c).forEach((td) => {
-      td.onclick = async () => {
-        const [uidStr, secKey, curLvl] = td.dataset.mcell.split(':');
-        const uid = Number(uidStr);
-        const p = people.find((x) => x.id === uid);
-        if (!p) return;
-        const isSelf = ME && ME.id == p.id;
-        const isTargetAdmin = p.roles.some((r) => r.name === 'admin');
-        if (isSelf || (!isAdmin() && isTargetAdmin)) return toast('Cannot modify this account directly', 'err');
-
-        const nextLvl = NEXT_LVL[curLvl] || 'view';
-        try {
-          await api('/access/people/' + uid + '/save', {
-            method: 'POST',
-            body: { sections: { [secKey]: nextLvl } }
-          });
-          p.permissions[secKey] = nextLvl;
-          if (!p.user_overrides) p.user_overrides = {};
-          p.user_overrides[secKey] = nextLvl;
-          toast(`${p.username} · ${secKey} → ${nextLvl.toUpperCase()}`);
-          draw();
-        } catch (e) {
-          toast(e.message, 'err');
-        }
-      };
-    });
-
-    const applyBtn = qs('#btn-bulk-apply', c);
-    if (applyBtn) {
-      applyBtn.onclick = async () => {
-        const addRole = qs('#bulk-add-role', c).value;
-        const projVal = qs('#bulk-project', c).value;
-        const tankVal = qs('#bulk-tank', c).value;
-        const presetDom = qs('#bulk-domain', c).value;
-        const presetLvl = qs('#bulk-level', c).value;
-
-        const body = { userIds: Array.from(selectedIds) };
-        if (addRole) body.addRole = addRole;
-        if (projVal !== '__KEEP__') body.projectId = projVal;
-        if (tankVal !== '__KEEP__') body.bulkTankId = tankVal;
-        if (presetDom && presetLvl) {
-          body.presetDomain = presetDom;
-          body.presetLevel = presetLvl;
-        }
-
-        try {
-          applyBtn.disabled = true;
-          applyBtn.innerText = 'Applying…';
-          const res = await api('/access/people/bulk-save', { method: 'POST', body });
-          toast(`Updated ${res.updated_count} person(s)`);
-          await renderAllPersonsMatrix(c);
-        } catch (e) {
-          toast(e.message, 'err');
-          applyBtn.disabled = false;
-        }
-      };
-    }
-  };
-
-  draw();
-}
-
-function openCompareModal(u, people) {
-  modal(`Compare Access: ${esc(u.full_name || u.username)}`, `
-    <div style="display:flex;gap:10px;margin-bottom:12px;align-items:center;flex-wrap:wrap">
-      <label style="margin:0;font-weight:600;font-size:12px">Compare with:</label>
-      <select id="cmp-target-type" style="padding:4px 8px">
-        <option value="user">Another Person</option>
-        <option value="role">A Role Template</option>
-      </select>
-      <select id="cmp-target-val" style="flex:1;min-width:180px;padding:4px 8px"></select>
-      <button class="primary sm" id="btn-run-cmp">Compare</button>
-    </div>
-    <div id="cmp-result"><div class="muted">Select comparison target and click Compare.</div></div>`,
-    async (body) => {
-      const typeSel = qs('#cmp-target-type', body);
-      const valSel = qs('#cmp-target-val', body);
-      const resDiv = qs('#cmp-result', body);
-
-      const updateTargetOptions = async () => {
-        if (typeSel.value === 'user') {
-          valSel.innerHTML = people.filter((p) => p.id != u.id)
-            .map((p) => `<option value="${p.id}">${esc(p.full_name || p.username)} (${esc(p.username)})</option>`).join('');
-        } else {
-          const rData = await api('/access/roles');
-          valSel.innerHTML = rData.roles.map((r) => `<option value="${esc(r.name)}">${esc(r.label || r.name)}</option>`).join('');
-        }
-      };
-
-      typeSel.onchange = updateTargetOptions;
-      await updateTargetOptions();
-
-      qs('#btn-run-cmp', body).onclick = async () => {
-        try {
-          resDiv.innerHTML = '<div class="muted">Comparing…</div>';
-          const query = typeSel.value === 'user' ? `user1=${u.id}&user2=${valSel.value}` : `user1=${u.id}&role=${encodeURIComponent(valSel.value)}`;
-          const res = await api('/access/compare?' + query);
-
-          const targetTitle = res.target.type === 'user' ? (res.target.full_name || res.target.username) : res.target.label;
-
-          const diffSections = res.sections.filter((s) => s.diff);
-
-          const secRows = res.sections.map((s) => `
-            <tr style="${s.diff ? 'background:#fffbeb;' : ''}">
-              <td>${s.icon} <b>${esc(s.label)}</b></td>
-              <td>${lvlChip(s.user1_level)}</td>
-              <td>${lvlChip(s.target_level)}</td>
-              <td>${s.diff ? '<span class="badge amber">Different</span>' : '<span class="muted">Same</span>'}</td>
-            </tr>
-          `).join('');
-
-          const capRows = res.capabilities.map((c) => `
-            <tr>
-              <td><b>${esc(c.label)}</b><br><span class="muted" style="font-size:10px">${esc(c.key)}</span></td>
-              <td>${c.user1_has ? '<span class="badge green">YES</span>' : '<span class="muted">NO</span>'}</td>
-              <td>${c.target_has ? '<span class="badge green">YES</span>' : '<span class="muted">NO</span>'}</td>
-            </tr>
-          `).join('') || '<tr><td colspan="3" class="muted" style="text-align:center">No capability differences</td></tr>';
-
-          resDiv.innerHTML = `
-            <div style="margin-bottom:10px;padding:8px 12px;background:var(--bg-muted, #f8fafc);border-radius:6px;font-size:12px">
-              Comparing <b>${esc(u.full_name || u.username)}</b> vs <b>${esc(targetTitle)}</b>:
-              <b>${diffSections.length}</b> section(s) differ, <b>${res.capabilities.length}</b> special capability difference(s).
-            </div>
-            <h4 style="margin:10px 0 4px">22 Canonical Sections</h4>
-            <div class="table-wrap scroll" style="max-height:220px">
-              <table>
-                <thead><tr><th>Section</th><th>${esc(u.username)}</th><th>${esc(targetTitle)}</th><th>Status</th></tr></thead>
-                <tbody>${secRows}</tbody>
-              </table>
-            </div>
-            <h4 style="margin:14px 0 4px">Capability Differences (${res.capabilities.length})</h4>
-            <div class="table-wrap scroll" style="max-height:180px">
-              <table>
-                <thead><tr><th>Capability</th><th>${esc(u.username)}</th><th>${esc(targetTitle)}</th></tr></thead>
-                <tbody>${capRows}</tbody>
-              </table>
-            </div>
-          `;
-        } catch (e) { resDiv.innerHTML = `<div class="err">${esc(e.message)}</div>`; }
-      };
-    }
-  );
-}
-
-// ---- Tab 2: Sections Audit View ----------------------------------------------
-async function renderSectionsAudit(c, wantedSection) {
-  const [matrixData, wsd] = await Promise.all([api('/access/section-matrix'), workshopsData(true)]);
-  const allSections = matrixData.matrix ? matrixData.matrix.sections : permissions.SECTIONS;
-  const defSec = wantedSection || (allSections[0] ? allSections[0].key : 'dashboard');
-
-  c.innerHTML = `
-    <div class="card" style="margin-bottom:12px">
-      <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px">
-        <div>
-          <h3 style="margin:0 0 4px">Section Audit View</h3>
-          <p class="muted" style="margin:0;font-size:12px">Instant answer to: Who has access to each section across all people and roles?</p>
-        </div>
-        <div style="display:flex;align-items:center;gap:8px">
-          <label style="font-weight:600;font-size:12px;margin:0">Choose Section:</label>
-          <select id="sec-audit-select" style="padding:4px 10px;font-size:13px;font-weight:bold">
-            ${allSections.map((s) => `<option value="${s.key}" ${s.key === defSec ? 'selected' : ''}>${s.icon} ${esc(s.label)}</option>`).join('')}
-          </select>
-        </div>
-      </div>
-    </div>
-    <div id="sec-audit-content"><div class="muted">Loading section details…</div></div>
-  `;
-
-  const selBox = qs('#sec-audit-select', c);
-  const contentDiv = qs('#sec-audit-content', c);
-
-  const loadSection = async (secKey) => {
-    try {
-      contentDiv.innerHTML = '<div class="muted">Loading section audit data…</div>';
-      const data = await api('/access/sections/' + encodeURIComponent(secKey));
-      const s = data.section;
-      const people = data.people || [];
-
-      const counts = { full: 0, edit: 0, add: 0, view: 0, none: 0 };
-      people.forEach((p) => { counts[p.effective_level] = (counts[p.effective_level] || 0) + 1; });
-
-      const rows = people.map((p) => {
-        const roleStr = p.roles.map((r) => r.label || r.name).join(', ') || 'None';
-        const isCustom = p.is_override;
-        const capsBadges = (p.granted_caps || []).map((cap) => `<span class="badge" style="font-size:10px">${esc(cap)}</span>`).join(' ') || '<span class="muted">—</span>';
-        return `
-          <tr style="${p.effective_level === 'none' ? 'opacity:.5;' : ''}">
-            <td><b>${esc(p.full_name || p.username)}</b><br><span class="muted" style="font-size:11px">${esc(p.username)}</span></td>
-            <td><span class="muted">${esc(roleStr)}</span></td>
-            <td>${esc(p.workshop || '—')}</td>
-            <td>${lvlChip(p.effective_level)}</td>
-            <td>${isCustom ? '<span class="badge amber">Custom Override</span>' : '<span class="muted">Role Default</span>'}</td>
-            <td>${capsBadges}</td>
-            <td>
-              <button class="btn sm" data-manage-user="${p.id}" title="Go to Person Access">Manage</button>
-            </td>
-          </tr>
-        `;
-      }).join('');
-
-      contentDiv.innerHTML = `
-        <div class="card" style="margin-bottom:12px;border-left:4px solid var(--accent, #2563eb)">
-          <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px">
-            <div>
-              <h2 style="margin:0;display:flex;align-items:center;gap:6px">
-                <span>${s.icon}</span> <span>${esc(s.label)}</span>
-              </h2>
-              <p class="muted" style="margin:2px 0 0;font-size:12px">${esc(s.description || '')}</p>
-            </div>
-            <div class="pill-row">
-              <span class="badge amber">Full: ${counts.full || 0}</span>
-              <span class="badge green">Edit: ${counts.edit || 0}</span>
-              <span class="badge blue">Add: ${counts.add || 0}</span>
-              <span class="badge">View: ${counts.view || 0}</span>
-              <span class="muted" style="font-size:11px">No access: ${counts.none || 0}</span>
-            </div>
-          </div>
-        </div>
-
-        <div class="card">
-          <div class="table-wrap scroll">
-            <table>
-              <thead>
-                <tr>
-                  <th>Person</th>
-                  <th>Roles</th>
-                  <th>Workshop</th>
-                  <th>Effective Level</th>
-                  <th>Origin</th>
-                  <th>Special Capabilities</th>
-                  <th>Action</th>
-                </tr>
-              </thead>
-              <tbody>${rows}</tbody>
-            </table>
-          </div>
-        </div>
-      `;
-
-      qsa('[data-manage-user]', contentDiv).forEach((b) => {
-        b.onclick = () => {
-          location.hash = '#/access?tab=people&user=' + b.dataset.manageUser;
-        };
-      });
-    } catch (e) {
-      contentDiv.innerHTML = `<div class="card err">${esc(e.message)}</div>`;
-    }
-  };
-
-  selBox.onchange = () => loadSection(selBox.value);
-  await loadSection(defSec);
-}
-
-// ---- Tab 4: Audit History View ------------------------------------------------
-async function renderAccessHistory(c) {
-  const data = await api('/access/history?limit=150');
-  const rows = (data.history || []).map((h) => {
-    let detailsStr = '';
-    try {
-      if (h.after_json) {
-        const parsed = JSON.parse(h.after_json);
-        detailsStr = Object.entries(parsed).map(([k, v]) => `${k}: ${typeof v === 'object' ? JSON.stringify(v) : v}`).join(' · ');
-      }
-    } catch (e) { detailsStr = h.after_json || ''; }
-
-    return `
-      <tr>
-        <td style="white-space:nowrap;font-size:11px">${esc(String(h.created_at || '').slice(0, 19).replace('T', ' '))}</td>
-        <td><b>${esc(h.actor_username || 'System')}</b></td>
-        <td><span class="badge blue">${esc(h.entity)}</span></td>
-        <td>${esc(h.action)}</td>
-        <td class="muted" style="font-size:11px">${esc(h.entity_id || '—')}</td>
-        <td style="font-size:11px">${esc(detailsStr)}</td>
-      </tr>
-    `;
-  }).join('') || '<tr><td colspan="6" class="muted" style="text-align:center">No access history recorded yet.</td></tr>';
-
-  c.innerHTML = `
-    <div class="card">
-      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px">
-        <div>
-          <h3 style="margin:0 0 2px">Access Change Audit Log</h3>
-          <p class="muted" style="margin:0;font-size:12px">Immutable record of every permission, role, clearance and personal override modification.</p>
-        </div>
-      </div>
-      <div class="table-wrap scroll" style="max-height:calc(100vh - 250px)">
-        <table>
-          <thead>
-            <tr>
-              <th>Timestamp</th>
-              <th>Actor</th>
-              <th>Entity</th>
-              <th>Action</th>
-              <th>Target ID</th>
-              <th>Details</th>
-            </tr>
-          </thead>
-          <tbody>${rows}</tbody>
-        </table>
-      </div>
-    </div>
-  `;
-}
-
-// ===========================================================================
-// SAP Enterprise User Activity Logs & Security Audit Trail (Z_WO_AUDIT)
-// Standard: SAP NetWeaver Security Audit (SM20) & Application Log (SLG1)
-// Access: Restricted strictly to Administrator role
-// ===========================================================================
-
-routes.auditlogs = async (c) => renderAuditLogs(c);
-
-async function openAuditDiffModal(id) {
-  try {
-    const d = await api(`/audit-logs/${id}`);
-    const dateFormatted = d.created_at ? slDateTime(d.created_at, { seconds: true }) + ' (SLST)' : '—';
-    const initials = (d.full_name || d.username || 'SY').split(' ').map((p) => p[0]).slice(0, 2).join('').toUpperCase();
-
-    const diff = d.diff || { changed: {}, added: {}, removed: {}, unchanged: {} };
-    const changedKeys = Object.keys(diff.changed);
-    const addedKeys = Object.keys(diff.added);
-    const removedKeys = Object.keys(diff.removed);
-    const hasDiff = changedKeys.length > 0 || addedKeys.length > 0 || removedKeys.length > 0;
-
-    let deltaTableRows = '';
-
-    // 1. Changed fields (Yellow)
-    for (const k of changedKeys) {
-      const bVal = JSON.stringify(diff.changed[k].before);
-      const aVal = JSON.stringify(diff.changed[k].after);
-      deltaTableRows += `
-        <tr style="background:#fefce8">
-          <td style="font-weight:700;font-family:monospace;font-size:12px">${esc(k)}</td>
-          <td style="color:#b91c1c;text-decoration:line-through;word-break:break-all;font-size:12px;font-family:monospace">${esc(bVal)}</td>
-          <td style="color:#15803d;font-weight:600;word-break:break-all;font-size:12px;font-family:monospace">${esc(aVal)}</td>
-          <td><span class="badge blue">Modified</span></td>
-        </tr>`;
-    }
-
-    // 2. Added fields (Green)
-    for (const k of addedKeys) {
-      const aVal = JSON.stringify(diff.added[k]);
-      deltaTableRows += `
-        <tr style="background:#f0fdf4">
-          <td style="font-weight:700;font-family:monospace;font-size:12px">${esc(k)}</td>
-          <td class="muted" style="font-size:12px">—</td>
-          <td style="color:#15803d;font-weight:600;word-break:break-all;font-size:12px;font-family:monospace">${esc(aVal)}</td>
-          <td><span class="badge green">Added</span></td>
-        </tr>`;
-    }
-
-    // 3. Removed fields (Red)
-    for (const k of removedKeys) {
-      const bVal = JSON.stringify(diff.removed[k]);
-      deltaTableRows += `
-        <tr style="background:#fef2f2">
-          <td style="font-weight:700;font-family:monospace;font-size:12px">${esc(k)}</td>
-          <td style="color:#b91c1c;text-decoration:line-through;word-break:break-all;font-size:12px;font-family:monospace">${esc(bVal)}</td>
-          <td class="muted" style="font-size:12px">—</td>
-          <td><span class="badge red">Removed</span></td>
-        </tr>`;
-    }
-
-    const modalHtml = `
-      <div style="font-size:13px">
-        <!-- Event Meta Header -->
-        <div style="display:flex;align-items:center;justify-content:space-between;background:rgba(0,0,0,0.02);border:1px solid var(--border);border-radius:8px;padding:12px 16px;margin-bottom:14px;flex-wrap:wrap;gap:10px">
-          <div style="display:flex;align-items:center;gap:12px">
-            <div style="width:36px;height:36px;border-radius:50%;background:#e0e7ff;color:#3730a3;display:flex;align-items:center;justify-content:center;font-weight:700;font-size:13px">
-              ${esc(initials)}
-            </div>
-            <div>
-              <div style="font-weight:700;color:var(--text)">${esc(d.full_name || d.username)} <span class="muted" style="font-size:11px">(@${esc(d.username)})</span></div>
-              <div class="muted" style="font-size:11px">Event ID: <b>#${d.id}</b> · Location: ${esc(d.workshop_name || 'All Sites / Central')}</div>
-            </div>
-          </div>
-          <div style="text-align:right">
-            <div><span class="badge blue">${esc(d.entity)}</span> <span class="badge green">${esc(d.action)}</span> ${d.entity_id ? `<span class="badge" style="background:#f1f5f9">ID: ${esc(d.entity_id)}</span>` : ''}</div>
-            <div class="muted" style="font-size:11px;margin-top:4px">📅 ${esc(dateFormatted)}</div>
-          </div>
-        </div>
-
-        ${d.reason ? `<div style="background:#eff6ff;border-left:4px solid #3b82f6;padding:10px 14px;border-radius:4px;margin-bottom:14px;font-size:12px"><b>Reason / Justification:</b> <i>${esc(d.reason)}</i></div>` : ''}
-
-        <!-- Tab switches: Visual Delta vs Raw JSON -->
-        <div style="display:flex;gap:8px;border-bottom:1px solid var(--border);margin-bottom:12px">
-          <button class="btn sm primary" id="tab-btn-visual-diff">Visual Field Delta</button>
-          <button class="btn sm" id="tab-btn-raw-before">Before State (JSON)</button>
-          <button class="btn sm" id="tab-btn-raw-after">After State (JSON)</button>
-        </div>
-
-        <!-- 1. Visual Delta View -->
-        <div id="diff-pane-visual">
-          ${hasDiff ? `
-            <div class="table-wrap scroll" style="max-height:360px">
-              <table>
-                <thead>
-                  <tr>
-                    <th style="width:25%">Property / Column</th>
-                    <th style="width:35%">Previous Value (Before)</th>
-                    <th style="width:35%">New Value (After)</th>
-                    <th style="width:10%">Delta</th>
-                  </tr>
-                </thead>
-                <tbody>${deltaTableRows}</tbody>
-              </table>
-            </div>
-          ` : `
-            <div class="card" style="text-align:center;padding:24px;background:#f8fafc">
-              <div style="font-size:24px;margin-bottom:6px">ℹ️</div>
-              <p class="muted" style="margin:0">No field mutations recorded for this event (e.g. read event, initial authentication, or raw event log).</p>
-            </div>
-          `}
-        </div>
-
-        <!-- 2. Raw JSON Before -->
-        <div id="diff-pane-before" style="display:none">
-          <pre style="background:#0f172a;color:#e2e8f0;padding:14px;border-radius:6px;max-height:360px;overflow:auto;font-size:11px;font-family:monospace">${esc(JSON.stringify(d.before, null, 2) || 'null')}</pre>
-        </div>
-
-        <!-- 3. Raw JSON After -->
-        <div id="diff-pane-after" style="display:none">
-          <pre style="background:#0f172a;color:#e2e8f0;padding:14px;border-radius:6px;max-height:360px;overflow:auto;font-size:11px;font-family:monospace">${esc(JSON.stringify(d.after, null, 2) || 'null')}</pre>
-        </div>
-      </div>
-    `;
-
-    modal(`Audit Event #${d.id} · ${d.entity} (${d.action})`, modalHtml, (body) => {
-      const pVisual = qs('#diff-pane-visual', body);
-      const pBefore = qs('#diff-pane-before', body);
-      const pAfter = qs('#diff-pane-after', body);
-      const bVisual = qs('#tab-btn-visual-diff', body);
-      const bBefore = qs('#tab-btn-raw-before', body);
-      const bAfter = qs('#tab-btn-raw-after', body);
-
-      const selectTab = (activeBtn, activePane) => {
-        [bVisual, bBefore, bAfter].forEach((b) => b.classList.remove('primary'));
-        [pVisual, pBefore, pAfter].forEach((p) => { p.style.display = 'none'; });
-        activeBtn.classList.add('primary');
-        activePane.style.display = 'block';
-      };
-
-      bVisual.onclick = () => selectTab(bVisual, pVisual);
-      bBefore.onclick = () => selectTab(bBefore, pBefore);
-      bAfter.onclick = () => selectTab(bAfter, pAfter);
-    }, { wide: true });
-  } catch (err) {
-    toast(err.message, 'err');
-  }
-}
-
-async function renderAuditLogs(c) {
-  if (!ME || !ME.roles || !ME.roles.includes('admin')) {
-    c.innerHTML = `
-      <div class="card" style="margin:24px;max-width:600px;border-left:4px solid #ef4444">
-        <h3 style="color:#ef4444;margin:0 0 8px">🔒 Access Denied · Administrator Only</h3>
-        <p class="muted" style="margin:0 0 16px">The Security Audit Trail & User Activity Logs section is restricted exclusively to System Administrators per Enterprise Policy.</p>
-        <a class="btn sm" href="#/dashboard">Return to Dashboard</a>
-      </div>
-    `;
-    return;
-  }
-
-  const filters = {
-    userId: '',
-    entity: 'all',
-    action: 'all',
-    dateFrom: '',
-    dateTo: '',
-    search: '',
-    limit: 50,
-    offset: 0,
-  };
-
-  let filterOptionsLoaded = false;
-  let searchDebounceTimer = null;
-
-  c.innerHTML = `
-    <div style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:16px;flex-wrap:wrap;gap:12px">
-      <div>
-        <div class="crumb">Admin / Governance</div>
-        <h1 style="margin:0;display:flex;align-items:center;gap:8px">
-          <span>🛡️</span> User Activity Logs & Security Audit Trail
-        </h1>
-        <div class="muted" style="font-size:12px;margin-top:4px">
-          SAP NetWeaver Security Audit (SM20) & Application Log (SLG1) compliant immutable audit ledger
-        </div>
-      </div>
-      <div style="display:flex;gap:8px">
-        <button class="btn sm" id="btn-export-audit" title="Download Excel audit report">📥 Export to Excel</button>
-        <button class="btn sm primary" id="btn-refresh-audit">🔄 Refresh</button>
-      </div>
-    </div>
-
-    <!-- 1. SAP Fiori Analytical KPI Cards -->
-    <div id="audit-kpi-container" style="display:grid;grid-template-columns:repeat(auto-fit, minmax(180px, 1fr));gap:12px;margin-bottom:16px">
-      <div class="card" style="padding:14px;border-left:4px solid #3b82f6">
-        <div class="muted" style="font-size:11px;text-transform:uppercase;font-weight:700">Total System Events</div>
-        <div id="kpi-total" style="font-size:24px;font-weight:700;color:var(--text);margin:4px 0">...</div>
-        <div class="muted" style="font-size:11px">All time recorded</div>
-      </div>
-      <div class="card" style="padding:14px;border-left:4px solid #10b981">
-        <div class="muted" style="font-size:11px;text-transform:uppercase;font-weight:700">Events Today</div>
-        <div id="kpi-today" style="font-size:24px;font-weight:700;color:#059669;margin:4px 0">...</div>
-        <div class="muted" style="font-size:11px">Daily operational volume</div>
-      </div>
-      <div class="card" style="padding:14px;border-left:4px solid #ef4444">
-        <div class="muted" style="font-size:11px;text-transform:uppercase;font-weight:700">Critical Mutations / Deletes</div>
-        <div id="kpi-deletes" style="font-size:24px;font-weight:700;color:#dc2626;margin:4px 0">...</div>
-        <div class="muted" style="font-size:11px">Void, scrap & delete actions</div>
-      </div>
-      <div class="card" style="padding:14px;border-left:4px solid #f59e0b">
-        <div class="muted" style="font-size:11px;text-transform:uppercase;font-weight:700">Sign-Ins Today</div>
-        <div id="kpi-logins" style="font-size:24px;font-weight:700;color:#d97706;margin:4px 0">...</div>
-        <div class="muted" style="font-size:11px"><span id="kpi-failed-logins" style="color:#ef4444">0</span> failed attempts</div>
-      </div>
-      <div class="card" style="padding:14px;border-left:4px solid #8b5cf6">
-        <div class="muted" style="font-size:11px;text-transform:uppercase;font-weight:700">Active Users Today</div>
-        <div id="kpi-active-users" style="font-size:24px;font-weight:700;color:#7c3aed;margin:4px 0">...</div>
-        <div class="muted" style="font-size:11px">Unique actors performing actions</div>
-      </div>
-    </div>
-
-    <!-- 2. SAP Fiori Smart Filter Bar -->
-    <div class="card" style="padding:16px;margin-bottom:16px;background:var(--surface,#fff)">
-      <div style="font-weight:700;font-size:13px;margin-bottom:12px;display:flex;align-items:center;gap:6px">
-        <span>🔍</span> Smart Filter Bar
-      </div>
-      <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(180px, 1fr));gap:12px;align-items:end">
-        <div>
-          <label style="font-size:11px;font-weight:600;display:block;margin-bottom:4px">Actor / User</label>
-          <select id="flt-audit-user" style="width:100%;font-size:12px;padding:6px 8px;border-radius:6px;border:1px solid var(--border)">
-            <option value="">All Actors</option>
-          </select>
-        </div>
-        <div>
-          <label style="font-size:11px;font-weight:600;display:block;margin-bottom:4px">Module / Entity</label>
-          <select id="flt-audit-entity" style="width:100%;font-size:12px;padding:6px 8px;border-radius:6px;border:1px solid var(--border)">
-            <option value="all">All Modules</option>
-          </select>
-        </div>
-        <div>
-          <label style="font-size:11px;font-weight:600;display:block;margin-bottom:4px">Action Type</label>
-          <select id="flt-audit-action" style="width:100%;font-size:12px;padding:6px 8px;border-radius:6px;border:1px solid var(--border)">
-            <option value="all">All Actions</option>
-          </select>
-        </div>
-        <div>
-          <label style="font-size:11px;font-weight:600;display:block;margin-bottom:4px">Date Range Preset</label>
-          <select id="flt-audit-preset" style="width:100%;font-size:12px;padding:6px 8px;border-radius:6px;border:1px solid var(--border)">
-            <option value="all">All Time</option>
-            <option value="today">Today</option>
-            <option value="yesterday">Yesterday</option>
-            <option value="7days">Last 7 Days</option>
-            <option value="30days">Last 30 Days</option>
-            <option value="custom">Custom Dates</option>
-          </select>
-        </div>
-        <div id="flt-custom-date-wrap" style="display:none;grid-column:span 2;gap:8px">
-          <div style="flex:1">
-            <label style="font-size:11px;font-weight:600;display:block;margin-bottom:4px">From Date</label>
-            <input type="date" id="flt-audit-date-from" style="width:100%;font-size:12px;padding:5px 8px;border-radius:6px;border:1px solid var(--border)">
-          </div>
-          <div style="flex:1">
-            <label style="font-size:11px;font-weight:600;display:block;margin-bottom:4px">To Date</label>
-            <input type="date" id="flt-audit-date-to" style="width:100%;font-size:12px;padding:5px 8px;border-radius:6px;border:1px solid var(--border)">
-          </div>
-        </div>
-        <div>
-          <label style="font-size:11px;font-weight:600;display:block;margin-bottom:4px">Search Reason / Notes / Keyword</label>
-          <input type="search" id="flt-audit-search" placeholder="Type keyword..." style="width:100%;font-size:12px;padding:6px 8px;border-radius:6px;border:1px solid var(--border)">
-        </div>
-        <div style="display:flex;gap:6px">
-          <button class="btn sm" id="btn-reset-filters" style="width:100%">Clear Filters</button>
-        </div>
-      </div>
-    </div>
-
-    <!-- 3. Table & Pagination Container -->
-    <div class="card" style="padding:0;overflow:hidden">
-      <div style="padding:12px 16px;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center;background:rgba(0,0,0,0.02)">
-        <div id="audit-table-count" style="font-size:13px;font-weight:600;color:var(--text)">
-          Loading records...
-        </div>
-        <div style="display:flex;align-items:center;gap:8px;font-size:12px">
-          <span class="muted">Per page:</span>
-          <select id="sel-audit-limit" style="font-size:12px;padding:2px 6px;border-radius:4px;border:1px solid var(--border)">
-            <option value="50">50</option>
-            <option value="100">100</option>
-            <option value="200">200</option>
-          </select>
-        </div>
-      </div>
-
-      <div id="audit-table-wrap">
-        <div class="muted" style="padding:32px;text-align:center">Fetching security audit events...</div>
-      </div>
-
-      <div id="audit-pagination-bar" style="padding:10px 16px;border-top:1px solid var(--border);display:flex;justify-content:space-between;align-items:center;background:rgba(0,0,0,0.01);font-size:12px">
-      </div>
-    </div>
-  `;
-
-  async function loadStats() {
-    try {
-      const s = await api('/audit-logs/stats');
-      qs('#kpi-total', c).innerText = (s.totalEvents || 0).toLocaleString();
-      qs('#kpi-today', c).innerText = (s.todayEvents || 0).toLocaleString();
-      qs('#kpi-deletes', c).innerText = (s.criticalDeletes || 0).toLocaleString();
-      qs('#kpi-logins', c).innerText = (s.todayLogins || 0).toLocaleString();
-      qs('#kpi-failed-logins', c).innerText = s.failedLoginsToday || 0;
-      qs('#kpi-active-users', c).innerText = (s.activeUsersToday || 0).toLocaleString();
-    } catch {}
-  }
-
-  async function loadLogs() {
-    const wrap = qs('#audit-table-wrap', c);
-    const countEl = qs('#audit-table-count', c);
-    const pageBar = qs('#audit-pagination-bar', c);
-
-    wrap.innerHTML = '<div class="muted" style="padding:32px;text-align:center">Loading security audit records...</div>';
-
-    const p = new URLSearchParams();
-    if (filters.userId) p.set('userId', filters.userId);
-    if (filters.entity && filters.entity !== 'all') p.set('entity', filters.entity);
-    if (filters.action && filters.action !== 'all') p.set('action', filters.action);
-    if (filters.dateFrom) p.set('dateFrom', filters.dateFrom);
-    if (filters.dateTo) p.set('dateTo', filters.dateTo);
-    if (filters.search) p.set('search', filters.search);
-    p.set('limit', filters.limit);
-    p.set('offset', filters.offset);
-
-    try {
-      const data = await api(`/audit-logs?${p.toString()}`);
-
-      // Populate filter options if not loaded yet
-      if (!filterOptionsLoaded && data.filterOptions) {
-        filterOptionsLoaded = true;
-        const uSel = qs('#flt-audit-user', c);
-        const eSel = qs('#flt-audit-entity', c);
-        const aSel = qs('#flt-audit-action', c);
-
-        if (data.filterOptions.actors) {
-          data.filterOptions.actors.forEach((a) => {
-            const opt = document.createElement('option');
-            opt.value = a.id;
-            opt.innerText = `${a.full_name || a.username} (@${a.username})`;
-            uSel.appendChild(opt);
-          });
-        }
-        if (data.filterOptions.entities) {
-          data.filterOptions.entities.forEach((ent) => {
-            const opt = document.createElement('option');
-            opt.value = ent;
-            opt.innerText = ent;
-            eSel.appendChild(opt);
-          });
-        }
-        if (data.filterOptions.actions) {
-          data.filterOptions.actions.forEach((act) => {
-            const opt = document.createElement('option');
-            opt.value = act;
-            opt.innerText = act;
-            aSel.appendChild(opt);
-          });
-        }
-      }
-
-      const total = data.pagination.total || 0;
-      const startIdx = total === 0 ? 0 : filters.offset + 1;
-      const endIdx = Math.min(filters.offset + (data.logs || []).length, total);
-
-      countEl.innerHTML = `Showing <b>${startIdx} - ${endIdx}</b> of <b>${total.toLocaleString()}</b> events`;
-
-      if (!data.logs || !data.logs.length) {
-        wrap.innerHTML = '<div class="muted" style="padding:32px;text-align:center">No audit log records match the current filter criteria.</div>';
-        pageBar.innerHTML = '';
-        return;
-      }
-
-      // Render table rows
-      const rowsHtml = data.logs.map((r) => {
-        const timeStr = slDateTime(r.created_at, { seconds: true });
-        const initials = (r.full_name || r.username || 'SY').split(' ').map((x) => x[0]).slice(0, 2).join('').toUpperCase();
-
-        // Entity badge style
-        let entColor = 'blue';
-        if (r.entity === 'session' || r.entity === 'user') entColor = 'amber';
-        else if (r.entity.includes('job')) entColor = 'blue';
-        else if (r.entity.includes('store') || r.entity === 'mrn' || r.entity === 'issues') entColor = 'green';
-        else if (r.entity.includes('tool') || r.entity === 'vehicle_documents') entColor = 'purple';
-
-        // Action badge style
-        let actClass = 'badge';
-        let actStyle = 'background:#f1f5f9;color:#334155';
-        if (/delete|void|scrap|revoke|lock/i.test(r.action)) {
-          actStyle = 'background:#fee2e2;color:#991b1b;font-weight:600';
-        } else if (/create|issue|receive|add/i.test(r.action)) {
-          actStyle = 'background:#dcfce7;color:#166534;font-weight:600';
-        } else if (/approve|sign|close/i.test(r.action)) {
-          actStyle = 'background:#f3e8ff;color:#6b21a8;font-weight:600';
-        } else if (/edit|update|move/i.test(r.action)) {
-          actStyle = 'background:#e0f2fe;color:#0369a1;font-weight:600';
-        }
-
-        return `
-          <tr>
-            <td style="white-space:nowrap;font-size:11px;font-family:monospace;color:var(--text)">
-              ${esc(timeStr)}
-            </td>
-            <td>
-              <div style="display:flex;align-items:center;gap:8px">
-                <div style="width:24px;height:24px;border-radius:50%;background:#e2e8f0;font-size:10px;font-weight:700;display:flex;align-items:center;justify-content:center;color:#475569">
-                  ${esc(initials)}
-                </div>
-                <div>
-                  <div style="font-weight:600;font-size:12px;color:var(--text)">${esc(r.username)}</div>
-                  ${r.full_name && r.full_name !== r.username ? `<div class="muted" style="font-size:10px">${esc(r.full_name)}</div>` : ''}
-                </div>
-              </div>
-            </td>
-            <td style="font-size:11px">
-              ${r.workshop_name ? `<span class="badge" style="background:#f8fafc;border:1px solid #cbd5e1">${esc(r.workshop_name)}</span>` : '<span class="muted">—</span>'}
-            </td>
-            <td>
-              <span class="badge ${entColor}">${esc(r.entity)}</span>
-              ${r.entity_id ? `<span class="muted" style="font-size:11px;margin-left:4px">#${esc(r.entity_id)}</span>` : ''}
-            </td>
-            <td>
-              <span class="${actClass}" style="${actStyle}">${esc(r.action)}</span>
-            </td>
-            <td style="max-width:260px;font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(r.reason || '')}">
-              ${r.reason ? esc(r.reason) : '<span class="muted">—</span>'}
-            </td>
-            <td>
-              ${r.has_changes ? `<span class="badge" style="background:#f1f5f9;font-size:10px" title="${esc(r.changes_summary)}">Delta recorded</span>` : '<span class="muted" style="font-size:10px">—</span>'}
-            </td>
-            <td style="text-align:right">
-              <button class="btn sm btn-view-diff" data-id="${r.id}" style="padding:2px 8px;font-size:11px">🔍 View Diff</button>
-            </td>
-          </tr>
-        `;
-      }).join('');
-
-      wrap.innerHTML = `
-        <div class="table-wrap scroll" style="max-height:calc(100vh - 360px)">
-          <table>
-            <thead>
-              <tr>
-                <th style="width:14%">Timestamp</th>
-                <th style="width:18%">Actor</th>
-                <th style="width:12%">Location</th>
-                <th style="width:15%">Entity</th>
-                <th style="width:12%">Action</th>
-                <th style="width:15%">Reason / Note</th>
-                <th style="width:10%">Changes</th>
-                <th style="width:8%;text-align:right">Details</th>
-              </tr>
-            </thead>
-            <tbody>${rowsHtml}</tbody>
-          </table>
-        </div>
-      `;
-
-      // Bind diff buttons
-      qsa('.btn-view-diff', wrap).forEach((btn) => {
-        btn.onclick = () => openAuditDiffModal(btn.dataset.id);
-      });
-
-      // Pagination controls
-      const curPage = data.pagination.currentPage || 1;
-      const totalPages = data.pagination.pages || 1;
-
-      pageBar.innerHTML = `
-        <div class="muted">Page <b>${curPage}</b> of <b>${totalPages}</b></div>
-        <div style="display:flex;gap:6px">
-          <button class="btn sm" id="btn-page-first" ${curPage <= 1 ? 'disabled' : ''}>« First</button>
-          <button class="btn sm" id="btn-page-prev" ${curPage <= 1 ? 'disabled' : ''}>‹ Prev</button>
-          <button class="btn sm" id="btn-page-next" ${curPage >= totalPages ? 'disabled' : ''}>Next ›</button>
-          <button class="btn sm" id="btn-page-last" ${curPage >= totalPages ? 'disabled' : ''}>Last »</button>
-        </div>
-      `;
-
-      const btnFirst = qs('#btn-page-first', pageBar);
-      const btnPrev = qs('#btn-page-prev', pageBar);
-      const btnNext = qs('#btn-page-next', pageBar);
-      const btnLast = qs('#btn-page-last', pageBar);
-
-      if (btnFirst) btnFirst.onclick = () => { filters.offset = 0; loadLogs(); };
-      if (btnPrev) btnPrev.onclick = () => { filters.offset = Math.max(0, filters.offset - filters.limit); loadLogs(); };
-      if (btnNext) btnNext.onclick = () => { filters.offset = filters.offset + filters.limit; loadLogs(); };
-      if (btnLast) btnLast.onclick = () => { filters.offset = (totalPages - 1) * filters.limit; loadLogs(); };
-
-    } catch (err) {
-      wrap.innerHTML = `<div class="card err" style="margin:16px">Failed to load audit logs: ${esc(err.message)}</div>`;
-    }
-  }
-
-  // Bind top level buttons
-  qs('#btn-refresh-audit', c).onclick = () => { loadStats(); loadLogs(); };
-  qs('#btn-export-audit', c).onclick = () => {
-    const p = new URLSearchParams();
-    if (filters.userId) p.set('userId', filters.userId);
-    if (filters.entity && filters.entity !== 'all') p.set('entity', filters.entity);
-    if (filters.action && filters.action !== 'all') p.set('action', filters.action);
-    if (filters.dateFrom) p.set('dateFrom', filters.dateFrom);
-    if (filters.dateTo) p.set('dateTo', filters.dateTo);
-    if (filters.search) p.set('search', filters.search);
-    window.open(`/api/audit-logs/export.xlsx?${p.toString()}`, '_blank');
-  };
-
-  // Bind filters
-  qs('#flt-audit-user', c).onchange = (e) => { filters.userId = e.target.value; filters.offset = 0; loadLogs(); };
-  qs('#flt-audit-entity', c).onchange = (e) => { filters.entity = e.target.value; filters.offset = 0; loadLogs(); };
-  qs('#flt-audit-action', c).onchange = (e) => { filters.action = e.target.value; filters.offset = 0; loadLogs(); };
-
-  qs('#sel-audit-limit', c).onchange = (e) => {
-    filters.limit = Number(e.target.value) || 50;
-    filters.offset = 0;
-    loadLogs();
-  };
-
-  qs('#flt-audit-preset', c).onchange = (e) => {
-    const v = e.target.value;
-    const cWrap = qs('#flt-custom-date-wrap', c);
-    const now = new Date();
-    const todayStr = now.toISOString().slice(0, 10);
-
-    if (v === 'today') {
-      cWrap.style.display = 'none';
-      filters.dateFrom = todayStr;
-      filters.dateTo = todayStr;
-    } else if (v === 'yesterday') {
-      cWrap.style.display = 'none';
-      const y = new Date(now.getTime() - 86400000).toISOString().slice(0, 10);
-      filters.dateFrom = y;
-      filters.dateTo = y;
-    } else if (v === '7days') {
-      cWrap.style.display = 'none';
-      const d7 = new Date(now.getTime() - 7 * 86400000).toISOString().slice(0, 10);
-      filters.dateFrom = d7;
-      filters.dateTo = todayStr;
-    } else if (v === '30days') {
-      cWrap.style.display = 'none';
-      const d30 = new Date(now.getTime() - 30 * 86400000).toISOString().slice(0, 10);
-      filters.dateFrom = d30;
-      filters.dateTo = todayStr;
-    } else if (v === 'custom') {
-      cWrap.style.display = 'flex';
-      return;
-    } else {
-      cWrap.style.display = 'none';
-      filters.dateFrom = '';
-      filters.dateTo = '';
-    }
-    filters.offset = 0;
-    loadLogs();
-  };
-
-  qs('#flt-audit-date-from', c).onchange = (e) => { filters.dateFrom = e.target.value; filters.offset = 0; loadLogs(); };
-  qs('#flt-audit-date-to', c).onchange = (e) => { filters.dateTo = e.target.value; filters.offset = 0; loadLogs(); };
-
-  qs('#flt-audit-search', c).oninput = (e) => {
-    clearTimeout(searchDebounceTimer);
-    searchDebounceTimer = setTimeout(() => {
-      filters.search = e.target.value.trim();
-      filters.offset = 0;
-      loadLogs();
-    }, 300);
-  };
-
-  qs('#btn-reset-filters', c).onclick = () => {
-    filters.userId = '';
-    filters.entity = 'all';
-    filters.action = 'all';
-    filters.dateFrom = '';
-    filters.dateTo = '';
-    filters.search = '';
-    filters.offset = 0;
-
-    qs('#flt-audit-user', c).value = '';
-    qs('#flt-audit-entity', c).value = 'all';
-    qs('#flt-audit-action', c).value = 'all';
-    qs('#flt-audit-preset', c).value = 'all';
-    qs('#flt-custom-date-wrap', c).style.display = 'none';
-    qs('#flt-audit-date-from', c).value = '';
-    qs('#flt-audit-date-to', c).value = '';
-    qs('#flt-audit-search', c).value = '';
-
-    loadLogs();
-  };
-
-  // Initial load
-  loadStats();
-  loadLogs();
-}
-
-async function renderRolesManager(c, wanted) {
-  const sm = await api('/access/section-matrix').catch(async () => {
-    const [cat, board] = await Promise.all([api('/access/capabilities'), api('/access/matrix')]);
-    return { domains: [], sections: [], capabilities: cat.capabilities, modules: cat.modules, roles: cat.roles, matrix: board };
-  });
-  const roles = sm.roles;
-  const sel = roles.find((r) => r.name === wanted) || roles.find((r) => r.active && !r.locked) || roles[0];
-  const board = sm.matrix;
-  const modLabel = Object.fromEntries(sm.modules.map((m) => [m.key, m.label]));
-  modLabel.users = 'Users & Access';
-  const levelOf = (role, m) => (board.grid[role] && board.grid[role][m]) || 'none';
-  const held = new Set(sel.caps);
-  const mine = new Set(ME.caps || []);
-  const editable = !sel.locked && sel.active;
-
-  const roleList = roles.map((r) => `<tr data-pick="${esc(r.name)}" style="cursor:pointer;${r.name === sel.name ? 'background:#eef2ff;' : ''}${r.active ? '' : 'opacity:.55;'}">
-    <td><b>${esc(r.label || r.name)}</b>${r.locked ? ' <span class="badge amber">everything</span>' : ''}${r.is_system ? '' : ' <span class="badge blue">custom</span>'}${r.active ? '' : ' <span class="badge">retired</span>'}${r.incomplete ? ' <span class="badge red" style="background:#fee2e2;color:#991b1b;border:1px solid #f87171" title="' + esc(r.incomplete_reason || 'Incomplete role: no actions granted') + '">⚠️ incomplete</span>' : ''}
-    <br><span class="muted" style="font-size:11px">${r.users} user(s) · ${r.locked ? 'all (227)' : r.caps.length} permission(s)</span></td></tr>`).join('');
-
-  // 6 SAP Operational Domains
-  const domains = (sm.domains && sm.domains.length) ? sm.domains : [
-    { id: 'Operations', name: 'Operations & Execution', icon: '⚙️', description: 'Workshop floor execution, job cards, breakdowns, field work, and daily technician labor' },
-    { id: 'Fleet', name: 'Fleet Management', icon: '🚛', description: 'Equipment registry, statutory compliance, lubricant capacities, mechanic trades, and sites' },
-    { id: 'Inventory', name: 'Inventory & Warehousing', icon: '📦', description: 'Central & site stores, MRN demands, tool control, bulk oils, and parts catalogue' },
-    { id: 'Procurement', name: 'Procurement & Purchasing', icon: '🛒', description: 'Purchase requisitions, supplier orders, Tyre & Battery workflows' },
-    { id: 'Analysis', name: 'Analysis & Intelligence', icon: '📊', description: 'Attention cockpit, daily progress, cost teardowns, and executive fleet analytics' },
-    { id: 'Admin', name: 'Governance & Administration', icon: '🛡️', description: 'Workshop tenancies, access control profiles, and user credential management' }
-  ];
-
-  const sections = (sm.sections && sm.sections.length) ? sm.sections : [];
-
-  const LVLS = ['none', 'view', 'add', 'edit', 'full'];
-  const LV_LABEL = { none: 'None', view: 'View', add: 'Add', edit: 'Edit', full: 'Full' };
-
-  const ACTVT_MAP = {
-    '01': { label: '01 · Create', cls: 'badge teal' },
-    '02': { label: '02 · Change', cls: 'badge blue' },
-    '03': { label: '03 · Display', cls: 'badge' },
-    '06': { label: '06 · Delete', cls: 'badge red' },
-    '08': { label: '08 · Export', cls: 'badge purple' },
-    '10': { label: '10 · Approve', cls: 'badge green' },
-    'A1': { label: 'A1 · Certify', cls: 'badge amber' },
-  };
-
-  const totalCapsCount = sm.capabilities.length || 227;
-  const heldCapsCount = sel.locked ? totalCapsCount : sel.caps.length;
-  const heldPct = Math.round((heldCapsCount / totalCapsCount) * 100);
-
-  // Group sections by domain
-  const domainSectionsHtml = domains.map((dom) => {
-    const domSections = sections.filter((s) => (s.domain || '').toLowerCase() === dom.id.toLowerCase());
-    if (!domSections.length) return '';
-
-    // Count capabilities in this domain
-    const domCaps = sm.capabilities.filter((c) => (c.domain || '').toLowerCase() === dom.id.toLowerCase());
-    const domHeld = domCaps.filter((c) => sel.locked || held.has(c.key)).length;
-
-    const sectionsHtml = domSections.map((sec) => {
-      const secCaps = sm.capabilities.filter((cap) => (cap.section === sec.id || (sec.modules || []).includes(cap.module) || cap.module === sec.id));
-      const secHeld = secCaps.filter((c) => sel.locked || held.has(c.key)).length;
-
-      // Module Clearance Control
-      const modClearanceHtml = (sec.modules || []).map((m) => {
-        const curLvl = levelOf(sel.name, m);
-        const isLocked = sel.locked || !editable;
-        const pills = LVLS.map((lvl) => {
-          const isCurrent = (sel.locked && lvl === 'full') || (!sel.locked && curLvl === lvl);
-          const cls = isCurrent ? (lvl === 'full' ? 'primary' : (lvl === 'edit' ? 'badge green' : (lvl === 'add' ? 'badge teal' : (lvl === 'view' ? 'badge blue' : 'badge amber')))) : 'btn sm';
-          const style = isCurrent ? 'font-weight:bold;' : 'opacity:.7;';
-          return `<button class="${cls}" style="${style}padding:2px 8px;font-size:11px" data-setlvl="${esc(m)}:${lvl}" ${isLocked ? 'disabled' : ''}>${LV_LABEL[lvl]}</button>`;
-        }).join(' ');
-        return `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:3px 0">
-          <span style="font-size:12px;font-weight:600">${esc(modLabel[m] || m)}:</span>
-          <div style="display:flex;gap:4px">${pills}</div>
-        </div>`;
-      }).join('');
-
-      // Preset Buttons
-      const presetsHtml = (sec.presets && editable) ? `
-        <div style="display:flex;align-items:center;gap:6px;margin:6px 0 8px;padding:4px 8px;background:var(--bg-muted, #f8f9fa);border-radius:4px;flex-wrap:wrap">
-          <span class="muted" style="font-size:11px;font-weight:600">Quick Presets:</span>
-          <button class="btn sm" data-preset="${esc(sec.id)}:none" title="Remove all access">❌ None</button>
-          <button class="btn sm" data-preset="${esc(sec.id)}:view" title="Read-only clearance">👁️ Read-Only</button>
-          <button class="btn sm" data-preset="${esc(sec.id)}:operator" title="Standard operator clearance">⚙️ Operator</button>
-          <button class="btn sm" data-preset="${esc(sec.id)}:manager" title="Full clearance and manager capabilities">👑 Full Manager</button>
-        </div>` : '';
-
-      // Bulk section actions
-      const bulkActionsHtml = editable ? `
-        <div style="display:flex;gap:6px;align-items:center;margin:6px 0 8px">
-          <button class="btn sm" data-bulk-cap="${esc(sec.id)}:grant" title="Grant all capabilities in this section" style="font-size:11px">+ Grant All (${secCaps.length})</button>
-          <button class="btn sm" data-bulk-cap="${esc(sec.id)}:view" title="Grant view capability only" style="font-size:11px">👁️ View Only</button>
-          <button class="btn sm danger" data-bulk-cap="${esc(sec.id)}:revoke" title="Revoke all capabilities in this section" style="font-size:11px">– Revoke All</button>
-        </div>` : '';
-
-      // Capabilities checkboxes
-      const capListHtml = secCaps.map((cap) => {
-        const has = sel.locked || held.has(cap.key);
-        const canTick = editable && (has || isAdmin() || mine.has(cap.key));
-        const needsMod = cap.needs;
-        const currentModLvl = needsMod ? levelOf(sel.name, needsMod) : 'full';
-        const short = (needsMod && !sel.locked && rankL(currentModLvl) < 2)
-          ? ` <span class="badge amber" style="font-size:9px" title="Ticking this will auto-elevate ${esc(modLabel[needsMod] || needsMod)} to EDIT">auto-elevates ${esc(modLabel[needsMod] || needsMod)} to EDIT</span>` : '';
-        const actvt = ACTVT_MAP[cap.actvt] || { label: cap.actvt || '02', cls: 'badge' };
-        const dualAuthBadge = cap.dualAuth ? `<span class="badge amber" style="font-size:9px;font-weight:600" title="Mandatory 4-Eyes Dual Authorization Required">👥 4-Eyes Dual Auth</span> ` : '';
-
-        return `<div class="cap-row" data-cap-key="${esc(cap.key)}" data-actvt="${esc(cap.actvt || '02')}" data-dual="${cap.dualAuth ? '1' : '0'}" style="display:flex;align-items:flex-start;gap:8px;padding:4px 0;border-bottom:1px solid var(--border-light, #f1f5f9)">
-          <input type="checkbox" style="width:auto;margin-top:3px" data-cap="${esc(cap.key)}" data-needs="${esc(cap.needs || '')}" ${has ? 'checked' : ''} ${canTick ? '' : 'disabled'}>
-          <div style="flex:1">
-            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-              <span class="${actvt.cls}" style="font-size:10px;font-family:monospace">${actvt.label}</span>
-              ${dualAuthBadge}
-              <span style="font-size:13px;font-weight:500">${esc(cap.label)}</span>
-              ${short}
-            </div>
-            <div style="font-size:11px;color:var(--text-muted, #64748b);font-family:monospace;margin-top:1px">${esc(cap.key)}</div>
-          </div>
-        </div>`;
-      }).join('');
-
-      return `
-        <div class="card section-card" data-section-id="${esc(sec.id)}" style="margin-bottom:10px;background:var(--card-sub-bg, #fff);border:1px solid var(--border-light, #e2e8f0);border-radius:6px;padding:12px">
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px">
-            <div style="display:flex;align-items:center;gap:8px">
-              <span style="font-size:18px">${sec.icon || '📁'}</span>
-              <div>
-                <b style="font-size:14px">${esc(sec.name)}</b>
-                <div class="muted" style="font-size:11px">${esc(sec.description || '')}</div>
-              </div>
-            </div>
-            <span class="badge blue" style="font-size:11px">${secHeld} / ${secCaps.length} granted</span>
-          </div>
-
-          ${modClearanceHtml ? `
-          <div style="background:var(--bg-muted, #f8fafc);border:1px solid var(--border-light, #eee);border-radius:6px;padding:6px 10px;margin-bottom:8px">
-            <div class="muted" style="font-size:10px;font-weight:600;margin-bottom:2px;text-transform:uppercase">Section Clearance:</div>
-            ${modClearanceHtml}
-          </div>` : ''}
-
-          ${presetsHtml}
-          ${bulkActionsHtml}
-
-          <div style="margin-top:8px">
-            <div class="muted" style="font-size:10px;font-weight:600;margin-bottom:4px;text-transform:uppercase">Granular Capabilities (${secCaps.length}):</div>
-            <div class="caps-list" style="max-height:280px;overflow-y:auto;padding-right:4px">
-              ${capListHtml || '<span class="muted" style="font-size:12px">No capabilities configured</span>'}
-            </div>
-          </div>
-        </div>`;
-    }).join('');
-
-    return `
-      <details open class="domain-accordion card" data-domain-id="${esc(dom.id)}" style="margin-bottom:14px;border:1px solid var(--border-light, #cbd5e1);border-radius:8px;padding:0;overflow:hidden">
-        <summary style="cursor:pointer;padding:12px 16px;background:var(--bg-muted, #f1f5f9);display:flex;align-items:center;justify-content:space-between;user-select:none;font-weight:600">
-          <div style="display:flex;align-items:center;gap:10px">
-            <span style="font-size:20px">${dom.icon}</span>
-            <div>
-              <span style="font-size:15px;color:var(--text-normal, #1e293b)">${esc(dom.name)}</span>
-              <div class="muted" style="font-size:11px;font-weight:normal">${esc(dom.description || '')}</div>
-            </div>
-          </div>
-          <div style="display:flex;align-items:center;gap:8px">
-            <span class="badge ${domHeld > 0 ? 'green' : ''}" style="font-size:12px">${domHeld} / ${domCaps.length} granted</span>
-            <span class="muted" style="font-size:12px">▾</span>
-          </div>
-        </summary>
-        <div style="padding:14px">
-          ${sectionsHtml}
-        </div>
-      </details>`;
-  }).join('');
-
-  c.innerHTML = `<div style="display:grid;grid-template-columns:minmax(220px,300px) 1fr;gap:14px;align-items:start">
-    <div class="card">
-      <div class="toolbar" style="margin:0 0 8px">
-        <h3 style="margin:0">Roles</h3><div class="spacer"></div>
-        <button class="primary sm" id="newrole">+ New Role</button>
-      </div>
-      <div style="margin-bottom:8px">
-        <input type="text" id="role-search" placeholder="Search roles..." class="input sm" style="width:100%;box-sizing:border-box">
-      </div>
-      <div class="table-wrap scroll" style="max-height:calc(100vh - 230px)">
-        <table id="role-table"><tbody>${roleList}</tbody></table>
-      </div>
-    </div>
-
-    <div>
-      <div class="card" style="margin-bottom:12px;border-top:3px solid var(--accent, #2563eb)">
-        <div class="toolbar" style="margin:0">
-          <div>
-            <h2 style="margin:0;display:flex;align-items:center;gap:8px">
-              <span>${esc(sel.label || sel.name)}</span>
-              ${sel.locked ? '<span class="badge amber">System Admin</span>' : (sel.is_system ? '<span class="badge blue">Standard Role</span>' : '<span class="badge purple">Custom Role</span>')}
-              ${sel.active ? '' : '<span class="badge red">Retired</span>'}
-            </h2>
-          </div>
-          <div class="spacer"></div>
-          ${sel.locked ? '' : `<button class="sm" id="editrole">✎ Rename / describe</button>
-          ${sel.active ? '<button class="sm danger" id="retirerole">Retire</button>' : '<button class="sm" id="reinstaterole">Reinstate</button>'}`}
-        </div>
-
-        <div style="display:flex;align-items:center;gap:12px;margin:10px 0 8px;flex-wrap:wrap">
-          <div style="flex:1;min-width:200px">
-            <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:4px">
-              <b>Granular Capabilities Coverage:</b>
-              <span><b>${heldCapsCount}</b> / ${totalCapsCount} (${heldPct}%)</span>
-            </div>
-            <div style="height:8px;background:var(--border-light, #e2e8f0);border-radius:4px;overflow:hidden">
-              <div style="height:100%;width:${heldPct}%;background:var(--accent, #2563eb);transition:width .3s ease"></div>
-            </div>
-          </div>
-        </div>
-
-        <label style="flex-direction:row;display:flex;gap:6px;align-items:center;margin:8px 0 0;font-weight:normal">
-          <input type="checkbox" id="rolemfa" style="width:auto" ${sel.require_mfa ? 'checked' : ''} ${sel.active && (!sel.locked || isAdmin()) ? '' : 'disabled'}>
-          Require two-factor sign-in for everyone with this role <span class="muted" style="font-size:12px">— recommended for approvers and financial roles</span>
-        </label>
-        <p class="muted" style="margin:6px 0 0">${esc(sel.description || '')}${sel.description ? '<br>' : ''}Key <code>${esc(sel.name)}</code> · held by ${sel.users} active user(s).
-          ${sel.locked ? ' System Administrator always holds every capability and cannot be altered.' : ''}
-          ${editable ? ' Single-point SAP Fiori Access: configure section clearance and granular action permissions across the 6 Operational Domains below.' : ''}</p>
-      </div>
-
-      <!-- SAP Capability Search & Filter Bar -->
-      <div class="card" style="margin-bottom:12px;padding:10px 14px;background:var(--card-sub-bg, #f8fafc)">
-        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
-          <input type="search" id="cap-filter-input" placeholder="🔍 Filter 227 capabilities (e.g. scrap, delete, wage, mrn, asset, actvt 06)..." style="flex:1;min-width:220px;padding:6px 12px;border:1px solid var(--border-light, #cbd5e1);border-radius:6px">
-          <div style="display:flex;gap:4px;flex-wrap:wrap" id="actvt-filter-bar">
-            <button class="btn sm active" data-actvt-filter="all">All</button>
-            <button class="btn sm" data-actvt-filter="01">01 Create</button>
-            <button class="btn sm" data-actvt-filter="02">02 Change</button>
-            <button class="btn sm" data-actvt-filter="03">03 View</button>
-            <button class="btn sm" data-actvt-filter="06">06 Delete</button>
-            <button class="btn sm" data-actvt-filter="08">08 Export</button>
-            <button class="btn sm" data-actvt-filter="10">10 Approve</button>
-            <button class="btn sm" data-actvt-filter="dual">👥 Dual Auth</button>
-          </div>
-        </div>
-      </div>
-
-      <div id="domains-container">
-        ${domainSectionsHtml}
-      </div>
-    </div>
-  </div>`;
-
-  const reload = (name) => { location.hash = '#/access?tab=roles&role=' + encodeURIComponent(name || sel.name); };
-  qsa('[data-pick]', c).forEach((tr) => { tr.onclick = () => reload(tr.dataset.pick); });
-
-  if (qs('#role-search', c)) {
-    qs('#role-search', c).oninput = (e) => {
-      const q = e.target.value.toLowerCase().trim();
-      qsa('#role-table tr', c).forEach((tr) => {
-        tr.style.display = (!q || tr.textContent.toLowerCase().includes(q)) ? '' : 'none';
-      });
-    };
-  }
-
-  // Capability search and activity badge filter
-  const filterCaps = () => {
-    const q = (qs('#cap-filter-input', c)?.value || '').toLowerCase().trim();
-    const actvt = qs('#actvt-filter-bar .active', c)?.dataset.actvtFilter || 'all';
-
-    qsa('.domain-accordion', c).forEach((domEl) => {
-      let domVisibleCount = 0;
-      qsa('.section-card', domEl).forEach((secEl) => {
-        let secVisibleCount = 0;
-        qsa('.cap-row', secEl).forEach((row) => {
-          const text = row.textContent.toLowerCase();
-          const rowActvt = row.dataset.actvt;
-          const isDual = row.dataset.dual === '1';
-
-          let matchesQ = !q || text.includes(q);
-          let matchesActvt = actvt === 'all' ||
-            (actvt === 'dual' ? isDual : rowActvt === actvt);
-
-          const visible = matchesQ && matchesActvt;
-          row.style.display = visible ? 'flex' : 'none';
-          if (visible) secVisibleCount++;
-        });
-
-        secEl.style.display = (secVisibleCount > 0 || (!q && actvt === 'all')) ? '' : 'none';
-        if (secVisibleCount > 0) domVisibleCount += secVisibleCount;
-      });
-
-      domEl.style.display = (domVisibleCount > 0 || (!q && actvt === 'all')) ? '' : 'none';
-      if (q || actvt !== 'all') domEl.open = true;
-    });
-  };
-
-  if (qs('#cap-filter-input', c)) qs('#cap-filter-input', c).oninput = filterCaps;
-
-  qsa('#actvt-filter-bar button', c).forEach((btn) => {
-    btn.onclick = () => {
-      qsa('#actvt-filter-bar button', c).forEach((b) => b.classList.remove('active'));
-      btn.classList.add('active');
-      filterCaps();
-    };
-  });
-
-  // Role 2FA toggle
-  if (qs('#rolemfa', c)) {
-    qs('#rolemfa', c).onchange = async (e) => {
-      const on = e.target.checked;
-      if (on && !confirm(`Everyone with "${sel.label || sel.name}" will have to set up two-factor sign-in before they can use the system. Continue?`)) { e.target.checked = false; return; }
-      try { await api('/access/roles/' + encodeURIComponent(sel.name), { method: 'PATCH', body: { require_mfa: on } }); toast(on ? 'Two-factor sign-in required for this role' : 'No longer required'); reload(); }
-      catch (err) { e.target.checked = !on; toast(err.message, 'err'); }
-    };
-  }
-
-  // Direct section clearance level buttons
-  qsa('[data-setlvl]', c).forEach((btn) => {
-    btn.onclick = async () => {
-      const [mod, lvl] = btn.dataset.setlvl.split(':');
-      try {
-        await api('/access/section-save', {
-          method: 'POST',
-          body: { role: sel.name, modules: { [mod]: lvl } }
-        });
-        toast(`${modLabel[mod] || mod} clearance set to ${lvl.toUpperCase()}`);
-        await renderRolesManager(c, sel.name);
-      } catch (err) { toast(err.message, 'err'); }
-    };
-  });
-
-  // Section quick presets
-  qsa('[data-preset]', c).forEach((btn) => {
-    btn.onclick = async () => {
-      const [secId, presetKey] = btn.dataset.preset.split(':');
-      const sec = sections.find((s) => s.id === secId);
-      if (!sec || !sec.presets || !sec.presets[presetKey]) return;
-      const p = sec.presets[presetKey];
-      const secCaps = sm.capabilities.filter((cap) => (cap.section === sec.id || (sec.modules || []).includes(cap.module) || cap.module === sec.id));
-      const capUpdates = {};
-      for (const cap of secCaps) {
-        capUpdates[cap.key] = p.caps.includes(cap.key);
-      }
-      try {
-        await api('/access/section-save', {
-          method: 'POST',
-          body: { role: sel.name, modules: p.modules, capabilities: capUpdates }
-        });
-        toast(`Applied ${presetKey.toUpperCase()} preset to ${sec.name}`);
-        await renderRolesManager(c, sel.name);
-      } catch (err) { toast(err.message, 'err'); }
-    };
-  });
-
-  // Bulk section action buttons
-  qsa('[data-bulk-cap]', c).forEach((btn) => {
-    btn.onclick = async () => {
-      const [secId, action] = btn.dataset.bulkCap.split(':');
-      const sec = sections.find((s) => s.id === secId);
-      if (!sec) return;
-      const secCaps = sm.capabilities.filter((cap) => (cap.section === sec.id || (sec.modules || []).includes(cap.module) || cap.module === sec.id));
-      const capUpdates = {};
-      const modUpdates = {};
-
-      if (action === 'grant') {
-        for (const cap of secCaps) {
-          capUpdates[cap.key] = true;
-          if (cap.needs) modUpdates[cap.needs] = 'edit';
-        }
-      } else if (action === 'revoke') {
-        for (const cap of secCaps) capUpdates[cap.key] = false;
-      } else if (action === 'view') {
-        for (const cap of secCaps) {
-          capUpdates[cap.key] = cap.actvt === '03' || cap.key.endsWith('.view');
-        }
-        for (const m of (sec.modules || [])) modUpdates[m] = 'view';
-      }
-
-      try {
-        await api('/access/section-save', {
-          method: 'POST',
-          body: { role: sel.name, modules: modUpdates, capabilities: capUpdates }
-        });
-        toast(`Updated capabilities for ${sec.name}`);
-        await renderRolesManager(c, sel.name);
-      } catch (err) { toast(err.message, 'err'); }
-    };
-  });
-
-  // Checkbox toggling with auto-elevation if required
-  qsa('[data-cap]', c).forEach((box) => {
-    box.onchange = async () => {
-      const capKey = box.dataset.cap;
-      const needs = box.dataset.needs;
-      const willGrant = box.checked;
-      const modUpdates = {};
-      if (willGrant && needs && rankL(levelOf(sel.name, needs)) < 2) {
-        modUpdates[needs] = 'edit';
-      }
-      try {
-        if (Object.keys(modUpdates).length) {
-          await api('/access/section-save', {
-            method: 'POST',
-            body: { role: sel.name, modules: modUpdates, capabilities: { [capKey]: willGrant } }
-          });
-          toast(`Granted ${capKey} and elevated ${modLabel[needs] || needs} to EDIT`);
-        } else {
-          await api('/access/section-save', {
-            method: 'POST',
-            body: { role: sel.name, capabilities: { [capKey]: willGrant } }
-          });
-          toast(willGrant ? `Granted ${capKey}` : `Revoked ${capKey}`);
-        }
-        await renderRolesManager(c, sel.name);
-      } catch (e) { box.checked = !box.checked; toast(e.message, 'err'); }
-    };
-  });
-
-  if (qs('#newrole', c)) qs('#newrole', c).onclick = () => modal('New role', `
-    ${field('Name *', 'label', { placeholder: 'e.g. Site Storekeeper' })}
-    ${field('What this role is for', 'description', { type: 'textarea' })}
-    ${field('Start from', 'clone_from', { type: 'select', options: [{ value: '', label: '— no permissions (tick them after) —' }]
-      .concat(roles.filter((r) => !r.locked && r.active).map((r) => ({ value: r.name, label: 'a copy of ' + (r.label || r.name) }))) })}
-    <p class="muted">A copy takes the other role's permissions and section clearance. You can then change either.</p>
-    <div style="margin-top:12px;text-align:right"><button class="primary" id="s">Create</button></div>`,
-    (body, close) => {
-      qs('#s', body).onclick = async () => {
-        const d = formData(body);
-        try { const r = await api('/access/roles', { method: 'POST', body: d }); close(); toast('Role created'); reload(r.name); }
-        catch (e) { toast(e.message, 'err'); }
-      };
-    });
-
-  if (qs('#editrole', c)) qs('#editrole', c).onclick = () => modal('Rename / describe', `
-    ${field('Name *', 'label', { value: sel.label || '' })}
-    ${field('What this role is for', 'description', { type: 'textarea', value: sel.description || '' })}
-    <div style="margin-top:12px;text-align:right"><button class="primary" id="s">Save</button></div>`,
-    (body, close) => {
-      qs('#s', body).onclick = async () => {
-        try { await api('/access/roles/' + encodeURIComponent(sel.name), { method: 'PATCH', body: formData(body) }); close(); reload(); }
-        catch (e) { toast(e.message, 'err'); }
-      };
-    });
-
-  const setActive = async (active) => {
-    try { await api('/access/roles/' + encodeURIComponent(sel.name), { method: 'PATCH', body: { active } }); toast(active ? 'Role reinstated' : 'Role retired'); reload(); }
-    catch (e) { toast(e.message, 'err'); }
-  };
-  if (qs('#retirerole', c)) qs('#retirerole', c).onclick = () => { if (confirm(`Retire "${sel.label || sel.name}"? It will grant nothing until reinstated.`)) setActive(false); };
-  if (qs('#reinstaterole', c)) qs('#reinstaterole', c).onclick = () => setActive(true);
-}
-
-async function renderClearanceBoard(c) {
-  const m = await api('/access/matrix');
-  const LV = m.levels;
-  const headCols = m.modules.map((mod) => `<th style="text-align:center">${esc(mod.label)}${mod.enforce ? '' : ' <span class="muted" title="Hidden in the sidebar but not API-blocked (reference/analytics)">*</span>'}</th>`).join('');
-  const rows = m.roles.map((r) => `<tr${r.active ? '' : ' style="opacity:.5"'}><td><b>${esc(r.label || r.name)}</b>${r.active ? '' : ' <span class="badge">retired</span>'}<br><span class="muted" style="font-size:11px">${esc(r.name)}</span></td>${m.modules.map((mod) => {
-    const lvl = m.grid[r.name][mod.key];
-    const locked = r.name === 'admin';
-    return `<td style="text-align:center;cursor:${locked ? 'default' : 'pointer'}"${locked ? '' : ` data-cell="${esc(r.name)}:${mod.key}" data-lvl="${lvl}" title="click to change"`}>${lvlChip(lvl)}</td>`;
-  }).join('')}</tr>`).join('');
-  c.innerHTML = `<div class="card">
-    <p class="muted" style="margin-top:0">Section clearance opens a whole section; the permissions on the <b>Roles &amp; Permissions</b> tab decide each action inside it. Click a cell to cycle: — → VIEW → EDIT → FULL. <b>Admin</b> is always full. Changes apply immediately; a signed-in user sees sidebar changes after their next login. <span title="nav-level only">*</span> = hidden in the sidebar but not blocked (reference data used by other screens).</p>
-    <div class="table-wrap scroll"><table><thead><tr><th>Role</th>${headCols}</tr></thead><tbody>${rows}</tbody></table></div>
-    <div class="pill-row" style="margin-top:12px"><span class="muted">Legend:</span> ${lvlChip('full')} manage ${lvlChip('edit')} add / modify ${lvlChip('view')} read-only ${lvlChip('none')} no access</div>
-  </div>`;
-  qsa('[data-cell]', c).forEach((td) => td.onclick = async () => {
-    const [role, mod] = td.dataset.cell.split(':');
-    const next = LV[(LV.indexOf(td.dataset.lvl) + 1) % LV.length];
-    try { await api('/access/matrix', { method: 'POST', body: { role, module: mod, level: next } }); renderClearanceBoard(c); }
-    catch (e) { toast(e.message, 'err'); }
-  });
-}
-
-async function userStoreAccessModal(u, onSave) {
-  modal(`Store & Site Store Access — ${esc(u.username)}`, '<div class="muted" style="padding:20px">Loading user store access…</div>', async (mBody, close) => {
-    try {
-      const res = await api(`/users/${u.id}/stores`);
-      const stores = res.stores || [];
-      const render = () => {
-        mBody.innerHTML = `
-          <div style="font-size:13px">
-            <div style="background:var(--subtle,#f8fafc);border:1px solid var(--border,#e2e8f0);border-radius:8px;padding:12px 14px;margin-bottom:14px">
-              <div style="font-weight:700;font-size:14px">${esc(u.full_name || u.username)} <span class="muted" style="font-size:12px;font-weight:normal">(@${esc(u.username)})</span></div>
-              <div class="muted" style="font-size:11.5px;margin-top:2px">Configure which Central Main Stores, Workshop Stores, and Project Site Stores this user can operate.</div>
-            </div>
-            <div style="overflow-x:auto;max-height:420px;border:1px solid var(--border,#e5e7eb);border-radius:6px;margin-bottom:14px">
-              <table class="table" style="width:100%;margin:0;font-size:12px">
-                <thead>
-                  <tr style="background:var(--subtle,#f9fafb);border-bottom:1px solid var(--border,#e5e7eb);text-align:left">
-                    <th style="padding:8px 10px">Physical Store Location</th>
-                    <th style="padding:8px 10px;text-align:center" title="Grant access to this store">Access</th>
-                    <th style="padding:8px 10px;text-align:center" title="Can view on-hand stock and bin cards">View</th>
-                    <th style="padding:8px 10px;text-align:center" title="Can receive goods (GRN / inbound MTN)">Receive</th>
-                    <th style="padding:8px 10px;text-align:center" title="Can issue parts to Job Cards / Vehicles (MIN)">Issue</th>
-                    <th style="padding:8px 10px;text-align:center" title="Can dispatch outbound MTNs to other stores">Dispatch</th>
-                    <th style="padding:8px 10px;text-align:center" title="Can perform physical stock counts">Count</th>
-                    <th style="padding:8px 10px;text-align:center" title="Can raise MRN replenishment requests">Request</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  ${stores.map((s) => {
-                    const icon = s.store_type === 'MAIN_STORE' ? '🏛️' : (s.store_type === 'MAIN_WORKSHOP_STORE' ? '🔧' : '📦');
-                    const badgeCls = s.store_type === 'MAIN_STORE' ? 'blue' : (s.store_type === 'MAIN_WORKSHOP_STORE' ? 'amber' : 'green');
-                    return `
-                      <tr style="border-bottom:1px solid var(--border,#f1f5f9)" data-store-row="${s.store_id}">
-                        <td style="padding:8px 10px">
-                          <span style="font-size:14px;margin-right:4px">${icon}</span>
-                          <b>${esc(s.store_name)}</b> <span class="code" style="font-size:10px">(${esc(s.store_code)})</span>
-                          <br><span class="badge ${badgeCls} sm" style="font-size:10px">${esc(s.store_type)}</span>
-                        </td>
-                        <td style="padding:8px 10px;text-align:center">
-                          <input type="checkbox" class="chk-has-access" data-sid="${s.store_id}" ${s.has_access ? 'checked' : ''} />
-                        </td>
-                        <td style="padding:8px 10px;text-align:center">
-                          <input type="checkbox" data-sid="${s.store_id}" data-perm="can_view" ${s.can_view ? 'checked' : ''} ${!s.has_access ? 'disabled' : ''} />
-                        </td>
-                        <td style="padding:8px 10px;text-align:center">
-                          <input type="checkbox" data-sid="${s.store_id}" data-perm="can_receive" ${s.can_receive ? 'checked' : ''} ${!s.has_access ? 'disabled' : ''} />
-                        </td>
-                        <td style="padding:8px 10px;text-align:center">
-                          <input type="checkbox" data-sid="${s.store_id}" data-perm="can_issue" ${s.can_issue ? 'checked' : ''} ${!s.has_access ? 'disabled' : ''} />
-                        </td>
-                        <td style="padding:8px 10px;text-align:center">
-                          <input type="checkbox" data-sid="${s.store_id}" data-perm="can_dispatch" ${s.can_dispatch ? 'checked' : ''} ${!s.has_access ? 'disabled' : ''} />
-                        </td>
-                        <td style="padding:8px 10px;text-align:center">
-                          <input type="checkbox" data-sid="${s.store_id}" data-perm="can_count" ${s.can_count ? 'checked' : ''} ${!s.has_access ? 'disabled' : ''} />
-                        </td>
-                        <td style="padding:8px 10px;text-align:center">
-                          <input type="checkbox" data-sid="${s.store_id}" data-perm="can_request" ${s.can_request ? 'checked' : ''} ${!s.has_access ? 'disabled' : ''} />
-                        </td>
-                      </tr>`;
-                  }).join('')}
-                </tbody>
-              </table>
-            </div>
-            <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
-              <span class="muted" style="font-size:11.5px">Changes take effect immediately for stock visibility and transactions.</span>
-              <div style="display:flex;gap:6px">
-                <button type="button" class="btn sm" id="btn_cancel_store_access">Cancel</button>
-                <button type="button" class="btn sm primary" id="btn_save_store_access">Save Store Access</button>
-              </div>
-            </div>
-          </div>
-        `;
-
-        qsa('.chk-has-access', mBody).forEach((ch) => {
-          ch.onchange = () => {
-            const sid = ch.dataset.sid;
-            const checked = ch.checked;
-            const row = qs(`[data-store-row="${sid}"]`, mBody);
-            if (row) {
-              qsa('[data-perm]', row).forEach((p) => {
-                p.disabled = !checked;
-                if (checked) p.checked = true;
-              });
-            }
-          };
-        });
-
-        qs('#btn_cancel_store_access', mBody).onclick = close;
-        qs('#btn_save_store_access', mBody).onclick = async () => {
-          const payload = [];
-          stores.forEach((s) => {
-            const sid = s.store_id;
-            const row = qs(`[data-store-row="${sid}"]`, mBody);
-            if (!row) return;
-            const hasAccess = qs('.chk-has-access', row).checked;
-            const getVal = (perm) => {
-              const el = qs(`[data-perm="${perm}"]`, row);
-              return el && el.checked ? 1 : 0;
-            };
-            payload.push({
-              store_id: sid,
-              has_access: hasAccess,
-              can_view: hasAccess ? getVal('can_view') : 0,
-              can_receive: hasAccess ? getVal('can_receive') : 0,
-              can_issue: hasAccess ? getVal('can_issue') : 0,
-              can_dispatch: hasAccess ? getVal('can_dispatch') : 0,
-              can_count: hasAccess ? getVal('can_count') : 0,
-              can_request: hasAccess ? getVal('can_request') : 0
-            });
-          });
-
-          try {
-            await api(`/users/${u.id}/stores`, { method: 'POST', body: { stores: payload } });
-            close();
-            toast('Store permissions saved');
-            if (typeof onSave === 'function') onSave();
-          } catch (e) {
-            toast(e.message, 'err');
-          }
-        };
-      };
-
-      render();
-    } catch (err) {
-      mBody.innerHTML = `<div class="card alert red">Error loading store permissions: ${esc(err.message)}</div>`;
-    }
-  }, { wide: true });
-}
-
-
-// ===========================================================================
-// Multi-Step New User Provisioning & Granular Clearance Wizard (Plan Phase 2)
-// 1. Account credentials & Role Template
-// 2. Physical Store & Site Scope + Expiry (access_until)
-// 3. Action Checklist grouped by section, prefilled from template, "custom" tag
-// ===========================================================================
-async function openNewUserWizard(roles, allStoreLocations, storeOptions, wsd, onComplete) {
-  let sm = null;
-  try {
-    sm = await api('/access/section-matrix');
-  } catch (err) {
-    try {
-      sm = await api('/access/capabilities');
-    } catch (_) {}
-  }
-
-  const defaultRole = roles.find(r => r.name === 'site_storekeeper') || roles.find(r => r.name === 'storekeeper') || roles[0] || { name: 'site_storekeeper', label: 'Site Storekeeper' };
-  // Home workshop picker (step 2) is shown once there is more than one workshop. `multi` lives in
-  // renderUsersManager, not here: reading it unbound threw "multi is not defined" the moment step 1's
-  // Next was pressed, so no new user could be created at all.
-  const multi = Boolean(wsd && wsd.multi);
-
-  const state = {
-    step: 1,
-    username: '',
-    password: '',
-    full_name: '',
-    selectedRole: defaultRole.name,
-    workshop_id: '1',
-    store_location_id: '',
-    access_until: '',
-    override_reason: '',
-    sectionEdits: {},
-    capEdits: {},
-  };
-
-  const pickDefaultStore = (roleName) => {
-    if (roleName === 'main_storekeeper') {
-      const ms = allStoreLocations.find(s => s.store_type === 'MAIN_STORE');
-      if (ms) return String(ms.id);
-    } else if (roleName === 'site_storekeeper') {
-      const ss = allStoreLocations.find(s => s.store_type === 'SITE_STORE' || s.store_type === 'MAIN_WORKSHOP_STORE');
-      if (ss) return String(ss.id);
-    }
-    return '';
-  };
-  state.store_location_id = pickDefaultStore(state.selectedRole);
-
-  const getRoleTemplateDefaults = (roleName) => {
-    const levels = {};
-    const caps = new Set();
-    if (sm && sm.matrix && sm.matrix.grid && sm.matrix.grid[roleName]) {
-      Object.assign(levels, sm.matrix.grid[roleName]);
-    }
-    if (sm && sm.capabilities) {
-      for (const c of sm.capabilities) {
-        if (roleName === 'admin' || (c.legacy && c.legacy.includes(roleName))) {
-          caps.add(c.key);
-        }
-      }
-    }
-    return { levels, caps };
-  };
-
-  modal('New User Provisioning & Access Clearance', '<div id="nu-wizard-container"></div>', (body, close) => {
-    const container = qs('#nu-wizard-container', body);
-
-    const render = () => {
-      const roleDef = roles.find(r => r.name === state.selectedRole) || { name: state.selectedRole, label: state.selectedRole };
-      const template = getRoleTemplateDefaults(state.selectedRole);
-
-      let overrideCount = 0;
-      for (const [sKey, lvl] of Object.entries(state.sectionEdits)) {
-        if (lvl && lvl !== (template.levels[sKey] || 'none')) overrideCount++;
-      }
-      for (const [cKey, val] of Object.entries(state.capEdits)) {
-        if (val !== undefined && val !== template.caps.has(cKey)) overrideCount++;
-      }
-
-      const steps = [
-        { num: 1, title: 'Account & Role Template' },
-        { num: 2, title: 'Store & Site Scope' },
-        { num: 3, title: 'Action Checklist & Clearance' },
-      ];
-      const stepperHtml = `
-        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:16px;padding:8px 12px;background:var(--bg-muted, #f1f5f9);border-radius:8px">
-          ${steps.map(s => {
-            const isCur = state.step === s.num;
-            const isDone = state.step > s.num;
-            const bg = isCur ? 'var(--primary, #0066ff)' : (isDone ? '#10b981' : '#cbd5e1');
-            const color = isCur || isDone ? '#fff' : '#64748b';
-            return `
-              <div style="display:flex;align-items:center;gap:8px;font-size:12.5px;font-weight:${isCur ? '700' : '500'}">
-                <span style="display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;border-radius:50%;background:${bg};color:${color};font-size:11px">
-                  ${isDone ? '✓' : s.num}
-                </span>
-                <span style="${isCur ? 'color:var(--primary, #0066ff);' : (isDone ? 'color:#10b981;' : 'color:#64748b;')}">${s.title}</span>
-              </div>
-            `;
-          }).join('<span class="muted" style="margin:0 4px">→</span>')}
-        </div>
-      `;
-
-      let contentHtml = '';
-
-      if (state.step === 1) {
-        contentHtml = `
-          ${stepperHtml}
-          <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:12px">
-            <div>
-              <label style="display:block;font-weight:600;font-size:12px;margin-bottom:4px">Username *</label>
-              <input class="input" style="width:100%" id="nu_username" value="${esc(state.username)}" placeholder="e.g. saman_p" />
-            </div>
-            <div>
-              <label style="display:block;font-weight:600;font-size:12px;margin-bottom:4px">Full Name</label>
-              <input class="input" style="width:100%" id="nu_fullname" value="${esc(state.full_name)}" placeholder="e.g. Saman Perera" />
-            </div>
-          </div>
-          <div style="margin-bottom:14px">
-            <label style="display:block;font-weight:600;font-size:12px;margin-bottom:4px">Temporary Password *</label>
-            <input class="input" style="width:100%" type="password" id="nu_password" value="${esc(state.password)}" placeholder="Must be at least 10 characters" />
-            <p class="muted" style="font-size:11.5px;margin:3px 0 0">${esc(passwordHint())} They must choose their own at first sign-in.</p>
-          </div>
-
-          <div style="margin-bottom:14px">
-            <label style="display:block;font-weight:700;font-size:13px;margin-bottom:6px">Select Primary Role Template *</label>
-            <p class="muted" style="font-size:11.5px;margin:0 0 8px">The starting baseline for what this person can do. You can fine-tune specific actions in Step 3.</p>
-            <div style="display:grid;grid-template-columns:repeat(auto-fill, minmax(280px, 1fr));gap:8px;max-height:220px;overflow-y:auto;padding:4px;border:1px solid var(--border,#e2e8f0);border-radius:8px;background:var(--card,#fff)">
-              ${roles.map(r => {
-                const checked = state.selectedRole === r.name;
-                const isSiteSk = r.name === 'site_storekeeper';
-                return `
-                  <label style="display:flex;align-items:flex-start;gap:8px;padding:8px 10px;border-radius:6px;border:1px solid ${checked ? 'var(--primary,#0066ff)' : 'transparent'};background:${checked ? '#eff6ff' : 'transparent'};cursor:pointer">
-                    <input type="radio" name="nu_role" value="${esc(r.name)}" ${checked ? 'checked' : ''} style="margin-top:3px" />
-                    <div>
-                      <div style="font-weight:600;font-size:12.5px;color:${checked ? 'var(--primary,#0066ff)' : 'inherit'}">
-                        ${esc(r.label || r.name)}
-                        ${isSiteSk ? '<span class="badge green" style="font-size:9.5px;margin-left:4px">Recommended for Sites</span>' : ''}
-                      </div>
-                      <div class="muted" style="font-size:11px">${esc(r.description || 'Standard role template')}</div>
-                    </div>
-                  </label>
-                `;
-              }).join('')}
-            </div>
-          </div>
-
-          <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:16px">
-            <button class="btn" id="nu_cancel">Cancel</button>
-            <button class="primary" id="nu_step1_next">Next: Store & Site Scope →</button>
-          </div>
-        `;
-      } else if (state.step === 2) {
-        contentHtml = `
-          ${stepperHtml}
-          <div class="card" style="padding:10px 14px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;margin-bottom:14px">
-            <span class="muted" style="font-size:11.5px">Configuring for:</span> <b>${esc(state.full_name || state.username)}</b>
-            <span class="muted" style="font-size:11.5px;margin-left:12px">Role Template:</span> <span class="badge blue">${esc(roleDef.label || roleDef.name)}</span>
-          </div>
-
-          <div style="margin-bottom:14px">
-            <label style="display:block;font-weight:600;font-size:12.5px;margin-bottom:4px">Physical Store & Site Location Assignment</label>
-            <select class="input" id="nu_store_select" style="width:100%">
-              ${storeOptions.map(o => `<option value="${esc(o.value)}" ${String(state.store_location_id) === String(o.value) ? 'selected' : ''}>${esc(o.label)}</option>`).join('')}
-            </select>
-            <p class="muted" style="font-size:11.5px;margin:4px 0 0">
-              ${state.selectedRole === 'site_storekeeper'
-                ? '⭐ <b>Site Storekeeper selected:</b> Assign to their project site store (e.g. Galagedara Site Store). Transactions (MRN, issues, receipts) will be scoped to this store location.'
-                : (state.selectedRole === 'main_storekeeper'
-                  ? '🏛️ <b>Main Storekeeper selected:</b> Assign to Central Main Stores for company-wide store oversight.'
-                  : 'Assigning a physical store isolates stock balances and requisitions for this user.')}
-            </p>
-          </div>
-
-          ${multi ? `
-          <div style="margin-bottom:14px">
-            <label style="display:block;font-weight:600;font-size:12.5px;margin-bottom:4px">Home Workshop Branch</label>
-            <select class="input" id="nu_workshop_select" style="width:100%">
-              ${wsOptions(wsd).map(o => `<option value="${esc(o.value)}" ${String(state.workshop_id) === String(o.value) ? 'selected' : ''}>${esc(o.label)}</option>`).join('')}
-            </select>
-            <p class="muted" style="font-size:11.5px;margin:4px 0 0">New job cards and requests they raise originate from this workshop.</p>
-          </div>` : ''}
-
-          <div style="margin-bottom:14px;background:#fefce8;border:1px solid #fef08a;border-radius:8px;padding:12px">
-            <label style="display:block;font-weight:600;font-size:12.5px;color:#854d0e;margin-bottom:4px">⏱️ Temporary Access Expiry (Optional)</label>
-            <input class="input" type="datetime-local" id="nu_access_until" value="${esc(state.access_until ? state.access_until.slice(0, 16) : '')}" style="width:260px" />
-            <p class="muted" style="font-size:11.5px;margin:4px 0 0">
-              Leave blank for standard permanent access. Set an expiry date/time for relief cover, temporary contractors, or audited probationary access. Once expired, all actions are automatically revoked.
-            </p>
-          </div>
-
-          <div style="display:flex;justify-content:space-between;margin-top:16px">
-            <button class="btn" id="nu_step2_back">← Back</button>
-            <button class="primary" id="nu_step2_next">Next: Review & Customize Actions →</button>
-          </div>
-        `;
-      } else if (state.step === 3) {
-        const GROUPS = [
-          { id: 'Operations', name: 'Operations & Execution', icon: '⚙️' },
-          { id: 'Fleet', name: 'Fleet Management', icon: '🚛' },
-          { id: 'Inventory', name: 'Inventory & Warehousing', icon: '📦' },
-          { id: 'Procurement', name: 'Procurement & Purchasing', icon: '🛒' },
-          { id: 'Analysis', name: 'Analysis & Intelligence', icon: '📊' },
-          { id: 'Admin', name: 'Governance & Administration', icon: '🛡️' },
-        ];
-
-        const ACTVT_MAP = {
-          '01': { label: '01 · Create', cls: 'badge teal' },
-          '02': { label: '02 · Change', cls: 'badge blue' },
-          '03': { label: '03 · Display', cls: 'badge' },
-          '06': { label: '06 · Delete', cls: 'badge red' },
-          '08': { label: '08 · Export', cls: 'badge purple' },
-          '10': { label: '10 · Approve', cls: 'badge green' },
-          'A1': { label: 'A1 · Certify', cls: 'badge amber' },
-        };
-
-        const LV_BTN = [
-          { key: 'none', label: 'None' },
-          { key: 'view', label: 'View' },
-          { key: 'add', label: 'Add' },
-          { key: 'edit', label: 'Edit' },
-          { key: 'full', label: 'Full' },
-        ];
-
-        const allSections = (sm && sm.sections) || [];
-        const allCapabilities = (sm && sm.capabilities) || [];
-
-        const groupsHtml = GROUPS.map(grp => {
-          const grpSections = allSections.filter(s => (s.domain || s.group || '').toLowerCase() === grp.id.toLowerCase());
-          if (!grpSections.length) return '';
-
-          const sectionsHtml = grpSections.map(sec => {
-            const roleLvl = template.levels[sec.id || sec.key] || 'none';
-            const curLvl = state.sectionEdits[sec.id || sec.key] !== undefined ? state.sectionEdits[sec.id || sec.key] : roleLvl;
-            const isLvlCustom = curLvl !== roleLvl;
-
-            const lvlButtons = LV_BTN.map(b => {
-              const isSel = curLvl === b.key;
-              const cls = isSel ? 'primary' : 'btn sm';
-              const style = isSel ? 'font-weight:700;padding:2px 8px;font-size:11px' : 'opacity:.7;padding:2px 8px;font-size:11px';
-              return `<button type="button" class="${cls}" style="${style}" data-wizard-sec="${esc(sec.id || sec.key)}" data-lvl="${b.key}">${b.label}</button>`;
-            }).join(' ');
-
-            const secCaps = allCapabilities.filter(c => (c.section || c.module) === (sec.id || sec.key));
-            let capsHtml = '';
-            if (secCaps.length > 0) {
-              const capItems = secCaps.map(c => {
-                const roleGranted = template.caps.has(c.key);
-                const isChecked = state.capEdits[c.key] !== undefined ? state.capEdits[c.key] : roleGranted;
-                const isCapCustom = isChecked !== roleGranted;
-                const actvt = ACTVT_MAP[c.actvt] || { label: c.actvt || '02', cls: 'badge' };
-                const dualBadge = c.dualAuth ? `<span class="badge amber" style="font-size:9px">👥 4-Eyes</span> ` : '';
-
-                return `
-                  <label style="display:flex;align-items:flex-start;gap:8px;margin:4px 0;font-size:12px;font-weight:normal">
-                    <input type="checkbox" data-wizard-cap="${esc(c.key)}" ${isChecked ? 'checked' : ''} style="margin-top:2px" />
-                    <div>
-                      <div style="display:flex;align-items:center;gap:4px;flex-wrap:wrap">
-                        <span class="${actvt.cls}" style="font-size:9px;font-family:monospace">${actvt.label}</span>
-                        ${dualBadge}
-                        <span style="font-weight:${isChecked ? '600' : '400'}">${esc(c.label)}</span>
-                        ${isCapCustom ? '<span class="badge amber" style="font-size:9px">⚡ Custom Override</span>' : ''}
-                      </div>
-                      <div class="muted" style="font-size:10px;font-family:monospace">${esc(c.key)}</div>
-                    </div>
-                  </label>
-                `;
-              }).join('');
-
-              capsHtml = `
-                <details style="margin-top:6px;border-top:1px dashed #e2e8f0;padding-top:4px">
-                  <summary style="cursor:pointer;font-size:11px;font-weight:600;color:var(--text-muted, #64748b)">
-                    Individual Action Capabilities (${secCaps.length})
-                  </summary>
-                  <div style="margin-top:4px;padding-left:6px">${capItems}</div>
-                </details>
-              `;
-            }
-
-            return `
-              <div class="card" style="padding:10px;margin-bottom:8px;border:1px solid #e2e8f0;border-radius:6px;background:#fff">
-                <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px">
-                  <div style="display:flex;align-items:center;gap:6px">
-                    <span style="font-size:16px">${sec.icon || '📦'}</span>
-                    <div>
-                      <b style="font-size:13px">${esc(sec.name || sec.label)}</b>
-                      <div class="muted" style="font-size:11px">${esc(sec.description || '')}</div>
-                    </div>
-                  </div>
-                  <div>
-                    ${isLvlCustom ? '<span class="badge amber" style="font-size:10px">⚡ Custom Clearance</span>' : `<span class="badge blue" style="font-size:10px">Template (${roleLvl.toUpperCase()})</span>`}
-                  </div>
-                </div>
-                <div style="display:flex;align-items:center;justify-content:space-between;background:#f8fafc;padding:4px 8px;border-radius:4px">
-                  <span class="muted" style="font-size:10.5px;font-weight:600">SECTION CLEARANCE:</span>
-                  <div style="display:flex;gap:3px">${lvlButtons}</div>
-                </div>
-                ${capsHtml}
-              </div>
-            `;
-          }).join('');
-
-          return `
-            <div style="margin-bottom:14px">
-              <div style="font-weight:700;font-size:13px;color:#1e293b;margin-bottom:6px;display:flex;align-items:center;gap:6px">
-                <span>${grp.icon}</span> <span>${grp.name}</span>
-              </div>
-              ${sectionsHtml}
-            </div>
-          `;
-        }).join('');
-
-        contentHtml = `
-          ${stepperHtml}
-          <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;padding:10px 14px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;margin-bottom:12px">
-            <div style="font-size:12.5px">
-              User: <b>${esc(state.username)}</b> (${esc(state.full_name || '—')}) |
-              Template: <span class="badge blue">${esc(roleDef.label || roleDef.name)}</span> |
-              Overrides: <span class="badge ${overrideCount > 0 ? 'amber' : 'green'}">${overrideCount > 0 ? `${overrideCount} custom` : '0 (Template default)'}</span>
-            </div>
-            <div>
-              <button class="btn sm" id="nu_reset_template" title="Discard customizations and revert to role template">↺ Reset to Role Template</button>
-            </div>
-          </div>
-
-          ${overrideCount > 0 ? `
-          <div style="margin-bottom:12px;background:#fffbeb;border:1px solid #fde68a;border-radius:6px;padding:8px 12px">
-            <label style="display:block;font-weight:600;font-size:12px;color:#92400e;margin-bottom:4px">
-              📝 Audit Justification for Custom Overrides (Recorded in Security Log)
-            </label>
-            <input class="input" id="nu_override_reason" value="${esc(state.override_reason)}" placeholder="e.g. Authorized stand-in for store manager during audit" style="width:100%;font-size:12px" />
-          </div>` : ''}
-
-          <div style="margin-bottom:10px">
-            <input class="input" id="nu_action_search" placeholder="🔍 Filter sections and actions (e.g. issue, mrn, price, grn)..." style="width:100%;font-size:12px" />
-          </div>
-
-          <div id="nu_actions_scroll" style="max-height:360px;overflow-y:auto;padding-right:4px">
-            ${groupsHtml}
-          </div>
-
-          <div style="display:flex;justify-content:space-between;margin-top:16px">
-            <button class="btn" id="nu_step3_back">← Back to Scope</button>
-            <button class="primary" id="nu_submit_create">Create User & Provision Access</button>
-          </div>
-        `;
-      }
-
-      container.innerHTML = contentHtml;
-
-      if (state.step === 1) {
-        qs('#nu_cancel', container).onclick = () => close();
-        qsa('input[name="nu_role"]', container).forEach(r => {
-          r.onchange = () => {
-            state.selectedRole = r.value;
-            state.store_location_id = pickDefaultStore(r.value);
-            render();
-          };
-        });
-        qs('#nu_step1_next', container).onclick = () => {
-          state.username = qs('#nu_username', container).value.trim();
-          state.full_name = qs('#nu_fullname', container).value.trim();
-          state.password = qs('#nu_password', container).value;
-          if (!state.username) return toast('Username is required', 'err');
-          if (!state.password || state.password.length < passwordMinLength()) return toast(passwordHint(), 'err');
-          state.step = 2;
-          render();
-        };
-      } else if (state.step === 2) {
-        qs('#nu_step2_back', container).onclick = () => { state.step = 1; render(); };
-        qs('#nu_step2_next', container).onclick = () => {
-          state.store_location_id = qs('#nu_store_select', container).value;
-          if (qs('#nu_workshop_select', container)) state.workshop_id = qs('#nu_workshop_select', container).value;
-          state.access_until = qs('#nu_access_until', container).value;
-          state.step = 3;
-          render();
-        };
-      } else if (state.step === 3) {
-        qs('#nu_step3_back', container).onclick = () => { state.step = 2; render(); };
-
-        const searchInput = qs('#nu_action_search', container);
-        if (searchInput) {
-          searchInput.oninput = () => {
-            const term = searchInput.value.toLowerCase().trim();
-            qsa('#nu_actions_scroll .card', container).forEach(card => {
-              const text = card.textContent.toLowerCase();
-              card.style.display = (!term || text.includes(term)) ? '' : 'none';
-              const details = qs('details', card);
-              if (details && term && text.includes(term)) details.open = true;
-            });
-          };
-        }
-
-        qsa('[data-wizard-sec]', container).forEach(btn => {
-          btn.onclick = () => {
-            const secKey = btn.dataset.wizardSec;
-            const lvl = btn.dataset.lvl;
-            state.sectionEdits[secKey] = lvl;
-            render();
-          };
-        });
-
-        qsa('[data-wizard-cap]', container).forEach(cb => {
-          cb.onchange = () => {
-            const capKey = cb.dataset.wizardCap;
-            state.capEdits[capKey] = cb.checked;
-            render();
-          };
-        });
-
-        const resetBtn = qs('#nu_reset_template', container);
-        if (resetBtn) {
-          resetBtn.onclick = () => {
-            state.sectionEdits = {};
-            state.capEdits = {};
-            state.override_reason = '';
-            toast('Reverted all actions to role template defaults');
-            render();
-          };
-        }
-
-        qs('#nu_submit_create', container).onclick = async () => {
-          const reasonInput = qs('#nu_override_reason', container);
-          if (reasonInput) state.override_reason = reasonInput.value.trim();
-
-          const template = getRoleTemplateDefaults(state.selectedRole);
-
-          const sectionsPayload = {};
-          for (const [secKey, lvl] of Object.entries(state.sectionEdits)) {
-            if (lvl && lvl !== (template.levels[secKey] || 'none')) {
-              sectionsPayload[secKey] = lvl;
-            }
-          }
-
-          const capsPayload = {};
-          for (const [capKey, val] of Object.entries(state.capEdits)) {
-            if (val !== undefined && val !== template.caps.has(capKey)) {
-              capsPayload[capKey] = val;
-            }
-          }
-
-          const payload = {
-            username: state.username,
-            password: state.password,
-            full_name: state.full_name || null,
-            roles: [state.selectedRole],
-            workshop_id: state.workshop_id ? Number(state.workshop_id) : 1,
-            store_location_id: state.store_location_id ? Number(state.store_location_id) : null,
-            access_until: state.access_until ? new Date(state.access_until).toISOString() : null,
-            sections: sectionsPayload,
-            capabilities: capsPayload,
-            override_reason: state.override_reason || null,
-          };
-
-          try {
-            await api('/users', { method: 'POST', body: payload });
-            close();
-            toast(`User ${state.username} created successfully with customized clearance`);
-            if (onComplete) onComplete();
-          } catch (err) {
-            toast(err.message, 'err');
-          }
-        };
-      }
-    };
-
-    render();
-  }, { wide: true });
-}
-
-async function renderUsersManager(c) {
-  const [users, roles, wsd, storeLocsRes] = await Promise.all([
-    api('/users'),
-    api('/users/roles'),
-    workshopsData(true),
-    api('/store-locations').catch(() => [])
-  ]);
-  const allStoreLocations = Array.isArray(storeLocsRes) ? storeLocsRes : (storeLocsRes && storeLocsRes.stores) || [];
-  const storeOptions = [{ value: '', label: '— No specific store (Workshop / Fleet / General) —' }]
-    .concat(allStoreLocations.map((s) => {
-      const icon = s.store_type === 'MAIN_STORE' ? '🏛️' : (s.store_type === 'MAIN_WORKSHOP_STORE' ? '🔧' : '📦');
-      return { value: String(s.id), label: `${icon} ${s.name} (${s.code})` };
-    }));
-
-  // Home workshop (Stage 2): shown once there is more than one workshop.
-  const multi = wsd.multi;
-  const labelOf = Object.fromEntries(roles.map((r) => [r.name, r.label || r.name]));
-  const roleBoxes = (checked = []) => roles.map((r) => `<label style="flex-direction:row;display:flex;gap:6px;align-items:flex-start;font-weight:normal">
-      <input type="checkbox" style="width:auto;margin-top:3px" data-role="${esc(r.name)}" ${checked.includes(r.name) ? 'checked' : ''}>
-      <span>${esc(r.label || r.name)}${r.description ? `<br><span class="muted" style="font-size:11px">${esc(r.description)}</span>` : ''}</span></label>`).join('');
-  const picked = (body) => qsa('[data-role]', body).filter((x) => x.checked).map((x) => x.dataset.role);
-
-  const tableHeaders = [{ label: 'Username' }, { label: 'Name' }, { label: 'Assigned Store(s)' }, { label: 'Roles' }, { label: '2FA' }, { label: 'Active' }, { label: '' }];
-
-  c.innerHTML = `<div class="toolbar"><button class="primary" id="nu">+ New User</button><div class="spacer"></div><span class="muted">${users.length} user(s)</span></div>
-    ${tableWrap(tableHeaders,
-    users.map((u) => {
-      const storesBadge = (u.store_locations && u.store_locations.length)
-        ? u.store_locations.map(sl => {
-            const icon = sl.store_type === 'MAIN_STORE' ? '🏛️' : (sl.store_type === 'MAIN_WORKSHOP_STORE' ? '🔧' : '📦');
-            const cls = sl.store_type === 'MAIN_STORE' ? 'blue' : (sl.store_type === 'MAIN_WORKSHOP_STORE' ? 'amber' : 'green');
-            return `<span class="badge ${cls}" style="font-size:11px;white-space:nowrap" title="${esc(sl.store_name)}: ${sl.can_issue ? 'Issue ' : ''}${sl.can_receive ? 'Receive ' : ''}${sl.can_dispatch ? 'Dispatch ' : ''}${sl.can_count ? 'Count' : ''}">${icon} ${esc(sl.store_name || sl.store_code)}</span>`;
-          }).join(' ')
-        : '<span class="muted" style="font-size:11.5px">—</span>';
-
-      return `<tr${u.active ? '' : ' style="opacity:.55"'}><td>${esc(u.username)}</td><td>${esc(u.full_name || '')}</td>
-        
-        <td>${storesBadge}</td>
-        <td>${u.roles.map((r) => `<span class="badge">${esc(labelOf[r] || r)}</span>`).join(' ')}</td>
-        <td>${u.mfa_enabled ? '<span class="badge green">on</span>' : '<span class="muted">off</span>'}</td><td>${u.active ? '✓' : '✕'}</td>
-        <td style="white-space:nowrap">
-          <button class="sm" data-roles="${u.id}">Roles</button>
-          <button class="sm" data-stores="${u.id}" title="Manage physical store and site store permissions">Stores</button>
-          <button class="sm" data-reset="${u.id}">Reset password</button>
-          <button class="sm" data-sessions="${u.id}">Sessions</button>
-          ${u.mfa_enabled ? `<button class="sm" data-mfareset="${u.id}" title="Lost or new phone">Reset 2FA</button>` : ''}
-          <button class="sm ${u.active ? 'danger' : ''}" data-active="${u.id}">${u.active ? 'Deactivate' : 'Activate'}</button></td></tr>`;
-    }))}`;
-
-  qsa('[data-sessions]', c).forEach((b) => b.onclick = () => userSessionsModal(users.find((x) => x.id == b.dataset.sessions)));
-  qsa('[data-stores]', c).forEach((b) => b.onclick = () => {
-    const u = users.find((x) => x.id == b.dataset.stores);
-    if (u) userStoreAccessModal(u, () => renderUsersManager(c));
-  });
-  qsa('[data-mfareset]', c).forEach((b) => b.onclick = async () => {
-    const u = users.find((x) => x.id == b.dataset.mfareset);
-    if (!confirm(`Reset two-factor sign-in for ${u.username}? They are signed out, and set it up again with their new phone at next sign-in (if their role requires it) or when they choose to.`)) return;
-    try { await api(`/users/${u.id}/mfa-reset`, { method: 'POST' }); toast('Two-factor sign-in reset'); renderUsersManager(c); } catch (e) { toast(e.message, 'err'); }
-  });
-
-  qs('#nu', c).onclick = () => openNewUserWizard(roles, allStoreLocations, storeOptions, wsd, () => renderUsersManager(c));
-  qsa('[data-uws]', c).forEach((b) => b.onclick = () => {
-    const u = users.find((x) => x.id == b.dataset.uws);
-    modal('Home workshop — ' + u.username, `${field('Workshop', 'workshop_id', { type: 'select', options: wsOptions(wsd), value: u.workshop_id })}
-      <p class="muted">New job cards and requests they raise go to this workshop.</p>
-      <div style="margin-top:12px;text-align:right"><button class="primary" id="s">Save</button></div>`, (body, close) => {
-      qs('#s', body).onclick = async () => {
-        try { await api(`/users/${u.id}`, { method: 'PATCH', body: { workshop_id: formData(body).workshop_id } }); close(); toast('Saved'); renderUsersManager(c); }
-        catch (e) { toast(e.message, 'err'); }
-      };
-    });
-  });
-  qsa('[data-roles]', c).forEach((b) => b.onclick = () => {
-    const u = users.find((x) => x.id == b.dataset.roles);
-    modal('Roles for ' + u.username, roleBoxes(u.roles) + '<div style="margin-top:12px;text-align:right"><button class="primary" id="s">Save</button></div>',
-      (body, close) => {
-        qs('#s', body).onclick = async () => {
-          try { await api(`/users/${u.id}/roles`, { method: 'POST', body: { roles: picked(body) } }); close(); toast('Roles saved'); renderUsersManager(c); } catch (e) { toast(e.message, 'err'); }
-        };
-      });
-  });
-  qsa('[data-reset]', c).forEach((b) => b.onclick = () => {
-    const u = users.find((x) => x.id == b.dataset.reset);
-    modal('Reset password — ' + u.username, `${field('Temporary password *', 'password', { type: 'password' })}
-      <p class="muted">${esc(passwordHint())} ${esc(u.username)} is signed out everywhere and must choose a new password at next sign-in.</p>
-      <div style="margin-top:12px;text-align:right"><button class="primary" id="s">Reset</button></div>`,
-      (body, close) => {
-        qs('#s', body).onclick = async () => {
-          try { await api(`/users/${u.id}`, { method: 'PATCH', body: { password: formData(body).password } }); close(); toast('Password reset'); } catch (e) { toast(e.message, 'err'); }
-        };
-      });
-  });
-  qsa('[data-active]', c).forEach((b) => b.onclick = async () => {
-    const u = users.find((x) => x.id == b.dataset.active);
-    if (u.active && !confirm(`Deactivate ${u.username}? They are signed out at once and cannot sign in again until reactivated.`)) return;
-    try { await api(`/users/${u.id}`, { method: 'PATCH', body: { active: !u.active } }); toast(u.active ? 'User deactivated' : 'User activated'); renderUsersManager(c); }
-    catch (e) { toast(e.message, 'err'); }
-  });
-}
+// Extracted to public/modules/access_control.js
 
 // generic create modal for simple flat forms
 // A field tuple of ['Label', 'name', 'category'] renders the Category → Sub-category
@@ -24577,6 +22539,8 @@ async function renderStockCockpitSection(c) {
   const edit = canEdit('stores');
   const canRestock = canDo('stores.reorder_mrn');
 
+  const canApproveCount = canDo('stores.count.approve');
+
   c.innerHTML = `
     <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:16px;flex-wrap:wrap;gap:10px">
       <div>
@@ -24592,6 +22556,36 @@ async function renderStockCockpitSection(c) {
       <div class="card stat"><span class="n">…</span><span class="l">Active SKUs</span></div>
       <div class="card stat"><span class="n">…</span><span class="l">Reorder Shortfalls</span></div>
       <div class="card stat"><span class="n">…</span><span class="l">Est. Restock Budget</span></div>
+    </div>
+
+    <!-- Section 0: Negative Stock Reconciliation & Non-Negative Issue Guard -->
+    <div class="card section" id="sc-neg-card" style="border-top:3px solid #dc2626">
+      <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:10px">
+        <div>
+          <h3 style="margin:0;display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <span>⚖️ Negative Stock Reconciliation &amp; Issue Guard</span>
+            <span id="sc-neg-badge" class="badge">0</span>
+            <span id="sc-guard-badge" class="badge">Guard: …</span>
+          </h3>
+          <div class="muted" style="font-size:12px;margin-top:2px">
+            Verify physical shelf quantities for negative-balance items and post audited stock adjustments (Managers with override capability may override the non-negative issue guard with a reason).
+          </div>
+        </div>
+        <div class="pill-row" style="align-items:center;flex-wrap:wrap">
+          ${canApproveCount ? '<button type="button" class="sm" id="sc-guard-toggle">🛡️ Enable Strict Block</button>' : ''}
+          ${canApproveCount ? '<button type="button" class="sm" id="sc-oil-cache-sync" style="display:none">🔄 Sync Oil Ledger Cache (<span id="sc-oil-drift-n">0</span>)</button>' : ''}
+        </div>
+      </div>
+      <div class="pill-row" style="margin-bottom:10px;align-items:center;flex-wrap:wrap" id="sc-neg-tabs">
+        <button type="button" class="sm primary" data-negtab="general">🧰 General Items (<span id="sc-neg-gen-n">0</span>)</button>
+        <button type="button" class="sm" data-negtab="oil">🛢️ Oil &amp; Lubricants (<span id="sc-neg-oil-n">0</span>)</button>
+        <button type="button" class="sm" data-negtab="shelf">📦 Unified Shelf (<span id="sc-neg-shelf-n">0</span>)</button>
+        ${canApproveCount ? `<div class="spacer"></div>
+          <input type="text" id="sc-neg-reason" placeholder="Shared audit reason (e.g. Physical shelf verification)" style="min-width:240px;font-size:12px">
+          <button type="button" class="sm" id="sc-neg-sel-all">Select All</button>
+          <button type="button" class="primary sm" id="sc-neg-apply" disabled>⚖️ Reconcile Selected (<span id="sc-neg-sel-n">0</span>)</button>` : ''}
+      </div>
+      <div id="sc-neg-table" class="muted">Scanning negative balances…</div>
     </div>
 
     <!-- Section 1: Automated Reorder Alerts Board -->
@@ -24827,7 +22821,7 @@ async function renderStockCockpitSection(c) {
             ${num(k.sku_counts.general)} Gen · ${num(k.sku_counts.filters)} Filters · ${num(k.sku_counts.oil)} Oil · ${num(k.sku_counts.in_store_batteries)} Bat
           </div>
         </div>
-        <div class="card stat" style="cursor:pointer" onclick="location.hash='#/stores?tab=flow&sub=rebalance'">
+        <div class="card stat" style="cursor:pointer" data-nav="#/stores?tab=flow&sub=rebalance">
           <span class="n" style="color:${k.reorder_summary.critical_count > 0 ? 'var(--danger,#c4392c)' : 'inherit'}">${num(k.reorder_summary.total_alerts)} Items</span>
           <span class="l">Reorder Shortfalls</span>
           <div class="muted" style="font-size:11px;margin-top:4px">
@@ -24921,9 +22915,190 @@ async function renderStockCockpitSection(c) {
     }
   };
 
+  let negData = null;
+  let negTab = (ME && ME.ownStore) ? 'shelf' : 'general';
+  const selectedNegKeys = new Set();
+
+  const negRowKey = (type, r) => (type === 'shelf' ? `shelf|${r.section}|${r.item_key}|${r.store_id}` : `${type}|${r.id}`);
+
+  const updateNegSelBtn = () => {
+    const applyBtn = qs('#sc-neg-apply', c);
+    const cntEl = qs('#sc-neg-sel-n', c);
+    if (cntEl) cntEl.textContent = selectedNegKeys.size;
+    if (applyBtn) applyBtn.disabled = selectedNegKeys.size === 0;
+  };
+
+  const renderNegTable = () => {
+    const tblEl = qs('#sc-neg-table', c);
+    if (!tblEl || !negData) return;
+    let rows = [];
+    if (negTab === 'general') rows = negData.general_items || [];
+    else if (negTab === 'oil') rows = negData.oil_products || [];
+    else rows = negData.shelf_items || [];
+
+    if (!rows.length) {
+      tblEl.innerHTML = `<div class="muted" style="padding:10px 4px">✅ No negative balances in ${negTab === 'general' ? 'General Items' : (negTab === 'oil' ? 'Oil & Lubricants' : 'Unified Shelf')}.</div>`;
+      updateNegSelBtn();
+      return;
+    }
+
+    const type = negTab === 'general' ? 'general_item' : (negTab === 'oil' ? 'oil_product' : 'shelf');
+    const headers = [
+      ...(canApproveCount ? [{ label: '', width: '32px' }] : []),
+      { label: negTab === 'shelf' ? 'Section / Store' : 'Code', width: '130px' },
+      { label: 'Item Name', cls: 'desc-col' },
+      { label: 'Unit', width: '60px' },
+      { label: 'Book Balance', num: true, width: '110px' },
+      ...(negTab === 'oil' ? [{ label: 'Ledger Bal', num: true, width: '110px' }] : []),
+      ...(canApproveCount ? [{ label: 'Physical Count', num: true, width: '120px' }, { label: 'Audit Reason', width: '210px' }] : []),
+    ];
+
+    const body = rows.map((r) => {
+      const k = negRowKey(type, r);
+      const checked = selectedNegKeys.has(k) ? ' checked' : '';
+      const bal = negTab === 'oil' ? r.stock_qty : r.balance;
+      return `<tr style="background:rgba(220,53,69,0.04)" data-neg-row="${esc(k)}">
+        ${canApproveCount ? `<td style="text-align:center"><input type="checkbox" class="sc-neg-chk" data-k="${esc(k)}" style="margin:0"${checked}></td>` : ''}
+        <td>${negTab === 'shelf'
+          ? `<span class="badge">${esc(r.section)}</span> <span class="muted" style="font-size:11px">${esc(r.store_code || ('S#' + r.store_id))}</span>`
+          : `<b>${esc(r.item_no || r.code || ('#' + r.id))}</b>`}</td>
+        <td><b>${esc(r.name || r.item_name)}</b>${r.has_drift ? ' <span class="badge amber" title="Cached products.stock_qty differs from latest stock_ledger.balance_after">cache drift</span>' : ''}</td>
+        <td>${esc(r.unit || (negTab === 'oil' ? 'L' : 'nos'))}</td>
+        <td class="num"><b style="color:#dc2626">${num(bal)}</b></td>
+        ${negTab === 'oil' ? `<td class="num"><b style="color:${r.ledger_balance < 0 ? '#dc2626' : 'inherit'}">${num(r.ledger_balance)}</b></td>` : ''}
+        ${canApproveCount ? `<td class="num"><input type="number" min="0" step="any" class="sc-neg-qty" data-k="${esc(k)}" value="0" style="width:92px;text-align:right;font-size:12px"></td>
+          <td><input type="text" class="sc-neg-why" data-k="${esc(k)}" placeholder="Use shared or enter specific reason" style="width:100%;font-size:12px"></td>` : ''}
+      </tr>`;
+    });
+
+    tblEl.innerHTML = tableWrap(headers, body, { scroll: true });
+    qsa('.sc-neg-chk', tblEl).forEach((chk) => {
+      chk.onchange = () => {
+        if (chk.checked) selectedNegKeys.add(chk.dataset.k);
+        else selectedNegKeys.delete(chk.dataset.k);
+        updateNegSelBtn();
+      };
+    });
+    updateNegSelBtn();
+  };
+
+  const loadNegative = async () => {
+    try {
+      negData = await api('/stock-cockpit/negative-stock');
+      const s = negData.summary || {};
+      const totalNeg = (s.general_count || 0) + (s.oil_count || 0) + (s.shelf_count || 0);
+      const negBadge = qs('#sc-neg-badge', c);
+      if (negBadge) {
+        negBadge.textContent = `${num(totalNeg)} issue(s)`;
+        negBadge.className = 'badge ' + (totalNeg > 0 ? 'red' : 'green');
+      }
+      if (qs('#sc-neg-gen-n', c)) qs('#sc-neg-gen-n', c).textContent = num(s.general_count || 0);
+      if (qs('#sc-neg-oil-n', c)) qs('#sc-neg-oil-n', c).textContent = num(s.oil_count || 0);
+      if (qs('#sc-neg-shelf-n', c)) qs('#sc-neg-shelf-n', c).textContent = num(s.shelf_count || 0);
+
+      const pol = negData.policy || {};
+      const guardBadge = qs('#sc-guard-badge', c);
+      const toggleBtn = qs('#sc-guard-toggle', c);
+      if (guardBadge) {
+        guardBadge.textContent = pol.block_negative_issue ? 'Strict Block: ON' : 'Strict Block: OFF';
+        guardBadge.className = 'badge ' + (pol.block_negative_issue ? 'green' : 'amber');
+      }
+      if (toggleBtn) {
+        toggleBtn.textContent = pol.block_negative_issue ? '🔓 Disable Strict Block' : '🛡️ Enable Strict Block';
+      }
+      const syncBtn = qs('#sc-oil-cache-sync', c);
+      if (syncBtn) {
+        syncBtn.style.display = (s.oil_drift_count || 0) > 0 ? '' : 'none';
+        if (qs('#sc-oil-drift-n', c)) qs('#sc-oil-drift-n', c).textContent = num(s.oil_drift_count || 0);
+      }
+
+      selectedNegKeys.clear();
+      if (negTab === 'general' && !(negData.general_items || []).length && (negData.oil_products || []).length) negTab = 'oil';
+      qsa('#sc-neg-tabs button[data-negtab]', c).forEach((b) => b.classList.toggle('primary', b.dataset.negtab === negTab));
+      renderNegTable();
+    } catch (e) {
+      if (qs('#sc-neg-table', c)) qs('#sc-neg-table', c).innerHTML = `<div class="muted">${esc(e.message)}</div>`;
+    }
+  };
+
+  qsa('#sc-neg-tabs button[data-negtab]', c).forEach((btn) => {
+    btn.onclick = () => {
+      negTab = btn.dataset.negtab;
+      qsa('#sc-neg-tabs button[data-negtab]', c).forEach((b) => b.classList.toggle('primary', b.dataset.negtab === negTab));
+      selectedNegKeys.clear();
+      renderNegTable();
+    };
+  });
+
+  if (canApproveCount && qs('#sc-guard-toggle', c)) {
+    qs('#sc-guard-toggle', c).onclick = async () => {
+      const nextVal = !(negData && negData.policy && negData.policy.block_negative_issue);
+      try {
+        await api('/stock-cockpit/guard-policy', { method: 'POST', body: { block_negative_issue: nextVal } });
+        toast(nextVal ? '🛡️ Strict Non-Negative Stock Issue Guard ENABLED' : '🔓 Strict Non-Negative Issue Guard turned OFF');
+        await loadNegative();
+      } catch (e) { toast(e.message, 'err'); }
+    };
+  }
+  if (canApproveCount && qs('#sc-oil-cache-sync', c)) {
+    qs('#sc-oil-cache-sync', c).onclick = async () => {
+      try {
+        const res = await api('/stock-cockpit/sync-oil-cache', { method: 'POST' });
+        toast(`🔄 Synced ${res.synced || 0} oil product stock cache(s) to ledger`);
+        await Promise.all([loadNegative(), loadOverview(), loadSearch()]);
+      } catch (e) { toast(e.message, 'err'); }
+    };
+  }
+  if (canApproveCount && qs('#sc-neg-sel-all', c)) {
+    qs('#sc-neg-sel-all', c).onclick = () => {
+      qsa('.sc-neg-chk', qs('#sc-neg-table', c)).forEach((chk) => {
+        chk.checked = true;
+        selectedNegKeys.add(chk.dataset.k);
+      });
+      updateNegSelBtn();
+    };
+  }
+  if (canApproveCount && qs('#sc-neg-apply', c)) {
+    qs('#sc-neg-apply', c).onclick = async () => {
+      if (!selectedNegKeys.size || !negData) return;
+      const sharedReason = (qs('#sc-neg-reason', c) ? qs('#sc-neg-reason', c).value.trim() : '');
+      const list = negTab === 'general' ? (negData.general_items || [])
+        : (negTab === 'oil' ? (negData.oil_products || []) : (negData.shelf_items || []));
+      const type = negTab === 'general' ? 'general_item' : (negTab === 'oil' ? 'oil_product' : 'shelf');
+      const payload = [];
+      for (const r of list) {
+        const k = negRowKey(type, r);
+        if (!selectedNegKeys.has(k)) continue;
+        const qtyInp = qs(`.sc-neg-qty[data-k="${CSS.escape(k)}"]`, qs('#sc-neg-table', c));
+        const whyInp = qs(`.sc-neg-why[data-k="${CSS.escape(k)}"]`, qs('#sc-neg-table', c));
+        const reason = (whyInp && whyInp.value.trim()) || sharedReason;
+        if (!reason || reason.length < 3) {
+          toast(`Enter an audit reason (3+ chars) for "${r.name || r.item_name}" or fill the shared reason box`, 'err');
+          return;
+        }
+        const counted = Number(qtyInp ? qtyInp.value : 0);
+        if (!Number.isFinite(counted) || counted < 0) {
+          toast(`Counted quantity must be >= 0 for "${r.name || r.item_name}"`, 'err');
+          return;
+        }
+        if (type === 'shelf') {
+          payload.push({ target_type: 'shelf', section: r.section, item_key: r.item_key, store_id: r.store_id, item_name: r.item_name, counted_qty: counted, reason });
+        } else {
+          payload.push({ target_type: type, id: r.id, counted_qty: counted, reason });
+        }
+      }
+      if (!payload.length) return;
+      try {
+        const res = await api('/stock-cockpit/reconcile-negative', { method: 'POST', body: { items: payload } });
+        toast(`⚖️ Reconciled ${res.reconciled} negative stock item(s)`);
+        await Promise.all([loadNegative(), loadOverview(), loadSearch()]);
+      } catch (e) { toast(e.message, 'err'); }
+    };
+  }
+
   // Wire Top Actions
-  qs('#sc-refresh', c).onclick = () => { loadOverview(); loadSearch(); };
-  if (edit && qs('#sc-new-issue', c)) qs('#sc-new-issue', c).onclick = () => newIssueModal(loadOverview);
+  qs('#sc-refresh', c).onclick = () => { loadNegative(); loadOverview(); loadSearch(); };
+  if (edit && qs('#sc-new-issue', c)) qs('#sc-new-issue', c).onclick = () => newIssueModal(() => { loadNegative(); loadOverview(); });
 
   // Wire Reorder Actions
   qs('#sc-sel-all', c).onclick = () => {
@@ -24968,7 +23143,7 @@ async function renderStockCockpitSection(c) {
     };
   });
 
-  await Promise.all([loadOverview(), loadSearch()]);
+  await Promise.all([loadNegative(), loadOverview(), loadSearch()]);
 }
 
 routes.stockcockpit = async () => {
@@ -25954,11 +24129,14 @@ function countAddModal(d, reload) {
 // as a shortlist to tick through: the underlying prediction is about 70 days out on average,
 // and roughly 150 machines qualify in a month that will really see 26–49 services.
 routes.serviceplan = async (c) => {
-  if (!canView('filters')) { c.innerHTML = `<div class="card"><p class="err">You do not have access to Filters.</p></div>`; return; }
+  if (!canView('service_plan') && !canView('filters')) { c.innerHTML = `<div class="card"><p class="err">You do not have access to Service &amp; Filter Plan.</p></div>`; return; }
+  if (window.ServicePlanUI && typeof window.ServicePlanUI.render === 'function') {
+    return window.ServicePlanUI.render(c);
+  }
   const sp = new URLSearchParams(location.hash.split('?')[1] || '');
   const month = /^\d{4}-\d{2}$/.test(sp.get('month') || '') ? sp.get('month') : new Date().toISOString().slice(0, 7);
 
-  c.innerHTML = `${pageHeader('Service &amp; Filter Plan', 'Machines due for service this month and the filters they will need, from each machine’s own service history.')}
+  c.innerHTML = `${pageHeader('Service & Filter Plan', 'Machines due for service this month and the filters they will need, from each machine’s own service history.')}
     <div class="toolbar">
       <div><label>Month</label><input type="month" id="spm" value="${esc(month)}" style="max-width:170px"></div>
       <label class="muted" style="font-weight:400;font-size:12px;display:flex;align-items:center;gap:5px">
@@ -26123,7 +24301,7 @@ async function renderFilterStock(c) {
       qs('#fs-count', c).textContent = items.length + (items.length === 1 ? ' type' : ' types');
       const headers = [{ label: 'Type' }, { label: 'Brand' }, { label: 'Part No' }, { label: 'Compatible Vehicles' }, { label: 'In Stock', num: true }, { label: 'Reorder', num: true }, { label: 'Unit Cost', num: true }, { label: 'Status' }, { label: 'Actions' }];
       const body = items.map((r) => `<tr${r.status !== 'ok' ? ' style="background:rgba(224,168,0,.06)"' : ''}>
-        <td><a href="javascript:void 0" data-led="${r.id}"><b>${esc(r.filter_type)}</b></a></td>
+        <td><a href="#" data-nolink data-led="${r.id}"><b>${esc(r.filter_type)}</b></a></td>
         <td>${esc(r.brand || '—')}</td><td>${esc(r.part_no || '—')}</td><td>${fsPills(r.compatible_assets)}</td>
         <td class="num">${num(r.qty_in_stock)} ${esc(r.unit || '')}</td><td class="num">${num(r.reorder_level)}</td>
         <td class="num">${money(r.unit_cost)}</td><td>${fsStatus(r.status)}</td>
@@ -26274,7 +24452,9 @@ function afterSignIn() {
   noteActivity();
   setupIdleLock();
   live('connect');   // the socket is refused until a session exists
-  location.hash = '#/dashboard'; render();
+  const targetHome = defaultHomeHash();
+  if (location.hash === targetHome) render();
+  else location.hash = targetHome;
   if (ME.mustChangePassword) forceChangePassword();
   else if (ME.mfaSetupRequired) forceMfaSetup();
 }
@@ -26449,20 +24629,25 @@ async function mfaSettingsModal() {
 
 // ---------------------------------------------------------------- login + boot
 function renderLogin(err) {
+  qsa('.modal-bg').forEach((el) => el.remove());
+  removeIdleLockOverlay();
+  isScreenLocked = false;
+  if (window.WONav && typeof window.WONav.resetShell === 'function') window.WONav.resetShell();
+  if (typeof window.refreshMobileNav === 'function') window.refreshMobileNav();
   const currentServer = window.WORKSHOPONE_API_BASE || window.location.origin;
   qs('#app').innerHTML = `<div class="login-wrap"><div class="card login-card">
     <div class="brand">Workshop<span style="color:var(--primary)">One</span></div>
     <div class="sub">Central Workshop Master System<br>Edward &amp; Christie · Badalgama</div>
     ${err ? `<p class="err">${esc(err)}</p>` : ''}
-    <label>Username</label><input id="u" autofocus>
-    <label>Password</label><input id="p" type="password">
+    <label>Username</label><input id="u" autocomplete="username" autofocus>
+    <label>Password</label><input id="p" type="password" autocomplete="current-password">
     <button class="primary" id="login" style="width:100%;margin-top:14px">Sign In</button>
     ${window.WORKSHOPONE_IS_PACKAGED_APP
       // Only the packaged app needs a server address — it is loaded off the device and has no
       // origin of its own. In a browser this button offered a way to point the app at a machine
       // that is not the one serving it, which is never right and, on the day the system went
       // public, left PCs calling an unreachable LAN address and reporting only "Failed to fetch".
-      ? `<button type="button" class="btn" onclick="window.configureServerIp()" style="width:100%;margin-top:8px;font-size:12px;cursor:pointer">⚙️ Server: ${esc(currentServer)}</button>`
+      ? `<button type="button" class="btn" id="cfg-server-ip" style="width:100%;margin-top:8px;font-size:12px;cursor:pointer">⚙️ Server: ${esc(currentServer)}</button>`
       : ''}
     <!-- The demo credentials that used to be printed here (admin/admin, store/store, …) are gone.
          They were seed passwords, all since rotated, so the hint was wrong as well as unwise:
@@ -26479,1262 +24664,36 @@ function renderLogin(err) {
   };
   qs('#login').onclick = go;
   qs('#p').addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
+  const cfgBtn = qs('#cfg-server-ip');
+  if (cfgBtn) cfgBtn.onclick = () => window.configureServerIp();
 }
 
 
-// ===========================================================================
-// CCOM Outsourced Service & Repair Requests UI Subsystem
-// ===========================================================================
-
-function outsourcingStatusBadge(s) {
-  const map = {
-    draft: ['Draft', ''],
-    pending_approval: ['Pending Review', 'amber'],
-    returned: ['Returned for Correction', 'red'],
-    approved: ['Approved & Signed', 'green'],
-    sent: ['Sent to C.COM', 'blue'],
-    acknowledged: ['Acknowledged by C.COM', 'blue'],
-    in_progress: ['Work in Progress', 'violet'],
-    completed: ['Work Verified', 'green'],
-    closed: ['Closed (Cost Posted)', 'teal'],
-    cancelled: ['Cancelled', '']
-  };
-  const [label, color] = map[s] || [s || '—', ''];
-  return `<span class="badge ${color}">${esc(label)}</span>`;
-}
-
-function renderOutsourcingJobSectionHtml(job, reqs = []) {
-  const isClosed = job.status === 'CLOSED';
-  const canCreate = canDo('outsourcing.create') && !isClosed;
-  const count = reqs.length;
-
-  return `
-    <div class="card section" id="outsourcing-section" style="border-left:4px solid var(--blue, #2563eb)">
-      <div class="toolbar" style="margin:0 0 8px">
-        <div style="display:flex;align-items:center;gap:8px">
-          <h3 style="margin:0">⚙️ C.COM Outsourced Service &amp; Repairs</h3>
-          <span class="badge ${count > 0 ? 'blue' : ''}">${count}</span>
-        </div>
-        <div class="spacer"></div>
-        ${canCreate ? '<button class="sm primary" id="btn-new-ccom-req">+ New C.COM Request</button>' : ''}
-      </div>
-      <p class="muted" style="margin:0 0 12px;font-size:12.5px">
-        Authorised equipment repairs and component overhauls sent to <b>C.COM</b> with dual electronic signatures (Storekeeper + Mechanical Engineer) and PDF generation.
-        Verified invoice cost posts directly to <b>External Cost</b> upon completion.
-      </p>
-      ${!reqs.length ? `
-        <div style="text-align:center;padding:16px;background:rgba(0,0,0,0.02);border:1px dashed var(--border);border-radius:8px" class="muted">
-          No external C.COM requests attached to this job card yet.
-          ${canCreate ? '<div style="margin-top:6px"><button class="sm" id="btn-new-ccom-req-empty">+ Raise C.COM Request</button></div>' : ''}
-        </div>
-      ` : tableWrap([
-        { label: 'Ref / Rev' },
-        { label: 'Type & Priority' },
-        { label: 'Work Items / Contact' },
-        { label: 'Engineer' },
-        { label: 'Status' },
-        { label: 'Cost Status', num: true },
-        { label: 'Actions' }
-      ], reqs.map((r) => {
-        const canApprove = (canDo('outsourcing.approve') || isAdmin()) && r.status === 'pending_approval' && r.created_by !== (ME && ME.id);
-        const canEditDraft = (canDo('outsourcing.edit_draft') || isAdmin()) && ['draft', 'returned'].includes(r.status);
-        const canSubmit = (canDo('outsourcing.create') || canDo('outsourcing.edit_draft') || isAdmin()) && ['draft', 'returned'].includes(r.status);
-        const canSend = (canDo('outsourcing.send') || isAdmin()) && ['approved', 'sent'].includes(r.status);
-        const canVerify = (canDo('outsourcing.verify_completion') || canDo('outsourcing.approve') || isAdmin()) && ['sent', 'acknowledged', 'in_progress'].includes(r.status);
-        const canPostCost = (canDo('outsourcing.cost.post') || isAdmin()) && ['approved', 'sent', 'acknowledged', 'in_progress', 'completed'].includes(r.status) && r.status !== 'closed';
-        const canCancel = (canDo('outsourcing.cancel') || isAdmin()) && !['closed', 'cancelled'].includes(r.status);
-        const isApprovedOrPast = ['approved', 'sent', 'acknowledged', 'in_progress', 'completed', 'closed'].includes(r.status);
-
-        const actions = [];
-        actions.push(`<button class="sm" data-os-view="${r.id}" title="View details">👁️ View</button>`);
-        if (canEditDraft) {
-          actions.push(`<button class="sm" data-os-edit="${r.id}" title="Edit request">✏️ Edit</button>`);
-        }
-        if (canSubmit) {
-          actions.push(`<button class="sm primary" data-os-submit="${r.id}" title="Submit to Engineer">📤 Submit</button>`);
-        }
-        actions.push(`<button class="sm" data-os-preview="${r.id}" title="Preview Letterhead">📄 Preview</button>`);
-        if (isApprovedOrPast) {
-          actions.push(`<a class="btn sm" href="/api/outsourcing/requests/${r.id}/pdf" target="_blank" title="Download official signed PDF">⬇️ PDF</a>`);
-        }
-        if (canApprove) {
-          actions.push(`<button class="sm primary" data-os-review="${r.id}" style="background:#059669;border-color:#059669" title="Engineer review & e-sign">✍️ E-Sign</button>`);
-        }
-        if (canSend) {
-          actions.push(`<button class="sm" data-os-email="${r.id}" title="Email to C.COM">✉️ Email</button>`);
-        }
-        if (['sent', 'acknowledged', 'in_progress'].includes(r.status)) {
-          actions.push(`<button class="sm" data-os-progress="${r.id}" title="Update progress">🔄 Progress</button>`);
-        }
-        if (canVerify) {
-          actions.push(`<button class="sm" data-os-verify="${r.id}" style="color:#059669" title="Verify completed work">✅ Verify</button>`);
-        }
-        if (canPostCost) {
-          actions.push(`<button class="sm primary" data-os-cost="${r.id}" style="background:#7c3aed;border-color:#7c3aed" title="Post actual invoice cost">💰 Post Cost</button>`);
-        }
-        if (canCancel) {
-          actions.push(`<button class="sm danger" data-os-cancel="${r.id}" title="Cancel request">✕</button>`);
-        }
-
-        const prioBadge = r.priority === 'critical' ? '<span class="badge red">Critical</span>' : (r.priority === 'high' ? '<span class="badge amber">High</span>' : '<span class="badge">Routine</span>');
-        const costHtml = r.posted_invoice_amount
-          ? `<b style="color:var(--green)">${money(r.posted_invoice_amount)}</b><div class="muted" style="font-size:11px">Inv: ${esc(r.posted_invoice_no || '—')}</div>`
-          : `<span class="muted" style="font-size:12px">Rs 0.00 (Pending)</span>`;
-
-        return `<tr>
-          <td>
-            <b>${esc(r.ref_no || '(Draft)')}</b>
-            <div class="muted" style="font-size:11px">Rev ${r.version || 1} · ${esc((r.created_at || '').slice(0, 10))}</div>
-          </td>
-          <td>
-            <span class="badge" style="text-transform:capitalize">${esc((r.request_type || 'repair').replace(/_/g, ' '))}</span>
-            <div style="margin-top:2px">${prioBadge}</div>
-          </td>
-          <td>
-            <b>${esc(r.contact_name || 'C.COM')}</b>
-            <div class="muted" style="font-size:11px">${esc(r.informed_by ? 'Informed by ' + r.informed_by : '')}</div>
-          </td>
-          <td>
-            ${esc(r.assigned_engineer_name || 'Unassigned')}
-          </td>
-          <td>
-            ${outsourcingStatusBadge(r.status)}
-            ${r.status === 'returned' ? '<div style="font-size:11px;color:var(--red);margin-top:2px">Needs revision</div>' : ''}
-          </td>
-          <td class="num">
-            ${costHtml}
-          </td>
-          <td>
-            <div style="display:flex;gap:4px;flex-wrap:wrap">
-              ${actions.join('')}
-            </div>
-          </td>
-        </tr>`;
-      }), { scroll: true })}
-    </div>
-  `;
-}
-
-function renderOutsourcingServiceSectionHtml(service, reqs = []) {
-  const count = reqs.length;
-  const canCreate = canDo('outsourcing.create');
-
-  return `
-    <div class="card section" id="outsourcing-section" style="border-left:4px solid var(--blue, #2563eb)">
-      <div class="toolbar" style="margin:0 0 8px">
-        <div style="display:flex;align-items:center;gap:8px">
-          <h3 style="margin:0">⚙️ C.COM Outsourced Service &amp; Specialist Work</h3>
-          <span class="badge ${count > 0 ? 'blue' : ''}">${count}</span>
-        </div>
-        <div class="spacer"></div>
-        ${canCreate ? '<button class="sm primary" id="btn-new-ccom-req">+ New C.COM Request</button>' : ''}
-      </div>
-      <p class="muted" style="margin:0 0 12px;font-size:12.5px">
-        Official C.COM equipment repairs and periodic service requests linked to this Service Record.
-        Verified invoice cost posts directly to <b>Outside Estimate / Grand Total</b> upon completion.
-      </p>
-      ${!reqs.length ? `
-        <div style="text-align:center;padding:16px;background:rgba(0,0,0,0.02);border:1px dashed var(--border);border-radius:8px" class="muted">
-          No external C.COM requests attached to this service record yet.
-          ${canCreate ? '<div style="margin-top:6px"><button class="sm" id="btn-new-ccom-req-empty">+ Raise C.COM Request</button></div>' : ''}
-        </div>
-      ` : tableWrap([
-        { label: 'Ref / Rev' },
-        { label: 'Type & Priority' },
-        { label: 'Contact' },
-        { label: 'Engineer' },
-        { label: 'Status' },
-        { label: 'Cost Status', num: true },
-        { label: 'Actions' }
-      ], reqs.map((r) => {
-        const canApprove = (canDo('outsourcing.approve') || isAdmin()) && r.status === 'pending_approval' && r.created_by !== (ME && ME.id);
-        const canEditDraft = (canDo('outsourcing.edit_draft') || isAdmin()) && ['draft', 'returned'].includes(r.status);
-        const canSubmit = (canDo('outsourcing.create') || canDo('outsourcing.edit_draft') || isAdmin()) && ['draft', 'returned'].includes(r.status);
-        const canSend = (canDo('outsourcing.send') || isAdmin()) && ['approved', 'sent'].includes(r.status);
-        const canVerify = (canDo('outsourcing.verify_completion') || canDo('outsourcing.approve') || isAdmin()) && ['sent', 'acknowledged', 'in_progress'].includes(r.status);
-        const canPostCost = (canDo('outsourcing.cost.post') || isAdmin()) && ['approved', 'sent', 'acknowledged', 'in_progress', 'completed'].includes(r.status) && r.status !== 'closed';
-        const canCancel = (canDo('outsourcing.cancel') || isAdmin()) && !['closed', 'cancelled'].includes(r.status);
-        const isApprovedOrPast = ['approved', 'sent', 'acknowledged', 'in_progress', 'completed', 'closed'].includes(r.status);
-
-        const actions = [];
-        actions.push(`<button class="sm" data-os-view="${r.id}" title="View details">👁️ View</button>`);
-        if (canEditDraft) {
-          actions.push(`<button class="sm" data-os-edit="${r.id}" title="Edit request">✏️ Edit</button>`);
-        }
-        if (canSubmit) {
-          actions.push(`<button class="sm primary" data-os-submit="${r.id}" title="Submit to Engineer">📤 Submit</button>`);
-        }
-        actions.push(`<button class="sm" data-os-preview="${r.id}" title="Preview Letterhead">📄 Preview</button>`);
-        if (isApprovedOrPast) {
-          actions.push(`<a class="btn sm" href="/api/outsourcing/requests/${r.id}/pdf" target="_blank" title="Download official signed PDF">⬇️ PDF</a>`);
-        }
-        if (canApprove) {
-          actions.push(`<button class="sm primary" data-os-review="${r.id}" style="background:#059669;border-color:#059669" title="Engineer review & e-sign">✍️ E-Sign</button>`);
-        }
-        if (canSend) {
-          actions.push(`<button class="sm" data-os-email="${r.id}" title="Email to C.COM">✉️ Email</button>`);
-        }
-        if (['sent', 'acknowledged', 'in_progress'].includes(r.status)) {
-          actions.push(`<button class="sm" data-os-progress="${r.id}" title="Update progress">🔄 Progress</button>`);
-        }
-        if (canVerify) {
-          actions.push(`<button class="sm" data-os-verify="${r.id}" style="color:#059669" title="Verify completed work">✅ Verify</button>`);
-        }
-        if (canPostCost) {
-          actions.push(`<button class="sm primary" data-os-cost="${r.id}" style="background:#7c3aed;border-color:#7c3aed" title="Post actual invoice cost">💰 Post Cost</button>`);
-        }
-        if (canCancel) {
-          actions.push(`<button class="sm danger" data-os-cancel="${r.id}" title="Cancel request">✕</button>`);
-        }
-
-        const prioBadge = r.priority === 'critical' ? '<span class="badge red">Critical</span>' : (r.priority === 'high' ? '<span class="badge amber">High</span>' : '<span class="badge">Routine</span>');
-        const costHtml = r.posted_invoice_amount
-          ? `<b style="color:var(--green)">${money(r.posted_invoice_amount)}</b><div class="muted" style="font-size:11px">Inv: ${esc(r.posted_invoice_no || '—')}</div>`
-          : `<span class="muted" style="font-size:12px">Rs 0.00 (Pending)</span>`;
-
-        return `<tr>
-          <td>
-            <b>${esc(r.ref_no || '(Draft)')}</b>
-            <div class="muted" style="font-size:11px">Rev ${r.version || 1} · ${esc((r.created_at || '').slice(0, 10))}</div>
-          </td>
-          <td>
-            <span class="badge" style="text-transform:capitalize">${esc((r.request_type || 'repair').replace(/_/g, ' '))}</span>
-            <div style="margin-top:2px">${prioBadge}</div>
-          </td>
-          <td>
-            <b>${esc(r.contact_name || 'C.COM')}</b>
-          </td>
-          <td>
-            ${esc(r.assigned_engineer_name || 'Unassigned')}
-          </td>
-          <td>
-            ${outsourcingStatusBadge(r.status)}
-            ${r.status === 'returned' ? '<div style="font-size:11px;color:var(--red);margin-top:2px">Needs revision</div>' : ''}
-          </td>
-          <td class="num">
-            ${costHtml}
-          </td>
-          <td>
-            <div style="display:flex;gap:4px;flex-wrap:wrap">
-              ${actions.join('')}
-            </div>
-          </td>
-        </tr>`;
-      }), { scroll: true })}
-    </div>
-  `;
-}
-
-function wireOutsourcingSection(c, ctx) {
-  const root = qs('#outsourcing-section', c) || c;
-  const onNew = () => openNewOutsourcingModal(ctx, ctx.onRefresh);
-
-  if (qs('#btn-new-ccom-req', root)) qs('#btn-new-ccom-req', root).onclick = onNew;
-  if (qs('#btn-new-ccom-req-empty', root)) qs('#btn-new-ccom-req-empty', root).onclick = onNew;
-
-  qsa('[data-os-view]', root).forEach((b) => b.onclick = () => openOutsourcingDetailModal(b.dataset.osView, ctx.onRefresh));
-  qsa('[data-os-edit]', root).forEach((b) => b.onclick = () => openEditOutsourcingModal(b.dataset.osEdit, ctx.onRefresh));
-  qsa('[data-os-submit]', root).forEach((b) => b.onclick = async () => {
-    if (!confirm('Submit this C.COM request to the assigned Mechanical Engineer for review & approval?')) return;
-    try {
-      const res = await api(`/outsourcing/requests/${b.dataset.osSubmit}/submit`, { method: 'POST' });
-      toast(`✓ Submitted! Allocated Reference ${res.ref_no}`);
-      if (ctx.onRefresh) ctx.onRefresh();
-    } catch (e) {
-      toast(e.message, 'err');
-    }
-  });
-  qsa('[data-os-preview]', root).forEach((b) => b.onclick = () => openOutsourcingPreviewModal(b.dataset.osPreview));
-  qsa('[data-os-review]', root).forEach((b) => b.onclick = () => openOutsourcingReviewModal(b.dataset.osReview, ctx.onRefresh));
-  qsa('[data-os-email]', root).forEach((b) => b.onclick = () => openOutsourcingEmailModal(b.dataset.osEmail, ctx.onRefresh));
-  qsa('[data-os-progress]', root).forEach((b) => b.onclick = () => openOutsourcingProgressModal(b.dataset.osProgress, ctx.onRefresh));
-  qsa('[data-os-verify]', root).forEach((b) => b.onclick = async () => {
-    const notes = prompt('Enter engineer verification note (or press OK to verify completion):', 'Work completed by C.COM and inspected satisfactorily.');
-    if (notes == null) return;
-    try {
-      await api(`/outsourcing/requests/${b.dataset.osVerify}/verify-completion`, { method: 'POST', body: { notes } });
-      toast('✓ Work completion verified!');
-      if (ctx.onRefresh) ctx.onRefresh();
-    } catch (e) {
-      toast(e.message, 'err');
-    }
-  });
-  qsa('[data-os-cost]', root).forEach((b) => b.onclick = () => openOutsourcingCostModal(b.dataset.osCost, ctx.onRefresh));
-  qsa('[data-os-cancel]', root).forEach((b) => b.onclick = () => openOutsourcingCancelModal(b.dataset.osCancel, ctx.onRefresh));
-}
-
-async function jobsOutsourcing(body, sp) {
-  let reqs = [];
-  try {
-    const res = await api('/outsourcing/requests');
-    reqs = res.requests || [];
-  } catch (err) {
-    body.innerHTML = `<div class="card err">${esc(err.message)}</div>`;
-    return;
-  }
-
-  const curStatus = sp.get('status') || 'all';
-  const filtered = curStatus === 'all' ? reqs : reqs.filter((r) => r.status === curStatus);
-
-  const pendingCount = reqs.filter((r) => r.status === 'pending_approval').length;
-  const sentCount = reqs.filter((r) => ['sent', 'acknowledged', 'in_progress'].includes(r.status)).length;
-  const completedCount = reqs.filter((r) => r.status === 'completed').length;
-  const closedCount = reqs.filter((r) => r.status === 'closed').length;
-
-  body.innerHTML = `
-    <div class="grid" style="grid-template-columns:repeat(auto-fit, minmax(200px, 1fr));gap:12px;margin-bottom:14px">
-      <a class="card stat" href="#/jobs?tab=outsourcing&status=all" style="text-decoration:none">
-        <span class="n">${reqs.length}</span>
-        <span class="l">All Requests</span>
-      </a>
-      <a class="card stat" href="#/jobs?tab=outsourcing&status=pending_approval" style="text-decoration:none">
-        <span class="n" style="color:var(--amber)">${pendingCount}</span>
-        <span class="l">Pending Engineer Review</span>
-      </a>
-      <a class="card stat" href="#/jobs?tab=outsourcing&status=in_progress" style="text-decoration:none">
-        <span class="n" style="color:var(--blue)">${sentCount}</span>
-        <span class="l">At C.COM / In Progress</span>
-      </a>
-      <a class="card stat" href="#/jobs?tab=outsourcing&status=completed" style="text-decoration:none">
-        <span class="n" style="color:var(--green)">${completedCount}</span>
-        <span class="l">Work Verified (Awaiting Invoice)</span>
-      </a>
-    </div>
-
-    <div class="card section">
-      <div class="toolbar" style="margin:0 0 10px">
-        <h3 style="margin:0">C.COM Equipment Outsourcing Register</h3>
-        <div class="spacer"></div>
-        <div class="pill-row">
-          <a class="btn sm ${curStatus === 'all' ? 'primary' : ''}" href="#/jobs?tab=outsourcing&status=all">All (${reqs.length})</a>
-          <a class="btn sm ${curStatus === 'pending_approval' ? 'primary' : ''}" href="#/jobs?tab=outsourcing&status=pending_approval">Pending Engineer (${pendingCount})</a>
-          <a class="btn sm ${curStatus === 'in_progress' ? 'primary' : ''}" href="#/jobs?tab=outsourcing&status=in_progress">Active at C.COM (${sentCount})</a>
-          <a class="btn sm ${curStatus === 'completed' ? 'primary' : ''}" href="#/jobs?tab=outsourcing&status=completed">Verified (${completedCount})</a>
-          <a class="btn sm ${curStatus === 'closed' ? 'primary' : ''}" href="#/jobs?tab=outsourcing&status=closed">Closed (${closedCount})</a>
-        </div>
-      </div>
-
-      <div id="outsourcing-table-wrap">
-        ${renderOutsourcingJobSectionHtml({ status: 'OPEN' }, filtered)}
-      </div>
-    </div>
-  `;
-
-  wireOutsourcingSection(body, { onRefresh: () => jobsOutsourcing(body, sp) });
-}
-
-async function openNewOutsourcingModal(ctx, onDone) {
-  let vData = { vendors: [] };
-  let users = [];
-  let openJobs = [];
-  try {
-    vData = await api('/outsourcing/vendors');
-    users = await api('/users').catch(() => []);
-    if (!ctx.repairJobId && !ctx.serviceRecordId) {
-      const jRes = await api('/jobs?open=1&limit=50').catch(() => []);
-      openJobs = Array.isArray(jRes) ? jRes : (jRes.jobs || []);
-    }
-  } catch (err) {
-    console.error(err);
-  }
-
-  const vendors = vData.vendors || [];
-  const ccom = vendors.find((v) => v.code === 'CCOM') || vendors[0] || { id: 1, name: 'C.COM Engineering (Pvt) Ltd', contacts: [] };
-  const contacts = ccom.contacts || [];
-
-  const engineers = users.filter((u) => u.active !== 0 && (
-    (u.roles || []).some((r) => ['mechanical_engineer', 'engineer', 'workshop', 'operational_manager', 'manager', 'admin'].includes(r))
-    || (u.role && ['mechanical_engineer', 'engineer', 'workshop', 'operational_manager', 'manager', 'admin'].includes(u.role))
-  ));
-
-  const engineerOptions = engineers.map((u) => ({
-    value: u.id,
-    label: `${u.full_name || u.username} (${(u.roles || [u.role || '']).join(', ')})`
-  }));
-
-  const vendorOptions = vendors.map((v) => ({ value: v.id, label: `${v.code} — ${v.name}` }));
-  const contactOptions = contacts.map((c) => ({ value: c.id, label: `${c.contact_name} (${c.email || c.phone || 'Service'})` }));
-
-  const defaultDate = new Date(Date.now() + 3 * 86400000).toISOString().slice(0, 10);
-
-  const parentJobHtml = (!ctx.repairJobId && !ctx.serviceRecordId) ? `
-    <div class="field" style="margin-bottom:12px">
-      ${field('Parent Repair Job Card *', 'repair_job_id', {
-        type: 'select',
-        options: [
-          { value: '', label: '— Select Active Job Card —' },
-          ...openJobs.map((j) => ({
-            value: j.id,
-            label: `${j.job_no} — ${j.asset_reg || j.asset_code || ('Asset #' + j.asset_id)} (${j.status || 'OPEN'})`
-          }))
-        ]
-      })}
-    </div>
-  ` : '';
-
-  const html = `
-    ${parentJobHtml}
-    <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
-      <div class="field">
-        ${field('Vendor', 'vendor_id', { type: 'select', options: vendorOptions, value: ccom.id })}
-      </div>
-      <div class="field">
-        ${field('Vendor Contact', 'vendor_contact_id', { type: 'select', options: contactOptions, value: contacts[0]?.id })}
-      </div>
-    </div>
-    <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:6px">
-      <div class="field">
-        ${field('Assigned Mechanical Engineer *', 'assigned_engineer_id', { type: 'select', options: [{ value: '', label: '— Select Engineer —' }, ...engineerOptions] })}
-      </div>
-      <div class="field">
-        ${field('Request Type', 'request_type', {
-          type: 'select',
-          options: [
-            { value: 'repair', label: 'Equipment Repair' },
-            { value: 'periodic_service', label: 'Periodic Service' },
-            { value: 'overhaul', label: 'Component Overhaul' },
-            { value: 'inspection', label: 'Technical Inspection / Assessment' }
-          ]
-        })}
-      </div>
-    </div>
-    <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:12px;margin-top:6px">
-      <div class="field">
-        ${field('Priority', 'priority', {
-          type: 'select',
-          options: [
-            { value: 'routine', label: 'Routine' },
-            { value: 'high', label: 'High' },
-            { value: 'critical', label: 'Critical / Breakdown' }
-          ],
-          value: 'high'
-        })}
-      </div>
-      <div class="field">
-        ${field('Required Date', 'required_date', { type: 'date', value: defaultDate })}
-      </div>
-      <div class="field">
-        <label>Meter Reading &amp; Unit</label>
-        <div style="display:flex;gap:4px">
-          <input type="number" step="0.1" name="meter_reading" placeholder="e.g. 1250.0" style="flex:2">
-          <select name="meter_unit" style="flex:1">
-            <option value="hours">Hours</option>
-            <option value="km">km</option>
-          </select>
-        </div>
-      </div>
-    </div>
-    <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:12px;margin-top:6px">
-      <div class="field">
-        ${field('Site Contact Person', 'contact_name', { value: 'W.R. Malinga Livera' })}
-      </div>
-      <div class="field">
-        ${field('Site Contact Phone', 'contact_number', { value: '075-2303039' })}
-      </div>
-      <div class="field">
-        ${field('Informed By', 'informed_by', { placeholder: 'e.g. Driver / Site Foreman' })}
-      </div>
-    </div>
-
-    <div style="margin-top:14px">
-      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px">
-        <label style="font-weight:700;margin:0">Scope of Work / Defect Items *</label>
-        <button type="button" class="sm" id="btn-add-line">+ Add Item</button>
-      </div>
-      <table style="width:100%;font-size:13px;border-collapse:collapse" id="tbl-lines">
-        <thead>
-          <tr style="background:var(--surface);border-bottom:1px solid var(--border)">
-            <th style="width:36px;text-align:center">#</th>
-            <th>Description of Work Required *</th>
-            <th style="width:180px">Location on Machine</th>
-            <th style="width:180px">Remarks</th>
-            <th style="width:40px"></th>
-          </tr>
-        </thead>
-        <tbody id="tbl-lines-body">
-          <tr>
-            <td style="text-align:center;color:var(--muted)">1</td>
-            <td><input type="text" class="line-desc" placeholder="Specific component defect or service task" style="width:100%"></td>
-            <td><input type="text" class="line-loc" placeholder="e.g. Workshop Bay 2" style="width:100%"></td>
-            <td><input type="text" class="line-rem" placeholder="e.g. Pressure test required" style="width:100%"></td>
-            <td style="text-align:center"><button type="button" class="sm btn-del-line" title="Remove">✕</button></td>
-          </tr>
-        </tbody>
-      </table>
-    </div>
-
-    <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:18px">
-      <button type="button" class="btn" id="btn-cancel">Cancel</button>
-      <button type="button" class="btn" id="btn-save-draft">Save as Draft</button>
-      <button type="button" class="primary" id="btn-save-submit">Save &amp; Submit for Approval</button>
-    </div>
-  `;
-
-  modal('New C.COM Outsourced Request', html, (body, close) => {
-    const linesBody = qs('#tbl-lines-body', body);
-
-    const reindex = () => {
-      qsa('tr', linesBody).forEach((tr, i) => {
-        const cell = tr.children[0];
-        if (cell) cell.textContent = String(i + 1);
-      });
-    };
-
-    qs('#btn-add-line', body).onclick = () => {
-      const idx = qsa('tr', linesBody).length + 1;
-      const tr = document.createElement('tr');
-      tr.innerHTML = `
-        <td style="text-align:center;color:var(--muted)">${idx}</td>
-        <td><input type="text" class="line-desc" placeholder="Specific component defect or service task" style="width:100%"></td>
-        <td><input type="text" class="line-loc" placeholder="e.g. Workshop Bay 2" style="width:100%"></td>
-        <td><input type="text" class="line-rem" placeholder="e.g. Pressure test required" style="width:100%"></td>
-        <td style="text-align:center"><button type="button" class="sm btn-del-line" title="Remove">✕</button></td>
-      `;
-      linesBody.appendChild(tr);
-      qs('.btn-del-line', tr).onclick = () => { tr.remove(); reindex(); };
-    };
-
-    qsa('.btn-del-line', linesBody).forEach((b) => {
-      b.onclick = (e) => {
-        if (qsa('tr', linesBody).length <= 1) return toast('At least one item is required', 'err');
-        e.target.closest('tr').remove();
-        reindex();
-      };
-    });
-
-    qs('#btn-cancel', body).onclick = close;
-
-    const collectData = () => {
-      const form = formData(body);
-      const lines = [];
-      qsa('tr', linesBody).forEach((tr) => {
-        const desc = qs('.line-desc', tr)?.value?.trim();
-        const loc = qs('.line-loc', tr)?.value?.trim();
-        const rem = qs('.line-rem', tr)?.value?.trim();
-        if (desc) {
-          lines.push({ description: desc, location: loc || null, remarks: rem || null });
-        }
-      });
-
-      if (!form.assigned_engineer_id) {
-        toast('Please select an assigned Mechanical Engineer', 'err');
-        return null;
-      }
-      if (!lines.length) {
-        toast('Please enter at least one work item description', 'err');
-        return null;
-      }
-
-      const payload = {
-        vendor_id: Number(form.vendor_id),
-        vendor_contact_id: Number(form.vendor_contact_id) || null,
-        assigned_engineer_id: Number(form.assigned_engineer_id),
-        request_type: form.request_type,
-        priority: form.priority,
-        required_date: form.required_date,
-        meter_reading: form.meter_reading ? Number(form.meter_reading) : null,
-        meter_unit: form.meter_unit || 'hours',
-        contact_name: form.contact_name,
-        contact_number: form.contact_number,
-        informed_by: form.informed_by,
-        lines
-      };
-
-      if (ctx.repairJobId) payload.repair_job_id = Number(ctx.repairJobId);
-      else if (form.repair_job_id) payload.repair_job_id = Number(form.repair_job_id);
-
-      if (ctx.serviceRecordId) payload.service_record_id = Number(ctx.serviceRecordId);
-      else if (form.service_record_id) payload.service_record_id = Number(form.service_record_id);
-
-      if (!payload.repair_job_id && !payload.service_record_id) {
-        toast('Please select an active Job Card to link this C.COM request to', 'err');
-        return null;
-      }
-
-      return payload;
-    };
-
-    qs('#btn-save-draft', body).onclick = async () => {
-      const payload = collectData();
-      if (!payload) return;
-      try {
-        await api('/outsourcing/requests', { method: 'POST', body: payload });
-        toast('✓ Draft request saved');
-        close();
-        if (onDone) onDone();
-      } catch (err) {
-        toast(err.message, 'err');
-      }
-    };
-
-    qs('#btn-save-submit', body).onclick = async () => {
-      const payload = collectData();
-      if (!payload) return;
-      try {
-        const created = await api('/outsourcing/requests', { method: 'POST', body: payload });
-        const sub = await api(`/outsourcing/requests/${created.id}/submit`, { method: 'POST' });
-        toast(`✓ Submitted to Engineer! Allocated ${sub.ref_no}`);
-        close();
-        if (onDone) onDone();
-      } catch (err) {
-        toast(err.message, 'err');
-      }
-    };
-  }, { wide: true });
-}
-
-async function openEditOutsourcingModal(requestId, onDone) {
-  let r = null;
-  let vData = { vendors: [] };
-  let users = [];
-  try {
-    r = await api(`/outsourcing/requests/${requestId}`);
-    vData = await api('/outsourcing/vendors');
-    users = await api('/users').catch(() => []);
-  } catch (err) {
-    return toast(err.message, 'err');
-  }
-
-  const vendors = vData.vendors || [];
-  const ccom = vendors.find((v) => v.id === r.vendor_id) || vendors[0] || { id: 1, name: 'C.COM', contacts: [] };
-  const contacts = ccom.contacts || [];
-
-  const engineers = users.filter((u) => u.active !== 0 && (
-    (u.roles || []).some((role) => ['mechanical_engineer', 'engineer', 'workshop', 'operational_manager', 'manager', 'admin'].includes(role))
-    || (u.role && ['mechanical_engineer', 'engineer', 'workshop', 'operational_manager', 'manager', 'admin'].includes(u.role))
-  ));
-
-  const engineerOptions = engineers.map((u) => ({
-    value: u.id,
-    label: `${u.full_name || u.username} (${(u.roles || [u.role || '']).join(', ')})`
-  }));
-
-  const vendorOptions = vendors.map((v) => ({ value: v.id, label: `${v.code} — ${v.name}` }));
-  const contactOptions = contacts.map((c) => ({ value: c.id, label: `${c.contact_name} (${c.email || c.phone || 'Service'})` }));
-
-  const html = `
-    ${r.status === 'returned' ? `
-      <div style="padding:10px 14px;background:#fee2e2;border:1px solid #fca5a5;border-radius:6px;margin-bottom:12px;color:#991b1b">
-        <b>Returned for Correction:</b> ${esc(r.approval_note || 'Please amend work items or details.')}
-      </div>
-    ` : ''}
-
-    <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
-      <div class="field">
-        ${field('Vendor', 'vendor_id', { type: 'select', options: vendorOptions, value: r.vendor_id })}
-      </div>
-      <div class="field">
-        ${field('Vendor Contact', 'vendor_contact_id', { type: 'select', options: contactOptions, value: r.vendor_contact_id })}
-      </div>
-    </div>
-    <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:6px">
-      <div class="field">
-        ${field('Assigned Mechanical Engineer *', 'assigned_engineer_id', { type: 'select', options: [{ value: '', label: '— Select Engineer —' }, ...engineerOptions], value: r.assigned_engineer_id })}
-      </div>
-      <div class="field">
-        ${field('Request Type', 'request_type', {
-          type: 'select',
-          options: [
-            { value: 'repair', label: 'Equipment Repair' },
-            { value: 'periodic_service', label: 'Periodic Service' },
-            { value: 'overhaul', label: 'Component Overhaul' },
-            { value: 'inspection', label: 'Technical Inspection / Assessment' }
-          ],
-          value: r.request_type
-        })}
-      </div>
-    </div>
-    <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:12px;margin-top:6px">
-      <div class="field">
-        ${field('Priority', 'priority', {
-          type: 'select',
-          options: [
-            { value: 'routine', label: 'Routine' },
-            { value: 'high', label: 'High' },
-            { value: 'critical', label: 'Critical / Breakdown' }
-          ],
-          value: r.priority
-        })}
-      </div>
-      <div class="field">
-        ${field('Required Date', 'required_date', { type: 'date', value: r.required_date || '' })}
-      </div>
-      <div class="field">
-        <label>Meter Reading &amp; Unit</label>
-        <div style="display:flex;gap:4px">
-          <input type="number" step="0.1" name="meter_reading" value="${r.meter_reading ?? ''}" style="flex:2">
-          <select name="meter_unit" style="flex:1">
-            <option value="hours" ${r.meter_unit === 'hours' ? 'selected' : ''}>Hours</option>
-            <option value="km" ${r.meter_unit === 'km' ? 'selected' : ''}>km</option>
-          </select>
-        </div>
-      </div>
-    </div>
-    <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:12px;margin-top:6px">
-      <div class="field">
-        ${field('Site Contact Person', 'contact_name', { value: r.contact_name || '' })}
-      </div>
-      <div class="field">
-        ${field('Site Contact Phone', 'contact_number', { value: r.contact_number || '' })}
-      </div>
-      <div class="field">
-        ${field('Informed By', 'informed_by', { value: r.informed_by || '' })}
-      </div>
-    </div>
-
-    <div style="margin-top:14px">
-      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px">
-        <label style="font-weight:700;margin:0">Scope of Work / Defect Items *</label>
-        <button type="button" class="sm" id="btn-add-line">+ Add Item</button>
-      </div>
-      <table style="width:100%;font-size:13px;border-collapse:collapse" id="tbl-lines">
-        <thead>
-          <tr style="background:var(--surface);border-bottom:1px solid var(--border)">
-            <th style="width:36px;text-align:center">#</th>
-            <th>Description of Work Required *</th>
-            <th style="width:180px">Location on Machine</th>
-            <th style="width:180px">Remarks</th>
-            <th style="width:40px"></th>
-          </tr>
-        </thead>
-        <tbody id="tbl-lines-body">
-          ${(r.lines || [{ description: '' }]).map((l, i) => `
-            <tr>
-              <td style="text-align:center;color:var(--muted)">${i + 1}</td>
-              <td><input type="text" class="line-desc" value="${esc(l.description || '')}" placeholder="Specific component defect or service task" style="width:100%"></td>
-              <td><input type="text" class="line-loc" value="${esc(l.location || '')}" placeholder="e.g. Workshop Bay 2" style="width:100%"></td>
-              <td><input type="text" class="line-rem" value="${esc(l.remarks || '')}" placeholder="e.g. Pressure test required" style="width:100%"></td>
-              <td style="text-align:center"><button type="button" class="sm btn-del-line" title="Remove">✕</button></td>
-            </tr>
-          `).join('')}
-        </tbody>
-      </table>
-    </div>
-
-    <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:18px">
-      <button type="button" class="btn" id="btn-cancel">Cancel</button>
-      <button type="button" class="btn" id="btn-save-draft">Save Changes</button>
-      <button type="button" class="primary" id="btn-save-submit">Save &amp; Submit for Approval</button>
-    </div>
-  `;
-
-  modal('Edit C.COM Request: ' + (r.ref_no || `REQ-${r.id}`), html, (body, close) => {
-    const linesBody = qs('#tbl-lines-body', body);
-
-    const reindex = () => {
-      qsa('tr', linesBody).forEach((tr, i) => {
-        const cell = tr.children[0];
-        if (cell) cell.textContent = String(i + 1);
-      });
-    };
-
-    qs('#btn-add-line', body).onclick = () => {
-      const idx = qsa('tr', linesBody).length + 1;
-      const tr = document.createElement('tr');
-      tr.innerHTML = `
-        <td style="text-align:center;color:var(--muted)">${idx}</td>
-        <td><input type="text" class="line-desc" placeholder="Specific component defect or service task" style="width:100%"></td>
-        <td><input type="text" class="line-loc" placeholder="e.g. Workshop Bay 2" style="width:100%"></td>
-        <td><input type="text" class="line-rem" placeholder="e.g. Pressure test required" style="width:100%"></td>
-        <td style="text-align:center"><button type="button" class="sm btn-del-line" title="Remove">✕</button></td>
-      `;
-      linesBody.appendChild(tr);
-      qs('.btn-del-line', tr).onclick = () => { tr.remove(); reindex(); };
-    };
-
-    qsa('.btn-del-line', linesBody).forEach((b) => {
-      b.onclick = (e) => {
-        if (qsa('tr', linesBody).length <= 1) return toast('At least one item is required', 'err');
-        e.target.closest('tr').remove();
-        reindex();
-      };
-    });
-
-    qs('#btn-cancel', body).onclick = close;
-
-    const collectData = () => {
-      const form = formData(body);
-      const lines = [];
-      qsa('tr', linesBody).forEach((tr) => {
-        const desc = qs('.line-desc', tr)?.value?.trim();
-        const loc = qs('.line-loc', tr)?.value?.trim();
-        const rem = qs('.line-rem', tr)?.value?.trim();
-        if (desc) {
-          lines.push({ description: desc, location: loc || null, remarks: rem || null });
-        }
-      });
-
-      if (!form.assigned_engineer_id) {
-        toast('Please select an assigned Mechanical Engineer', 'err');
-        return null;
-      }
-      if (!lines.length) {
-        toast('Please enter at least one work item description', 'err');
-        return null;
-      }
-
-      return {
-        vendor_id: Number(form.vendor_id),
-        vendor_contact_id: Number(form.vendor_contact_id) || null,
-        assigned_engineer_id: Number(form.assigned_engineer_id),
-        request_type: form.request_type,
-        priority: form.priority,
-        required_date: form.required_date,
-        meter_reading: form.meter_reading ? Number(form.meter_reading) : null,
-        meter_unit: form.meter_unit || 'hours',
-        contact_name: form.contact_name,
-        contact_number: form.contact_number,
-        informed_by: form.informed_by,
-        lines
-      };
-    };
-
-    qs('#btn-save-draft', body).onclick = async () => {
-      const payload = collectData();
-      if (!payload) return;
-      try {
-        await api(`/outsourcing/requests/${r.id}`, { method: 'PATCH', body: payload });
-        toast('✓ Changes saved');
-        close();
-        if (onDone) onDone();
-      } catch (err) {
-        toast(err.message, 'err');
-      }
-    };
-
-    qs('#btn-save-submit', body).onclick = async () => {
-      const payload = collectData();
-      if (!payload) return;
-      try {
-        await api(`/outsourcing/requests/${r.id}`, { method: 'PATCH', body: payload });
-        const sub = await api(`/outsourcing/requests/${r.id}/submit`, { method: 'POST' });
-        toast(`✓ Submitted to Engineer! Allocated ${sub.ref_no}`);
-        close();
-        if (onDone) onDone();
-      } catch (err) {
-        toast(err.message, 'err');
-      }
-    };
-  }, { wide: true });
-}
-
-async function openOutsourcingDetailModal(requestId, onDone) {
-  let r = null;
-  try {
-    r = await api(`/outsourcing/requests/${requestId}`);
-  } catch (err) {
-    return toast(err.message, 'err');
-  }
-
-  const lines = r.lines || [];
-  const costLinks = r.cost_links || [];
-
-  const html = `
-    <div style="display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid var(--border);padding-bottom:10px;margin-bottom:12px">
-      <div>
-        <h3 style="margin:0">${esc(r.ref_no || `(Draft #${r.id})`)}</h3>
-        <span class="muted" style="font-size:12px">Version ${r.version || 1} · Created ${esc(String(r.created_at || '').slice(0, 16))} by ${esc(r.created_by_name || 'Storekeeper')}</span>
-      </div>
-      <div>
-        ${outsourcingStatusBadge(r.status)}
-      </div>
-    </div>
-
-    <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:14px;font-size:13px">
-      <div class="card" style="margin:0;padding:10px">
-        <b>Machine / Vehicle Details:</b>
-        <div>Reg / Code: <b>${esc(r.asset_reg || r.asset_code || '—')}</b></div>
-        <div>Brand / Model: ${esc(r.asset_brand || '—')} ${esc(r.asset_model || '')}</div>
-        <div>Chassis: ${esc(r.asset_chassis || '—')} · Engine: ${esc(r.asset_engine || '—')}</div>
-        <div>Meter: <b>${r.meter_reading != null ? `${num(r.meter_reading)} ${esc(r.meter_unit || 'hours')}` : '—'}</b></div>
-      </div>
-      <div class="card" style="margin:0;padding:10px">
-        <b>Vendor &amp; Attendance Details:</b>
-        <div>Vendor: <b>${esc(r.vendor_name || 'C.COM')}</b></div>
-        <div>Site Contact: <b>${esc(r.contact_name || '—')}</b> (${esc(r.contact_number || '—')})</div>
-        <div>Assigned Engineer: <b>${esc(r.assigned_engineer_name || '—')}</b></div>
-        <div>Informed By: ${esc(r.informed_by || '—')}</div>
-      </div>
-    </div>
-
-    <h4>Scope of Work Items (${lines.length})</h4>
-    ${tableWrap([
-      { label: '#' },
-      { label: 'Description' },
-      { label: 'Location on Machine' },
-      { label: 'Remarks' }
-    ], lines.map((l, i) => `<tr>
-      <td>${i + 1}</td>
-      <td><b>${esc(l.description)}</b></td>
-      <td>${esc(l.location || '—')}</td>
-      <td>${esc(l.remarks || '—')}</td>
-    </tr>`))}
-
-    ${costLinks.length ? `
-      <div class="card section" style="background:#f0fdf4;border:1px solid #86efac;margin-top:14px">
-        <h4 style="margin:0 0 6px;color:#166534">💰 Posted Actual Invoice Cost</h4>
-        ${tableWrap([
-          { label: 'Invoice No' },
-          { label: 'Invoice Date' },
-          { label: 'Amount (Rs)', num: true },
-          { label: 'Posted By' },
-          { label: 'Posted At' }
-        ], costLinks.map((c) => `<tr>
-          <td><b>${esc(c.invoice_no)}</b></td>
-          <td>${esc((c.invoice_date || '').slice(0, 10))}</td>
-          <td class="num"><b>${money(c.amount)}</b></td>
-          <td>${esc(c.posted_by_name || 'User')}</td>
-          <td>${esc((c.posted_at || '').slice(0, 16))}</td>
-        </tr>`))}
-      </div>
-    ` : ''}
-
-    <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:16px">
-      <button type="button" class="btn" id="btn-detail-close">Close</button>
-      <a class="btn primary sm" href="/api/outsourcing/requests/${r.id}/preview" target="_blank">📄 Official Letterhead</a>
-    </div>
-  `;
-
-  modal('Outsourced Request Details: ' + (r.ref_no || `REQ-${r.id}`), html, (body, close) => {
-    qs('#btn-detail-close', body).onclick = close;
-  }, { wide: true });
-}
-
-async function openOutsourcingReviewModal(requestId, onDone) {
-  let r = null;
-  try {
-    r = await api(`/outsourcing/requests/${requestId}`);
-  } catch (err) {
-    return toast(err.message, 'err');
-  }
-
-  const html = `
-    <div style="background:#f8fafc;padding:12px;border-radius:8px;border:1px solid #e2e8f0;margin-bottom:14px">
-      <div style="display:flex;align-items:center;justify-content:space-between">
-        <div>
-          <b style="font-size:16px">${esc(r.ref_no || `REQ-${r.id}`)}</b>
-          <span class="badge ${r.priority === 'critical' ? 'red' : (r.priority === 'high' ? 'amber' : '')}">${esc(r.priority)}</span>
-          <span class="badge">${esc(r.request_type)}</span>
-        </div>
-        <div>${outsourcingStatusBadge(r.status)}</div>
-      </div>
-      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:8px;font-size:13px">
-        <div><b>Vehicle / Plant:</b> ${esc(r.asset_reg || r.asset_code || '—')} (${esc(r.asset_brand || '')} ${esc(r.asset_model || '')})</div>
-        <div><b>Site Contact:</b> ${esc(r.contact_name || '—')} (${esc(r.contact_number || '—')})</div>
-        <div><b>Requested By:</b> ${esc(r.created_by_name || 'Storekeeper')}</div>
-        <div><b>Required Date:</b> ${esc(r.required_date || '—')}</div>
-      </div>
-      <div style="margin-top:8px">
-        <a class="btn sm" href="/api/outsourcing/requests/${r.id}/preview" target="_blank">📄 View Official Letterhead Preview in New Window</a>
-      </div>
-    </div>
-
-    <div style="display:grid;grid-template-columns:1fr 1fr;gap:16px">
-      <div class="card" style="border-left:4px solid var(--red);margin:0">
-        <h4 style="margin:0 0 6px;color:var(--red)">↩ Return for Correction</h4>
-        <p class="muted" style="font-size:12px;margin:0 0 8px">
-          If scope of work, meter reading, or details need amendment, specify the required changes and return to the storekeeper.
-        </p>
-        <textarea id="txt-return-reason" rows="3" placeholder="Explain the reason for returning this request..." style="width:100%"></textarea>
-        <div style="margin-top:8px;text-align:right">
-          <button type="button" class="danger sm" id="btn-do-return">Return Request</button>
-        </div>
-      </div>
-
-      <div class="card" style="border-left:4px solid var(--green);margin:0">
-        <h4 style="margin:0 0 6px;color:var(--green)">✓ Approve &amp; Electronically Sign</h4>
-        <p class="muted" style="font-size:12px;margin:0 0 8px">
-          Approve request for C.COM. In accordance with policy, re-enter your password to apply your electronic signature.
-        </p>
-        <div style="margin-bottom:8px">
-          <label style="font-size:12px">Approval Note (Optional)</label>
-          <input type="text" id="txt-app-note" value="Approved for C.COM inspection &amp; repair" style="width:100%">
-        </div>
-        <div style="margin-bottom:8px">
-          <label style="font-size:12px;font-weight:700">Account Password (E-Sign Verification) *</label>
-          <input type="password" id="txt-app-pw" placeholder="Enter your login password" autocomplete="current-password" style="width:100%">
-        </div>
-        <div style="margin-top:8px;text-align:right">
-          <button type="button" class="primary sm" id="btn-do-approve" style="background:#059669;border-color:#059669">Approve &amp; Sign PDF</button>
-        </div>
-      </div>
-    </div>
-  `;
-
-  modal('Review & Electronic Sign-off: ' + (r.ref_no || `REQ-${r.id}`), html, (body, close) => {
-    qs('#btn-do-return', body).onclick = async () => {
-      const reason = qs('#txt-return-reason', body).value.trim();
-      if (!reason) return toast('A clear reason is required when returning a request', 'err');
-      try {
-        await api(`/outsourcing/requests/${r.id}/return`, { method: 'POST', body: { reason } });
-        toast('Request returned for correction');
-        close();
-        if (onDone) onDone();
-      } catch (err) {
-        toast(err.message, 'err');
-      }
-    };
-
-    qs('#btn-do-approve', body).onclick = async () => {
-      const password = qs('#txt-app-pw', body).value;
-      const approval_note = qs('#txt-app-note', body).value.trim();
-      if (!password) return toast('Password is required to electronically sign', 'err');
-      try {
-        await api(`/outsourcing/requests/${r.id}/approve`, { method: 'POST', body: { password, approval_note } });
-        toast('✓ Approved and electronically signed! PDF generated.');
-        close();
-        if (onDone) onDone();
-      } catch (err) {
-        toast(err.message, 'err');
-      }
-    };
-  }, { wide: true });
-}
-
-async function openOutsourcingEmailModal(requestId, onDone) {
-  let r = null;
-  try {
-    r = await api(`/outsourcing/requests/${requestId}`);
-  } catch (err) {
-    return toast(err.message, 'err');
-  }
-
-  const assetLabel = r.asset_reg || r.asset_code || 'Equipment';
-  const defaultSubject = `[C.COM REQUEST FOR REPAIR] Ref: ${r.ref_no} — Vehicle: ${assetLabel}`;
-  const defaultBody = `Dear C.COM Service Team,
-
-Please find attached our official approved Request for Repair (${r.ref_no}) for ${assetLabel}.
-
-Details:
-- Reference No: ${r.ref_no}
-- Site Location: ${r.site_name || 'Central Workshop Badalgama'}
-- Site Contact: ${r.contact_name || 'W.R. Malinga Livera'} (${r.contact_number || '075-2303039'})
-- Required Date: ${r.required_date || 'Earliest convenience'}
-
-Please arrange technical inspection and provide your quotation and estimated turnaround time.
-
-Thank you,
-Edward & Christie Central Workshop Administration`;
-
-  const html = `
-    <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
-      <div class="field">
-        <label>To (C.COM Service Contact) *</label>
-        <input type="email" id="txt-email-to" value="${esc(r.vendor_contact_email || 'service@ccom.lk')}" style="width:100%">
-      </div>
-      <div class="field">
-        <label>CC (Internal / Workshop Notification)</label>
-        <input type="text" id="txt-email-cc" placeholder="e.g. workshop@edwardchristie.com" style="width:100%">
-      </div>
-    </div>
-    <div style="margin-top:8px">
-      <label>Email Subject *</label>
-      <input type="text" id="txt-email-subject" value="${esc(defaultSubject)}" style="width:100%">
-    </div>
-    <div style="margin-top:8px">
-      <label>Email Message Body *</label>
-      <textarea id="txt-email-body" rows="7" style="width:100%">${esc(defaultBody)}</textarea>
-    </div>
-    <div style="margin-top:10px;padding:8px 12px;background:#f0fdf4;border:1px solid #bbf7d0;border-radius:6px;display:flex;align-items:center;gap:8px">
-      <span style="font-size:18px">📎</span>
-      <div>
-        <b>Official PDF Attachment:</b>
-        <a href="/api/outsourcing/requests/${r.id}/pdf" target="_blank">${esc(r.ref_no || `REQ-${r.id}`)}.pdf</a>
-        <span class="muted" style="font-size:11px">(Dual signed with SHA256 integrity hash)</span>
-      </div>
-    </div>
-    <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:16px">
-      <button type="button" class="btn" id="btn-email-cancel">Cancel</button>
-      <button type="button" class="primary" id="btn-email-send">📤 Send Email to C.COM</button>
-    </div>
-  `;
-
-  modal('Email Official Request to C.COM: ' + r.ref_no, html, (body, close) => {
-    qs('#btn-email-cancel', body).onclick = close;
-    qs('#btn-email-send', body).onclick = async () => {
-      const toVal = qs('#txt-email-to', body).value.trim();
-      const ccVal = qs('#txt-email-cc', body).value.trim();
-      const subject = qs('#txt-email-subject', body).value.trim();
-      const bodyText = qs('#txt-email-body', body).value.trim();
-
-      if (!toVal) return toast('Recipient email is required', 'err');
-      if (!subject) return toast('Subject is required', 'err');
-      if (!bodyText) return toast('Body is required', 'err');
-
-      const toList = toVal.split(/[,;]+/).map((s) => s.trim()).filter(Boolean);
-      const ccList = ccVal ? ccVal.split(/[,;]+/).map((s) => s.trim()).filter(Boolean) : [];
-
-      try {
-        await api(`/outsourcing/requests/${r.id}/send`, {
-          method: 'POST',
-          body: { to: toList, cc: ccList, subject, body: bodyText }
-        });
-        toast('✓ Email queued and dispatched to C.COM!');
-        close();
-        if (onDone) onDone();
-      } catch (err) {
-        toast(err.message, 'err');
-      }
-    };
-  }, { wide: true });
-}
-
-async function openOutsourcingProgressModal(requestId, onDone) {
-  let r = null;
-  try {
-    r = await api(`/outsourcing/requests/${requestId}`);
-  } catch (err) {
-    return toast(err.message, 'err');
-  }
-
-  const html = `
-    <div style="margin-bottom:12px">
-      <label>Update Repair Progress Status *</label>
-      <select id="sel-progress-status" style="width:100%">
-        <option value="acknowledged" ${r.status === 'acknowledged' ? 'selected' : ''}>Acknowledged by C.COM / Technician Scheduled</option>
-        <option value="in_progress" ${r.status === 'in_progress' ? 'selected' : ''}>Work In Progress / Components Stripped &amp; Tested</option>
-        <option value="completed" ${r.status === 'completed' ? 'selected' : ''}>Work Finished by C.COM (Awaiting Inspection)</option>
-      </select>
-    </div>
-    <div style="margin-bottom:12px">
-      <label>Progress Notes / Workshop Log</label>
-      <textarea id="txt-progress-notes" rows="3" placeholder="Enter status update notes from C.COM technician or driver..." style="width:100%"></textarea>
-    </div>
-    <div style="display:flex;justify-content:flex-end;gap:8px">
-      <button type="button" class="btn" id="btn-prog-cancel">Cancel</button>
-      <button type="button" class="primary" id="btn-prog-save">Update Status</button>
-    </div>
-  `;
-
-  modal('C.COM Progress Tracking: ' + (r.ref_no || `REQ-${r.id}`), html, (body, close) => {
-    qs('#btn-prog-cancel', body).onclick = close;
-    qs('#btn-prog-save', body).onclick = async () => {
-      const status = qs('#sel-progress-status', body).value;
-      const notes = qs('#txt-progress-notes', body).value.trim();
-      try {
-        await api(`/outsourcing/requests/${r.id}/progress`, { method: 'POST', body: { status, notes } });
-        toast('✓ Status updated to ' + status);
-        close();
-        if (onDone) onDone();
-      } catch (err) {
-        toast(err.message, 'err');
-      }
-    };
-  });
-}
-
-async function openOutsourcingCostModal(requestId, onDone) {
-  let r = null;
-  try {
-    r = await api(`/outsourcing/requests/${requestId}`);
-  } catch (err) {
-    return toast(err.message, 'err');
-  }
-
-  const isRepair = !!r.repair_job_id;
-  const targetLabel = isRepair ? 'Repair Job Card (External Cost)' : 'Service Record (Outside Estimate)';
-  const today = new Date().toISOString().slice(0, 10);
-
-  const html = `
-    <div style="padding:10px 14px;background:#fef3c7;border:1px solid #fde68a;border-radius:6px;margin-bottom:14px;color:#92400e;font-size:13px">
-      <b>⚠️ Authoritative Cost Posting:</b><br>
-      Recording this C.COM vendor invoice will post the verified cost directly into the parent <b>${esc(targetLabel)}</b>.
-      The request will transition to <b>Closed</b>.
-    </div>
-
-    <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
-      <div class="field">
-        <label>Invoice Number *</label>
-        <input type="text" id="txt-inv-no" placeholder="e.g. CCOM-INV-2026-089" style="width:100%">
-      </div>
-      <div class="field">
-        <label>Invoice Date *</label>
-        <input type="date" id="txt-inv-date" value="${today}" style="width:100%">
-      </div>
-    </div>
-    <div style="margin-top:8px">
-      <label>Invoice Amount (Rs.) *</label>
-      <input type="number" step="0.01" id="txt-inv-amount" placeholder="0.00" style="width:100%;font-size:16px;font-weight:700">
-    </div>
-    <div style="margin-top:8px">
-      <label>Notes / Voucher Details</label>
-      <input type="text" id="txt-inv-notes" placeholder="Optional invoice notes or payment voucher reference" style="width:100%">
-    </div>
-
-    <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:16px">
-      <button type="button" class="btn" id="btn-cost-cancel">Cancel</button>
-      <button type="button" class="primary" id="btn-cost-save" style="background:#7c3aed;border-color:#7c3aed">Post Cost &amp; Close Request</button>
-    </div>
-  `;
-
-  modal('Post C.COM Invoice Cost: ' + (r.ref_no || `REQ-${r.id}`), html, (body, close) => {
-    qs('#btn-cost-cancel', body).onclick = close;
-    qs('#btn-cost-save', body).onclick = async () => {
-      const invoice_no = qs('#txt-inv-no', body).value.trim();
-      const invoice_date = qs('#txt-inv-date', body).value;
-      const amount = Number(qs('#txt-inv-amount', body).value);
-      const notes = qs('#txt-inv-notes', body).value.trim() || undefined;
-
-      if (!invoice_no) return toast('Invoice number is required', 'err');
-      if (!amount || amount <= 0) return toast('Invoice amount must be greater than 0', 'err');
-
-      try {
-        await api(`/outsourcing/requests/${r.id}/post-cost`, {
-          method: 'POST',
-          body: { invoice_no, invoice_date, amount, notes }
-        });
-        toast('✓ Invoice cost successfully posted to parent job!');
-        close();
-        if (onDone) onDone();
-      } catch (err) {
-        toast(err.message, 'err');
-      }
-    };
-  });
-}
-
-async function openOutsourcingCancelModal(requestId, onDone) {
-  const reason = prompt('Please enter the reason for cancelling this C.COM request:');
-  if (reason == null) return;
-  if (!reason.trim()) return toast('A cancellation reason is required', 'err');
-  try {
-    await api(`/outsourcing/requests/${requestId}/cancel`, { method: 'POST', body: { reason: reason.trim() } });
-    toast('Request cancelled');
-    if (onDone) onDone();
-  } catch (err) {
-    toast(err.message, 'err');
-  }
-}
-
-function openOutsourcingPreviewModal(requestId) {
-  modal('C.COM Request Letterhead Preview', `
-    <div style="margin-bottom:8px;display:flex;justify-content:flex-end;gap:6px">
-      <a class="btn sm" href="/api/outsourcing/requests/${requestId}/pdf" target="_blank">⬇️ Download PDF</a>
-      <a class="btn sm" href="/api/outsourcing/requests/${requestId}/preview" target="_blank">🗗 Open in New Tab</a>
-    </div>
-    <iframe src="/api/outsourcing/requests/${requestId}/preview" style="width:100%;height:680px;border:1px solid #cbd5e1;border-radius:6px;background:#ffffff"></iframe>
-  `, null, { wide: true });
-}
+// Extracted to public/modules/outsourcing_ccom.js
 
 async function boot() {
   try {
-    // Check if session was locked before reload to enforce lock immediately with zero flash
-    try {
-      if (isScreenLocked || localStorage.getItem(SCREEN_LOCKED_KEY) === '1' || idleMs() >= IDLE_LOCK_MS) {
-        showIdleLockScreen();
-      }
-    } catch {}
-
     ME = await api('/auth/me'); initActiveContext();
     try { if (ME && ME.username) localStorage.setItem('wo_last_user', ME.username); } catch {}
     live('connect');   // an existing session — open the live socket
     setupIdleLock();
-    if (!location.hash) location.hash = '#/dashboard';
-    render();
+    const initParsed = parseHashRoute(location.hash);
+    if (!location.hash || initParsed.isEmpty) {
+      location.hash = defaultHomeHash();
+    } else {
+      render();
+    }
     if (ME.mustChangePassword) forceChangePassword();
     else if (ME.mfaSetupRequired) forceMfaSetup();
   } catch (e) {
-    renderLogin(e && e.message ? 'Server connection issue: ' + e.message : null);
+    isScreenLocked = false;
+    try { localStorage.removeItem(SCREEN_LOCKED_KEY); } catch {}
+    removeIdleLockOverlay();
+    renderLogin(e && e.status === 401 ? null : (e && e.message ? 'Server connection issue: ' + e.message : null));
   }
 }
-boot();
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', () => { boot(); }, { once: true });
+} else {
+  boot();
+}

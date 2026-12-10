@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#f8fafc">
+  <title>WorkshopOne</title>
+  <link rel="stylesheet" href="/hydraulic/hyd-module.css">
+</head>
+<body>
+  <div id="wo-unified-root"></div>
+  <script src="/hydraulic/hyd-module.js"></script>
+  <script>
+    (function () {
+      var root = document.getElementById('wo-unified-root');
+      if (window.WOHydraulicApp && typeof window.WOHydraulicApp.mountUnified === 'function') {
+        window.WOHydraulicApp.mountUnified(root);
+      } else {
+        root.textContent = 'WorkshopOne shell unavailable. Build hydraulic-frontend first.';
+      }
+    }());
+  </script>
+</body>
+</html>

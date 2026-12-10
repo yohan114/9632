@@ -21,6 +21,8 @@ const access = require('../lib/outsourcing_access');
 const outsourcingPdf = require('../lib/outsourcing_pdf');
 const mailOutbox = require('../lib/mail_outbox');
 const scope = require('../lib/scope');
+const { allowSameOriginFraming } = require('../lib/security');
+const siteAttribution = require('../lib/site_attribution');
 
 function requireCap(...caps) {
   return (req, res, next) => {
@@ -251,6 +253,16 @@ router.post('/requests', requireCap('outsourcing.create'), asyncHandler(async (r
   }
 
   const storeLocId = req.user.storeLocationId || (req.user.storeLocations && req.user.storeLocations[0]?.id) || null;
+  let svcProjectId = null;
+  if (d.service_record_id) {
+    const srvProj = get('SELECT project_id FROM service_jobs WHERE id = ?', d.service_record_id);
+    if (srvProj && srvProj.project_id) svcProjectId = srvProj.project_id;
+  }
+  const outSiteAttr = siteAttribution.resolveSiteAtDate(assetId, d.required_date, {
+    explicitProjectId: d.project_id || svcProjectId || null,
+    jobCardId: d.repair_job_id || null,
+    physicalStoreId: storeLocId,
+  });
 
   const newId = tx(() => {
     const info = run(`
@@ -259,12 +271,13 @@ router.post('/requests', requireCap('outsourcing.create'), asyncHandler(async (r
         assigned_engineer_id, request_type, required_date, priority,
         meter_reading, meter_unit, contact_name, contact_number,
         informed_by, status, version, created_by, store_location_id,
-        workshop_id, asset_id, asset_snapshot
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', 1, ?, ?, ?, ?, ?)
+        workshop_id, asset_id, asset_snapshot, project_id, project_id_source
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', 1, ?, ?, ?, ?, ?, ?, ?)
     `, d.repair_job_id, d.service_record_id, d.vendor_id, d.vendor_contact_id,
        d.assigned_engineer_id, d.request_type, d.required_date, d.priority,
        d.meter_reading, d.meter_unit, d.contact_name, d.contact_number,
-       d.informed_by, req.user.id, storeLocId, workshopId, assetId, assetSnapshot);
+       d.informed_by, req.user.id, storeLocId, workshopId, assetId, assetSnapshot,
+       outSiteAttr.project_id, outSiteAttr.project_id_source);
 
     const reqId = info.lastInsertRowid;
 
@@ -565,6 +578,8 @@ router.get('/requests/:id/preview', requireCap('outsourcing.view'), asyncHandler
   const isDraft = r.status !== 'approved' && r.status !== 'sent' && r.status !== 'completed' && r.status !== 'closed';
 
   const html = outsourcingPdf.buildHtml(r, lines, approval, isDraft);
+  // Shown inside an <iframe> on the request screen, so our own pages may frame this one.
+  allowSameOriginFraming(res);
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
   res.send(html);
 }));
@@ -728,7 +743,7 @@ router.post('/requests/:id/post-cost', requireCap('outsourcing.cost.post'), asyn
   tx(() => {
     if (r.repair_job_id) {
       costType = 'job_cards_external_cost';
-      // Post to job_cards.external_cost and refresh totals
+      // Post to job_cards.external_cost and total_cost; costing.js computeJobCost sums outsourcing_cost_links on subsequent refreshes
       const job = get('SELECT external_cost, total_cost FROM job_cards WHERE id = ?', r.repair_job_id);
       if (job) {
         const newExt = Math.round(((job.external_cost || 0) + amount) * 100) / 100;

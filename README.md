@@ -328,3 +328,49 @@ reasonable assumptions were made and should be confirmed with the owner:
    small.
 5. **Approval overrides / reopen:** only `admin` can reopen a `CLOSED` job, and
    every such action is audited.
+
+---
+
+## Unified Frontend (`/app`), Classic Fallback (`/legacy`) & Capacitor Android
+
+The React + TypeScript unified frontend lives in `hydraulic-frontend/` and compiles into `public/hydraulic/hyd-module.js` and `public/hydraulic/hyd-module.css`, mounted at `/app` (`public/app-shell.html`). Classic vanilla-JS screens remain safely reachable at `/legacy` (`public/index.html` + `public/app.js`).
+
+### Development & Typechecking
+
+```bash
+# Root backend + shared types check
+npm run typecheck
+
+# Unified React frontend dev server & strict TypeScript check
+cd hydraulic-frontend
+npx tsc --noEmit
+npm run dev
+```
+
+### Unified Production Build & Capacitor Android Sync
+
+`capacitor.config.json` uses `"webDir": "public"`, so the Capacitor Android container bundles the compiled unified `/app` assets alongside static assets in `public/`:
+
+```bash
+# 1. Build unified React + TypeScript bundle into public/hydraulic/hyd-module.*
+npm --prefix hydraulic-frontend run build
+
+# 2. Sync public/ assets into the Capacitor Android project
+npx cap sync android
+# (or via npm script: npm run build:android)
+```
+
+### Phase 4 Unified Route Test Suite
+
+```bash
+node --test --test-concurrency=1 \
+  test/unified_shell_dashboard_routes.test.js \
+  test/job_cards_unified_api.test.js \
+  test/stores_unified_api.test.js \
+  test/oil_unified_api.test.js \
+  test/fuel_unified_api.test.js \
+  test/assets_batteries_unified_api.test.js \
+  test/hydraulic_unified_api.test.js \
+  test/admin_kpi_unified_api.test.js \
+  test/reports_unified_api.test.js
+```

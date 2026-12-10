@@ -1,5 +1,9 @@
 'use strict';
 
+if (process.env.DB_CLIENT === 'postgres' || process.env.DATABASE_URL) {
+  throw new Error('PostgreSQL runtime is not available through the legacy synchronous db API yet. Run npm run migrate and the cutover tool only; application runtime conversion is pending.');
+}
+
 const fs = require('fs');
 const path = require('path');
 const Database = require('better-sqlite3');
@@ -68,6 +72,9 @@ function migrate() {
     approval_status   TEXT NOT NULL DEFAULT 'requested', -- requested | certified | approved | rejected
     requested_by      TEXT,
     requested_by_user INTEGER REFERENCES users(id),
+    driver_name       TEXT,
+    contact_no        TEXT,
+    meter_reading     TEXT,
     requested_sig     TEXT,
     certified_by      TEXT, certified_at TEXT, certified_sig TEXT,
     approved_by       TEXT, approved_at TEXT, approved_sig TEXT,
@@ -852,7 +859,10 @@ function migrate() {
   }
   // General Item Issues reconciliation & Store Items balance sync
   try {
-    require('../migrate/046_fix_general_item_issues').runMigration(db);
+    if (!db.prepare("SELECT 1 FROM settings WHERE key = 'migration_046_done'").get()) {
+      require('../migrate/046_fix_general_item_issues').runMigration(db);
+      db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('migration_046_done', '1')").run();
+    }
   } catch (err) {
     console.warn('Migration 046 auto-sync skipped:', err.message);
   }
@@ -867,7 +877,11 @@ function migrate() {
   }
   // Service Job Requests, Service Records Linking & Daily Work Service Tracking
   try {
-    require('../migrate/048_service_requests_and_dailywork').runMigration(db);
+    const dwHasSvc = db.prepare('PRAGMA table_info(job_daily_work)').all().some((c) => c.name === 'service_id');
+    if (!db.prepare("SELECT 1 FROM settings WHERE key = 'migration_048_done'").get() || !dwHasSvc) {
+      require('../migrate/048_service_requests_and_dailywork').runMigration(db);
+      db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('migration_048_done', '1')").run();
+    }
   } catch (err) {
     console.warn('Migration 048 service requests skipped:', err.message);
   }
@@ -913,6 +927,9 @@ function migrate() {
       require('../migrate/053_mtn_store_locations').runMigration(db);
       db.prepare("INSERT INTO settings (key, value) VALUES ('migration_053_done', '1')").run();
     }
+  } catch (err) {
+    console.warn('Migration 053 MTN store locations skipped:', err.message);
+  }
 
   // CCOM Outsourced Service & Repair Requests
   try {
@@ -924,24 +941,63 @@ function migrate() {
     console.warn('Migration 054 CCOM outsourcing skipped:', err.message);
   }
 
-  // Storekeeper Grants & Price Cascading Sync
+  // Storekeeper Grants & Price Cascading Sync (1929 - Migration 055)
   try {
-    if (!db.prepare("SELECT 1 FROM settings WHERE key = 'migration_055_done'").get()) {
-      require('../migrate/055_storekeeper_grants_and_price_sync').runMigration(db);
-      db.prepare("INSERT INTO settings (key, value) VALUES ('migration_055_done', '1')").run();
+    if (!db.prepare("SELECT 1 FROM settings WHERE key = 'migration_1929_055_done'").get()) {
+      const m55 = require('../migrate/055_storekeeper_grants_and_price_sync').runMigration(db);
+      if (m55 && Array.isArray(m55.affectedJobIds) && m55.affectedJobIds.length) {
+        try {
+          const costing = require('../lib/costing');
+          for (const jid of m55.affectedJobIds) costing.refreshJobTotals(jid);
+        } catch {}
+      }
+      db.prepare("INSERT OR IGNORE INTO settings (key, value) VALUES ('migration_1929_055_done', '1')").run();
     }
   } catch (err) {
     console.warn('Migration 055 Storekeeper Grants & Price Sync skipped:', err.message);
   }
+
+  // Job Request Driver Fields & Daily Cost Overheads (1929 - Migration 056)
+  // Re-run idempotently if an older backup/restore or fuel migration stamped migration_056_done without driver/overheads schema.
+  try {
+    const hasCol = (tbl, col) => db.prepare(`PRAGMA table_info(${tbl})`).all().some((c) => c.name === col);
+    const hasTbl = (tbl) => !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(tbl);
+    const needs1929_056 = !db.prepare("SELECT 1 FROM settings WHERE key = 'migration_1929_056_done'").get()
+      || !hasCol('job_requests', 'driver_name')
+      || !hasCol('job_cards', 'driver_name')
+      || !hasTbl('workshop_monthly_overheads');
+    if (needs1929_056) {
+      require('../migrate/056_job_request_driver_fields_and_daily_cost').runMigration(db);
+      db.prepare("INSERT OR IGNORE INTO settings (key, value) VALUES ('migration_1929_056_done', '1')").run();
+    }
   } catch (err) {
-    console.warn('Migration 053 MTN store locations skipped:', err.message);
+    console.warn('Migration 056 Job Request Driver Fields & Daily Cost skipped:', err.message);
+  }
+
+  // Restore Assistant Transport Manager job request & breakdown permissions (1929 - Migration 057)
+  try {
+    require('../migrate/057_assistant_transport_jobcard_permissions').runMigration(db, { settingKey: 'migration_1929_057_done' });
+  } catch (err) {
+    console.warn('Migration 057 Assistant Transport permissions skipped:', err.message);
+  }
+
+  // Grant Assistant Transport Manager asset/project management and pre-approval JR edits (1929 - Migration 058)
+  try {
+    require('../migrate/058_assistant_transport_assets_projects_jr_edit').runMigration(db);
+  } catch (err) {
+    console.warn('Migration 058 Assistant Transport asset/project/JR edit permissions skipped:', err.message);
   }
 
   // Fuel Management & Bulk Tanks (Plan V2 - Migration 055)
   try {
-    if (!db.prepare("SELECT 1 FROM settings WHERE key = 'migration_055_done'").get()) {
+    const hasTbl = (tbl) => !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(tbl);
+    const needsFuel055 = !db.prepare("SELECT 1 FROM settings WHERE key = 'migration_fuel_055_done'").get()
+      || !hasTbl('fuel_tanks')
+      || !hasTbl('fuel_issues');
+    if (needsFuel055) {
       require('../migrate/055_fuel_core_schema').runMigration(db);
-      db.prepare("INSERT INTO settings (key, value) VALUES ('migration_055_done', '1')").run();
+      db.prepare("INSERT OR IGNORE INTO settings (key, value) VALUES ('migration_fuel_055_done', '1')").run();
+      db.prepare("INSERT OR IGNORE INTO settings (key, value) VALUES ('migration_055_done', '1')").run();
     }
   } catch (err) {
     console.warn('Migration 055 Fuel core schema skipped:', err.message);
@@ -949,9 +1005,14 @@ function migrate() {
 
   // Fleet Allocations & Rental Billing (Plan V2 - Migration 056)
   try {
-    if (!db.prepare("SELECT 1 FROM settings WHERE key = 'migration_056_done'").get()) {
+    const hasTbl = (tbl) => !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(tbl);
+    const needsFuel056 = !db.prepare("SELECT 1 FROM settings WHERE key = 'migration_fuel_056_done'").get()
+      || !hasTbl('fleet_rental_rates')
+      || !hasTbl('fleet_bills');
+    if (needsFuel056) {
       require('../migrate/056_fleet_allocations_and_billing').runMigration(db);
-      db.prepare("INSERT INTO settings (key, value) VALUES ('migration_056_done', '1')").run();
+      db.prepare("INSERT OR IGNORE INTO settings (key, value) VALUES ('migration_fuel_056_done', '1')").run();
+      db.prepare("INSERT OR IGNORE INTO settings (key, value) VALUES ('migration_056_done', '1')").run();
     }
   } catch (err) {
     console.warn('Migration 056 Fleet allocations and billing skipped:', err.message);
@@ -959,12 +1020,504 @@ function migrate() {
 
   // Fleet Financial Ledger & Identity Mapping (Plan V2 - Migration 057)
   try {
-    if (!db.prepare("SELECT 1 FROM settings WHERE key = 'migration_057_done'").get()) {
+    const hasTbl = (tbl) => !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(tbl);
+    const needsFuel057 = !db.prepare("SELECT 1 FROM settings WHERE key = 'migration_fuel_057_done'").get()
+      || !hasTbl('fleet_financial_events')
+      || !hasTbl('fleet_identity_mappings');
+    if (needsFuel057) {
       require('../migrate/057_fleet_financial_ledger').runMigration(db);
-      db.prepare("INSERT INTO settings (key, value) VALUES ('migration_057_done', '1')").run();
+      db.prepare("INSERT OR IGNORE INTO settings (key, value) VALUES ('migration_fuel_057_done', '1')").run();
+      db.prepare("INSERT OR IGNORE INTO settings (key, value) VALUES ('migration_057_done', '1')").run();
     }
   } catch (err) {
     console.warn('Migration 057 Fleet financial ledger skipped:', err.message);
+  }
+
+  // Fleet Breakdowns Monitoring, Site Allocator Ranges & Rate Schema Fixes (Migration 059)
+  try {
+    const hasBreakdowns = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='fleet_breakdowns'").get();
+    const hasBudgets = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='site_fuel_budgets'").get();
+    const hasMeterReadings = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meter_readings'").get();
+    const assignRow = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='fleet_asset_assignments'").get();
+    const corrRow = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='fuel_corrections'").get();
+    const mrRow = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='fuel_meter_readings'").get();
+    const allocCols = db.prepare('PRAGMA table_info(fleet_vehicle_allocations)').all().map((c) => c.name);
+    const corrCols = db.prepare('PRAGMA table_info(fuel_corrections)').all().map((c) => c.name);
+    const fuelIssueCols = db.prepare('PRAGMA table_info(fuel_issues)').all().map((c) => c.name);
+    const fuelPriceCols = db.prepare('PRAGMA table_info(fuel_prices)').all().map((c) => c.name);
+    const needs059 = !db.prepare("SELECT 1 FROM settings WHERE key = 'migration_059_done'").get()
+      || !hasBreakdowns
+      || !hasBudgets
+      || !hasMeterReadings
+      || (allocCols.length > 0 && !allocCols.includes('date_from'))
+      || (corrCols.length > 0 && !corrCols.includes('after_price_cents'))
+      || (fuelIssueCols.length > 0 && !fuelIssueCols.includes('cost_cents'))
+      || (fuelPriceCols.length > 0 && !fuelPriceCols.includes('fuel_kind'))
+      || (corrRow && !/'EDIT'/.test(corrRow.sql))
+      || (mrRow && !/'FUEL_CORRECTION'/.test(mrRow.sql))
+      || (assignRow && !/'DRY_WITH_DRIVER'/.test(assignRow.sql));
+    if (needs059) {
+      require('../migrate/059_fleet_breakdowns_and_hire_fixes').runMigration(db);
+      db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('migration_059_done', '1')").run();
+    }
+  } catch (err) {
+    console.warn('Migration 059 Fleet breakdowns & hire fixes skipped:', err.message);
+  }
+
+  // Advanced Service & Filter Plan Schema & History Seeding (Migration 060)
+  try {
+    const hasRules = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='filter_category_rules'").get();
+    const hasSchedules = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='vehicle_filter_schedules'").get();
+    const needs060 = !db.prepare("SELECT 1 FROM settings WHERE key = 'migration_060_done'").get()
+      || !hasRules
+      || !hasSchedules;
+    if (needs060) {
+      require('../migrate/060_service_filter_plan').runMigration(db);
+      db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('migration_060_done', '1')").run();
+    }
+  } catch (err) {
+    console.warn('Migration 060 Service & Filter Plan skipped:', err.message);
+  }
+
+  // Rate Cards Unit Separation: L/hr (Hourly Rate) vs km/L (Per-KM Rate) (Migration 061)
+  try {
+    const hasRates = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='fleet_rental_rates'").get();
+    const rateCols = hasRates ? db.prepare('PRAGMA table_info(fleet_rental_rates)').all().map((c) => c.name) : [];
+    const needs061 = !db.prepare("SELECT 1 FROM settings WHERE key = 'migration_061_done'").get()
+      || (hasRates && !rateCols.includes('km_dry_cents'));
+    if (needs061) {
+      require('../migrate/061_rate_cards_unit_separation').runMigration(db);
+      db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('migration_061_done', '1')").run();
+    }
+  } catch (err) {
+    console.warn('Migration 061 Rate cards unit separation skipped:', err.message);
+  }
+
+  // Transport Fuel & Running Chart + "No Request, No Issue" Cross-Check (Migration 062)
+  try {
+    const hasReq = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='fuel_requests'").get();
+    const reqCols = hasReq ? db.prepare('PRAGMA table_info(fuel_requests)').all().map((c) => c.name) : [];
+    const needs062 = !db.prepare("SELECT 1 FROM settings WHERE key = 'migration_062_done'").get()
+      || (hasReq && !reqCols.includes('running_chart_no'));
+    if (needs062) {
+      require('../migrate/062_transport_fuel_running_chart').runMigration(db);
+      db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('migration_062_done', '1')").run();
+    }
+  } catch (err) {
+    console.warn('Migration 062 Transport fuel running chart skipped:', err.message);
+  }
+
+  // Fuel Site RBAC Roles, Tank Deduplication & Site Project Activation (Migration 063)
+  try {
+    const needs063 = !db.prepare("SELECT 1 FROM settings WHERE key = 'migration_063_done'").get();
+    if (needs063) {
+      require('../migrate/063_fuel_site_rbac_and_tank_cleanup').runMigration(db);
+      db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('migration_063_done', '1')").run();
+    }
+  } catch (err) {
+    console.warn('Migration 063 Fuel site RBAC & tank cleanup skipped:', err.message);
+  }
+
+  // Data Hygiene, Performance Indexes & Vehicle Fuel Cost Backfill (Migration 064)
+  try {
+    const needs064 = !db.prepare("SELECT 1 FROM settings WHERE key = 'migration_064_done'").get();
+    if (needs064) {
+      require('../migrate/064_p0_hygiene_indexes_and_fuel_cost_backfill').runMigration(db);
+      db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('migration_064_done', '1')").run();
+    }
+  } catch (err) {
+    console.warn('Migration 064 Hygiene & Fuel Backfill skipped:', err.message);
+  }
+
+  // Phase 3 Tank Project Links, Allocation Current-Flag & Delivery Pricing Backfill (Migration 065)
+  try {
+    const needs065 = !db.prepare("SELECT 1 FROM settings WHERE key = 'migration_065_done'").get();
+    if (needs065) {
+      const r065 = require('../migrate/065_phase3_tanks_allocations_and_delivery_prices').runMigration(db);
+      db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('migration_065_done', '1')").run();
+      if (r065 && (r065.tanksLinked || r065.allocationsMarkedCurrent || r065.deliveriesPriced)) {
+        console.log('=== Migration 065 Completed:', JSON.stringify(r065), '===');
+      }
+    }
+  } catch (err) {
+    console.warn('Migration 065 Phase 3 backfill skipped:', err.message);
+  }
+
+  // Phase 5A Production Operations & Safe Data Hygiene (Migration 066)
+  try {
+    const needs066 = !db.prepare("SELECT 1 FROM settings WHERE key = 'migration_066_done'").get();
+    if (needs066) {
+      const r066 = require('../migrate/066_phase5_ops_and_data_hygiene').runMigration(db);
+      db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('migration_066_done', '1')").run();
+      if (r066 && (r066.testAccountsDeactivated || r066.aliasesAutoLinked || r066.issuesPriced || r066.zeroQtyMrnsClosed)) {
+        console.log('=== Migration 066 Completed:', JSON.stringify(r066), '===');
+      }
+    }
+  } catch (err) {
+    console.warn('Migration 066 Ops & Data Hygiene skipped:', err.message);
+  }
+
+  // Fuel-Driven Auto-Allocation Origin & Costing Options (Migration 067)
+  try {
+    const allocCols = db.prepare('PRAGMA table_info(fleet_vehicle_allocations)').all().map((c) => c.name);
+    const missingOrigin = allocCols.length > 0 && (!allocCols.includes('origin') || !allocCols.includes('locked'));
+    const needs067 = !db.prepare("SELECT 1 FROM settings WHERE key = 'migration_067_done'").get() || missingOrigin;
+    if (needs067) {
+      const r067 = require('../migrate/067_allocation_origin_and_costing_options').runMigration(db);
+      db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('migration_067_done', '1')").run();
+      if (r067 && (r067.originAdded || r067.lockedAdded || r067.settingsSeeded)) {
+        console.log('=== Migration 067 Completed:', JSON.stringify(r067), '===');
+      }
+    }
+  } catch (err) {
+    console.warn('Migration 067 Auto-Allocation & Costing Options skipped:', err.message);
+  }
+
+  // Rate Cards km/L Sync, Misclassified Fix & Asset Rates (Migration 068)
+  try {
+    const needs068 = !db.prepare("SELECT 1 FROM settings WHERE key = 'migration_068_done'").get();
+    if (needs068) {
+      const r068 = require('../migrate/068_rate_cards_km_sync_and_asset_rates').runMigration(db);
+      db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('migration_068_done', '1')").run();
+      if (r068 && !r068.skipped) {
+        console.log('=== Migration 068 Completed:', JSON.stringify(r068), '===');
+      }
+    }
+  } catch (err) {
+    console.warn('Migration 068 Rate Cards Sync skipped:', err.message);
+  }
+
+  // Merge ZB-0050 Duplicates & Text References into TM-21 / ZA-0050 (Migration 069)
+  try {
+    const needs069 = !db.prepare("SELECT 1 FROM settings WHERE key = 'migration_069_done'").get();
+    if (needs069) {
+      const r069 = require('../migrate/069_merge_zb0050_into_za0050').runMigration(db);
+      db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('migration_069_done', '1')").run();
+      if (r069 && !r069.skipped) {
+        console.log('=== Migration 069 Completed:', JSON.stringify(r069), '===');
+      }
+    }
+  } catch (err) {
+    console.warn('Migration 069 ZB-0050 Merge skipped:', err.message);
+  }
+
+  // Mark External / Hired Vehicles (D4D-01, D4D-02, D4D-03, LO-4925, SRS-03) (Migration 070)
+  try {
+    const assetCols = db.prepare('PRAGMA table_info(assets)').all().map((c) => c.name);
+    const missingOwnership = assetCols.length > 0 && !assetCols.includes('ownership');
+    const needs070 = !db.prepare("SELECT 1 FROM settings WHERE key = 'migration_070_done'").get() || missingOwnership;
+    if (needs070) {
+      const r070 = require('../migrate/070_mark_hired_vehicles').runMigration(db);
+      db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('migration_070_done', '1')").run();
+      if (r070 && !r070.skipped) {
+        console.log('=== Migration 070 Completed:', JSON.stringify(r070), '===');
+      }
+    }
+  } catch (err) {
+    console.warn('Migration 070 Mark Hired Vehicles skipped:', err.message);
+  }
+
+  // Cap Existing DRAFT DAILY Bills to 25-Day Working Month Base (Migration 071)
+  try {
+    const needs071 = !db.prepare("SELECT 1 FROM settings WHERE key = 'migration_071_done'").get();
+    if (needs071) {
+      const r071 = require('../migrate/071_cap_daily_draft_bills_25_days').runMigration(db);
+      db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('migration_071_done', '1')").run();
+      if (r071 && !r071.skipped) {
+        console.log('=== Migration 071 Completed:', JSON.stringify(r071), '===');
+      }
+    }
+  } catch (err) {
+    console.warn('Migration 071 Cap DAILY Draft Bills skipped:', err.message);
+  }
+
+  // Exclude External / Outside-Billed Vehicles & Subcontractors (Migration 072)
+  try {
+    const needs072 = !db.prepare("SELECT 1 FROM settings WHERE key = 'migration_072_done'").get();
+    if (needs072) {
+      const r072 = require('../migrate/072_exclude_outside_billed_vehicles').runMigration(db);
+      db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('migration_072_done', '1')").run();
+      if (r072 && !r072.skipped) {
+        console.log('=== Migration 072 Completed:', JSON.stringify(r072), '===');
+      }
+    }
+  } catch (err) {
+    console.warn('Migration 072 Exclude Outside-Billed Vehicles skipped:', err.message);
+  }
+
+  // Exclude Old-Month External Vehicles, Merge Typos & Clean Transfer Allocations (Migration 073)
+  try {
+    const needs073 = !db.prepare("SELECT 1 FROM settings WHERE key = 'migration_073_done'").get();
+    if (needs073) {
+      const r073 = require('../migrate/073_exclude_old_month_external_vehicles').runMigration(db);
+      db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('migration_073_done', '1')").run();
+      if (r073 && !r073.skipped) {
+        console.log('=== Migration 073 Completed:', JSON.stringify(r073), '===');
+      }
+    }
+  } catch (err) {
+    console.warn('Migration 073 Old-Month External Cleanup skipped:', err.message);
+  }
+
+  // Restore 41-7225 as E&C Owned Double Cab with Standard Rate Card (Migration 074)
+  try {
+    const needs074 = !db.prepare("SELECT 1 FROM settings WHERE key = 'migration_074_done'").get();
+    if (needs074) {
+      const r074 = require('../migrate/074_restore_41_7225_double_cab').runMigration(db);
+      db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('migration_074_done', '1')").run();
+      if (r074 && !r074.skipped) {
+        console.log('=== Migration 074 Completed:', JSON.stringify(r074), '===');
+      }
+    }
+  } catch (err) {
+    console.warn('Migration 074 Restore 41-7225 skipped:', err.message);
+  }
+
+  // Prepare Clean Zero-Double-Billing 2026-11 Site DRAFT Bills Across All Operational Sites (Migration 075)
+  try {
+    const needs075 = !db.prepare("SELECT 1 FROM settings WHERE key = 'migration_075_done'").get();
+    if (needs075) {
+      const r075 = require('../migrate/075_prepare_nov2026_site_draft_bills').runMigration(db);
+      db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('migration_075_done', '1')").run();
+      if (r075 && !r075.skipped) {
+        console.log('=== Migration 075 Completed:', JSON.stringify(r075), '===');
+      }
+    }
+  } catch (err) {
+    console.warn('Migration 075 Prepare Nov 2026 Site Draft Bills skipped:', err.message);
+  }
+
+  // Stage A Financial Accuracy: Period Locks, Pseudo-Assets Cleanup, DAI-9758 & Nov 2+ Re-Price (Migration 076)
+  try {
+    const needs076 = !db.prepare("SELECT 1 FROM settings WHERE key = 'migration_076_done'").get();
+    if (needs076) {
+      const r076 = require('../migrate/076_stage_a_financial_accuracy').runMigration(db);
+      db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('migration_076_done', '1')").run();
+      if (r076 && !r076.skipped) {
+        console.log('=== Migration 076 Completed:', JSON.stringify(r076), '===');
+      }
+    }
+  } catch (err) {
+    console.warn('Migration 076 Stage A Financial Accuracy skipped:', err.message);
+  }
+
+  // Stage B Data & Costing Accuracy: Faulty Meter Tracking & Policy Settings (Migration 077)
+  try {
+    const needs077 = !db.prepare("SELECT 1 FROM settings WHERE key = 'migration_077_done'").get();
+    if (needs077) {
+      const r077 = require('../migrate/077_stage_b_data_costing_accuracy').runMigration(db);
+      db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('migration_077_done', '1')").run();
+      if (r077 && ((r077.addedColumns && r077.addedColumns.length) || (r077.seededSettings && r077.seededSettings.length))) {
+        console.log('=== Migration 077 Completed:', JSON.stringify(r077), '===');
+      }
+    }
+  } catch (err) {
+    console.warn('Migration 077 Stage B Data & Costing Accuracy skipped:', err.message);
+  }
+
+  // Stage C Operational Efficiency & Compliance: Dip Reconciliation & Fuel/Doc Policy Settings (Migration 078)
+  try {
+    const needs078 = !db.prepare("SELECT 1 FROM settings WHERE key = 'migration_078_done'").get();
+    if (needs078) {
+      const r078 = require('../migrate/078_stage_c_operational_compliance').runMigration(db);
+      db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('migration_078_done', '1')").run();
+      if (r078 && ((r078.addedColumns && r078.addedColumns.length) || (r078.seededSettings && r078.seededSettings.length))) {
+        console.log('=== Migration 078 Completed:', JSON.stringify(r078), '===');
+      }
+    }
+  } catch (err) {
+    console.warn('Migration 078 Stage C Operational Efficiency & Compliance skipped:', err.message);
+  }
+
+  // Site-to-Transport Fuel Approval Gate, Tiered Transport Roles & Dual Vehicle Hygiene (Migration 079)
+  try {
+    const reqCols = db.prepare('PRAGMA table_info(fuel_requests)').all().map((c) => c.name);
+    const missingApprovedLitres = reqCols.length > 0 && !reqCols.includes('approved_litres');
+    const needs079 = !db.prepare("SELECT 1 FROM settings WHERE key = 'migration_079_done'").get() || missingApprovedLitres;
+    if (needs079) {
+      const r079 = require('../migrate/079_transport_fuel_approval_and_dual_vehicle').runMigration(db);
+      db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('migration_079_done', '1')").run();
+      if (r079 && ((r079.addedColumns && r079.addedColumns.length) || r079.assetFixed || r079.capsGranted || r079.permsGranted)) {
+        console.log('=== Migration 079 Completed:', JSON.stringify(r079), '===');
+      }
+    }
+  } catch (err) {
+    console.warn('Migration 079 Transport Fuel Approval & Dual Vehicle skipped:', err.message);
+  }
+
+  // Bulk Tank-to-Tank Fuel Transfer Request Workflow (Migration 080)
+  try {
+    const hasFtt = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'fuel_tank_transfers'").get();
+    const needs080 = !db.prepare("SELECT 1 FROM settings WHERE key = 'migration_080_done'").get() || !hasFtt;
+    if (needs080) {
+      require('../migrate/080_fuel_tank_transfers').runMigration(db);
+      db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('migration_080_done', '1')").run();
+    }
+  } catch (err) {
+    console.warn('Migration 080 Bulk Tank Transfers skipped:', err.message);
+  }
+
+  // Manual Request Date on Transport Fuel Requests (Migration 081)
+  try {
+    const hasFr = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'fuel_requests'").get();
+    const reqCols081 = hasFr ? db.prepare('PRAGMA table_info(fuel_requests)').all().map((c) => c.name) : [];
+    const missingRequestDate = hasFr && !reqCols081.includes('request_date');
+    const needs081 = !db.prepare("SELECT 1 FROM settings WHERE key = 'migration_081_done'").get() || missingRequestDate;
+    if (needs081) {
+      const r081 = require('../migrate/081_fuel_request_date').runMigration(db);
+      db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('migration_081_done', '1')").run();
+      if (r081 && (r081.addedColumn || r081.backfilledRows)) {
+        console.log('=== Migration 081 Completed:', JSON.stringify(r081), '===');
+      }
+    }
+  } catch (err) {
+    console.warn('Migration 081 Fuel Request Date skipped:', err.message);
+  }
+
+  // Cost Teardown Fleet Sections Master, Asset Section Links & Performance Indexes (Migration 082)
+  try {
+    const hasFs = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'fleet_sections'").get();
+    const assetCols082 = db.prepare('PRAGMA table_info(assets)').all().map((c) => c.name);
+    const missingSectionCol = !assetCols082.includes('section_id');
+    const needs082 = !db.prepare("SELECT 1 FROM settings WHERE key = 'migration_082_done'").get() || !hasFs || missingSectionCol;
+    if (needs082) {
+      const r082 = require('../migrate/082_cost_teardown_sections_and_indexes').runMigration(db);
+      db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('migration_082_done', '1')").run();
+      if (r082 && (r082.createdTable || r082.addedAssetSectionCol || r082.backfilledAssets)) {
+        console.log('=== Migration 082 Completed:', JSON.stringify(r082), '===');
+      }
+    }
+  } catch (err) {
+    console.warn('Migration 082 Cost Teardown Sections skipped:', err.message);
+  }
+
+  // Cost Teardown Fleet Role (HIRING_FLEET / SUPPORT_NON_HIRING / SITE_TRANSFER) & Indexes (Migration 083)
+  try {
+    const assetCols083 = db.prepare('PRAGMA table_info(assets)').all().map((c) => c.name);
+    const missingRoleCol = !assetCols083.includes('fleet_role');
+    const needs083 = !db.prepare("SELECT 1 FROM settings WHERE key = 'migration_083_done'").get() || missingRoleCol;
+    if (needs083) {
+      const r083 = require('../migrate/083_cost_teardown_fleet_role').runMigration(db);
+      db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('migration_083_done', '1')").run();
+      if (r083 && (r083.addedFleetRoleCol || r083.seededSupport || r083.seededTransfer)) {
+        console.log('=== Migration 083 Completed:', JSON.stringify(r083), '===');
+      }
+    }
+  } catch (err) {
+    console.warn('Migration 083 Cost Teardown Fleet Role skipped:', err.message);
+  }
+
+  // Vehicle Service Data Module Upgrade & Double-Count Prevention Links (Migration 084)
+  try {
+    const svcCols084 = db.prepare('PRAGMA table_info(service_jobs)').all().map((c) => c.name);
+    const missing084Col = !svcCols084.includes('performed_by_type') || !svcCols084.includes('status');
+    const needs084 = !db.prepare("SELECT 1 FROM settings WHERE key = 'migration_084_done'").get() || missing084Col;
+    if (needs084) {
+      const r084 = require('../migrate/084_service_data_module_upgrade').runMigration(db);
+      db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('migration_084_done', '1')").run();
+      if (r084 && (r084.addedServiceCols.length || r084.addedStockLedgerServiceId || r084.backfilledStockLedgerServiceIds)) {
+        console.log('=== Migration 084 Completed:', JSON.stringify(r084), '===');
+      }
+    }
+  } catch (err) {
+    console.warn('Migration 084 Service Data Module Upgrade skipped:', err.message);
+  }
+
+  // Transaction-Level Historical Site Attribution (project_id Snapshots + Safe Backfill — Migration 085)
+  try {
+    const svcCols085 = db.prepare('PRAGMA table_info(service_jobs)').all().map((c) => c.name);
+    const issCols085 = db.prepare('PRAGMA table_info(issues)').all().map((c) => c.name);
+    const missing085Col = !svcCols085.includes('project_id') || !issCols085.includes('project_id');
+    const needs085 = !db.prepare("SELECT 1 FROM settings WHERE key = 'migration_085_done'").get() || missing085Col;
+    if (needs085) {
+      const r085 = require('../migrate/085_historical_site_attribution').runMigration(db);
+      db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('migration_085_done', '1')").run();
+      if (r085 && (r085.addedColumns.length || r085.indexesCreated)) {
+        console.log('=== Migration 085 Completed:', JSON.stringify({
+          addedColumns: r085.addedColumns.length,
+          indexesCreated: r085.indexesCreated,
+          hydraulic: r085.hydraulic ? r085.hydraulic.counts : null,
+        }), '===');
+      }
+    }
+  } catch (err) {
+    console.warn('Migration 085 Historical Site Attribution skipped:', err.message);
+  }
+
+  // Restore Hourly Wet Rate vs Fully Wet Separation & Deduplicate Rate Cards (Migration 086)
+  try {
+    const needs086 = !db.prepare("SELECT 1 FROM settings WHERE key = 'migration_086_done'").get();
+    if (needs086) {
+      const r086 = require('../migrate/086_fix_hourly_wet_rates_and_dedup').runMigration(db);
+      db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('migration_086_done', '1')").run();
+      if (r086 && !r086.skipped && (r086.duplicatesRemoved || r086.specialFixed || r086.wetRestored || r086.draftBillsRecalculated)) {
+        console.log('=== Migration 086 Completed:', JSON.stringify(r086), '===');
+      }
+    }
+  } catch (err) {
+    console.warn('Migration 086 Hourly Wet Rate Restoration skipped:', err.message);
+  }
+
+  // Sync 2026 Per-Unit Rental Rates (Rs. 800/hr Operator Charge-Out Update) (Migration 087)
+  try {
+    const needs087 = !db.prepare("SELECT 1 FROM settings WHERE key = 'migration_087_done'").get();
+    if (needs087) {
+      const r087 = require('../migrate/087_sync_per_unit_2026_rates').runMigration(db);
+      db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('migration_087_done', '1')").run();
+      if (r087 && !r087.skipped && (r087.hourlyUpdated || r087.kmRefUpdated || r087.wetChanged || r087.draftBillsRecalculated)) {
+        console.log('=== Migration 087 Completed:', JSON.stringify(r087), '===');
+      }
+    }
+  } catch (err) {
+    console.warn('Migration 087 Per-Unit 2026 Rate Sync skipped:', err.message);
+  }
+
+  // Align Local Fleet Rental Rates 1:1 with Canonical VPS Rates (Migration 088)
+  try {
+    const needs088 = !db.prepare("SELECT 1 FROM settings WHERE key = 'migration_088_done'").get();
+    if (needs088) {
+      const r088 = require('../migrate/088_sync_rates_from_vps_canonical').runMigration(db);
+      db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('migration_088_done', '1')").run();
+      if (r088 && !r088.skipped && (r088.hourlyUpdated || r088.kmRefUpdated || r088.wetChanged || r088.draftBillsRecalculated)) {
+        console.log('=== Migration 088 Completed:', JSON.stringify(r088), '===');
+      }
+    }
+  } catch (err) {
+    console.warn('Migration 088 Canonical VPS Rate Sync skipped:', err.message);
+  }
+
+  // Migration 089: Running Charts tables, Standard Fuel Rates seed, and asset meter columns
+  try {
+    const r089 = require('../migrate/089_running_charts_and_meters').runMigration(db);
+    if (r089 && (r089.colsAdded || r089.ratesSeeded || r089.permsSeeded)) {
+      console.log('=== Migration 089 Running Charts & Asset Meters Completed:', JSON.stringify(r089), '===');
+    }
+  } catch (err) {
+    console.warn('Migration 089 Running Charts skipped:', err.message);
+  }
+
+  // Migration 090: Backfill missing meters, running chart numbers, and cross-system links
+  try {
+    const needs090 = !db.prepare("SELECT 1 FROM settings WHERE key = 'migration_090_v1_done'").get();
+    if (needs090) {
+      const r090 = require('../migrate/090_backfill_running_chart_crosslinks').runMigration(db);
+      db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('migration_090_v1_done', '1')").run();
+      if (r090 && !r090.skipped && (r090.meterTypesUpdated || r090.runningKmBackfilled || (r090.crossSync && r090.crossSync.entries_scanned))) {
+        console.log('=== Migration 090 Running Charts Cross-Sync Completed:', JSON.stringify(r090), '===');
+      }
+    }
+  } catch (err) {
+    console.warn('Migration 090 Running Charts Cross-Sync skipped:', err.message);
+  }
+
+  // Migration 091: Job Card Section-Wise Photo Inspections (Before Work & After Work)
+  try {
+    const r091 = require('../migrate/091_job_card_inspections').runMigration(db);
+    if (r091 && (r091.createdInspectionsTable || r091.createdPhotosTable)) {
+      console.log('=== Migration 091 Job Card Inspections Completed:', JSON.stringify(r091), '===');
+    }
+  } catch (err) {
+    console.warn('Migration 091 Job Card Inspections skipped:', err.message);
   }
 
   return db;

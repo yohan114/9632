@@ -25,6 +25,7 @@ const rules = require('../lib/access_rules');
 const audit = require('../lib/audit');
 const storeLocs = require('../lib/store_locations');
 const sod = require('../lib/sod');
+const securityAudit = require('../lib/security_audit');
 
 const router = express.Router();
 
@@ -254,8 +255,8 @@ const FUNCTIONAL_SECTIONS = [
     presets: {
       none: { modules: { jobrequests: 'none' }, caps: [] },
       view: { modules: { jobrequests: 'view' }, caps: ['jobrequests.view'] },
-      operator: { modules: { jobrequests: 'edit' }, caps: ['jobrequests.view', 'jobrequests.create'] },
-      manager: { modules: { jobrequests: 'full' }, caps: ['jobrequests.view', 'jobrequests.create', 'jobrequests.certify', 'jobrequests.approve', 'jobrequests.reject', 'jobrequests.delete'] }
+      operator: { modules: { jobrequests: 'edit' }, caps: ['jobrequests.view', 'jobrequests.create', 'jobrequests.edit'] },
+      manager: { modules: { jobrequests: 'full' }, caps: ['jobrequests.view', 'jobrequests.create', 'jobrequests.edit', 'jobrequests.certify', 'jobrequests.approve', 'jobrequests.reject', 'jobrequests.delete'] }
     }
   },
   {
@@ -299,7 +300,7 @@ const FUNCTIONAL_SECTIONS = [
       none: { modules: { services: 'none' }, caps: [] },
       view: { modules: { services: 'view' }, caps: ['services.view'] },
       operator: { modules: { services: 'edit' }, caps: ['services.view', 'services.create', 'services.edit', 'services.attachments'] },
-      manager: { modules: { services: 'full' }, caps: ['services.view', 'services.create', 'services.edit', 'services.certify', 'services.delete', 'services.attachments', 'services.export'] }
+      manager: { modules: { services: 'full' }, caps: ['services.view', 'services.create', 'services.edit', 'services.checklist.verify', 'services.delete', 'services.attachments', 'services.export'] }
     }
   },
   {
@@ -322,7 +323,7 @@ const FUNCTIONAL_SECTIONS = [
     presets: {
       none: { modules: { assets: 'none' }, caps: [] },
       view: { modules: { assets: 'view' }, caps: ['assets.view'] },
-      operator: { modules: { assets: 'view' }, caps: ['assets.view', 'assets.photo.upload'] },
+      operator: { modules: { assets: 'edit' }, caps: ['assets.view', 'assets.create', 'assets.edit', 'assets.photo.upload'] },
       manager: { modules: { assets: 'full' }, caps: ['assets.view', 'assets.create', 'assets.edit', 'assets.delete', 'assets.deactivate', 'assets.photo.upload', 'assets.repoint', 'assets.move', 'assets.export'] }
     }
   },
@@ -366,7 +367,7 @@ const FUNCTIONAL_SECTIONS = [
     presets: {
       none: { modules: { projects: 'none' }, caps: [] },
       view: { modules: { projects: 'view' }, caps: ['projects.view'] },
-      operator: { modules: { projects: 'view' }, caps: ['projects.view'] },
+      operator: { modules: { projects: 'edit' }, caps: ['projects.view', 'projects.manage'] },
       manager: { modules: { projects: 'full' }, caps: ['projects.view', 'projects.manage', 'projects.close', 'projects.export'] }
     }
   },
@@ -423,8 +424,8 @@ const FUNCTIONAL_SECTIONS = [
     presets: {
       none: { modules: { batteries: 'none' }, caps: [] },
       view: { modules: { batteries: 'view' }, caps: ['batteries.view'] },
-      operator: { modules: { batteries: 'edit' }, caps: ['batteries.view', 'batteries.register', 'batteries.photos', 'batteries.event', 'batteries.swap'] },
-      manager: { modules: { batteries: 'full' }, caps: ['batteries.view', 'batteries.register', 'batteries.photos', 'batteries.event', 'batteries.swap', 'batteries.warranty.claim', 'batteries.scrap.approve', 'batteries.export'] }
+      operator: { modules: { batteries: 'edit' }, caps: ['batteries.view', 'batteries.register', 'batteries.photos', 'batteries.event'] },
+      manager: { modules: { batteries: 'full' }, caps: ['batteries.view', 'batteries.register', 'batteries.photos', 'batteries.event', 'batteries.scrap', 'batteries.export'] }
     }
   },
   {
@@ -435,7 +436,7 @@ const FUNCTIONAL_SECTIONS = [
       none: { modules: { filters: 'none' }, caps: [] },
       view: { modules: { filters: 'view' }, caps: ['filters.view'] },
       operator: { modules: { filters: 'edit' }, caps: ['filters.view', 'filters.stock.receive', 'filters.stock.issue'] },
-      manager: { modules: { filters: 'full' }, caps: ['filters.view', 'filters.items.manage', 'filters.prices.edit', 'filters.stock.edit', 'filters.stock.receive', 'filters.stock.issue', 'filters.export'] }
+      manager: { modules: { filters: 'full' }, caps: ['filters.view', 'filters.prices.edit', 'filters.stock.edit', 'filters.stock.receive', 'filters.stock.issue', 'filters.export'] }
     }
   },
 
@@ -457,9 +458,9 @@ const FUNCTIONAL_SECTIONS = [
     modules: ['tb_requests'],
     presets: {
       none: { modules: { tb_requests: 'none' }, caps: [] },
-      view: { modules: { tb_requests: 'view' }, caps: ['tb_requests.view'] },
-      operator: { modules: { tb_requests: 'edit' }, caps: ['tb_requests.view', 'tb_requests.create', 'tb_requests.purchase', 'tb_requests.receive', 'tb_requests.issue'] },
-      manager: { modules: { tb_requests: 'full' }, caps: ['tb_requests.view', 'tb_requests.create', 'tb_requests.purchase', 'tb_requests.receive', 'tb_requests.issue', 'tb_requests.approve', 'tb.specs.edit'] }
+      view: { modules: { tb_requests: 'view' }, caps: ['tb.request.view'] },
+      operator: { modules: { tb_requests: 'edit' }, caps: ['tb.request.view', 'tb.request.create', 'tb.purchase.send', 'tb.grn.receive', 'tb.issue.post'] },
+      manager: { modules: { tb_requests: 'full' }, caps: ['tb.request.view', 'tb.request.create', 'tb.request.certify', 'tb.purchase.send', 'tb.grn.receive', 'tb.issue.post', 'tb.request.approve', 'tb.specs.edit'] }
     }
   },
 
@@ -470,9 +471,9 @@ const FUNCTIONAL_SECTIONS = [
     modules: ['tb_reports'],
     presets: {
       none: { modules: { tb_reports: 'none' }, caps: [] },
-      view: { modules: { tb_reports: 'view' }, caps: ['tb_reports.view'] },
-      operator: { modules: { tb_reports: 'view' }, caps: ['tb_reports.view'] },
-      manager: { modules: { tb_reports: 'full' }, caps: ['tb_reports.view', 'tb_reports.export'] }
+      view: { modules: { tb_reports: 'view' }, caps: ['tb.reports.view'] },
+      operator: { modules: { tb_reports: 'view' }, caps: ['tb.reports.view', 'tb.inspection.record'] },
+      manager: { modules: { tb_reports: 'full' }, caps: ['tb.reports.view', 'tb.inspection.record', 'tb.scrap.approve', 'tb.reports.export'] }
     }
   },
   {
@@ -483,20 +484,20 @@ const FUNCTIONAL_SECTIONS = [
       none: { modules: { attention: 'none', daily_progress: 'none', cost_teardown: 'none', reports: 'none' }, caps: [] },
       view: { modules: { attention: 'view', daily_progress: 'view', cost_teardown: 'view', reports: 'view' }, caps: ['attention.view', 'daily_progress.view', 'cost_teardown.view', 'reports.view'] },
       operator: { modules: { attention: 'view', daily_progress: 'view', cost_teardown: 'view', reports: 'view' }, caps: ['attention.view', 'daily_progress.view', 'cost_teardown.view', 'reports.view', 'reports.daily.notes'] },
-      manager: { modules: { attention: 'full', daily_progress: 'full', cost_teardown: 'full', reports: 'full' }, caps: ['attention.view', 'attention.override', 'daily_progress.view', 'daily_progress.export', 'cost_teardown.view', 'cost_teardown.unmask', 'cost_teardown.export', 'reports.view', 'reports.daily.notes', 'reports.export', 'reports.repair_sections.sync'] }
+      manager: { modules: { attention: 'full', daily_progress: 'full', cost_teardown: 'full', reports: 'full' }, caps: ['attention.view', 'attention.dismiss', 'daily_progress.view', 'daily_progress.export', 'cost_teardown.view', 'cost_teardown.drilldown', 'cost_teardown.export', 'reports.view', 'reports.daily.notes', 'reports.export_excel', 'reports.export_pdf', 'reports.repair_sections.sync'] }
     }
   },
 
   // DOMAIN 6: GOVERNANCE & ADMINISTRATION
   {
     id: 'access', name: 'Governance, Workshops & Access', icon: '🔐', domain: 'Admin',
-    description: 'Workshop multi-tenancy locations, role capability profiles, and user accounts',
-    modules: ['workshops', 'access', 'users'],
+    description: 'Workshop multi-tenancy locations, role capability profiles, user accounts, and audit logs',
+    modules: ['workshops', 'access', 'users', 'audit_logs'],
     presets: {
-      none: { modules: { workshops: 'none', access: 'none', users: 'none' }, caps: [] },
-      view: { modules: { workshops: 'view', access: 'none', users: 'none' }, caps: ['workshops.view'] },
-      operator: { modules: { workshops: 'view', access: 'none', users: 'none' }, caps: ['workshops.view'] },
-      manager: { modules: { workshops: 'full', access: 'full', users: 'full' }, caps: ['workshops.view', 'workshops.manage', 'workshops.all', 'access.manage', 'users.manage', 'system.status', 'audit.view'] }
+      none: { modules: { workshops: 'none', access: 'none', users: 'none', audit_logs: 'none' }, caps: [] },
+      view: { modules: { workshops: 'view', access: 'none', users: 'none', audit_logs: 'none' }, caps: ['workshops.view'] },
+      operator: { modules: { workshops: 'view', access: 'none', users: 'none', audit_logs: 'none' }, caps: ['workshops.view'] },
+      manager: { modules: { workshops: 'full', access: 'full', users: 'full', audit_logs: 'full' }, caps: ['workshops.view', 'workshops.manage', 'workshops.all', 'access.manage', 'users.manage', 'system.status', 'audit.log.view', 'audit.logs.view', 'audit.logs.export'] }
     }
   },
 
@@ -509,7 +510,7 @@ const FUNCTIONAL_SECTIONS = [
       none: { modules: { fabrication: 'none', fabrication_costing: 'none' }, caps: [] },
       view: { modules: { fabrication: 'view', fabrication_costing: 'view' }, caps: ['fabrication.view'] },
       operator: { modules: { fabrication: 'edit', fabrication_costing: 'edit' }, caps: ['fabrication.view', 'fabrication.open_card', 'fabrication.edit', 'fabrication.dailywork', 'fabrication.parts', 'fabrication.drawings', 'fabrication.cost.view', 'fabrication.cost.edit'] },
-      manager: { modules: { fabrication: 'full', fabrication_costing: 'full' }, caps: ['fabrication.view', 'fabrication.open_card', 'fabrication.edit', 'fabrication.dailywork', 'fabrication.parts', 'fabrication.drawings', 'fabrication.cost.view', 'fabrication.cost.edit', 'fabrication.cost.approve', 'fabrication.close', 'fabrication.export', 'fabrication.settings'] }
+      manager: { modules: { fabrication: 'full', fabrication_costing: 'full' }, caps: ['fabrication.view', 'fabrication.open_card', 'fabrication.edit', 'fabrication.dailywork', 'fabrication.parts', 'fabrication.drawings', 'fabrication.cost.view', 'fabrication.cost.edit', 'fabrication.cost.approve', 'fabrication.close', 'fabrication.export', 'fabrication.settings', 'fabrication.assign_access'] }
     }
   },
   {
@@ -536,13 +537,13 @@ const FUNCTIONAL_SECTIONS = [
   },
   {
     id: 'fuel', name: 'Fuel System, Bowsers & Site Console', icon: '⛽', domain: 'Operations',
-    description: 'Fuel dispensing, site operator console, adjustments, meter readings, bulk tanks, Ceypetco prices, and consumption analytics',
-    modules: ['fuel', 'fuel_tanks', 'fuel_readings', 'fuel_prices', 'fuel_reports', 'fuel_alerts'],
+    description: 'Transport fuel requests, site pump dispensing, tank deliveries, issue change requests, meter readings, prices, and consumption analytics',
+    modules: ['fuel', 'fuel_transport', 'fuel_tanks', 'fuel_readings', 'fuel_prices', 'fuel_reports', 'fuel_alerts'],
     presets: {
-      none: { modules: { fuel: 'none', fuel_tanks: 'none', fuel_readings: 'none', fuel_prices: 'none', fuel_reports: 'none', fuel_alerts: 'none' }, caps: [] },
-      view: { modules: { fuel: 'view', fuel_tanks: 'view', fuel_readings: 'view', fuel_prices: 'view', fuel_reports: 'view', fuel_alerts: 'view' }, caps: ['fuel.view', 'fuel.tanks.view', 'fuel.readings.view', 'fuel.prices.view', 'fuel.reports.view', 'fuel.alerts.view'] },
-      operator: { modules: { fuel: 'edit', fuel_tanks: 'edit', fuel_readings: 'edit', fuel_prices: 'view', fuel_reports: 'view', fuel_alerts: 'view' }, caps: ['fuel.view', 'fuel.request', 'fuel.issue', 'fuel.tanks.view', 'fuel.tanks.dip', 'fuel.tanks.refill', 'fuel.readings.view', 'fuel.readings.record', 'fuel.prices.view', 'fuel.reports.view', 'fuel.alerts.view'] },
-      manager: { modules: { fuel: 'full', fuel_tanks: 'full', fuel_readings: 'full', fuel_prices: 'full', fuel_reports: 'full', fuel_alerts: 'full' }, caps: ['fuel.view', 'fuel.request', 'fuel.issue', 'fuel.approve', 'fuel.approve_request', 'fuel.correct', 'fuel.approve_correction', 'fuel.void', 'fuel.export', 'fuel.tanks.view', 'fuel.tanks.manage', 'fuel.tanks.dip', 'fuel.tanks.refill', 'fuel.readings.view', 'fuel.readings.record', 'fuel.prices.view', 'fuel.prices.manage', 'fuel.reports.view', 'fuel.alerts.view'] }
+      none: { modules: { fuel: 'none', fuel_transport: 'none', fuel_tanks: 'none', fuel_readings: 'none', fuel_prices: 'none', fuel_reports: 'none', fuel_alerts: 'none' }, caps: [] },
+      view: { modules: { fuel: 'view', fuel_transport: 'view', fuel_tanks: 'view', fuel_readings: 'view', fuel_prices: 'view', fuel_reports: 'view', fuel_alerts: 'view' }, caps: ['fuel.view', 'fuel.transport.view', 'fuel.tanks.view', 'fuel.readings.view', 'fuel.prices.view', 'fuel.reports.view', 'fuel.alerts.view'] },
+      operator: { modules: { fuel: 'add', fuel_transport: 'none', fuel_tanks: 'add', fuel_readings: 'none', fuel_prices: 'none', fuel_reports: 'none', fuel_alerts: 'none' }, caps: ['fuel.console.view', 'fuel.issue', 'fuel.tanks.refill', 'fuel.correction.request'] },
+      manager: { modules: { fuel: 'full', fuel_transport: 'full', fuel_tanks: 'full', fuel_readings: 'full', fuel_prices: 'full', fuel_reports: 'full', fuel_alerts: 'full' }, caps: ['fuel.view', 'fuel.console.view', 'fuel.all_sites', 'fuel.request', 'fuel.transport.view', 'fuel.transport.request', 'fuel.transport.crosscheck', 'fuel.approve', 'fuel.approve_request', 'fuel.transfer', 'fuel.correction.request', 'fuel.export', 'fuel.tanks.view', 'fuel.tanks.manage', 'fuel.tanks.dip', 'fuel.tanks.refill', 'fuel.readings.view', 'fuel.readings.record', 'fuel.prices.view', 'fuel.prices.manage', 'fuel.reports.view', 'fuel.alerts.view'] }
     }
   },
   {
@@ -654,11 +655,11 @@ router.post('/section-save', requireCap('access.manage'), asyncHandler((req, res
 
 // ---- Person-by-Person Access Control (WorkshopOne Plan Part B) --------------
 
-// 1. List all people with effective 28-section permissions, role, site/tank bindings, and override counts
-router.get('/people', requireCap('access.manage'), asyncHandler((_req, res) => {
+// 1. List all people with effective section permissions, role, site/tank bindings, store assignments, and override counts
+router.get('/people', requireCap('access.manage', 'users.manage'), asyncHandler((_req, res) => {
   const users = all(`
     SELECT u.id, u.username, u.full_name, u.active, u.workshop_id AS home_workshop_id,
-           u.approval_limit, u.access_until, w.name AS home_workshop_name,
+           u.approval_limit, u.access_until, u.created_at, u.mfa_enabled, w.name AS home_workshop_name,
            u.project_id, p.name AS project_name, p.code AS project_code,
            u.bulk_tank_id, t.name AS bulk_tank_name, t.code AS bulk_tank_code,
            COALESCE(u.hide_stock, 0) AS hide_stock, u.fuel_role
@@ -690,8 +691,9 @@ router.get('/people', requireCap('access.manage'), asyncHandler((_req, res) => {
 
     let primaryStoreId = null;
     let primaryStoreName = null;
+    let uStores = [];
     try {
-      const uStores = storeLocs.getUserStoreLocations(u.id) || [];
+      uStores = storeLocs.getUserStoreLocations(u.id) || [];
       if (uStores.length > 0) {
         primaryStoreId = uStores[0].store_location_id;
         primaryStoreName = uStores[0].store_name;
@@ -706,6 +708,8 @@ router.get('/people', requireCap('access.manage'), asyncHandler((_req, res) => {
       username: u.username,
       full_name: u.full_name,
       active: !!u.active,
+      mfa_enabled: !!u.mfa_enabled,
+      created_at: u.created_at,
       home_workshop_id: u.home_workshop_id,
       home_workshop_name: u.home_workshop_name,
       primary_store_id: primaryStoreId,
@@ -718,6 +722,7 @@ router.get('/people', requireCap('access.manage'), asyncHandler((_req, res) => {
       bulk_tank_code: u.bulk_tank_code,
       hide_stock: !!u.hide_stock,
       fuel_role: u.fuel_role,
+      store_locations: uStores,
       approval_limit: u.approval_limit,
       access_until: u.access_until,
       roles,
@@ -739,12 +744,12 @@ router.get('/people', requireCap('access.manage'), asyncHandler((_req, res) => {
   });
 }));
 
-// 2. Detailed 28-section view for a single user (Role base vs Personal override + Site/Tank scope)
-router.get('/people/:id', requireCap('access.manage'), asyncHandler((req, res) => {
+// 2. Detailed section view for a single user (Role base vs Personal override + Site/Tank scope)
+router.get('/people/:id', requireCap('access.manage', 'users.manage'), asyncHandler((req, res) => {
   const userId = toInt(req.params.id);
   const u = get(`
     SELECT u.id, u.username, u.full_name, u.active, u.workshop_id AS home_workshop_id,
-           u.approval_limit, u.access_until, w.name AS home_workshop_name,
+           u.approval_limit, u.access_until, u.created_at, u.mfa_enabled, w.name AS home_workshop_name,
            u.project_id, p.name AS project_name, p.code AS project_code,
            u.bulk_tank_id, t.name AS bulk_tank_name, t.code AS bulk_tank_code,
            COALESCE(u.hide_stock, 0) AS hide_stock, u.fuel_role
@@ -796,7 +801,22 @@ router.get('/people/:id', requireCap('access.manage'), asyncHandler((req, res) =
     const overrideLevel = userPermMap[s.key] !== undefined ? userPermMap[s.key] : null;
     const effectiveLvl = permissions.effectiveLevel(userObj, s.key);
 
-    const sectionCaps = capabilities.CAPABILITIES.filter((c) => (c.section || c.module) === s.key).map((c) => {
+    // Include capabilities belonging to this section AND any of its sub-parts (e.g. fuel_tanks, fuel_transport, oil, filters, vehicle_docs, audit_logs)
+    const partList = (s.parts || []).map((p) => {
+      const pRoleLevel = roleNames.includes('admin') ? 'full' : permissions.levelForRoles(roleNames, p.key);
+      const pOverride = userPermMap[p.key] !== undefined ? userPermMap[p.key] : null;
+      const pEffective = permissions.effectiveLevel(userObj, p.key);
+      return {
+        key: p.key,
+        label: p.label,
+        role_level: pRoleLevel,
+        override_level: pOverride,
+        effective_level: pEffective,
+        is_override: pOverride !== null && pOverride !== pRoleLevel,
+      };
+    });
+    const sectionKeySet = new Set([s.key, ...partList.map((p) => p.key)]);
+    const sectionCaps = capabilities.CAPABILITIES.filter((c) => sectionKeySet.has(c.section || c.module)).map((c) => {
       const roleGranted = roleNames.includes('admin') || roleCaps.has(c.key);
       const overrideGranted = userCapMap[c.key] !== undefined ? userCapMap[c.key] : null;
       let effectiveGranted = roleGranted;
@@ -807,6 +827,7 @@ router.get('/people/:id', requireCap('access.manage'), asyncHandler((req, res) =
         key: c.key,
         label: c.label,
         needs: c.needs,
+        part: (c.section || c.module) !== s.key ? (c.section || c.module) : null,
         actvt: c.actvt || '02',
         domain: c.domain || 'Operations',
         dualAuth: !!c.dualAuth,
@@ -829,6 +850,7 @@ router.get('/people/:id', requireCap('access.manage'), asyncHandler((req, res) =
       origin: overrideLevel !== null ? 'custom' : 'role',
       has_override: overrideLevel !== null,
       is_override: overrideLevel !== null && overrideLevel !== roleLevel,
+      parts: partList,
       capabilities: sectionCaps,
     };
   });
@@ -839,6 +861,8 @@ router.get('/people/:id', requireCap('access.manage'), asyncHandler((req, res) =
       username: u.username,
       full_name: u.full_name,
       active: !!u.active,
+      mfa_enabled: !!u.mfa_enabled,
+      created_at: u.created_at,
       home_workshop_id: u.home_workshop_id,
       home_workshop_name: u.home_workshop_name,
       primary_store_id: primaryStoreId,
@@ -913,8 +937,20 @@ router.post('/people/:id/save', requireCap('access.manage'), asyncHandler((req, 
     }
   }
 
+  // Normalize capability updates so string/numeric truthy values ("1", "true", 1) cannot bypass grant & SoD checks
+  const normalizedCapUpdates = {};
+  for (const [k, val] of Object.entries(capUpdates)) {
+    if (val === null || val === undefined || val === '') {
+      normalizedCapUpdates[k] = null;
+    } else if (val === false || val === 0 || val === '0' || val === 'false') {
+      normalizedCapUpdates[k] = false;
+    } else {
+      normalizedCapUpdates[k] = true;
+    }
+  }
+
   // Check capability limits
-  const capsToGrant = Object.entries(capUpdates)
+  const capsToGrant = Object.entries(normalizedCapUpdates)
     .filter(([, val]) => val === true)
     .map(([k]) => k);
   if (capsToGrant.length > 0) {
@@ -925,15 +961,19 @@ router.post('/people/:id/save', requireCap('access.manage'), asyncHandler((req, 
   let newRoleRows = null;
   if (Array.isArray(b.roles)) {
     const cleanRoles = b.roles.map((r) => (typeof r === 'object' ? (r.name || r.id) : r)).filter(Boolean);
-    newRoleRows = cleanRoles.map((r) => {
-      return typeof r === 'number' || /^\d+$/.test(String(r))
-        ? get('SELECT id, name FROM roles WHERE id = ?', Number(r))
-        : get('SELECT id, name FROM roles WHERE name = ?', String(r));
-    }).filter(Boolean);
+    newRoleRows = [];
+    for (const r of cleanRoles) {
+      const row = (typeof r === 'number' || /^\d+$/.test(String(r)))
+        ? get('SELECT id, name FROM roles WHERE id = ? AND COALESCE(active, 1) = 1', Number(r))
+        : get('SELECT id, name FROM roles WHERE name = ? AND COALESCE(active, 1) = 1', String(r));
+      if (!row) return res.status(400).json({ error: `Role not found or inactive: ${r}` });
+      newRoleRows.push(row);
+    }
 
     if (newRoleRows.some((r) => r.name === 'admin') && !isAdminActor) {
       return res.status(403).json({ error: 'Only an Administrator can grant the admin role.' });
     }
+    rules.assertCanAssignRoles(req.user, newRoleRows.map((r) => r.name));
   }
 
   // Check Segregation of Duties (SoD) conflict rules unless target user has admin role
@@ -947,12 +987,12 @@ router.post('/people/:id/save', requireCap('access.manage'), asyncHandler((req, 
       if (eo.granted) prospectiveCaps.add(eo.capability);
       else prospectiveCaps.delete(eo.capability);
     }
-    for (const [k, val] of Object.entries(capUpdates)) {
-      if (val === true || val === 1) {
+    for (const [k, val] of Object.entries(normalizedCapUpdates)) {
+      if (val === true) {
         prospectiveCaps.add(k);
-      } else if (val === false || val === 0) {
+      } else if (val === false) {
         prospectiveCaps.delete(k);
-      } else if (val === null || val === undefined || val === '') {
+      } else if (val === null) {
         if (baseCaps.includes(k)) prospectiveCaps.add(k);
         else prospectiveCaps.delete(k);
       }
@@ -995,11 +1035,11 @@ router.post('/people/:id/save', requireCap('access.manage'), asyncHandler((req, 
     }
 
     // 2. Save capability overrides
-    for (const [capKey, granted] of Object.entries(capUpdates)) {
-      if (granted === null || granted === undefined || granted === '') {
+    for (const [capKey, grantVal] of Object.entries(normalizedCapUpdates)) {
+      if (grantVal === null) {
         capabilities.removeUserCapability(userId, capKey);
       } else {
-        capabilities.setUserCapability(userId, capKey, !!granted, req.user.id);
+        capabilities.setUserCapability(userId, capKey, grantVal, req.user.id);
       }
     }
 
@@ -1029,20 +1069,30 @@ router.post('/people/:id/save', requireCap('access.manage'), asyncHandler((req, 
       const frole = b.fuel_role === '' || b.fuel_role === null ? null : String(b.fuel_role).trim();
       sets.push('fuel_role = ?'); params.push(frole);
     }
-    if (b.store_location_id !== undefined || b.primary_store_id !== undefined || b.home_workshop_id !== undefined || b.workshop_id !== undefined) {
+    if (b.full_name !== undefined) {
+      sets.push('full_name = ?'); params.push(String(b.full_name || '').trim() || null);
+    }
+    if (b.home_workshop_id !== undefined || b.workshop_id !== undefined) {
+      const val = b.home_workshop_id !== undefined ? b.home_workshop_id : b.workshop_id;
+      const wsId = val ? toInt(val) : 1;
+      sets.push('workshop_id = ?'); params.push(wsId);
+    }
+    if (b.store_location_id !== undefined || b.primary_store_id !== undefined) {
       const storeId = b.store_location_id !== undefined ? b.store_location_id : b.primary_store_id;
       if (storeId) {
         const sid = toInt(storeId);
         try {
-          storeLocs.setUserStoreLocationAccess(userId, sid, { can_view: 1, can_receive: 1, can_issue: 1, can_count: 1, can_request: 1, can_dispatch: 1 }, req.user);
+          const existingStores = storeLocs.getUserStoreLocations(userId) || [];
+          const alreadyAssigned = existingStores.some((s) => Number(s.store_location_id) === sid);
+          if (!alreadyAssigned) {
+            storeLocs.setUserStoreLocationAccess(userId, sid, { can_view: 1, can_receive: 1, can_issue: 1, can_count: 1, can_request: 1, can_dispatch: 1 }, req.user);
+          }
         } catch (_) {}
-        const st = storeLocs.getStoreLocationById(sid);
-        const wsId = st && st.workshop_id ? st.workshop_id : 1;
-        sets.push('workshop_id = ?'); params.push(wsId);
-      } else {
-        const val = b.home_workshop_id !== undefined ? b.home_workshop_id : b.workshop_id;
-        const wsId = val ? toInt(val) : 1;
-        sets.push('workshop_id = ?'); params.push(wsId);
+        if (b.home_workshop_id === undefined && b.workshop_id === undefined) {
+          const st = storeLocs.getStoreLocationById(sid);
+          const wsId = st && st.workshop_id ? st.workshop_id : 1;
+          sets.push('workshop_id = ?'); params.push(wsId);
+        }
       }
     }
     if (sets.length > 0) {
@@ -1068,10 +1118,25 @@ router.post('/people/bulk-save', requireCap('access.manage'), asyncHandler((req,
   const ids = Array.isArray(userIds) ? userIds.map((id) => toInt(id)).filter(Boolean) : [];
   if (!ids.length) return res.status(400).json({ error: 'At least one user must be selected' });
 
-  for (const [, lvl] of Object.entries(sections)) {
-    if (lvl !== null && lvl !== '' && !permissions.LEVELS.includes(lvl)) {
-      return res.status(400).json({ error: `Invalid level ${lvl}` });
+  for (const [secKey, lvl] of Object.entries(sections)) {
+    if (lvl !== null && lvl !== '' && lvl !== 'inherit') {
+      if (!permissions.LEVELS.includes(lvl)) {
+        return res.status(400).json({ error: `Invalid level ${lvl}` });
+      }
+      rules.assertCanSetLevel(req.user, secKey, lvl);
     }
+  }
+  if (presetDomain && presetLevel && presetLevel !== 'inherit') {
+    if (!permissions.LEVELS.includes(presetLevel)) return res.status(400).json({ error: `Invalid level ${presetLevel}` });
+    const domainSections = permissions.SECTIONS.filter((s) => presetDomain === 'ALL' || s.group === presetDomain);
+    for (const ds of domainSections) rules.assertCanSetLevel(req.user, ds.key, presetLevel);
+  }
+  if (addRole) {
+    rules.assertCanAssignRoles(req.user, [String(addRole)]);
+  }
+  for (const uid of ids) {
+    rules.assertNotSelf(req.user, uid);
+    rules.assertCanManageUser(req.user, uid);
   }
 
   let updated = 0;
@@ -1535,6 +1600,36 @@ router.post('/stand-ins/:id/revoke', asyncHandler((req, res) => {
   } catch (err) {
     res.status(err.status || 400).json({ error: err.message });
   }
+}));
+
+// ---- security & release hardening posture (Stage D) -----------------------------------------
+router.get('/security-posture', requireCap('access.manage', 'users.manage'), asyncHandler((req, res) => {
+  res.json(securityAudit.getSecurityPosture(req.user));
+}));
+
+router.post('/security-posture/mfa-policy', requireCap('access.manage'), asyncHandler((req, res) => {
+  const rolesList = Array.isArray(req.body && req.body.roles) ? req.body.roles : [];
+  try {
+    const out = securityAudit.setRolesMfaPolicy(req.user, rolesList, !!(req.body && req.body.require_mfa), {
+      confirmSelfUnenrolled: !!(req.body && req.body.confirm_self_unenrolled),
+    });
+    res.json(out);
+  } catch (err) {
+    if (err.status && err.extra) {
+      return res.status(err.status).json({ error: err.message, ...err.extra });
+    }
+    throw err;
+  }
+}));
+
+router.post('/security-posture/deactivate-users', requireCap('users.manage'), asyncHandler((req, res) => {
+  const userIds = Array.isArray(req.body && req.body.user_ids) ? req.body.user_ids : [];
+  const reason = req.body && req.body.reason;
+  res.json(securityAudit.bulkDeactivateUsers(req.user, userIds, reason));
+}));
+
+router.post('/security-posture/backup-verify', requireCap('access.manage'), asyncHandler(async (req, res) => {
+  res.json(await securityAudit.runVerifiedColdBackup(req.user));
 }));
 
 module.exports = router;
