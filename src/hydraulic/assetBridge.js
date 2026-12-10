@@ -1347,22 +1347,59 @@ router.get('/api/w1-assets/search', (req, res) => {
   try {
     const q = String(req.query.q || '').trim();
     const limit = Math.max(1, Math.min(200, parseInt(req.query.limit, 10) || 40));
-    const rows = q
-      ? w1Db.all(
-          `SELECT id, code, registration, ec_code, brand, type, status
-             FROM assets
-            WHERE code LIKE ? OR registration LIKE ? OR ec_code LIKE ? OR type LIKE ?
-            ORDER BY in_register DESC, code ASC
-            LIMIT ?`,
-          `%${q}%`, `%${q}%`, `%${q}%`, `%${q}%`, limit
-        )
-      : w1Db.all(
-          `SELECT id, code, registration, ec_code, brand, type, status
-             FROM assets
-            ORDER BY in_register DESC, code ASC
-            LIMIT ?`,
-          limit
-        );
+    if (!q) {
+      const rows = w1Db.all(
+        `SELECT id, code, registration, ec_code, brand, type, status, NULL AS matched_alias
+           FROM assets
+          ORDER BY in_register DESC, code ASC
+          LIMIT ?`,
+        limit
+      );
+      return res.json(rows);
+    }
+
+    const like = `%${q}%`;
+    const qNorm = normCode(q);
+    const normLike = qNorm ? `%${qNorm}%` : null;
+    const aliasClause = normLike
+      ? '(al.raw_text LIKE ? OR al.raw_norm LIKE ?)'
+      : 'al.raw_text LIKE ?';
+    const aliasParams = normLike ? [like, normLike] : [like];
+
+    const whereParts = [
+      'a.code LIKE ?',
+      'a.registration LIKE ?',
+      'a.ec_code LIKE ?',
+      'a.brand LIKE ?',
+      'a.type LIKE ?',
+    ];
+    const whereParams = [like, like, like, like, like];
+    if (normLike) {
+      whereParts.push(
+        'a.code_norm LIKE ?',
+        "UPPER(REPLACE(REPLACE(COALESCE(a.registration, ''), '-', ''), ' ', '')) LIKE ?",
+        "UPPER(REPLACE(REPLACE(COALESCE(a.ec_code, ''), '-', ''), ' ', '')) LIKE ?"
+      );
+      whereParams.push(normLike, normLike, normLike);
+    }
+    whereParts.push(`EXISTS (SELECT 1 FROM asset_aliases al WHERE al.asset_id = a.id AND ${aliasClause})`);
+    whereParams.push(...aliasParams);
+
+    const rows = w1Db.all(
+      `SELECT a.id, a.code, a.registration, a.ec_code, a.brand, a.type, a.status,
+              (SELECT al.raw_text
+                 FROM asset_aliases al
+                WHERE al.asset_id = a.id AND ${aliasClause}
+                ORDER BY al.resolved DESC, al.hit_count DESC, al.id ASC
+                LIMIT 1) AS matched_alias
+         FROM assets a
+        WHERE ${whereParts.join(' OR ')}
+        ORDER BY a.in_register DESC, a.code ASC
+        LIMIT ?`,
+      ...aliasParams,
+      ...whereParams,
+      limit
+    );
     res.json(rows);
   } catch (err) {
     res.status(500).json({ error: err.message });

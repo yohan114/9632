@@ -1,14 +1,16 @@
 import React, { createContext, useContext } from 'react';
+import type { WorkshopMe } from '../components/shell/UnifiedAuthContext';
 import { NotifyKind, notify as globalNotify } from '../utils/notify';
 
 export interface HydraulicHostProps {
   section: string;
   query: string;
-  me?: any;
+  me?: WorkshopMe | null;
   navigate: (hash: string) => void;
   onSectionChange: (section: string, query?: string, replace?: boolean) => void;
   toast: (msg: string, kind?: NotifyKind) => void;
   openMachineLinks?: () => void;
+  openSessions?: () => void;
 }
 
 interface HostContextValue extends HydraulicHostProps {

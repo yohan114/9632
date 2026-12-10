@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { Activity, AlertTriangle, Boxes, BriefcaseBusiness, ClipboardList, Droplets, FileText, Fuel, Gauge, Home, Menu, Moon, Settings, ShieldCheck, Sun, Users, Wrench, X } from 'lucide-react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { HomeDashboardPage } from '../../pages/HomeDashboardPage';
@@ -9,6 +9,8 @@ import { OilPage } from '../../pages/OilPage';
 import { AssetRegistryPage } from '../../pages/AssetRegistryPage';
 import { BatteryPage } from '../../pages/BatteryPage';
 import { FuelPage } from '../../pages/FuelPage';
+import { HydraulicWorkspace } from '../hydraulic/HydraulicWorkspace';
+import { registerHostToast, type NotifyKind } from '../../utils/notify';
 import { UnifiedAuthProvider, useUnifiedAuth, type ShellRole } from './UnifiedAuthContext';
 
 const queryClient = new QueryClient({ defaultOptions: { queries: { retry: 1, refetchOnWindowFocus: false } } });
@@ -26,11 +28,25 @@ const nav: NavigationItem[] = [
   { label: 'Assets', hash: 'assets', icon: Gauge, roles: ['admin', 'ops', 'transport', 'mech', 'viewer'] },
   { label: 'Batteries', hash: 'batteries', icon: Gauge, roles },
   { label: 'Reports', hash: 'reports', icon: Activity, roles: ['admin', 'ops', 'transport', 'viewer'] },
-  { label: 'Hydraulic Shop', hash: 'hydraulic-dashboard', icon: BriefcaseBusiness, roles: ['admin', 'ops', 'store', 'viewer'] },
-  { label: 'Invoices', hash: 'hydraulic-invoices', icon: FileText, roles: ['admin', 'ops', 'viewer'] },
+  { label: 'Hydraulic Shop', hash: 'hydraulic', icon: BriefcaseBusiness, roles: ['admin', 'ops', 'store', 'viewer'] },
+  { label: 'Invoices', hash: 'hydraulic/invoices', icon: FileText, roles: ['admin', 'ops', 'viewer'] },
   { label: 'Access Control', hash: 'access', icon: Users, roles: ['admin'] },
   { label: 'Settings', hash: 'settings', icon: Settings, roles: ['admin'] },
 ];
+
+interface ShellToast {
+  id: number;
+  message: string;
+  kind: NotifyKind;
+}
+
+function isHydraulicInvoicesRoute(route: string): boolean {
+  return route === 'hydraulic/invoices' || route.startsWith('hydraulic/invoices/') || route === 'hydraulic-invoices';
+}
+
+function isHydraulicRoute(route: string): boolean {
+  return route === 'hydraulic' || route.startsWith('hydraulic/') || route.startsWith('hydraulic-');
+}
 
 function routeFromHash(): string {
   const hash = window.location.hash.replace(/^#\/?/, '');
@@ -48,28 +64,96 @@ const ShellBody: React.FC = () => {
   const route = useHashRoute();
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [dark, setDark] = useState(() => localStorage.getItem('wo-theme') === 'dark');
+  const [toast, setToast] = useState<ShellToast | null>(null);
+  const pushToast = useCallback((message: string, kind: NotifyKind = 'info') => {
+    setToast({ id: Date.now(), message, kind });
+  }, []);
+
+  useEffect(() => {
+    registerHostToast(pushToast);
+    return () => registerHostToast(null);
+  }, [pushToast]);
+
+  useEffect(() => {
+    if (!toast) return;
+    const timer = window.setTimeout(() => setToast((curr) => (curr?.id === toast.id ? null : curr)), 4000);
+    return () => window.clearTimeout(timer);
+  }, [toast]);
+
   useEffect(() => { document.documentElement.classList.toggle('dark', dark); localStorage.setItem('wo-theme', dark ? 'dark' : 'light'); }, [dark]);
   useEffect(() => { setDrawerOpen(false); }, [route]);
   useEffect(() => {
-    const isReactRoute = route === '' || route === 'dashboard' || route === 'attention' || route === 'jobs' || route === 'jobs/new' || /^jobs\/\d+$/.test(route) || route === 'stores' || route.startsWith('stores/') || route === 'oil' || route.startsWith('oil/') || route === 'fuel' || route.startsWith('fuel/') || /^assets(?:\/\d+)?$/.test(route) || /^batteries(?:\/(?:asset\/)?\d+)?$/.test(route);
+    const isReactRoute = route === '' || route === 'dashboard' || route === 'attention' || route === 'jobs' || route === 'jobs/new' || /^jobs\/\d+$/.test(route) || route === 'stores' || route.startsWith('stores/') || route === 'oil' || route.startsWith('oil/') || route === 'fuel' || route.startsWith('fuel/') || /^assets(?:\/\d+)?$/.test(route) || /^batteries(?:\/(?:asset\/)?\d+)?$/.test(route) || isHydraulicRoute(route);
     if (!isReactRoute && route) window.location.replace(`/app/#/${route}${window.location.hash.includes('?') ? window.location.hash.slice(window.location.hash.indexOf('?')) : ''}`);
   }, [route]);
   useEffect(() => { const onKey = (event: KeyboardEvent) => { if (event.key === 'Escape') setDrawerOpen(false); }; window.addEventListener('keydown', onKey); return () => window.removeEventListener('keydown', onKey); }, []);
   if (loading) return <div className="grid min-h-screen place-items-center text-slate-500">Loading your WorkshopOne session…</div>;
   if (!me) return <main className="grid min-h-screen place-items-center bg-slate-100 p-5 dark:bg-slate-950"><section className="max-w-md rounded-2xl bg-white p-8 text-center shadow dark:bg-slate-900"><ShieldCheck className="mx-auto h-10 w-10 text-indigo-600"/><h1 className="mt-4 text-xl font-bold">WorkshopOne sign-in required</h1><p className="mt-2 text-sm text-slate-500">{error || 'Your shared session could not be read.'}</p><a className="mt-5 inline-block rounded-lg bg-indigo-600 px-4 py-2 text-white" href="/">Go to sign in</a></section></main>;
-  const items = nav.filter((item) => item.hash === 'fuel' ? role === 'admin' || me.caps?.some((cap) => cap.startsWith('fuel.')) : ['assets', 'batteries'].includes(item.hash) ? role === 'admin' || me.caps?.some((cap) => cap.startsWith(`${item.hash}.`)) : item.roles.includes(role));
-  const activeLabel = nav.find((item) => route === item.hash || route.startsWith(`${item.hash}/`))?.label || 'WorkshopOne';
-  const content = route === 'attention' ? <NeedsAttentionPage /> : route === 'jobs' || route === 'jobs/new' || /^jobs\/\d+$/.test(route) ? <JobCardsPage route={route} /> : route === 'stores' || route.startsWith('stores/') ? <StoresPage key={route} issueId={Number(/^stores\/issues\/(\d+)$/.exec(route)?.[1]) || undefined} /> : route === 'oil' || route.startsWith('oil/') ? <OilPage key={route} ledgerId={Number(/^oil\/ledger\/(\d+)$/.exec(route)?.[1]) || undefined} /> : route === 'fuel' || route.startsWith('fuel/') ? <FuelPage route={route} /> : /^assets(?:\/\d+)?$/.test(route) ? <AssetRegistryPage route={route} /> : /^batteries(?:\/(?:asset\/)?\d+)?$/.test(route) ? <BatteryPage route={route} /> : <HomeDashboardPage />;
+  const items = nav.filter((item) => {
+    if (item.hash === 'fuel') return role === 'admin' || Boolean(me.caps?.some((cap) => cap.startsWith('fuel.')));
+    if (item.hash === 'assets' || item.hash === 'batteries') return role === 'admin' || Boolean(me.caps?.some((cap) => cap.startsWith(`${item.hash}.`)));
+    if (item.hash === 'hydraulic' || item.hash.startsWith('hydraulic/')) {
+      return role === 'admin' || Boolean(me.caps?.some((cap) => cap.startsWith('hydraulic.'))) || item.roles.includes(role);
+    }
+    return item.roles.includes(role);
+  });
+  const activeLabel = isHydraulicInvoicesRoute(route)
+    ? 'Invoices'
+    : isHydraulicRoute(route)
+      ? 'Hydraulic Shop'
+      : nav.find((item) => route === item.hash || route.startsWith(`${item.hash}/`))?.label || 'WorkshopOne';
+  const content = route === 'attention'
+    ? <NeedsAttentionPage />
+    : route === 'jobs' || route === 'jobs/new' || /^jobs\/\d+$/.test(route)
+      ? <JobCardsPage route={route} />
+      : route === 'stores' || route.startsWith('stores/')
+        ? <StoresPage key={route} issueId={Number(/^stores\/issues\/(\d+)$/.exec(route)?.[1]) || undefined} />
+        : route === 'oil' || route.startsWith('oil/')
+          ? <OilPage key={route} ledgerId={Number(/^oil\/ledger\/(\d+)$/.exec(route)?.[1]) || undefined} />
+          : route === 'fuel' || route.startsWith('fuel/')
+            ? <FuelPage route={route} />
+            : /^assets(?:\/\d+)?$/.test(route)
+              ? <AssetRegistryPage route={route} />
+              : /^batteries(?:\/(?:asset\/)?\d+)?$/.test(route)
+                ? <BatteryPage route={route} />
+                : isHydraulicRoute(route)
+                  ? <HydraulicWorkspace route={route} onToast={pushToast} />
+                  : <HomeDashboardPage />;
   return <div className="min-h-screen bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
     {drawerOpen && <button aria-label="Close navigation" className="fixed inset-0 z-30 bg-slate-950/50 lg:hidden" onClick={() => setDrawerOpen(false)} />}
     <aside className={`fixed inset-y-0 left-0 z-40 flex w-72 flex-col border-r border-slate-200 bg-white transition-transform dark:border-slate-800 dark:bg-slate-900 lg:translate-x-0 ${drawerOpen ? 'translate-x-0' : '-translate-x-full'}`}>
       <div className="flex h-16 items-center justify-between border-b border-slate-200 px-5 dark:border-slate-800"><a href="/app/#/dashboard" className="font-bold tracking-tight">Workshop<span className="text-indigo-600">One</span></a><button className="rounded-lg p-2 lg:hidden" aria-label="Close drawer" onClick={() => setDrawerOpen(false)}><X className="h-5 w-5" /></button></div>
-      <nav aria-label="Main navigation" className="flex-1 space-y-1 overflow-y-auto p-3">{items.map((item) => { const IconComponent = item.icon; const active = route === item.hash || route.startsWith(`${item.hash}/`); return <a key={item.hash} href={`/app/#/${item.hash}`} aria-current={active ? 'page' : undefined} className={`flex items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-medium ${active ? 'bg-indigo-50 text-indigo-800 dark:bg-indigo-950 dark:text-indigo-200' : 'text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800'}`}><IconComponent className="h-4 w-4"/>{item.label}</a>; })}</nav>
+      <nav aria-label="Main navigation" className="flex-1 space-y-1 overflow-y-auto p-3">{items.map((item) => {
+        const IconComponent = item.icon;
+        const active = item.hash === 'hydraulic'
+          ? isHydraulicRoute(route) && !isHydraulicInvoicesRoute(route)
+          : item.hash === 'hydraulic/invoices'
+            ? isHydraulicInvoicesRoute(route)
+            : route === item.hash || route.startsWith(`${item.hash}/`);
+        return <a key={item.hash} href={`/app/#/${item.hash}`} aria-current={active ? 'page' : undefined} className={`flex items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-medium ${active ? 'bg-indigo-50 text-indigo-800 dark:bg-indigo-950 dark:text-indigo-200' : 'text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800'}`}><IconComponent className="h-4 w-4"/>{item.label}</a>;
+      })}</nav>
       <div className="border-t border-slate-200 p-4 text-xs text-slate-500 dark:border-slate-800"><div className="truncate font-semibold text-slate-700 dark:text-slate-200">{me.full_name || me.username}</div><div className="mt-1 capitalize">{role} workspace</div></div>
     </aside>
     <div className="lg:pl-72"><header className="sticky top-0 z-20 flex h-16 items-center gap-3 border-b border-slate-200 bg-white/95 px-4 backdrop-blur dark:border-slate-800 dark:bg-slate-900/95 sm:px-6"><button className="rounded-lg p-2 hover:bg-slate-100 dark:hover:bg-slate-800 lg:hidden" aria-label="Open navigation" aria-expanded={drawerOpen} onClick={() => setDrawerOpen(true)}><Menu className="h-5 w-5"/></button><div className="min-w-0 flex-1"><h1 className="truncate font-semibold">{activeLabel}</h1></div><button className="rounded-lg p-2 hover:bg-slate-100 dark:hover:bg-slate-800" aria-label={dark ? 'Switch to light theme' : 'Switch to dark theme'} onClick={() => setDark((value) => !value)}>{dark ? <Sun className="h-5 w-5"/> : <Moon className="h-5 w-5"/>}</button><button className="rounded-lg border border-slate-200 px-3 py-2 text-xs font-medium hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800" onClick={() => void signOut()}>Sign out</button></header>
       <main className="mx-auto max-w-[1600px] p-4 sm:p-6 lg:p-8">{content}</main>
     </div>
+    {toast && (
+      <div
+        role="status"
+        className={`fixed bottom-4 right-4 z-50 flex max-w-md items-center gap-3 rounded-xl border px-4 py-3 text-sm font-medium shadow-lg print:hidden ${
+          toast.kind === 'err'
+            ? 'border-red-200 bg-red-50 text-red-800 dark:border-red-900 dark:bg-red-950 dark:text-red-200'
+            : toast.kind === 'warn'
+              ? 'border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-900 dark:bg-amber-950 dark:text-amber-200'
+              : 'border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-900 dark:bg-emerald-950 dark:text-emerald-200'
+        }`}
+      >
+        <span className="flex-1">{toast.message}</span>
+        <button type="button" aria-label="Dismiss notification" className="opacity-70 hover:opacity-100" onClick={() => setToast(null)}>
+          <X className="h-4 w-4" />
+        </button>
+      </div>
+    )}
   </div>;
 };
 

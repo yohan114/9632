@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { apiRequest } from '../api/client';
 import { useAuth } from '../context/AuthContext';
 import { useHost } from '../context/HostContext';
@@ -120,7 +120,12 @@ function isWorkshopLabourDesc(desc: string): boolean {
   return /technical|crimp|weld|lathe/i.test(d) && !/weld(ed|ing)?\s*fitting/i.test(d) && !/fitting|rod|sundr/i.test(d);
 }
 
-export const InvoicesPage: React.FC = () => {
+interface InvoicesPageProps {
+  initialFilter?: string;
+  initialInvoiceId?: number;
+}
+
+export const InvoicesPage: React.FC<InvoicesPageProps> = ({ initialFilter, initialInvoiceId }) => {
   const { isManager, isAdmin, canWrite } = useAuth();
   const host = useHost();
 
@@ -128,8 +133,13 @@ export const InvoicesPage: React.FC = () => {
   const [invoices, setInvoices] = useState<Invoice[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
   const [search, setSearch] = useState<string>('');
-  const [statusFilter, setStatusFilter] = useState<string>('All');
+  const [statusFilter, setStatusFilter] = useState<string>(initialFilter || 'All');
   const [error, setError] = useState<string | null>(null);
+  const openedInvoiceRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    setStatusFilter(initialFilter || 'All');
+  }, [initialFilter]);
 
   // Bulk Print state
   const [selectedInvoiceIds, setSelectedInvoiceIds] = useState<number[]>([]);
@@ -893,7 +903,7 @@ export const InvoicesPage: React.FC = () => {
   };
 
   // View Invoice Details
-  const handleViewInvoice = async (invoiceId: number) => {
+  const handleViewInvoice = useCallback(async (invoiceId: number) => {
     setCompareData(null);
     try {
       const inv = await apiRequest<Invoice>(`/invoices/${invoiceId}`);
@@ -907,7 +917,21 @@ export const InvoicesPage: React.FC = () => {
     } catch (err: any) {
       notify(err.message || 'Could not fetch invoice details');
     }
-  };
+  }, [isManager, isAdmin]);
+
+  useEffect(() => {
+    const queryInvoiceId = Number(host.getQueryParam('invoiceId'));
+    const targetId = initialInvoiceId && initialInvoiceId > 0
+      ? initialInvoiceId
+      : (Number.isFinite(queryInvoiceId) && queryInvoiceId > 0 ? queryInvoiceId : null);
+    if (!targetId) {
+      openedInvoiceRef.current = null;
+      return;
+    }
+    if (openedInvoiceRef.current === targetId) return;
+    openedInvoiceRef.current = targetId;
+    void handleViewInvoice(targetId);
+  }, [initialInvoiceId, host, handleViewInvoice]);
 
   // Cancel invoice
   const handleCancelInvoice = async () => {

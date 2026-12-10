@@ -1,38 +1,29 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Search, Truck, Loader2, CheckCircle2 } from 'lucide-react';
+import type { EnsureHydraulicMachineResponse, HydraulicAssetSearchRow } from '@workshopone/shared-types';
 import { apiRequest } from '../api/client';
 import { Machine } from '../types/models';
 import { notify } from '../utils/notify';
 
-interface W1AssetRow {
-  id: number;
-  code: string;
-  registration?: string | null;
-  ec_code?: string | null;
-  brand?: string | null;
-  type?: string | null;
-  status?: string | null;
-}
-
 interface FleetVehiclePickerProps {
-  onPicked: (machine: Machine, asset: W1AssetRow) => void;
+  onPicked: (machine: Machine, asset: HydraulicAssetSearchRow) => void;
   placeholder?: string;
   compact?: boolean;
 }
 
 /**
- * Direct 1,464-vehicle WorkshopOne Fleet Picker inside Hydraulic forms.
- * Searching queries WorkshopOne's live `assets` register; picking a vehicle
- * transparently ensures a canonical linked record in Hydraulic `Machines`
+ * Direct WorkshopOne Fleet Picker inside Hydraulic forms.
+ * Searching queries WorkshopOne's live `assets` register and `asset_aliases`;
+ * picking a vehicle transparently ensures a canonical linked record in Hydraulic `Machines`
  * (never creating duplicate assets in WorkshopOne).
  */
 export const FleetVehiclePicker: React.FC<FleetVehiclePickerProps> = ({
   onPicked,
-  placeholder = 'Search all WorkshopOne fleet vehicles (e.g. HEX-18, VR-64, ZA-7092)...',
+  placeholder = 'Search fleet vehicles by code, reg, E&C, or alias (e.g. HEX-18, VR-64)...',
   compact = false,
 }) => {
   const [query, setQuery] = useState('');
-  const [results, setResults] = useState<W1AssetRow[]>([]);
+  const [results, setResults] = useState<HydraulicAssetSearchRow[]>([]);
   const [open, setOpen] = useState(false);
   const [searching, setSearching] = useState(false);
   const [linkingId, setLinkingId] = useState<number | null>(null);
@@ -58,7 +49,7 @@ export const FleetVehiclePicker: React.FC<FleetVehiclePickerProps> = ({
     let active = true;
     setSearching(true);
     const t = setTimeout(() => {
-      apiRequest<W1AssetRow[]>(`/w1-assets/search?limit=15&q=${encodeURIComponent(trimmed)}`)
+      apiRequest<HydraulicAssetSearchRow[]>(`/w1-assets/search?limit=15&q=${encodeURIComponent(trimmed)}`)
         .then((rows) => {
           if (active) setResults(Array.isArray(rows) ? rows : []);
         })
@@ -75,10 +66,10 @@ export const FleetVehiclePicker: React.FC<FleetVehiclePickerProps> = ({
     };
   }, [query, open]);
 
-  const handleSelect = async (asset: W1AssetRow) => {
+  const handleSelect = async (asset: HydraulicAssetSearchRow) => {
     setLinkingId(asset.id);
     try {
-      const res = await apiRequest<{ ok: boolean; machine: Machine; created: boolean }>(
+      const res = await apiRequest<EnsureHydraulicMachineResponse>(
         '/machines/ensure-for-w1-asset',
         {
           method: 'POST',
@@ -86,7 +77,7 @@ export const FleetVehiclePicker: React.FC<FleetVehiclePickerProps> = ({
         }
       );
       if (res && res.machine) {
-        onPicked(res.machine, asset);
+        onPicked(res.machine as Machine, asset);
         notify(
           res.created
             ? `Linked fleet vehicle ${asset.code} to Hydraulic Hose Shop`
@@ -97,8 +88,8 @@ export const FleetVehiclePicker: React.FC<FleetVehiclePickerProps> = ({
         setResults([]);
         setOpen(false);
       }
-    } catch (err: any) {
-      notify(err.message || 'Could not select fleet vehicle', 'err');
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : 'Could not select fleet vehicle', 'err');
     } finally {
       setLinkingId(null);
     }
@@ -151,6 +142,11 @@ export const FleetVehiclePicker: React.FC<FleetVehiclePickerProps> = ({
                     {asset.ec_code && (
                       <span className="text-[10px] px-1.5 py-0.2 rounded bg-slate-100 text-slate-600">
                         {asset.ec_code}
+                      </span>
+                    )}
+                    {asset.matched_alias && (
+                      <span className="text-[10px] px-1.5 py-0.2 rounded bg-amber-50 text-amber-700 border border-amber-200">
+                        Alias: {asset.matched_alias}
                       </span>
                     )}
                   </div>

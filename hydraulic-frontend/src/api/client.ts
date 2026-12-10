@@ -5,9 +5,9 @@ export const HYDRAULIC_API_BASE = '/api/hydraulic';
 
 export class ApiError extends Error {
   status: number;
-  data: any;
+  data: unknown;
 
-  constructor(message: string, status: number, data?: any) {
+  constructor(message: string, status: number, data: unknown = null) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
@@ -22,7 +22,7 @@ export function hydraulicApiUrl(path: string): string {
   return `${HYDRAULIC_API_BASE}/${path}`;
 }
 
-export async function apiRequest<T = any>(
+export async function apiRequest<T = unknown>(
   path: string,
   options: RequestInit = {}
 ): Promise<T> {
@@ -43,7 +43,7 @@ export async function apiRequest<T = any>(
     return {} as T;
   }
 
-  let data: any = null;
+  let data: unknown = null;
   const contentType = response.headers.get('content-type') || '';
   if (contentType.includes('application/json')) {
     data = await response.json();
@@ -55,7 +55,10 @@ export async function apiRequest<T = any>(
     if (response.status === 401 && typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('auth:revoked', { detail: data }));
     }
-    const errorMsg = (data && data.error) || response.statusText || 'Request failed';
+    const errorMsg =
+      (typeof data === 'object' && data !== null && 'error' in data && typeof data.error === 'string' && data.error) ||
+      response.statusText ||
+      'Request failed';
     throw new ApiError(errorMsg, response.status, data);
   }
 

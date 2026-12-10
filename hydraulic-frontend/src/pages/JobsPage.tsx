@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { apiRequest } from '../api/client';
 import { useAuth } from '../context/AuthContext';
 import { useHost } from '../context/HostContext';
@@ -30,9 +30,14 @@ import {
   ShieldCheck
 } from 'lucide-react';
 
-export const JobsPage: React.FC = () => {
+interface JobsPageProps {
+  initialJobId?: number;
+}
+
+export const JobsPage: React.FC<JobsPageProps> = ({ initialJobId }) => {
   const { isManager, isAdmin, canWrite } = useAuth();
   const host = useHost();
+  const openedJobRef = useRef<number | null>(null);
 
   // Active Tab: 'jobs' | 'quotes' | 'labour' (synced with hash ?tab= query parameter)
   const getInitialTab = (): 'jobs' | 'quotes' | 'labour' => {
@@ -236,7 +241,7 @@ export const JobsPage: React.FC = () => {
   };
 
   // Open Existing Job Modal
-  const handleOpenJob = async (id: number) => {
+  const handleOpenJob = useCallback(async (id: number) => {
     try {
       const j = await apiRequest<JobCard>(`/jobs/${id}`);
       setSelectedJob(j);
@@ -269,7 +274,21 @@ export const JobsPage: React.FC = () => {
     } catch (err: any) {
       notify(err.message || 'Could not load job details');
     }
-  };
+  }, []);
+
+  useEffect(() => {
+    const queryJobId = Number(host.getQueryParam('jobId'));
+    const targetId = initialJobId && initialJobId > 0
+      ? initialJobId
+      : (Number.isFinite(queryJobId) && queryJobId > 0 ? queryJobId : null);
+    if (!targetId) {
+      openedJobRef.current = null;
+      return;
+    }
+    if (openedJobRef.current === targetId) return;
+    openedJobRef.current = targetId;
+    void handleOpenJob(targetId);
+  }, [initialJobId, host, handleOpenJob]);
 
   // Add Item Line
   const handleAddJobLine = () => {
@@ -336,7 +355,7 @@ export const JobsPage: React.FC = () => {
         });
         notify('Job updated successfully');
       } else {
-        const res = await apiRequest('/jobs', {
+        const res = await apiRequest<{ jobNo: string; jobId?: number }>('/jobs', {
           method: 'POST',
           body: JSON.stringify(payload),
         });
@@ -390,11 +409,11 @@ export const JobsPage: React.FC = () => {
   const handleInvoiceJob = async () => {
     if (!jobId) return;
     try {
-      const p = await apiRequest(`/jobs/${jobId}/invoice-payload`);
+      const p = await apiRequest<{ jobNo: string; billedToName: string; billedToAddress?: string; items: unknown[] }>(`/jobs/${jobId}/invoice-payload`);
       if (!window.confirm(`Invoice Job ${p.jobNo} for ${p.billedToName}?\nGrand Total will be finalized and inventory deducted immediately.`)) {
         return;
       }
-      const invRes = await apiRequest('/invoices/finalize', {
+      const invRes = await apiRequest<{ invoiceId: number; invoiceNo: string }>('/invoices/finalize', {
         method: 'POST',
         body: JSON.stringify({
           billedToName: p.billedToName,
@@ -419,7 +438,7 @@ export const JobsPage: React.FC = () => {
   const handleConvertQuote = async (quoteId: number) => {
     if (!window.confirm('Convert this quotation into an active workshop Job Card?')) return;
     try {
-      const res = await apiRequest(`/quotations/${quoteId}/convert`, {
+      const res = await apiRequest<{ jobNo: string; jobId?: number }>(`/quotations/${quoteId}/convert`, {
         method: 'POST',
         body: JSON.stringify({}),
       });

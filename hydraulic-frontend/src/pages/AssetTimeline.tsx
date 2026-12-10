@@ -16,6 +16,7 @@ function entryLink(entry: AssetTimelineEntry) {
     case 'oil': return `#/oil/ledger/${id}`;
     case 'fuel': return `#/fuel/issues/${id}`;
     case 'battery': return entry.battery_id ? `#/batteries/${entry.battery_id}` : undefined;
+    case 'hydraulic': return `#/hydraulic/invoices/${id}`;
     default: return undefined;
   }
 }

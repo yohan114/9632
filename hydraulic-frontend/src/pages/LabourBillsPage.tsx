@@ -355,7 +355,14 @@ export const LabourBillsPage: React.FC = () => {
   const handleTriggerCheck = async () => {
     setActionLoading(true);
     try {
-      const res = await apiRequest('/labour-bills/check-now', {
+      const res = await apiRequest<{
+        created?: boolean;
+        billNo?: string;
+        billId?: number;
+        jobCount?: number;
+        totalAmount?: number;
+        reason?: string;
+      }>('/labour-bills/check-now', {
         method: 'POST',
         body: JSON.stringify({}),
       });
