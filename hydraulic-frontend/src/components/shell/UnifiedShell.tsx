@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Activity, AlertTriangle, Boxes, BriefcaseBusiness, ClipboardList, Droplets, FileText, Fuel, Gauge, Home, Menu, Moon, Settings, ShieldCheck, Sun, Users, Wrench, X } from 'lucide-react';
+import { Activity, AlertTriangle, BarChart3, Boxes, BriefcaseBusiness, ClipboardList, Clock, Droplets, FileText, Fuel, Gauge, Home, MapPin, Menu, Moon, Settings, ShieldCheck, Sun, Users, Wrench, X } from 'lucide-react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { HomeDashboardPage } from '../../pages/HomeDashboardPage';
 import { NeedsAttentionPage } from '../../pages/NeedsAttentionPage';
@@ -9,6 +9,10 @@ import { OilPage } from '../../pages/OilPage';
 import { AssetRegistryPage } from '../../pages/AssetRegistryPage';
 import { BatteryPage } from '../../pages/BatteryPage';
 import { FuelPage } from '../../pages/FuelPage';
+import { AdminPage } from '../../pages/AdminPage';
+import { AttendancePage } from '../../pages/AttendancePage';
+import { MechanicsKpiPage } from '../../pages/MechanicsKpiPage';
+import { FieldPage } from '../../pages/FieldPage';
 import { HydraulicWorkspace } from '../hydraulic/HydraulicWorkspace';
 import { registerHostToast, type NotifyKind } from '../../utils/notify';
 import { UnifiedAuthProvider, useUnifiedAuth, type ShellRole } from './UnifiedAuthContext';
@@ -22,6 +26,9 @@ const nav: NavigationItem[] = [
   { label: 'Needs Attention', hash: 'attention', icon: AlertTriangle, roles: ['admin', 'ops', 'transport', 'asst', 'store', 'viewer'] },
   { label: 'Job Cards', hash: 'jobs', icon: Wrench, roles: ['admin', 'ops', 'transport', 'asst', 'mech', 'viewer'] },
   { label: 'Job Requests', hash: 'jobrequests', icon: ClipboardList, roles: ['admin', 'ops', 'transport', 'asst', 'mech'] },
+  { label: 'Field Operations', hash: 'field', icon: MapPin, roles: ['admin', 'ops', 'transport', 'asst', 'mech', 'viewer'] },
+  { label: 'Attendance', hash: 'attendance', icon: Clock, roles: ['admin', 'ops', 'mech', 'asst', 'viewer'] },
+  { label: 'Mechanics KPIs', hash: 'mechanics-kpi', icon: BarChart3, roles: ['admin', 'ops', 'viewer'] },
   { label: 'Stores', hash: 'stores', icon: Boxes, roles: ['admin', 'store', 'asst', 'ops', 'viewer'] },
   { label: 'Oil & Lubricants', hash: 'oil', icon: Droplets, roles: ['admin', 'ops', 'store', 'mech', 'viewer'] },
   { label: 'Fuel', hash: 'fuel', icon: Fuel, roles: ['admin', 'transport', 'ops', 'store', 'viewer'] },
@@ -30,8 +37,8 @@ const nav: NavigationItem[] = [
   { label: 'Reports', hash: 'reports', icon: Activity, roles: ['admin', 'ops', 'transport', 'viewer'] },
   { label: 'Hydraulic Shop', hash: 'hydraulic', icon: BriefcaseBusiness, roles: ['admin', 'ops', 'store', 'viewer'] },
   { label: 'Invoices', hash: 'hydraulic/invoices', icon: FileText, roles: ['admin', 'ops', 'viewer'] },
-  { label: 'Access Control', hash: 'access', icon: Users, roles: ['admin'] },
-  { label: 'Settings', hash: 'settings', icon: Settings, roles: ['admin'] },
+  { label: 'Access Control', hash: 'admin/users', icon: Users, roles: ['admin'] },
+  { label: 'Settings', hash: 'admin/system', icon: Settings, roles: ['admin'] },
 ];
 
 interface ShellToast {
@@ -46,6 +53,10 @@ function isHydraulicInvoicesRoute(route: string): boolean {
 
 function isHydraulicRoute(route: string): boolean {
   return route === 'hydraulic' || route.startsWith('hydraulic/') || route.startsWith('hydraulic-');
+}
+
+function isAdminRoute(route: string): boolean {
+  return route === 'admin' || route.startsWith('admin/') || route === 'access' || route === 'settings' || route === 'users';
 }
 
 function routeFromHash(): string {
@@ -83,7 +94,7 @@ const ShellBody: React.FC = () => {
   useEffect(() => { document.documentElement.classList.toggle('dark', dark); localStorage.setItem('wo-theme', dark ? 'dark' : 'light'); }, [dark]);
   useEffect(() => { setDrawerOpen(false); }, [route]);
   useEffect(() => {
-    const isReactRoute = route === '' || route === 'dashboard' || route === 'attention' || route === 'jobs' || route === 'jobs/new' || /^jobs\/\d+$/.test(route) || route === 'stores' || route.startsWith('stores/') || route === 'oil' || route.startsWith('oil/') || route === 'fuel' || route.startsWith('fuel/') || /^assets(?:\/\d+)?$/.test(route) || /^batteries(?:\/(?:asset\/)?\d+)?$/.test(route) || isHydraulicRoute(route);
+    const isReactRoute = route === '' || route === 'dashboard' || route === 'attention' || route === 'jobs' || route === 'jobs/new' || /^jobs\/\d+$/.test(route) || route === 'stores' || route.startsWith('stores/') || route === 'oil' || route.startsWith('oil/') || route === 'fuel' || route.startsWith('fuel/') || /^assets(?:\/\d+)?$/.test(route) || /^batteries(?:\/(?:asset\/)?\d+)?$/.test(route) || route === 'attendance' || route === 'mechanics-kpi' || route === 'mechanicskpi' || route === 'field' || isAdminRoute(route) || isHydraulicRoute(route);
     if (!isReactRoute && route) window.location.replace(`/app/#/${route}${window.location.hash.includes('?') ? window.location.hash.slice(window.location.hash.indexOf('?')) : ''}`);
   }, [route]);
   useEffect(() => { const onKey = (event: KeyboardEvent) => { if (event.key === 'Escape') setDrawerOpen(false); }; window.addEventListener('keydown', onKey); return () => window.removeEventListener('keydown', onKey); }, []);
@@ -95,13 +106,24 @@ const ShellBody: React.FC = () => {
     if (item.hash === 'hydraulic' || item.hash.startsWith('hydraulic/')) {
       return role === 'admin' || Boolean(me.caps?.some((cap) => cap.startsWith('hydraulic.'))) || item.roles.includes(role);
     }
+    if (item.hash === 'attendance') return role === 'admin' || Boolean(me.caps?.some((cap) => cap.startsWith('dailywork.') || cap.startsWith('attendance.'))) || item.roles.includes(role);
+    if (item.hash === 'mechanics-kpi') return role === 'admin' || Boolean(me.caps?.some((cap) => cap.startsWith('dailywork.') || cap.startsWith('reports.') || cap.startsWith('mechanics.'))) || item.roles.includes(role);
+    if (item.hash === 'field') return role === 'admin' || Boolean(me.caps?.some((cap) => cap.startsWith('field.') || cap.startsWith('jobs.'))) || item.roles.includes(role);
+    if (item.hash === 'admin/users') return role === 'admin' || Boolean(me.caps?.some((cap) => cap === 'users.manage' || cap === 'access.manage' || cap === 'audit.logs.view'));
+    if (item.hash === 'admin/system') return role === 'admin' || Boolean(me.caps?.some((cap) => cap === 'workshops.manage' || cap === 'system.status' || cap === 'access.manage'));
     return item.roles.includes(role);
   });
   const activeLabel = isHydraulicInvoicesRoute(route)
     ? 'Invoices'
     : isHydraulicRoute(route)
       ? 'Hydraulic Shop'
-      : nav.find((item) => route === item.hash || route.startsWith(`${item.hash}/`))?.label || 'WorkshopOne';
+      : route === 'admin/system' || route === 'settings'
+        ? 'Settings'
+        : isAdminRoute(route)
+          ? 'Access Control'
+          : route === 'mechanicskpi'
+            ? 'Mechanics KPIs'
+            : nav.find((item) => route === item.hash || route.startsWith(`${item.hash}/`))?.label || 'WorkshopOne';
   const content = route === 'attention'
     ? <NeedsAttentionPage />
     : route === 'jobs' || route === 'jobs/new' || /^jobs\/\d+$/.test(route)
@@ -116,9 +138,17 @@ const ShellBody: React.FC = () => {
               ? <AssetRegistryPage route={route} />
               : /^batteries(?:\/(?:asset\/)?\d+)?$/.test(route)
                 ? <BatteryPage route={route} />
-                : isHydraulicRoute(route)
-                  ? <HydraulicWorkspace route={route} onToast={pushToast} />
-                  : <HomeDashboardPage />;
+                : route === 'attendance'
+                  ? <AttendancePage />
+                  : route === 'mechanics-kpi' || route === 'mechanicskpi'
+                    ? <MechanicsKpiPage />
+                    : route === 'field'
+                      ? <FieldPage />
+                      : isAdminRoute(route)
+                        ? <AdminPage route={route} />
+                        : isHydraulicRoute(route)
+                          ? <HydraulicWorkspace route={route} onToast={pushToast} />
+                          : <HomeDashboardPage />;
   return <div className="min-h-screen bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
     {drawerOpen && <button aria-label="Close navigation" className="fixed inset-0 z-30 bg-slate-950/50 lg:hidden" onClick={() => setDrawerOpen(false)} />}
     <aside className={`fixed inset-y-0 left-0 z-40 flex w-72 flex-col border-r border-slate-200 bg-white transition-transform dark:border-slate-800 dark:bg-slate-900 lg:translate-x-0 ${drawerOpen ? 'translate-x-0' : '-translate-x-full'}`}>
@@ -129,7 +159,13 @@ const ShellBody: React.FC = () => {
           ? isHydraulicRoute(route) && !isHydraulicInvoicesRoute(route)
           : item.hash === 'hydraulic/invoices'
             ? isHydraulicInvoicesRoute(route)
-            : route === item.hash || route.startsWith(`${item.hash}/`);
+            : item.hash === 'admin/users'
+              ? isAdminRoute(route) && route !== 'admin/system' && route !== 'settings'
+              : item.hash === 'admin/system'
+                ? route === 'admin/system' || route === 'settings'
+                : item.hash === 'mechanics-kpi'
+                  ? route === 'mechanics-kpi' || route === 'mechanicskpi'
+                  : route === item.hash || route.startsWith(`${item.hash}/`);
         return <a key={item.hash} href={`/app/#/${item.hash}`} aria-current={active ? 'page' : undefined} className={`flex items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-medium ${active ? 'bg-indigo-50 text-indigo-800 dark:bg-indigo-950 dark:text-indigo-200' : 'text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800'}`}><IconComponent className="h-4 w-4"/>{item.label}</a>;
       })}</nav>
       <div className="border-t border-slate-200 p-4 text-xs text-slate-500 dark:border-slate-800"><div className="truncate font-semibold text-slate-700 dark:text-slate-200">{me.full_name || me.username}</div><div className="mt-1 capitalize">{role} workspace</div></div>
