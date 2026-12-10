@@ -545,6 +545,10 @@ const sendIndex = (res) => {
 };
 app.get('/app', (_req, res) => sendUnifiedShell(res));
 app.get('/app/', (_req, res) => sendUnifiedShell(res));
+app.get('/app/*', (_req, res) => sendUnifiedShell(res));
+app.get('/legacy', (_req, res) => sendIndex(res));
+app.get('/legacy/', (_req, res) => sendIndex(res));
+app.get('/legacy/*', (_req, res) => sendIndex(res));
 app.get('/', (_req, res) => sendIndex(res));
 app.use(express.static(publicDir, { index: false }));
 app.get('*', (req, res, next) => {

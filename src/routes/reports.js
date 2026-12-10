@@ -161,7 +161,8 @@ router.get('/dashboard', asyncHandler((req, res) => {
 }));
 
 // Consolidated project cost rollup across all projects
-router.get('/cost/by-project', requireModule('reports'), asyncHandler((req, res) => {
+router.get('/cost/by-project', requireModule('reports'), asyncHandler((req, res, next) => {
+  if (req.query.format === 'xlsx') return next();
   res.json(costing.projectsCostSummary({ ws: reportWs(req) }));
 }));
 

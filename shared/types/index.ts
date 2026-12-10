@@ -8,3 +8,4 @@ export * from './fuel';
 export * from './assets';
 export * from './hydraulic';
 export * from './admin';
+export * from './reports';
