@@ -8,6 +8,7 @@ const audit = require('../lib/audit');
 const aliases = require('../lib/aliases');
 const intelligence = require('../lib/intelligence');
 const scope = require('../lib/scope');
+const batteryIdempotency = require('../lib/battery_idempotency');
 
 const router = express.Router();
 
@@ -58,6 +59,7 @@ const photosOf = (batteryId) => unitPhotos.list('battery', batteryId);
 router.get('/', asyncHandler((req, res) => {
   const clauses = [];
   const params = [];
+  if (req.query.asset_id) { clauses.push('b.current_asset_id = ?'); params.push(toInt(req.query.asset_id)); }
   if (req.query.state) { clauses.push('b.state = ?'); params.push(req.query.state); }
   if (req.query.q) { clauses.push('(b.serial_no LIKE ? OR b.brand LIKE ?)'); params.push('%' + req.query.q + '%', '%' + req.query.q + '%'); }
   { const own = scope.storeFilter(req.user, 'b.store_id'); if (own.sql) { clauses.push(own.sql); params.push(...own.params); } }
@@ -73,7 +75,7 @@ router.get('/', asyncHandler((req, res) => {
                   FROM batteries b LEFT JOIN assets a ON a.id = b.current_asset_id ${where} ORDER BY b.serial_no`, ...params));
 }));
 
-router.post('/', requireCap('batteries.register'), asyncHandler((req, res) => {
+router.post('/', requireCap('batteries.register'), batteryIdempotency('create'), asyncHandler((req, res) => {
   const b = req.body;
   require_(b, ['serial_no']);
   if (get('SELECT id FROM batteries WHERE serial_no = ?', b.serial_no)) return res.status(409).json({ error: 'Serial already exists' });
@@ -184,7 +186,7 @@ router.patch('/:id/photo', requireCap('batteries.photos'), asyncHandler((req, re
   res.json(get('SELECT * FROM batteries WHERE id = ?', id));
 }));
 
-router.post('/:id/event', requireCap('batteries.event'), asyncHandler((req, res) => {
+router.post('/:id/event', requireCap('batteries.event'), batteryIdempotency('event'), asyncHandler((req, res) => {
   const id = toInt(req.params.id);
   const battery = get('SELECT * FROM batteries WHERE id = ?', id);
   if (!battery) return res.status(404).json({ error: 'Battery not found' });
@@ -231,6 +233,47 @@ router.post('/:id/event', requireCap('batteries.event'), asyncHandler((req, res)
     battery: get('SELECT * FROM batteries WHERE id = ?', id),
     event: get('SELECT * FROM battery_events WHERE id = ?', result),
   });
+}));
+
+router.post('/:id/link', requireCap('batteries.event'), batteryIdempotency('link'), asyncHandler((req, res) => {
+  const id = toInt(req.params.id);
+  const battery = get('SELECT * FROM batteries WHERE id = ?', id);
+  if (!battery) return res.status(404).json({ error: 'Battery not found' });
+  const mtnRef = String(req.body.mtn_ref || '').trim();
+  if (!mtnRef) return res.status(400).json({ error: 'MTN reference is required' });
+  const info = run(`INSERT INTO battery_events (battery_id, event_type, from_asset_id, mtn_ref, reason, user_id, event_date)
+    VALUES (?, 'mtn_link', ?, ?, 'Linked to Material Transfer Note', ?, ?)`, id, battery.current_asset_id || null, mtnRef, req.user.id, new Date().toISOString().slice(0, 10));
+  audit.record({ userId: req.user.id, entity: 'battery', entityId: id, action: 'mtn_link', after: { mtn_ref: mtnRef } });
+  res.status(201).json(get('SELECT * FROM battery_events WHERE id = ?', info.lastInsertRowid));
+}));
+
+router.post('/:id/swap', requireCap('batteries.event'), batteryIdempotency('swap'), asyncHandler((req, res) => {
+  const outgoingId = toInt(req.params.id);
+  const incomingId = toInt(req.body.incoming_id);
+  const outgoing = get('SELECT * FROM batteries WHERE id = ?', outgoingId);
+  const incoming = get('SELECT * FROM batteries WHERE id = ?', incomingId);
+  if (!outgoing || !incoming) return res.status(404).json({ error: 'Battery not found' });
+  if (outgoing.state !== 'installed' || !outgoing.current_asset_id || incoming.state !== 'in_store' || incoming.current_asset_id) {
+    return res.status(409).json({ error: 'Swap requires an installed battery and an uninstalled replacement in store' });
+  }
+  const assetId = outgoing.current_asset_id;
+  const reason = String(req.body.reason || 'Battery replacement').trim();
+  const mtnRef = String(req.body.mtn_ref || '').trim() || null;
+  const date = String(req.body.event_date || new Date().toISOString().slice(0, 10)).slice(0, 10);
+  const result = tx(() => {
+    const outType = req.body.scrap === true ? 'decommission' : 'return';
+    const oldEvent = run(`INSERT INTO battery_events (battery_id, event_type, from_asset_id, reason, mtn_ref, user_id, event_date)
+      VALUES (?, ?, ?, ?, ?, ?, ?)`, outgoingId, outType, assetId, reason, mtnRef, req.user.id, date);
+    const newEvent = run(`INSERT INTO battery_events (battery_id, event_type, to_asset_id, reason, mtn_ref, user_id, event_date)
+      VALUES (?, 'install', ?, ?, ?, ?, ?)`, incomingId, assetId, reason, mtnRef, req.user.id, date);
+    run('UPDATE batteries SET current_asset_id = NULL, state = ? WHERE id = ?', req.body.scrap === true ? 'decommissioned' : 'in_store', outgoingId);
+    run("UPDATE batteries SET current_asset_id = ?, state = 'installed' WHERE id = ?", assetId, incomingId);
+    return { oldEvent: oldEvent.lastInsertRowid, newEvent: newEvent.lastInsertRowid };
+  });
+  audit.record({ userId: req.user.id, entity: 'battery', entityId: incomingId, action: 'swap', after: { outgoingId, incomingId, assetId } });
+  res.status(201).json({ outgoing_id: outgoingId, incoming_id: incomingId, asset_id: assetId,
+    outgoing_event: get('SELECT * FROM battery_events WHERE id = ?', result.oldEvent),
+    incoming_event: get('SELECT * FROM battery_events WHERE id = ?', result.newEvent) });
 }));
 
 module.exports = router;

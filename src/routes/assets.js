@@ -8,6 +8,7 @@ const { asyncHandler, require_, toInt, toNum } = require('../lib/http');
 const audit = require('../lib/audit');
 const aliases = require('../lib/aliases');
 const assetMerge = require('../lib/asset_merge');
+const chainPipeline = require('../lib/chain_pipeline');
 const { sendXlsx } = require('../lib/export');
 
 const router = express.Router();
@@ -255,6 +256,17 @@ router.patch('/:id/triage', requireCap('assets.edit'), asyncHandler((req, res) =
   res.json(updated);
 }));
 
+router.get('/:id/timeline', requireCap('assets.view'), asyncHandler((req, res) => {
+  const id = toInt(req.params.id);
+  const asset = get('SELECT current_project_id, home_project_id FROM assets WHERE id = ?', id);
+  const user = req.user;
+  if (!asset || (!user.isAllSitesMode && user.activeProjectId &&
+    ![asset.current_project_id, asset.home_project_id].includes(user.activeProjectId))) {
+    return res.status(404).json({ error: 'Asset not found' });
+  }
+  res.json(require('../lib/asset_timeline')(id, user));
+}));
+
 router.get('/:id', requireCap('assets.view'), asyncHandler((req, res) => {
   const id = toInt(req.params.id);
   const asset = get('SELECT * FROM assets WHERE id = ?', id);
@@ -444,7 +456,7 @@ router.get('/:id', requireCap('assets.view'), asyncHandler((req, res) => {
     place, moves: ops.history(id) });
 }));
 
-router.post('/', requireCap('assets.create'), asyncHandler((req, res) => {
+router.post('/', requireCap('assets.create'), chainPipeline.idempotencyGuard('asset_create'), asyncHandler((req, res) => {
   const b = { ...(req.body || {}) };
   require_(b, ['code']);
   const code = String(b.code).trim();

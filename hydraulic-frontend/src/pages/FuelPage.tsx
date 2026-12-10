@@ -180,7 +180,7 @@ function IssueForm() {
   return <section className={panel}>
     <h2 className="text-lg font-semibold">Record vehicle fuel issue</h2>
     <AssetPicker onSelect={(selected) => { setAsset(selected); setRequestId(''); setReading(''); }} />
-    {asset && <p className="text-sm">Selected asset <strong>{asset.code}</strong></p>}
+    {asset && <p className="text-sm">Selected asset <a className="font-semibold underline" href={`#/assets/${asset.id}`}>{asset.code}</a></p>}
     <Feedback query={requests} />
     <Feedback query={meter} />
     {meter.data?.previous && <p className="text-sm">Previous reading {meter.data.previous.value} {meter.data.asset?.meter_type} ({meter.data.previous.reading_date.slice(0, 10)})</p>}
@@ -283,7 +283,7 @@ function Ledger() {
       {ledger.data && <>
         <DataTable headers={['Issue', 'Date', 'Asset', 'Tank / site', 'Fuel', 'Litres', 'Cost', 'Meter', 'Status', 'Action']}
           rows={ledger.data.rows.map((issue) => ({ key: issue.id, cells: [issue.issue_no, issue.issue_date.slice(0, 10),
-            issue.asset_display ?? issue.asset_code, [issue.tank_name, issue.project_name].filter(Boolean).join(' / ') || null, issue.fuel_type,
+            issue.asset_id ? <a className="underline" href={`#/assets/${issue.asset_id}`}>{issue.asset_display ?? issue.asset_code}</a> : issue.asset_display ?? issue.asset_code, [issue.tank_name, issue.project_name].filter(Boolean).join(' / ') || null, issue.fuel_type,
             litres(issue.litres), money(issue.total_cost_cents), issue.meter_faulty ? 'Faulty' : issue.meter_reading == null ? '—' : `${issue.meter_reading} ${issue.meter_type}`,
             issue.is_voided || issue.voided ? 'Voided' : issue.cross_check_status || 'Issued',
             !(issue.is_voided || issue.voided) && can('fuel.correction.request', 'fuel.issue', 'fuel.correct') &&
@@ -414,6 +414,23 @@ function TransportAccounting() {
   </section>;
 }
 
+function FuelIssueDetail({ issueId }: { issueId: string }) {
+  const query = useFuelQuery<{ issue: FuelIssue }>(`issues/${id(issueId)}`);
+  const can = useCanFuel();
+  const issue = query.data?.issue;
+  return <div className="space-y-4">
+    <a href="#/fuel/ledger" className="underline">Fuel ledger</a>
+    <Feedback query={query} />
+    {issue && <section className={panel}>
+      <h2 className="text-lg font-semibold">{issue.issue_no}</h2>
+      <p>{issue.issue_date} ? {litres(issue.litres)} ? {money(issue.total_cost_cents)}</p>
+      {issue.asset_id ? <a className="underline" href={`#/assets/${issue.asset_id}`}>{issue.asset_code}</a> : <p>{issue.asset_code}</p>}
+      <p>{issue.tank_name ?? issue.fuel_type} ? Meter {issue.meter_reading ?? '?'} {issue.meter_type}</p>
+    </section>}
+    {issue && !issue.is_voided && !issue.voided && can('fuel.correction.request', 'fuel.issue', 'fuel.correct') && <CorrectionForm issue={issue} />}
+  </div>;
+}
+
 export function FuelPage({ route }: { route: string }) {
   const can = useCanFuel();
   const tabs = [
@@ -427,11 +444,12 @@ export function FuelPage({ route }: { route: string }) {
   ].filter((tab) => tab.visible);
   const active = tabs.find((tab) => tab.path === route) ?? (route === 'fuel' ? tabs[0] : undefined);
   const View = active?.component;
+  const issueId = /^fuel\/issues\/([\w-]+)$/.exec(route)?.[1];
   return <div className="space-y-4">
     <nav aria-label="Fuel navigation" className="flex flex-wrap gap-2">
       {tabs.map((tab) => <a key={tab.path} href={`#/${tab.path}`} aria-current={tab === active ? 'page' : undefined}
         className={tab === active ? button : 'rounded-lg border border-slate-300 px-3 py-2 text-sm dark:border-slate-700'}>{tab.label}</a>)}
     </nav>
-    {View ? <View /> : <p className={panel}>This Fuel view is unavailable for your account.</p>}
+    {issueId ? <FuelIssueDetail key={issueId} issueId={issueId} /> : View ? <View /> : <p className={panel}>This Fuel view is unavailable for your account.</p>}
   </div>;
 }

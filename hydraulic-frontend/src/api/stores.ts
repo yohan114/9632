@@ -13,7 +13,10 @@ export function useMrn(id: number) { return useQuery({ queryKey: storeKeys.mrnDe
 export interface AwaitingGrnLine { id: number; description: string; qty: number; qty_received: number; category: string | null; mrn_id: number; mrn_no: string; req_date: string; purchase_source: string | null; asset_code: string | null; unit?: string }
 export function useAwaitingGrn(q: string) { return useQuery({ queryKey: ['stores', 'awaiting-grn', q], queryFn: () => workshopRequest<AwaitingGrnLine[]>(`/api/stores/awaiting-grn?${new URLSearchParams({ q, limit: '200' })}`) }); }
 export function useGrns(q: string) { return useQuery({ queryKey: storeKeys.grn({ q }), queryFn: () => workshopRequest<GrnRecord[]>(`/api/stores/grn?${new URLSearchParams({ q, limit: '200' })}`) }); }
-export function useIssues(q: string) { return useQuery({ queryKey: storeKeys.issues({ q }), queryFn: () => workshopRequest<IssueRecord[]>(`/api/stores/issues?${new URLSearchParams({ q, limit: '200' })}`) }); }
+export function useIssues(q: string, id?: number) {
+  const params = new URLSearchParams(id ? { id: String(id) } : { q, limit: '200' });
+  return useQuery({ queryKey: storeKeys.issues({ q, id }), queryFn: () => workshopRequest<IssueRecord[]>(`/api/stores/issues?${params}`) });
+}
 export function useMtns(q: string) { return useQuery({ queryKey: storeKeys.mtn({ q }), queryFn: () => workshopRequest<MtnRecord[]>(`/api/stores/mtn?${new URLSearchParams({ q, limit: '200' })}`) }); }
 export function useStockSearch(q: string, section?: StoreSection, storeId?: number | 'all') { return useQuery({ queryKey: ['stores', 'stock-search', q, section, storeId], queryFn: () => workshopRequest<StockSearchItem[]>(`/api/stores/stock-items/search?${new URLSearchParams({ q, section: section || '', limit: '30', ...(storeId && storeId !== 'all' ? { physical_store_id: String(storeId) } : {}) })}`), enabled: q.trim().length >= 2 }); }
 function useInvalidateStores() { const client = useQueryClient(); return async (jobId?: number) => { await client.invalidateQueries({ queryKey: storeKeys.root }); await client.invalidateQueries({ queryKey: ['job-cards'] }); await client.invalidateQueries({ queryKey: ['workshop-dashboard'] }); await client.invalidateQueries({ queryKey: ['dashboard'] }); if (jobId) await client.invalidateQueries({ queryKey: ['job-cards', 'detail', jobId] }); }; }

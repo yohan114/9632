@@ -202,7 +202,7 @@ router.post('/bulk-link', requireCap('aliases.vehicle.resolve'), asyncHandler((r
   });
 }));
 
-router.post('/:id/link', requireCap('aliases.vehicle.resolve'), asyncHandler((req, res) => {
+router.post('/:id/link', requireCap('aliases.vehicle.resolve'), require('../lib/chain_pipeline').idempotencyGuard('asset_alias_link'), asyncHandler((req, res) => {
   require_(req.body, ['asset_id']);
   const id = toInt(req.params.id);
   const before = get('SELECT * FROM asset_aliases WHERE id = ?', id);

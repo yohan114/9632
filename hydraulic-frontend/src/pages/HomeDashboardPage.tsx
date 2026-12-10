@@ -1,6 +1,6 @@
 import React from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { AlertTriangle, BatteryWarning, Boxes, ClipboardList, Wrench } from 'lucide-react';
+import { AlertTriangle, BatteryWarning, Boxes, ClipboardList, Gauge, Wrench } from 'lucide-react';
 import type { HomeDashboardDto } from '@workshopone/shared-types';
 import { workshopRequest } from '../api/workshopClient';
 
@@ -25,11 +25,12 @@ export const HomeDashboardPage: React.FC = () => {
   const costTotal = data.month_cost_by_project.reduce((sum, project) => sum + Number(project.total || 0), 0);
   return <div className="space-y-8">
     <header><p className="text-sm font-semibold uppercase tracking-wide text-indigo-700 dark:text-indigo-300">WorkshopOne</p><h1 className="mt-1 text-3xl font-bold text-slate-950 dark:text-white">Home Dashboard</h1><p className="mt-2 text-slate-500 dark:text-slate-400">A read-only view of today’s work and items needing attention.</p></header>
-    <section aria-label="Key indicators" className="grid gap-4 sm:grid-cols-2 xl:grid-cols-5">
+    <section aria-label="Key indicators" className="grid gap-4 sm:grid-cols-2 xl:grid-cols-6">
       <Card title="Open jobs" value={openJobs} note={statusLabels} icon={Wrench} href="/app#/jobs" />
       <Card title="Awaiting price" value={awaiting} note="Unpriced lines blocking job closure" icon={ClipboardList} href="/app#/jobs" />
       <Card title="Low-stock lubricants" value={data.low_stock_oil.length} note="At or below reorder level" icon={Boxes} href={legacy('oil')} />
-      <Card title="Battery warranty alerts" value={data.batteries_warranty.length} note="Warranty ending within 60 days" icon={BatteryWarning} href={legacy('batteries')} />
+      <Card title="Asset registry" value="Assets" note="Browse the fleet and open Asset 360" icon={Gauge} href="/app/#/assets" />
+      <Card title="Battery warranty alerts" value={data.batteries_warranty.length} note="Warranty ending within 60 days" icon={BatteryWarning} href="/app/#/batteries" />
       <Card title="This month’s project cost" value={lkr.format(costTotal)} note={`${data.month_cost_by_project.length} projects`} icon={AlertTriangle} href={legacy('reports')} />
     </section>
     <section className="grid gap-6 xl:grid-cols-2">

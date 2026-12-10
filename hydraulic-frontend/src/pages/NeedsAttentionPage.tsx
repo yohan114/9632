@@ -1,7 +1,8 @@
 import React from 'react';
 import { useQueries } from '@tanstack/react-query';
 import { AlertCircle, CheckCircle2, CircleHelp, Droplets, Wrench } from 'lucide-react';
-import type { AnomaliesDto, IntegrityAlert, ServiceDueAlert } from '@workshopone/shared-types';
+import type { AnomaliesDto, BatteryWarrantyRadar, IntegrityAlert, ServiceDueAlert } from '@workshopone/shared-types';
+import { warrantyStatus } from './BatteryPage';
 import { workshopRequest, WorkshopApiError } from '../api/workshopClient';
 
 const money = new Intl.NumberFormat('en-LK', { style: 'currency', currency: 'LKR', maximumFractionDigits: 2 });
@@ -16,20 +17,26 @@ function DeniedOrError({ error }: { error: Error }) {
 }
 
 export const NeedsAttentionPage: React.FC = () => {
-  const [service, anomalies, integrity] = useQueries({ queries: [
+  const [service, anomalies, warranties, integrity] = useQueries({ queries: [
     { queryKey: ['attention', 'service-due'], queryFn: () => workshopRequest<ServiceDueAlert[]>('/api/reports/service-due'), staleTime: 60_000 },
     { queryKey: ['attention', 'anomalies'], queryFn: () => workshopRequest<AnomaliesDto>('/api/reports/anomalies'), staleTime: 60_000 },
+    { queryKey: ['batteries', 'radar'], queryFn: () => workshopRequest<BatteryWarrantyRadar>('/api/batteries/warranty-radar'), staleTime: 60_000 },
     { queryKey: ['attention', 'integrity'], queryFn: () => workshopRequest<IntegrityAlert>('/api/reports/integrity'), staleTime: 60_000 },
   ] });
   const due = (service.data || []).filter((row) => row.due);
   const anomalyData = anomalies.data;
   const duplicateCount = anomalyData ? anomalyData.duplicate_mrn.duplicate_numbers.length + anomalyData.duplicate_mrn.likely_double_entries.length : 0;
-  const total = due.length + (anomalyData?.unusual_consumption.length || 0) + duplicateCount + (anomalyData?.grn_price_spikes.length || 0) + (integrity.data?.count || 0);
-  const anyLoading = service.isLoading || anomalies.isLoading || integrity.isLoading;
+  const total = (warranties.data?.expiring.length ?? 0) + due.length + (anomalyData?.unusual_consumption.length || 0) + duplicateCount + (anomalyData?.grn_price_spikes.length || 0) + (integrity.data?.count || 0);
+  const anyLoading = service.isLoading || anomalies.isLoading || integrity.isLoading || warranties.isLoading;
   return <div className="space-y-7">
     <header><div className="flex items-center gap-3"><span className="rounded-xl bg-amber-100 p-3 text-amber-800 dark:bg-amber-950 dark:text-amber-200"><AlertCircle className="h-6 w-6" /></span><div><p className="text-sm font-semibold uppercase tracking-wide text-amber-700 dark:text-amber-300">Read-only advisories</p><h1 className="text-3xl font-bold text-slate-950 dark:text-white">Needs Attention</h1></div></div><p className="mt-3 text-slate-500 dark:text-slate-400">These alerts flag records for review. They do not change stock, jobs, or costs.</p></header>
     {anyLoading && <p className="text-sm text-slate-500">Checking advisory data…</p>}
     <div className="grid gap-5 xl:grid-cols-2">
+      <Section title="Battery warranties" count={warranties.data?.expiring.length ?? 0}>
+        {warranties.isError ? <DeniedOrError error={warranties.error} /> : warranties.data?.expiring.length ? <ul className="space-y-2 text-sm">
+          {warranties.data.expiring.map((battery) => <li key={battery.id}><a className="text-indigo-700 underline dark:text-indigo-300" href={link(`batteries/${battery.id}`)}>{battery.serial_no}</a> ? {warrantyStatus(battery.warranty_date)}</li>)}
+        </ul> : <Empty />}
+      </Section>
       <Section title="Service due / overdue" count={due.length}>{service.isError ? <DeniedOrError error={service.error} /> : due.length ? <ul className="space-y-3">{due.map((row) => <li key={row.asset_id} className="flex items-start justify-between gap-3 text-sm"><div><a className="font-semibold text-indigo-700 hover:underline dark:text-indigo-300" href={link(`assets/${row.asset_id}`)}>{row.asset_code}</a><p className="text-slate-500">{row.machine_label} · {row.running_hours} / {row.interval_hours} hours</p></div><span className="font-semibold text-amber-700 dark:text-amber-300">{row.overdue_by > 0 ? `${row.overdue_by}h overdue` : `${row.hours_remaining}h remaining`}{row.expected_cost != null ? ` · ${money.format(row.expected_cost)}` : ''}</span></li>)}</ul> : <Empty />}</Section>
       <Section title="Unusual lubricant consumption" count={anomalyData?.unusual_consumption.length || 0}>{anomalies.isError ? <DeniedOrError error={anomalies.error} /> : anomalyData?.unusual_consumption.length ? <ul className="space-y-3">{anomalyData.unusual_consumption.map((row, i) => <li key={`${row.asset_code}-${row.product_name}-${i}`} className="flex justify-between gap-4 text-sm"><div><a className="font-semibold text-indigo-700 hover:underline dark:text-indigo-300" href={link('oil')}>{row.asset_code}</a><p className="text-slate-500"><Droplets className="mr-1 inline h-3.5 w-3.5"/>{row.product_name} · recent {row.recent_rate} {row.unit}/day, baseline {row.baseline_rate}</p></div><strong className="text-red-700 dark:text-red-300">{row.ratio}×</strong></li>)}</ul> : <Empty />}</Section>
       <Section title="Duplicate MRNs / likely double-entry" count={duplicateCount}>{anomalies.isError ? <DeniedOrError error={anomalies.error} /> : duplicateCount ? <ul className="space-y-3">{anomalyData?.duplicate_mrn.duplicate_numbers.map((row) => <li key={row.mrn_no} className="flex justify-between text-sm"><a className="text-indigo-700 hover:underline dark:text-indigo-300" href={link('stores')}>MRN {row.mrn_no}</a><strong>×{row.c}</strong></li>)}{anomalyData?.duplicate_mrn.likely_double_entries.map((row, i) => <li key={`${row.mrn_nos}-${i}`} className="text-sm"><a className="text-indigo-700 hover:underline dark:text-indigo-300" href={link('stores')}>{row.asset_code || 'Unknown asset'} · {row.description} × {row.qty}</a><p className="text-slate-500">{row.req_date} · {row.mrn_nos}</p></li>)}</ul> : <Empty />}</Section>

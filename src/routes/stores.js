@@ -4715,6 +4715,7 @@ router.get('/issues', asyncHandler((req, res) => {
     clauses.push('i.physical_store_id = ?');
     params.push(activeStoreId);
   }
+  if (req.query.id) { clauses.push('i.id = ?'); params.push(toInt(req.query.id)); }
   if (req.query.asset_id) { clauses.push('i.asset_id = ?'); params.push(toInt(req.query.asset_id)); }
   if (req.query.job_id) { clauses.push('i.job_id = ?'); params.push(toInt(req.query.job_id)); }
   if (req.query.category) { clauses.push('i.category = ?'); params.push(req.query.category); }

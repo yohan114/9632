@@ -183,6 +183,7 @@ router.post('/products/:id/prices', requireCap('oil.prices.edit'), asyncHandler(
 router.get('/ledger', asyncHandler((req, res) => {
   const clauses = [];
   const params = [];
+  if (req.query.id) { clauses.push('sl.id = ?'); params.push(toInt(req.query.id)); }
   if (req.query.product_id) { clauses.push('sl.product_id = ?'); params.push(toInt(req.query.product_id)); }
   if (req.query.asset_id) { clauses.push('sl.asset_id = ?'); params.push(toInt(req.query.asset_id)); }
   if (req.query.from) { clauses.push('sl.txn_date >= ?'); params.push(req.query.from); }
