@@ -14,11 +14,24 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { db, migrate, get, run, tx } = require('../src/db');
 const { idempotencyGuard } = require('../src/lib/chain_pipeline');
+const batteryIdempotency = require('../src/lib/battery_idempotency');
+const asyncDb = {
+  client: 'sqlite',
+  table(_schema, name) { return name; },
+  now() { return "datetime('now')"; },
+  async get(sql, params = []) { return get(sql, ...params); },
+  async all(sql, params = []) { return require('../src/db').all(sql, ...params); },
+  async run(sql, params = []) { return run(sql, ...params); },
+  async withTransaction(fn) { return fn(this); },
+  async close() {},
+};
+const guardOptions = { db: asyncDb };
 
 migrate();
 
-test.after(() => {
+test.after(async () => {
   try { db.close(); } catch {}
+  try { await asyncDb.close(); } catch {}
   try { fs.rmSync(TMP, { recursive: true, force: true }); } catch {}
 });
 
@@ -45,15 +58,18 @@ test('SQLite transaction rolls back all writes when its callback throws', () => 
   assert.equal(get("SELECT key FROM idempotency_keys WHERE key = 'rollback-key'"), undefined);
 });
 
-test('idempotency guard persists and replays a completed response without rerunning work', () => {
-  const guard = idempotencyGuard('billing-test');
+test('idempotency guard persists and replays a completed response without rerunning work', async () => {
+  const guard = idempotencyGuard('billing-test', guardOptions);
   let nextCalls = 0;
   const firstRes = responseMock();
-  guard(request('billing-replay-key'), firstRes, () => { nextCalls++; });
-  firstRes.status(201).json({ billId: 'bill-one' });
+  await guard(request('billing-replay-key'), firstRes, () => {
+    nextCalls++;
+    firstRes.status(201).json({ billId: 'bill-one' });
+  });
+  await new Promise((resolve) => setImmediate(resolve));
 
   const secondRes = responseMock();
-  guard(request('billing-replay-key'), secondRes, () => { nextCalls++; });
+  await guard(request('billing-replay-key'), secondRes, () => { nextCalls++; });
 
   assert.equal(nextCalls, 1);
   assert.equal(secondRes.statusCode, 201);
@@ -62,13 +78,36 @@ test('idempotency guard persists and replays a completed response without rerunn
   assert.equal(get("SELECT status FROM idempotency_keys WHERE key = 'billing-replay-key'").status, 'completed');
 });
 
-test('idempotency guard rejects a still-pending duplicate', () => {
+test('idempotency guard rejects a still-pending duplicate', async () => {
   run("INSERT INTO idempotency_keys (key, action, status) VALUES ('billing-pending-key', 'billing-test', 'pending')");
   const res = responseMock();
   let nextCalls = 0;
-  idempotencyGuard('billing-test')(request('billing-pending-key'), res, () => { nextCalls++; });
+  await idempotencyGuard('billing-test', guardOptions)(request('billing-pending-key'), res, () => { nextCalls++; });
 
   assert.equal(nextCalls, 0);
   assert.equal(res.statusCode, 409);
   assert.equal(res.body.idempotency_key, 'billing-pending-key');
+});
+
+test('battery idempotency rejects a reused key with a different payload and replays matching work', async () => {
+  const guard = batteryIdempotency('event', guardOptions);
+  const req = { ...request('battery-key'), params: { id: '3' }, get(name) { return this.headers[name.toLowerCase()]; } };
+  const first = responseMock();
+  let nextCalls = 0;
+  await guard(req, first, () => {
+    nextCalls++;
+    first.status(202).json({ eventId: 12 });
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+
+  const replay = responseMock();
+  await guard({ ...req, get: req.get }, replay, () => { nextCalls++; });
+  assert.equal(replay.statusCode, 202);
+  assert.deepEqual(replay.body, { eventId: 12 });
+  assert.equal(replay.headers['Idempotent-Replayed'], 'true');
+
+  const mismatch = responseMock();
+  await guard({ ...req, body: { changed: true }, get: req.get }, mismatch, () => { nextCalls++; });
+  assert.equal(mismatch.statusCode, 409);
+  assert.equal(nextCalls, 1);
 });
