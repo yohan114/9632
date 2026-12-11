@@ -51,7 +51,7 @@ const COMMERCIAL_FITNESS_TYPES = new Set([
  * Returns the active core database instance.
  */
 function getDb() {
-  return multidb.getCoreDb();
+  return multidb.getCoreDb() || require('../db').multidb.getCoreDb();
 }
 
 // ---------------------------------------------------------------------------
@@ -272,6 +272,10 @@ function evaluateErlChecklist(assetId, options = {}) {
 
   // Fetch current documents and active versions
   const docs = getVehicleDocuments(assetId, { today: targetDate });
+  return buildErlChecklist(asset, docs, targetDate);
+}
+
+function buildErlChecklist(asset, docs, targetDate) {
   const byCode = new Map(docs.map((d) => [d.doc_type_code, d]));
 
   const items = [];
@@ -434,20 +438,7 @@ function getVehicleDocuments(assetId, options = {}) {
 
   ensureVehicleDocuments(assetId);
 
-  const rows = db.prepare(`
-    SELECT vd.*,
-           vdt.code AS doc_type_code,
-           vdt.name AS doc_type_name,
-           vdt.category AS doc_type_category,
-           vdt.is_renewable,
-           vdt.is_master,
-           vdt.default_remind_days,
-           vdt.requires_fitness
-      FROM vehicle_documents vd
-      JOIN vehicle_doc_types vdt ON vdt.id = vd.doc_type_id
-     WHERE vd.asset_id = ?
-     ORDER BY vdt.sort_order, vdt.id
-  `).all(assetId);
+  const rows = db.prepare(vehicleDocumentsSql((table) => table)).all(assetId);
 
   const getVerStmt = db.prepare('SELECT * FROM vehicle_doc_versions WHERE id = ?');
   const getFutureVerStmt = db.prepare(`
@@ -483,6 +474,52 @@ function getVehicleDocuments(assetId, options = {}) {
       attachments
     };
   });
+}
+
+const vehicleDocumentsSql = (table) => `
+    SELECT vd.*,
+           vdt.code AS doc_type_code,
+           vdt.name AS doc_type_name,
+           vdt.category AS doc_type_category,
+           vdt.is_renewable,
+           vdt.is_master,
+           vdt.default_remind_days,
+           vdt.requires_fitness
+      FROM ${table('vehicle_documents')} vd
+      JOIN ${table('vehicle_doc_types')} vdt ON vdt.id = vd.doc_type_id
+     WHERE vd.asset_id = ?
+     ORDER BY vdt.sort_order, vdt.id
+  `;
+
+async function getVehicleDocumentsAsync(assetId, options = {}, db = require('../db/runtime').coreDb()) {
+  const { readAll, readOne } = require('../db/repos/assetsRepo');
+  const today = options.today || getColomboToday();
+  const table = (name) => db.table(name);
+  await db.run(`INSERT INTO ${table('vehicle_documents')} (asset_id, doc_type_id, is_required)
+    SELECT ?, id, TRUE FROM ${table('vehicle_doc_types')} WHERE active = TRUE
+    ON CONFLICT (asset_id, doc_type_id) DO NOTHING`, [assetId]);
+  const rows = await readAll(db, vehicleDocumentsSql(table), [assetId]);
+  return Promise.all(rows.map(async (doc) => {
+    const [curVer, futureVer, activeTask] = await Promise.all([
+      doc.current_version_id ? readOne(db, `SELECT * FROM ${table('vehicle_doc_versions')} WHERE id = ?`, [doc.current_version_id]) : null,
+      readOne(db, `SELECT * FROM ${table('vehicle_doc_versions')} WHERE document_id = ? AND status = 'verified'
+        AND valid_from > ? ORDER BY valid_from ASC LIMIT 1`, [doc.id, today]),
+      readOne(db, `SELECT * FROM ${table('vehicle_renewal_tasks')} WHERE document_id = ? AND stage != 'completed' ORDER BY id DESC LIMIT 1`, [doc.id]),
+    ]);
+    return { ...doc, current_version: curVer, future_version: futureVer, evaluation: evaluateDocStatus(doc, curVer, { today }),
+      active_renewal_task: activeTask, attachments: curVer
+        ? await readAll(db, `SELECT * FROM ${table('vehicle_doc_attachments')} WHERE version_id = ?`, [curVer.id])
+        : [] };
+  }));
+}
+
+async function evaluateErlChecklistAsync(assetId, options = {}, db = require('../db/runtime').coreDb()) {
+  const { readOne } = require('../db/repos/assetsRepo');
+  const targetDate = options.targetDate || getColomboToday();
+  const asset = await readOne(db, `SELECT * FROM ${db.table('assets')} WHERE id = ?`, [assetId]);
+  if (!asset) throw Object.assign(new Error(`Asset #${assetId} not found`), { status: 404 });
+  const docs = await getVehicleDocumentsAsync(assetId, { today: targetDate }, db);
+  return buildErlChecklist(asset, docs, targetDate);
 }
 
 /**
@@ -1698,6 +1735,7 @@ module.exports = {
   // Status & Readiness
   evaluateDocStatus,
   evaluateErlChecklist,
+  evaluateErlChecklistAsync,
   isFitnessRequiredForAsset,
 
   // Document Types Catalog
@@ -1707,6 +1745,7 @@ module.exports = {
   // Container & Versions
   ensureVehicleDocuments,
   getVehicleDocuments,
+  getVehicleDocumentsAsync,
   getDocumentById,
   getDocumentHistory,
   createDraftVersion,

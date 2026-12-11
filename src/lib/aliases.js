@@ -9,7 +9,9 @@
 // Every resolved link bumps hit_count so common variants auto-resolve next time.
 // ===========================================================================
 
-const { get, all, run } = require('../db');
+const get = (...args) => require('../db').get(...args);
+const all = (...args) => require('../db').all(...args);
+const run = (...args) => require('../db').run(...args);
 
 /**
  * Normalise any asset/vehicle string to a comparable key: uppercase, keep only
@@ -267,69 +269,73 @@ function queryAliasQueue(opts = {}) {
 /**
  * Comprehensive audit of missing vehicle allocations across jobs, job requests, services, issues, and MRN.
  */
-function getMissingAllocations(user = null) {
+function missingAllocationQueries(user = null, table = (name) => name, core = table) {
+  const queries = {};
   const wsFilter = (user && !user.isAllSitesMode && user.activeWorkshopId) ? ' AND workshop_id = ' + Number(user.activeWorkshopId) : '';
   const storeFilter = (user && !user.isAllSitesMode && user.activeStoreId) ? ' AND store_id = ' + Number(user.activeStoreId) : '';
 
-  const missingJobs = all(`
+  queries.missingJobs = `
     SELECT j.id, j.job_no, j.type, j.description, j.status, j.site, j.requested_at, j.workshop_id,
            COALESCE(w.name, 'Default Workshop') AS workshop_name
-      FROM job_cards j
-      LEFT JOIN workshops w ON w.id = j.workshop_id
+      FROM ${table('job_cards')} j
+      LEFT JOIN ${core('workshops')} w ON w.id = j.workshop_id
      WHERE j.asset_id IS NULL AND (j.type <> 'fabrication' OR j.work_target <> 'general')${wsFilter.replace('workshop_id', 'j.workshop_id')}
      ORDER BY j.id DESC
      LIMIT 200
-  `);
+  `;
 
-  const missingJobRequests = all(`
+  queries.missingJobRequests = `
     SELECT r.id, r.jr_no, r.req_date, r.type, r.description, r.approval_status, r.requested_by, r.workshop_id,
            COALESCE(w.name, 'Central Workshop') AS workshop_name
-      FROM job_requests r
-      LEFT JOIN workshops w ON w.id = r.workshop_id
+      FROM ${table('job_requests')} r
+      LEFT JOIN ${core('workshops')} w ON w.id = r.workshop_id
      WHERE r.asset_id IS NULL AND (r.type <> 'fabrication' OR r.work_target <> 'general')${wsFilter.replace('workshop_id', 'r.workshop_id')}
      ORDER BY r.id DESC
      LIMIT 200
-  `);
+  `;
 
-  const missingServices = all(`
+  queries.missingServices = `
     SELECT s.id, s.service_date, s.vehicle_label, s.service_type, s.site_location, s.repair_details,
            s.parts_subtotal, s.labour_charge, s.grand_total, s.workshop_id,
            COALESCE(w.name, 'Central Workshop') AS workshop_name
-      FROM service_jobs s
-      LEFT JOIN workshops w ON w.id = s.workshop_id
+      FROM ${table('service_jobs')} s
+      LEFT JOIN ${core('workshops')} w ON w.id = s.workshop_id
      WHERE s.asset_id IS NULL${wsFilter.replace('workshop_id', 's.workshop_id')}
      ORDER BY s.id DESC
      LIMIT 200
-  `);
+  `;
 
-  const missingIssues = all(`
+  queries.missingIssues = `
     SELECT i.id, i.issue_date, i.description, i.qty, i.unit, i.purpose, i.min_no, i.chain_no,
            i.store_id, COALESCE(w.name, 'Central Stores') AS store_name
-      FROM issues i
-      LEFT JOIN workshops w ON w.id = i.store_id
+      FROM ${table('issues')} i
+      LEFT JOIN ${core('workshops')} w ON w.id = i.store_id
      WHERE i.asset_id IS NULL${storeFilter.replace('store_id', 'i.store_id')}
      ORDER BY i.id DESC
      LIMIT 200
-  `);
+  `;
 
-  const missingMrn = all(`
+  queries.missingMrn = `
     SELECT m.id, m.mrn_no, m.req_date, m.purpose, m.requested_by, m.status, m.workshop_id,
            COALESCE(w.name, 'Central Workshop') AS workshop_name
-      FROM mrn m
-      LEFT JOIN workshops w ON w.id = m.workshop_id
+      FROM ${table('mrn')} m
+      LEFT JOIN ${core('workshops')} w ON w.id = m.workshop_id
      WHERE m.asset_id IS NULL${wsFilter.replace('workshop_id', 'm.workshop_id')}
      ORDER BY m.id DESC
      LIMIT 200
-  `);
+  `;
 
-  const aliasSections = all(`
+  queries.aliasSections = `
     SELECT COALESCE(source, 'general') AS section, COUNT(*) AS count
-      FROM asset_aliases
+      FROM ${core('asset_aliases')}
      WHERE resolved = 0
      GROUP BY source
      ORDER BY count DESC
-  `);
+  `;
+  return queries;
+}
 
+function missingAllocationResult({ missingJobs, missingJobRequests, missingServices, missingIssues, missingMrn, aliasSections }) {
   return {
     missingJobs,
     missingJobRequests,
@@ -348,6 +354,10 @@ function getMissingAllocations(user = null) {
   };
 }
 
+function getMissingAllocations(user) {
+  return missingAllocationResult(Object.fromEntries(Object.entries(missingAllocationQueries(user)).map(([key, sql]) => [key, all(sql)])));
+}
+
 module.exports = {
   normalize,
   extractCode,
@@ -360,5 +370,7 @@ module.exports = {
   findOrCreateAsset,
   queryAliasQueue,
   getMissingAllocations,
+  missingAllocationQueries,
+  missingAllocationResult,
 };
 

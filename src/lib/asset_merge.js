@@ -14,7 +14,10 @@
  *  - Enforces confirmation guard when merging an already-registered (`in_register = 1`) source
  */
 
-const { get, all, run, tx } = require('../db');
+const get = (...args) => require('../db').get(...args);
+const all = (...args) => require('../db').all(...args);
+const run = (...args) => require('../db').run(...args);
+const tx = (...args) => require('../db').tx(...args);
 const audit = require('./audit');
 const aliases = require('./aliases');
 
@@ -460,14 +463,20 @@ function executeMerge({ sourceId, targetId, user, reason = '', keepAlias = true,
 }
 
 function getTriageSummary() {
-  const row = get(`
+  return get(triageSummarySql('assets'));
+}
+
+const triageSummarySql = (assets) => `
     SELECT COUNT(*) AS total_assets,
            SUM(CASE WHEN in_register = 1 THEN 1 ELSE 0 END) AS registered_count,
            SUM(CASE WHEN in_register = 0 THEN 1 ELSE 0 END) AS unregistered_count,
            SUM(CASE WHEN UPPER(COALESCE(ownership, 'OWNED')) = 'HIRED' THEN 1 ELSE 0 END) AS hired_count,
            SUM(CASE WHEN in_register = 1 AND status = 'active' AND (meter_type IS NULL OR TRIM(meter_type) = '' OR COALESCE(current_hours, 0) <= 0) THEN 1 ELSE 0 END) AS missing_meter_count
-      FROM assets
-  `);
+      FROM ${assets}
+  `;
+
+async function getTriageSummaryAsync(db = require('../db/runtime').coreDb()) {
+  const row = await require('../db/repos/assetsRepo').readOne(db, triageSummarySql(db.table('assets')));
   return row || {
     total_assets: 0,
     registered_count: 0,
@@ -478,19 +487,33 @@ function getTriageSummary() {
 }
 
 function findDuplicateCandidates({ limit = 50 } = {}) {
-  const assets = all(`
+  return duplicatePairs(all(duplicateSql('assets', 'fuel_issues', 'job_cards', 'fleet_bills', 'is_voided = 0')), limit);
+}
+
+const duplicateSql = (assets, fuel, jobs, bills, notVoided) => `
     SELECT a.id, a.code, a.code_norm, a.registration, a.ec_code, a.brand, a.type, a.category,
            a.in_register, a.ownership, a.status, a.meter_type, a.current_hours,
            COALESCE(fc.cnt, 0) AS fuel_count,
            COALESCE(jc.cnt, 0) AS job_count,
            COALESCE(bc.cnt, 0) AS bill_count
-      FROM assets a
-      LEFT JOIN (SELECT asset_id, COUNT(*) AS cnt FROM fuel_issues WHERE is_voided = 0 GROUP BY asset_id) fc ON fc.asset_id = a.id
-      LEFT JOIN (SELECT asset_id, COUNT(*) AS cnt FROM job_cards GROUP BY asset_id) jc ON jc.asset_id = a.id
-      LEFT JOIN (SELECT asset_id, COUNT(*) AS cnt FROM fleet_bills GROUP BY asset_id) bc ON bc.asset_id = a.id
+      FROM ${assets} a
+      LEFT JOIN (SELECT asset_id, COUNT(*) AS cnt FROM ${fuel} WHERE ${notVoided} GROUP BY asset_id) fc ON fc.asset_id = a.id
+      LEFT JOIN (SELECT asset_id, COUNT(*) AS cnt FROM ${jobs} GROUP BY asset_id) jc ON jc.asset_id = a.id
+      LEFT JOIN (SELECT asset_id, COUNT(*) AS cnt FROM ${bills} GROUP BY asset_id) bc ON bc.asset_id = a.id
      ORDER BY a.in_register DESC, a.id ASC
-  `);
+  `;
 
+async function findDuplicateCandidatesAsync({ limit = 50 } = {}, user) {
+  const { coreDb, workshopDb } = require('../db/runtime');
+  const { readAll } = require('../db/repos/assetsRepo');
+  const core = coreDb();
+  const db = await workshopDb(user);
+  const assets = await readAll(db, duplicateSql(core.table('assets'), core.table('fuel_issues'), db.table('job_cards'),
+    core.table('fleet_bills'), db.client === 'postgres' ? 'is_voided = FALSE' : 'is_voided = 0'));
+  return duplicatePairs(assets, limit);
+}
+
+function duplicatePairs(assets, limit) {
   const groups = new Map();
   const addKey = (key, a, matchType) => {
     if (!key) return;
@@ -553,6 +576,28 @@ function triageAsset(assetId, patch = {}, user = null) {
   const before = get('SELECT * FROM assets WHERE id = ?', id);
   if (!before) throw bad('Asset not found', 404);
 
+  const { sets, params } = triageChanges(patch);
+
+  if (!sets.length) return before;
+
+  sets.push("updated_at = datetime('now')");
+  run(`UPDATE assets SET ${sets.join(', ')} WHERE id = ?`, ...params, id);
+  const after = get('SELECT * FROM assets WHERE id = ?', id);
+
+  audit.record({
+    userId: user ? user.id : null,
+    entity: 'asset',
+    entityId: id,
+    action: 'triage',
+    before,
+    after,
+    reason: patch.reason ? String(patch.reason).trim() : null,
+  });
+
+  return after;
+}
+
+function triageChanges(patch) {
   const sets = [];
   const params = [];
 
@@ -596,22 +641,23 @@ function triageAsset(assetId, patch = {}, user = null) {
     params.push(st);
   }
 
+  return { sets, params };
+}
+
+async function triageAssetAsync(id, patch = {}, user = null) {
+  const db = require('../db/runtime').coreDb();
+  const { readOne } = require('../db/repos/assetsRepo');
+  const { auditAsync } = require('../db/repos/authRepo');
+  const table = db.table('assets');
+  const before = await readOne(db, `SELECT * FROM ${table} WHERE id = ?`, [id]);
+  if (!before) throw bad('Asset not found', 404);
+  const { sets, params } = triageChanges(patch);
   if (!sets.length) return before;
-
-  sets.push("updated_at = datetime('now')");
-  run(`UPDATE assets SET ${sets.join(', ')} WHERE id = ?`, ...params, id);
-  const after = get('SELECT * FROM assets WHERE id = ?', id);
-
-  audit.record({
-    userId: user ? user.id : null,
-    entity: 'asset',
-    entityId: id,
-    action: 'triage',
-    before,
-    after,
-    reason: patch.reason ? String(patch.reason).trim() : null,
-  });
-
+  sets.push(`updated_at = ${db.now()}`);
+  await db.run(`UPDATE ${table} SET ${sets.join(', ')} WHERE id = ?`, [...params, id]);
+  const after = await readOne(db, `SELECT * FROM ${table} WHERE id = ?`, [id]);
+  await auditAsync({ userId: user?.id, entity: 'asset', entityId: id, action: 'triage', before, after,
+    reason: patch.reason ? String(patch.reason).trim() : null });
   return after;
 }
 
@@ -621,4 +667,7 @@ module.exports = {
   getTriageSummary,
   findDuplicateCandidates,
   triageAsset,
+  getTriageSummaryAsync,
+  findDuplicateCandidatesAsync,
+  triageAssetAsync,
 };

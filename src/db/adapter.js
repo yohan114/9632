@@ -125,13 +125,14 @@ function createPostgres(databaseUrl) {
   return addHelpers(adapter);
 }
 
-/** @param {string} dbPath */
-function createSqlite(dbPath) {
+/** @param {string} dbPath @param {string} [corePath] */
+function createSqlite(dbPath, corePath) {
   const Database = require('better-sqlite3');
   const db = new Database(dbPath);
   db.pragma('journal_mode = WAL');
   db.pragma('busy_timeout = 5000');
   db.pragma('foreign_keys = ON');
+  if (corePath) db.prepare('ATTACH DATABASE ? AS core').run(corePath);
   /** @param {string} sql @param {unknown[]} [params] */
   const query = async (sql, params = []) => {
     sql = translateDialect(sql, 'sqlite');
@@ -183,14 +184,14 @@ function createSqlite(dbPath) {
   });
 }
 
-/** @returns {DbAdapter} */
-function createAdapter(sqlitePath = config.dbPath) {
+/** @param {string} [sqlitePath] @param {string} [corePath] @returns {DbAdapter} */
+function createAdapter(sqlitePath = config.dbPath, corePath) {
   if (clientName === 'postgres') {
     const url = process.env.DATABASE_URL;
     if (!url) throw new Error('DATABASE_URL is required when DB_CLIENT=postgres');
     return createPostgres(url);
   }
-  return createSqlite(path.resolve(config.root, sqlitePath));
+  return createSqlite(path.resolve(config.root, sqlitePath), corePath);
 }
 
 module.exports = { createAdapter, translatePlaceholders, clientName };

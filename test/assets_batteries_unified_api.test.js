@@ -53,7 +53,12 @@ test.before(async () => {
   assert.equal(login.response.status, 200, JSON.stringify(login.data));
   cookie = login.response.headers.get('set-cookie').split(';')[0];
 });
-test.after(async () => { if (server) await new Promise((resolve) => server.close(resolve)); rawDb.close(); fs.rmSync(tmp, { recursive: true, force: true }); });
+test.after(async () => {
+  if (server) await new Promise((resolve) => server.close(resolve));
+  await require('../src/db/runtime').closeRuntimeDb();
+  rawDb.close();
+  fs.rmSync(tmp, { recursive: true, force: true });
+});
 
 test('unified shell, asset registry, Asset 360, aliases and batteries respond', async () => {
   assert.match((await ok('/app')).data, /wo-unified-root/);

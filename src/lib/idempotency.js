@@ -4,6 +4,7 @@ const DEFAULT_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const IN_FLIGHT_MS = 60 * 1000;
 
 function tableFor(db) {
+  if (db.client === 'sqlite') return 'idempotency_keys';
   return typeof db.table === 'function'
     ? db.table('public', 'idempotency_keys')
     : 'idempotency_keys';
@@ -68,7 +69,7 @@ async function claim(db, { key, userId, action, actionConflict = false }) {
 
 function sendReplay(res, existing) {
   res.setHeader('Idempotent-Replayed', 'true');
-  return res.status(existing.response_code || 200).json(parseBody(existing.response_body));
+  return res.status(Number(existing.response_code) || 200).json(parseBody(existing.response_body));
 }
 
 function pendingResponse(res, key) {

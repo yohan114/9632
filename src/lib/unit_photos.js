@@ -5,7 +5,11 @@
 // Up to six a unit; the first is the unit's cover (photo_path), kept in step here, never set alone.
 // (Moved out of src/routes/batteries.js in the stores plan, Part 4, so tyres share it.)
 
-const { get, all, run, tx } = require('../db');
+// The async battery repository shares validation without opening the legacy SQLite connection.
+const get = (...args) => require('../db').get(...args);
+const all = (...args) => require('../db').all(...args);
+const run = (...args) => require('../db').run(...args);
+const tx = (...args) => require('../db').tx(...args);
 
 const MAX_PHOTOS = 6;
 const T = {

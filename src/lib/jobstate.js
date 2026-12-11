@@ -6,7 +6,8 @@
 // gated by the costing engine (every consumed line must be priced).
 // ===========================================================================
 
-const { get, all } = require('../db');
+const get = (...args) => require('../db').get(...args);
+const all = (...args) => require('../db').all(...args);
 
 const STATES = [
   'REQUESTED',
