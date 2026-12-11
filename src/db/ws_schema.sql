@@ -219,7 +219,8 @@ CREATE TABLE job_costs (
   general_cost  REAL DEFAULT 0,
   external_cost REAL DEFAULT 0,
   total_cost    REAL DEFAULT 0,
-  snapshot_at   TEXT NOT NULL DEFAULT (datetime('now'))
+  snapshot_at   TEXT NOT NULL DEFAULT (datetime('now')),
+  snapshot_json TEXT
 );
 
 CREATE TABLE mrn_approvals (

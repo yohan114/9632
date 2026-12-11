@@ -3281,6 +3281,7 @@ CREATE TABLE IF NOT EXISTS "cw"."job_costs" (
   "external_cost" NUMERIC(14,2) DEFAULT 0,
   "total_cost" NUMERIC(14,2) DEFAULT 0,
   "snapshot_at" TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  "snapshot_json" JSONB,
   CONSTRAINT "pk_job_costs" PRIMARY KEY ("id")
 );
 
@@ -6080,6 +6081,7 @@ CREATE TABLE IF NOT EXISTS "mtr"."job_costs" (
   "external_cost" NUMERIC(14,2) DEFAULT 0,
   "total_cost" NUMERIC(14,2) DEFAULT 0,
   "snapshot_at" TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  "snapshot_json" JSONB,
   CONSTRAINT "pk_job_costs" PRIMARY KEY ("id")
 );
 
@@ -10897,6 +10899,7 @@ ALTER TABLE "cw"."job_costs" ADD COLUMN IF NOT EXISTS "general_cost" NUMERIC(14,
 ALTER TABLE "cw"."job_costs" ADD COLUMN IF NOT EXISTS "external_cost" NUMERIC(14,2) DEFAULT 0;
 ALTER TABLE "cw"."job_costs" ADD COLUMN IF NOT EXISTS "total_cost" NUMERIC(14,2) DEFAULT 0;
 ALTER TABLE "cw"."job_costs" ADD COLUMN IF NOT EXISTS "snapshot_at" TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP;
+ALTER TABLE "cw"."job_costs" ADD COLUMN IF NOT EXISTS "snapshot_json" JSONB;
 ALTER TABLE "cw"."job_daily_work" ADD COLUMN IF NOT EXISTS "id" BIGINT;
 ALTER TABLE "cw"."job_daily_work" ADD COLUMN IF NOT EXISTS "job_id" BIGINT NOT NULL;
 ALTER TABLE "cw"."job_daily_work" ADD COLUMN IF NOT EXISTS "work_date" DATE NOT NULL DEFAULT CURRENT_DATE;
@@ -13050,6 +13053,7 @@ ALTER TABLE "mtr"."job_costs" ADD COLUMN IF NOT EXISTS "general_cost" NUMERIC(14
 ALTER TABLE "mtr"."job_costs" ADD COLUMN IF NOT EXISTS "external_cost" NUMERIC(14,2) DEFAULT 0;
 ALTER TABLE "mtr"."job_costs" ADD COLUMN IF NOT EXISTS "total_cost" NUMERIC(14,2) DEFAULT 0;
 ALTER TABLE "mtr"."job_costs" ADD COLUMN IF NOT EXISTS "snapshot_at" TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP;
+ALTER TABLE "mtr"."job_costs" ADD COLUMN IF NOT EXISTS "snapshot_json" JSONB;
 ALTER TABLE "mtr"."job_daily_work" ADD COLUMN IF NOT EXISTS "id" BIGINT;
 ALTER TABLE "mtr"."job_daily_work" ADD COLUMN IF NOT EXISTS "job_id" BIGINT NOT NULL;
 ALTER TABLE "mtr"."job_daily_work" ADD COLUMN IF NOT EXISTS "work_date" DATE NOT NULL DEFAULT CURRENT_DATE;

@@ -10,7 +10,9 @@
 // breaking a slash-joined alias spelling ("Seethananda/seetha" is ONE person).
 // ===========================================================================
 
-const { get, all, run } = require('../db');
+const get = (...args) => require('../db').get(...args);
+const all = (...args) => require('../db').all(...args);
+const run = (...args) => require('../db').run(...args);
 
 /** Uppercase, keep only A-Z / 0-9. "Vinod M" -> "VINODM". */
 function normalizeMechanic(name) {
@@ -165,7 +167,34 @@ function syncJobLabourForMonth(ym) {
   }
 }
 
+async function resolveMechanicNameAsync(repo, raw) {
+  const norm = normalizeMechanic(raw);
+  if (!norm) return raw;
+  const m = await repo.get('SELECT name FROM mechanics WHERE name_norm = ?', norm);
+  if (m) return m.name;
+  const a = await repo.get(`SELECT m.name FROM mechanic_aliases ma LEFT JOIN mechanics m ON m.id = ma.mechanic_id
+    WHERE ma.raw_norm = ? AND ma.resolved = 1 AND ma.mechanic_id IS NOT NULL`, norm);
+  return a ? a.name : raw;
+}
+
+async function resolveMechanicAsync(repo, raw, { source = null } = {}) {
+  const norm = normalizeMechanic(raw);
+  if (!norm) return { name: raw, resolved: false };
+  const canonical = await repo.get('SELECT id, name FROM mechanics WHERE name_norm = ?', norm);
+  const existing = canonical || await repo.get(`SELECT m.id, m.name FROM mechanic_aliases ma
+    JOIN mechanics m ON m.id = ma.mechanic_id WHERE ma.raw_norm = ? AND ma.resolved = 1`, norm);
+  await repo.run(`INSERT INTO mechanic_aliases (raw_text, raw_norm, mechanic_id, resolved, hit_count, source)
+    VALUES (?, ?, ?, ?, 1, ?) ON CONFLICT (raw_norm) DO UPDATE SET
+    hit_count = mechanic_aliases.hit_count + 1,
+    mechanic_id = COALESCE(excluded.mechanic_id, mechanic_aliases.mechanic_id),
+    resolved = CASE WHEN excluded.resolved = 1 THEN 1 ELSE mechanic_aliases.resolved END,
+    updated_at = ${repo.now()}`, raw, norm, existing?.id ?? null, existing ? 1 : 0, source);
+  return { name: existing?.name || raw, resolved: !!existing };
+}
+
 module.exports = {
+  resolveMechanicAsync,
+  resolveMechanicNameAsync,
   normalizeMechanic,
   splitMechanics,
   lookupMechanic,

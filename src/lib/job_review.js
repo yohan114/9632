@@ -24,7 +24,10 @@
 // is read from its job number instead.
 // ===========================================================================
 
-const { get, all, run, tx } = require('../db');
+const get = (...args) => require('../db').get(...args);
+const all = (...args) => require('../db').all(...args);
+const run = (...args) => require('../db').run(...args);
+const tx = (...args) => require('../db').tx(...args);
 const jobstate = require('./jobstate');
 const costing = require('./costing');
 
@@ -81,10 +84,10 @@ const ACTIVITY_COLS = `(SELECT COUNT(*) FROM job_daily_work w WHERE w.job_id = j
            (SELECT COUNT(*) FROM stock_ledger l WHERE l.job_id = j.id) oil,
            (SELECT COUNT(*) FROM general_item_txns g WHERE g.job_id = j.id) general,
            (SELECT MAX(w.work_date) FROM job_daily_work w WHERE w.job_id = j.id) last_dw,
-           (SELECT MAX(substr(m.req_date, 1, 10)) FROM mrn m WHERE m.job_id = j.id) last_mrn,
-           (SELECT MAX(substr(i.issue_date, 1, 10)) FROM issues i WHERE i.job_id = j.id) last_issue,
-           (SELECT MAX(substr(l.txn_date, 1, 10)) FROM stock_ledger l WHERE l.job_id = j.id) last_oil,
-           (SELECT MAX(substr(g.txn_date, 1, 10)) FROM general_item_txns g WHERE g.job_id = j.id) last_general`;
+           (SELECT MAX(substr(CAST(m.req_date AS TEXT), 1, 10)) FROM mrn m WHERE m.job_id = j.id) last_mrn,
+           (SELECT MAX(substr(CAST(i.issue_date AS TEXT), 1, 10)) FROM issues i WHERE i.job_id = j.id) last_issue,
+           (SELECT MAX(substr(CAST(l.txn_date AS TEXT), 1, 10)) FROM stock_ledger l WHERE l.job_id = j.id) last_oil,
+           (SELECT MAX(substr(CAST(g.txn_date AS TEXT), 1, 10)) FROM general_item_txns g WHERE g.job_id = j.id) last_general`;
 
 /** Every stuck REQUESTED card with a suggestion, and the vehicles that carry more than one open card. */
 function listStuck({ now, workshopId = null } = {}) {
@@ -173,4 +176,71 @@ function applyReview(actions, { userId, user = null, reason, approvalRole = 'tra
   return done;
 }
 
-module.exports = { listStuck, applyReview, periodFromJobNo, isStuck, ACTIVITY_COLS, CONTAINER_SQL, STALE_DAYS, _describe: describe };
+async function listStuckAsync(repo, { now, workshopId = null } = {}) {
+  const inWs = jobstate.workshopIn('j.workshop_id', workshopId);
+  const rows = await repo.all(`SELECT j.id, j.job_no, j.is_historical, j.description, j.asset_id, j.requested_at,
+            COALESCE(j.total_cost, 0) total_cost, a.code asset_code, a.registration asset_reg,
+            ${ACTIVITY_COLS}
+       FROM job_cards j LEFT JOIN assets a ON a.id = j.asset_id
+      WHERE j.status = 'REQUESTED' AND NOT ${CONTAINER_SQL} ${inWs.sql}
+      ORDER BY j.job_no`, ...inWs.params);
+  const cards = rows.map((r) => describe(r, now));
+  const counts = { reject: 0, close: 0, keep: 0 };
+  for (const c of cards) counts[c.suggestion]++;
+  return { stale_days: STALE_DAYS, total: cards.length, counts, cards,
+    duplicate_vehicles: await jobstate.duplicateOpenJobsAsync(repo, { workshopId }) };
+}
+
+// The caller owns the transaction so the review and its audit commit together.
+async function applyReviewAsync(repo, actions, { userId, user = null, reason, approvalRole = 'transport_manager' }) {
+  if (!Array.isArray(actions) || !actions.length) fail('Choose at least one card.');
+  const why = String(reason || '').trim();
+  if (why.length < 5) fail('Say why (a few words) — it goes on every card changed.');
+  const problems = [];
+  const plan = [];
+  const seen = new Set();
+  for (const a of actions) {
+    const id = Number(a && a.job_id);
+    if (!id || seen.has(id)) { problems.push(`job ${a && a.job_id}: missing or repeated`); continue; }
+    seen.add(id);
+    const job = await repo.get(`SELECT j.* FROM job_cards j WHERE j.id = ? AND NOT ${CONTAINER_SQL}${repo.forUpdate}`, id);
+    if (!job) { problems.push(`job ${id}: not found, or a container card`); continue; }
+    if (job.status !== 'REQUESTED') { problems.push(`${job.job_no}: is ${job.status}, not REQUESTED — left alone`); continue; }
+    if (a.action === 'reject') { plan.push({ job, action: 'reject' }); continue; }
+    if (a.action === 'close') {
+      const d = String(a.close_date || '').slice(0, 10);
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(d) || Number.isNaN(Date.parse(d))) { problems.push(`${job.job_no}: needs a close date`); continue; }
+      if (d > today()) { problems.push(`${job.job_no}: close date is in the future`); continue; }
+      if (user) {
+        const limits = require('./approval_limits');
+        const within = await limits.checkAsync(repo, user, 'job_close', await limits.jobValueAsync(repo, id));
+        if (!within.ok) { problems.push(`${job.job_no}: costs ${limits.rs(within.value)}, above your limit of ${limits.rs(within.limit)}`); continue; }
+      }
+      plan.push({ job, action: 'close', date: d });
+      continue;
+    }
+    problems.push(`${job.job_no}: unknown action "${a.action}"`);
+  }
+  if (problems.length) fail(`Nothing was changed — ${problems.length} problem(s): ${problems.slice(0, 5).join('; ')}`, { problems });
+
+  const done = { rejected: 0, closed: 0, jobs: [] };
+  for (const { job, action, date } of plan) {
+    if (action === 'reject') {
+      await repo.run(`UPDATE job_cards SET status = 'REJECTED', updated_at = ${repo.now()} WHERE id = ?`, job.id);
+      await repo.run(`INSERT INTO job_approvals (job_id, role, approver_id, decision, reason) VALUES (?, ?, ?, 'rejected', ?)`,
+        job.id, approvalRole, userId, `Not carried out — ${why}`);
+      done.rejected++;
+    } else {
+      await repo.run(`UPDATE job_cards SET status = 'CLOSED', completed_at = ?, closed_at = ?, original_completed_at = NULL,
+             updated_at = ${repo.now()} WHERE id = ?`, date, date, job.id);
+      await repo.run(`UPDATE job_reopens SET reclosed_at = ${repo.now()} WHERE job_id = ? AND reclosed_at IS NULL`, job.id);
+      await costing.snapshotJobCostAsync(repo, job.id);
+      done.closed++;
+    }
+    await require('./job_close').releaseVehicleAsync(repo, job);
+    done.jobs.push({ id: job.id, job_no: job.job_no, action, date: date || null });
+  }
+  return done;
+}
+
+module.exports = { listStuck, applyReview, listStuckAsync, applyReviewAsync, periodFromJobNo, isStuck, ACTIVITY_COLS, CONTAINER_SQL, STALE_DAYS, _describe: describe };

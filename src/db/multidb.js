@@ -556,6 +556,7 @@ function ensureWorkshopSchemaParity(wdb) {
   ensureColIfTableExists(wdb, 'general_item_txns', 'source_issue_id', 'INTEGER');
   ensureColIfTableExists(wdb, 'issues', 'source_table', 'TEXT');
   ensureColIfTableExists(wdb, 'issues', 'source_id', 'INTEGER');
+  ensureColIfTableExists(wdb, 'job_costs', 'snapshot_json', 'TEXT');
   ensureColIfTableExists(wdb, 'job_daily_work', 'service_id', 'INTEGER');
   ensureColIfTableExists(wdb, 'job_daily_work', 'work_type', 'TEXT');
   ensureColIfTableExists(wdb, 'job_requests', 'service_type', 'TEXT');

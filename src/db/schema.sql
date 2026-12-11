@@ -1139,7 +1139,8 @@ CREATE TABLE IF NOT EXISTS job_costs (
   general_cost  REAL DEFAULT 0,
   external_cost REAL DEFAULT 0,
   total_cost    REAL DEFAULT 0,
-  snapshot_at   TEXT NOT NULL DEFAULT (datetime('now'))
+  snapshot_at   TEXT NOT NULL DEFAULT (datetime('now')),
+  snapshot_json TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_job_costs_job ON job_costs(job_id);
 

@@ -18,7 +18,8 @@
 // identical and separately maintained, so a card raised from a job request numbered itself by
 // whichever copy had been updated last.
 
-const { get, all } = require('../db');
+const get = (...args) => require('../db').get(...args);
+const all = (...args) => require('../db').all(...args);
 
 const letterFor = (type) => (type === 'service' ? 'S' : (type === 'fabrication' ? 'F' : 'R'));
 
@@ -32,9 +33,18 @@ function nextJobNo(type, when = new Date()) {
   const month = when.getMonth() + 1;
   const letter = letterFor(type);
 
-  // Every card of this kind in this year, whatever month it was raised in.
+  const rows = all('SELECT job_no FROM job_cards WHERE job_no LIKE ?', `${year}/%/${letter}/%`);
+  let seq = firstSequence(rows, year, letter);
+  let no = `${year}/${month}/${letter}/${seq}`;
+  while (get('SELECT 1 AS x FROM job_cards WHERE job_no = ?', no)) {
+    no = `${year}/${month}/${letter}/${++seq}`;
+  }
+  return no;
+}
+
+function firstSequence(rows, year, letter) {
   let max = 0;
-  for (const r of all('SELECT job_no FROM job_cards WHERE job_no LIKE ?', `${year}/%/${letter}/%`)) {
+  for (const r of rows) {
     const parts = String(r.job_no).split('/');
     // LIKE is a blunt filter — "%" would happily match 2026/9/RX/4. Check the shape properly.
     if (parts.length !== 4 || parts[0] !== String(year) || parts[2] !== letter) continue;
@@ -42,16 +52,24 @@ function nextJobNo(type, when = new Date()) {
     if (Number.isFinite(seq) && seq > max) max = seq;
   }
 
-  // job_no is UNIQUE. max+1 cannot already exist for this year by definition, but the imported
-  // history is not ours and a clash here would surface as a 500 on the Create button rather than
-  // as anything a person could act on. Cheap to rule out.
-  let seq = max + 1;
+  return max + 1;
+}
+
+async function nextJobNoAsync(repo, type, when = new Date()) {
+  const year = when.getFullYear();
+  const month = when.getMonth() + 1;
+  const letter = letterFor(type);
+  // Call inside the insert transaction so concurrent creates and continuations share the counter.
+  if (repo.client === 'postgres') {
+    await repo.get('SELECT pg_advisory_xact_lock(hashtext(?))', `job-number:${repo.schema}:${year}:${letter}`);
+  }
+  const rows = await repo.all('SELECT job_no FROM job_cards WHERE job_no LIKE ?', `${year}/%/${letter}/%`);
+  let seq = firstSequence(rows, year, letter);
   let no = `${year}/${month}/${letter}/${seq}`;
-  while (get('SELECT 1 AS x FROM job_cards WHERE job_no = ?', no)) {
-    seq += 1;
-    no = `${year}/${month}/${letter}/${seq}`;
+  while (await repo.get('SELECT 1 AS x FROM job_cards WHERE job_no = ?', no)) {
+    no = `${year}/${month}/${letter}/${++seq}`;
   }
   return no;
 }
 
-module.exports = { nextJobNo, letterFor };
+module.exports = { nextJobNo, nextJobNoAsync, letterFor };

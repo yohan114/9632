@@ -373,6 +373,7 @@ function migrate() {
   // Upgrade-safe additive column checks (CREATE TABLE IF NOT EXISTS won't add
   // columns to a table that already exists).
   ensureColumn('job_cards', 'flat_labour', 'REAL');
+  ensureColumn('job_costs', 'snapshot_json', 'TEXT');
   // Owner-entered "outside labor value" per daily-work entry — what this piece of work would cost
   // sent to an outside repairer. Rolls into the Job Cost Report's make-or-buy comparison.
   ensureColumn('job_daily_work', 'outside_labour', 'REAL');
