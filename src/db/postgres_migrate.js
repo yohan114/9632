@@ -89,9 +89,18 @@ async function migratePostgres(adapter = createAdapter()) {
       version TEXT PRIMARY KEY,
       applied_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
     )`);
-    if (await tx.get('SELECT version FROM public.schema_migrations WHERE version = $1', [version])) return;
-    for (const statement of statements) await tx.query(statement);
-    await tx.query('INSERT INTO public.schema_migrations (version) VALUES ($1)', [version]);
+    if (!await tx.get('SELECT version FROM public.schema_migrations WHERE version = $1', [version])) {
+      for (const statement of statements) await tx.query(statement);
+      await tx.query('INSERT INTO public.schema_migrations (version) VALUES ($1)', [version]);
+    }
+    if (!await tx.get('SELECT version FROM public.schema_migrations WHERE version = ?', ['phase3b3b-user-scope'])) {
+      await tx.query(`ALTER TABLE core.users
+        ADD COLUMN IF NOT EXISTS project_id BIGINT,
+        ADD COLUMN IF NOT EXISTS bulk_tank_id TEXT,
+        ADD COLUMN IF NOT EXISTS hide_stock BIGINT DEFAULT 0,
+        ADD COLUMN IF NOT EXISTS fuel_role TEXT`);
+      await tx.query('INSERT INTO public.schema_migrations (version) VALUES (?)', ['phase3b3b-user-scope']);
+    }
   });
   return { statements: statements.length, version, client: adapter.client };
 }

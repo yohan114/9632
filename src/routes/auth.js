@@ -1,14 +1,12 @@
 'use strict';
 
 const express = require('express');
-const { get, run } = require('../db');
+const repo = require('../db/repos/authRepo');
 const auth = require('../lib/auth');
-const permissions = require('../lib/permissions');
-const audit = require('../lib/audit');
 const ratelimit = require('../lib/ratelimit');
 const passwordPolicy = require('../lib/password_policy');
 const capabilities = require('../lib/capabilities');
-const mfa = require('../lib/mfa');
+const emitter = require('../lib/emitter');
 const { asyncHandler, require_, toInt } = require('../lib/http');
 const config = require('../config');
 const { validate, z } = require('../middleware/validate');
@@ -17,6 +15,7 @@ const mfaVerifyValidation = validate({ body: z.object({ challenge: z.string().mi
 const sessionIdValidation = validate({ params: z.object({ id: z.coerce.number().int().positive() }) });
 
 const router = express.Router();
+const CHALLENGE_ATTEMPTS = 5;
 
 // How long a session lasts, for the screens: the idle warning and the automatic sign-out use it.
 const sessionPolicy = () => ({ idleMinutes: config.sessionIdleMinutes || 0, ttlHours: config.sessionTtlHours });
@@ -27,7 +26,8 @@ const clientIp = (req) => req.ip || (req.connection && req.connection.remoteAddr
 // sign-in reply used to leave these out, so until the page was next reloaded the screens took a
 // person who had just signed in for one with a single workshop: no workshop column, the whole
 // company's wording on stock screens.
-function workshopFields(user) {
+async function workshopFields(user) {
+  if (repo.coreDb().client === 'postgres') return postgresWorkshopFields(user);
   const ws = require('../lib/workshops');
   const scope = require('../lib/scope');
   const storeLocs = require('../lib/store_locations');
@@ -95,17 +95,54 @@ function workshopFields(user) {
   };
 }
 
+async function postgresWorkshopFields(user) {
+  const core = repo.coreDb();
+  const [workshops, separation] = await Promise.all([
+    core.all(`SELECT id, code, name, is_default, active FROM ${core.table('workshops')}
+              WHERE active = TRUE OR is_default = TRUE ORDER BY id`),
+    core.get(`SELECT value FROM ${core.table('settings')} WHERE key = ?`, ['workshops_separate']),
+  ]);
+  const active = workshops.filter((w) => w.active);
+  const home = active.find((w) => Number(w.id) === Number(user.workshop_id)) || workshops.find((w) => w.is_default);
+  const workshop = home ? { id: Number(home.id), code: home.code, name: home.name } : null;
+  const workshopsMulti = active.length > 1;
+  const headOffice = user.roles.includes('admin') || user.caps.includes('workshops.all');
+  const contextWorkshop = !user.isAllSitesMode && user.activeStoreId && user.activeWorkshopId;
+  const workshopsSeen = contextWorkshop ? [contextWorkshop]
+    : (workshopsMulti && separation?.value === '1' && !headOffice ? (workshop ? [workshop.id] : []) : null);
+  return {
+    isMainStore: headOffice || user.caps.includes('stores.all'),
+    storeType: null,
+    activeWorkshopId: contextWorkshop || workshop?.id || null,
+    activeProjectId: user.project_id ?? null,
+    assignedProjectId: user.project_id ?? null,
+    assignedTankId: user.bulk_tank_id ?? null,
+    hideStock: !!user.hide_stock,
+    fuelRole: user.fuel_role || null,
+    fuelScope: null,
+    workshop,
+    workshopsMulti,
+    storeLocations: [],
+    primaryStore: null,
+    storeLocationId: null,
+    storeName: workshop?.name || 'Central Main Stores',
+    seesAllWorkshops: workshopsSeen == null,
+    workshopsSeen,
+    ownStore: null,
+  };
+}
+
 // A session, its cookie, and the signed-in user as the screens need them. The one way into the
 // system: after a password (no second factor on the account), or after a code (/mfa/verify).
-function startSession(req, res, user, { mfaVerified = false, method = 'password', extra = {} } = {}) {
-  const { token, expires } = auth.createSession(user.id, req, { mfaVerified });
+async function startSession(req, res, user, { mfaVerified = false, extra = {} } = {}) {
+  const { token, expires } = await repo.createSession(user.id, req, { mfaVerified });
   res.cookie(auth.COOKIE, token, {
     httpOnly: true,
     sameSite: 'lax',
     secure: req.secure,
     expires: new Date(expires),
   });
-  const roles = auth.rolesForUser(user.id);
+  const roles = await repo.rolesForUser(user.id);
   const uObj = {
     id: user.id,
     roles,
@@ -116,23 +153,23 @@ function startSession(req, res, user, { mfaVerified = false, method = 'password'
     bulk_tank_id: user.bulk_tank_id != null ? user.bulk_tank_id : null,
     hide_stock: !!user.hide_stock,
     fuel_role: user.fuel_role || null,
+    mfa_enabled: user.mfa_enabled,
   };
-  const caps = capabilities.effectiveCaps(uObj);
-  const st = mfa.status(user.id, roles);
+  const { caps, permissions, workshop_ids, mfaSetupRequired } = await repo.getUserAccess(uObj);
   return res.json({
     id: user.id,
     username: user.username,
     fullName: user.full_name,
     roles,
-    permissions: permissions.effectiveUserPermissions(uObj),
+    permissions,
     caps,
     capNeeds: capabilities.needsFor(caps),
     mustChangePassword: !!user.must_change_password,
     passwordPolicy: passwordPolicy.describe(),
-    mfaEnabled: st.enabled,
-    mfaSetupRequired: st.setupRequired,
+    mfaEnabled: !!user.mfa_enabled,
+    mfaSetupRequired,
     sessionPolicy: sessionPolicy(),
-    ...workshopFields({ ...uObj, caps }),
+    ...await workshopFields({ ...uObj, caps, workshop_ids }),
     ...extra,
   });
 }
@@ -140,7 +177,7 @@ function startSession(req, res, user, { mfaVerified = false, method = 'password'
 router.post(
   '/login',
   loginValidation,
-  asyncHandler((req, res) => {
+  asyncHandler(async (req, res) => {
     require_(req.body, ['username', 'password']);
     // Checked BEFORE the password is verified, so a locked key costs nothing to refuse and no
     // timing difference tells an attacker whether the username exists.
@@ -151,7 +188,8 @@ router.post(
         error: `Too many failed sign-ins. Try again in ${Math.ceil(wait / 60)} minute(s).`,
       });
     }
-    const user = get('SELECT * FROM users WHERE username = ? AND active = 1', req.body.username);
+    const found = await repo.userByUsername(req.body.username);
+    const user = found && found.active ? found : null;
     if (!user || !auth.verifyPassword(req.body.password, user.password_hash)) {
       ratelimit.fail(ip, req.body.username);
       // ON THE RECORD, BUT BOUNDED. A wrong password against a REAL account is logged — that is the
@@ -159,10 +197,10 @@ router.post(
       // guess at a name that does not exist is not logged row by row (a botnet spraying invented
       // names would otherwise fill the table); only the moment an address or name gets locked out.
       if (user) {
-        audit.record({ userId: user.id, entity: 'session', action: 'login_failed', after: { ip }, notify: false });
+        await repo.auditAsync({ userId: user.id, entity: 'session', action: 'login_failed', after: { ip }, notify: false });
       }
       if (ratelimit.check(ip, req.body.username)) {
-        audit.record({ userId: user ? user.id : null, entity: 'session', action: 'login_locked',
+        await repo.auditAsync({ userId: user ? user.id : null, entity: 'session', action: 'login_locked',
           after: { ip, username: String(req.body.username).slice(0, 80) }, notify: false });
       }
       // The message stays the same either way: saying "no such user" hands an attacker a list of
@@ -177,7 +215,7 @@ router.post(
     // Local and test databases (NODE_ENV not production) keep the demo logins working.
     if (process.env.NODE_ENV === 'production' && process.env.ALLOW_DEFAULT_PASSWORDS !== '1'
         && String(req.body.password).toLowerCase() === String(user.username).toLowerCase()) {
-      audit.record({ userId: user.id, entity: 'session', action: 'login_blocked_default_password', after: { ip }, notify: false });
+      await repo.auditAsync({ userId: user.id, entity: 'session', action: 'login_blocked_default_password', after: { ip }, notify: false });
       return res.status(403).json({
         error: 'This account still has its default password and cannot sign in. Ask the administrator to set a new password.',
       });
@@ -187,8 +225,8 @@ router.post(
     // count against the same per-user limit as wrong passwords, so a right password followed by
     // guessed codes is throttled exactly like guessed passwords.
     if (user.mfa_enabled) {
-      const challenge = mfa.createChallenge(user.id, ip);
-      audit.record({ userId: user.id, entity: 'session', action: 'login_password_ok', after: { ip, second_factor: 'pending' }, notify: false });
+      const challenge = await repo.createChallenge(user.id, ip);
+      await repo.auditAsync({ userId: user.id, entity: 'session', action: 'login_password_ok', after: { ip, second_factor: 'pending' }, notify: false });
       return res.json({ mfaRequired: true, challenge, username: user.username });
     }
     ratelimit.succeed(ip, req.body.username);
@@ -197,78 +235,81 @@ router.post(
 );
 
 const tooMany = (wait) => `Too many failed sign-ins. Try again in ${Math.ceil(wait / 60)} minute(s).`;
+const restartLogin = (res) => res.status(401).json({ error: 'Sign-in timed out. Enter your password again.', restart: true });
 
 // The second step of signing in: the challenge from /login plus the code from the phone (or a
 // recovery code).
 router.post(
   '/mfa/verify',
   mfaVerifyValidation,
-  asyncHandler((req, res) => {
+  asyncHandler(async (req, res) => {
     require_(req.body, ['challenge', 'code']);
     const ip = clientIp(req);
-    const ch = mfa.getChallenge(req.body.challenge);
-    if (!ch) return res.status(401).json({ error: 'Sign-in timed out. Enter your password again.', restart: true });
-    const user = get('SELECT * FROM users WHERE id = ? AND active = 1', ch.user_id);
-    if (!user || !user.mfa_enabled) {
-      mfa.consumeChallenge(req.body.challenge);
-      return res.status(401).json({ error: 'Sign-in timed out. Enter your password again.', restart: true });
+    const ch = await repo.getChallenge(req.body.challenge);
+    if (!ch) return restartLogin(res);
+    const user = await repo.userById(ch.user_id);
+    if (!user || !user.active || !user.mfa_enabled) {
+      await repo.consumeChallenge(req.body.challenge);
+      return restartLogin(res);
     }
     const wait = ratelimit.check(ip, user.username);
     if (wait) return res.status(429).set('Retry-After', String(wait)).json({ error: tooMany(wait), restart: true });
-    const r = mfa.check(user.id, req.body.code);
+    const r = await repo.checkMfa(user.id, req.body.code);
     if (r.unreadable) {
       // Not the person's fault (the server's key file is missing or wrong), so not counted against them.
-      audit.record({ userId: user.id, entity: 'session', action: 'login_mfa_unreadable', after: { ip }, notify: false });
+      await repo.auditAsync({ userId: user.id, entity: 'session', action: 'login_mfa_unreadable', after: { ip }, notify: false });
       return res.status(409).json({ error: 'Your two-factor key cannot be read on this server. Ask the administrator to reset your two-factor sign-in.', restart: true });
     }
     if (!r.ok) {
       ratelimit.fail(ip, user.username);
-      mfa.failChallenge(req.body.challenge);
-      audit.record({ userId: user.id, entity: 'session', action: 'login_mfa_failed', after: { ip }, notify: false });
+      await repo.failChallenge(req.body.challenge);
+      await repo.auditAsync({ userId: user.id, entity: 'session', action: 'login_mfa_failed', after: { ip }, notify: false });
       if (ratelimit.check(ip, user.username)) {
-        audit.record({ userId: user.id, entity: 'session', action: 'login_locked', after: { ip, username: user.username }, notify: false });
+        await repo.auditAsync({ userId: user.id, entity: 'session', action: 'login_locked', after: { ip, username: user.username }, notify: false });
       }
-      const left = mfa.CHALLENGE_ATTEMPTS - (ch.attempts + 1);
+      const left = CHALLENGE_ATTEMPTS - (Number(ch.attempts) + 1);
       return res.status(401).json(left > 0
         ? { error: 'That code is not right. Type the code your app shows now.' }
         : { error: 'Too many wrong codes. Enter your password again.', restart: true });
     }
-    mfa.consumeChallenge(req.body.challenge);
+    // Two concurrent valid codes must not create two sessions from the same challenge.
+    if (!await repo.consumeChallenge(req.body.challenge)) return restartLogin(res);
     ratelimit.succeed(ip, user.username);
     return startSession(req, res, user, {
-      mfaVerified: true, method: r.method, extra: r.method === 'recovery' ? { recoveryCodesLeft: r.left } : {},
+      mfaVerified: true, extra: r.method === 'recovery' ? { recoveryCodesLeft: r.left } : {},
     });
   })
 );
 
 // ---- managing your own two-factor sign-in ---------------------------------------------------
 
-router.get('/mfa', auth.requireAuth, (req, res) => res.json(mfa.status(req.user.id, req.user.roles)));
+router.get('/mfa', auth.requireAuth, asyncHandler(async (req, res) => {
+  res.json(await repo.mfaStatus(req.user.id, req.user.roles));
+}));
 
 // Step 1 of enrolling: a new key to put into the authenticator app.
-router.post('/mfa/setup', auth.requireAuth, asyncHandler((req, res) => {
-  const out = mfa.beginSetup(req.user.id, req.user.username);
-  audit.record({ userId: req.user.id, entity: 'user', entityId: req.user.id, action: 'mfa_setup_started', notify: false });
+router.post('/mfa/setup', auth.requireAuth, asyncHandler(async (req, res) => {
+  const out = await repo.beginMfaSetup(req.user.id, req.user.username);
+  await repo.auditAsync({ userId: req.user.id, entity: 'user', entityId: req.user.id, action: 'mfa_setup_started', notify: false });
   res.json(out);
 }));
 
 // Step 2: a code from the app proves it was set up right. This session counts as verified; every
 // other session of this account is signed out, since none of them passed a second factor.
-router.post('/mfa/enable', auth.requireAuth, asyncHandler((req, res) => {
+router.post('/mfa/enable', auth.requireAuth, asyncHandler(async (req, res) => {
   require_(req.body, ['code']);
-  const recoveryCodes = mfa.enable(req.user.id, req.body.code);
-  run('UPDATE sessions SET mfa_verified = 1 WHERE token = ?', req.user.token);
-  const ended = auth.revokeSessions(req.user.id, { exceptToken: req.user.token });
-  audit.record({ userId: req.user.id, entity: 'user', entityId: req.user.id, action: 'mfa_enabled', after: { other_sessions_ended: ended } });
-  res.json({ ok: true, recoveryCodes, otherSessionsEnded: ended });
+  const { recoveryCodes, otherSessionsEnded } = await repo.enrollMfa(req.user.id, req.body.code, req.user.token);
+  if (otherSessionsEnded) emitter.emit('sessions_changed', { userId: req.user.id });
+  await repo.auditAsync({ userId: req.user.id, entity: 'user', entityId: req.user.id, action: 'mfa_enabled', after: { other_sessions_ended: otherSessionsEnded } });
+  res.json({ ok: true, recoveryCodes, otherSessionsEnded });
 }));
 
 // Wrong codes on the two endpoints below count against the sign-in limiter too.
-function checkOwnCode(req, res, opts) {
+async function checkOwnCode(req, res, opts) {
   const ip = clientIp(req);
   const wait = ratelimit.check(ip, req.user.username);
   if (wait) { res.status(429).json({ error: tooMany(wait) }); return false; }
-  const r = mfa.check(req.user.id, req.body.code, opts);
+  const r = await repo.checkMfa(req.user.id, req.body.code, opts);
   if (!r.ok) {
     ratelimit.fail(ip, req.user.username);
     res.status(401).json({ error: 'That code is not right.' });
@@ -278,34 +319,34 @@ function checkOwnCode(req, res, opts) {
 }
 
 // Turning it off needs the password AND a code — a session left open on a shared PC is not enough.
-router.post('/mfa/disable', auth.requireAuth, asyncHandler((req, res) => {
+router.post('/mfa/disable', auth.requireAuth, asyncHandler(async (req, res) => {
   require_(req.body, ['password', 'code']);
-  if (mfa.requiredByRoles(req.user.roles)) {
+  if (await repo.requiredByRoles(req.user.roles)) {
     return res.status(403).json({ error: 'Your role requires two-factor sign-in, so it cannot be turned off. If you have a new phone, ask an administrator to reset it.' });
   }
-  const u = get('SELECT password_hash FROM users WHERE id = ?', req.user.id);
-  if (!auth.verifyPassword(req.body.password, u.password_hash)) return res.status(401).json({ error: 'Password is incorrect' });
-  if (!checkOwnCode(req, res)) return;
-  mfa.clear(req.user.id);
-  audit.record({ userId: req.user.id, entity: 'user', entityId: req.user.id, action: 'mfa_disabled' });
+  const u = await repo.userById(req.user.id);
+  if (!u || !auth.verifyPassword(req.body.password, u.password_hash)) return res.status(401).json({ error: 'Password is incorrect' });
+  if (!await checkOwnCode(req, res)) return;
+  await repo.clearMfa(req.user.id);
+  await repo.auditAsync({ userId: req.user.id, entity: 'user', entityId: req.user.id, action: 'mfa_disabled' });
   res.json({ ok: true });
 }));
 
 // New recovery codes (the old ones stop working). Needs a code from the app, not a recovery code.
-router.post('/mfa/recovery-codes', auth.requireAuth, asyncHandler((req, res) => {
+router.post('/mfa/recovery-codes', auth.requireAuth, asyncHandler(async (req, res) => {
   require_(req.body, ['code']);
-  if (!checkOwnCode(req, res, { allowRecovery: false })) return;
-  const recoveryCodes = mfa.newRecoveryCodes(req.user.id);
-  audit.record({ userId: req.user.id, entity: 'user', entityId: req.user.id, action: 'mfa_recovery_codes_renewed' });
+  if (!await checkOwnCode(req, res, { allowRecovery: false })) return;
+  const recoveryCodes = await repo.newRecoveryCodes(req.user.id);
+  await repo.auditAsync({ userId: req.user.id, entity: 'user', entityId: req.user.id, action: 'mfa_recovery_codes_renewed' });
   res.json({ recoveryCodes });
 }));
 
 router.post(
   '/change-password',
   auth.requireAuth,
-  asyncHandler((req, res) => {
+  asyncHandler(async (req, res) => {
     require_(req.body, ['new_password']);
-    const user = get('SELECT * FROM users WHERE id = ?', req.user.id);
+    const user = await repo.userById(req.user.id);
     // The current password is required unless this is the forced first-login change.
     if (!req.user.mustChangePassword) {
       require_(req.body, ['current_password']);
@@ -320,11 +361,13 @@ router.post(
     if (auth.verifyPassword(req.body.new_password, user.password_hash)) {
       return res.status(400).json({ error: 'New password must be different from the current one.' });
     }
-    run('UPDATE users SET password_hash = ?, must_change_password = 0 WHERE id = ?',
-      auth.hashPassword(req.body.new_password), req.user.id);
+    const core = repo.coreDb();
+    await core.run(`UPDATE ${core.table('users')} SET password_hash = ?, must_change_password = 0 WHERE id = ?`,
+      [auth.hashPassword(req.body.new_password), req.user.id]);
     // Everyone else holding this account's old sessions is signed out; this browser stays in.
-    const ended = auth.revokeSessions(req.user.id, { exceptToken: req.user.token });
-    audit.record({ userId: req.user.id, entity: 'user', entityId: req.user.id, action: 'change_password',
+    const ended = await repo.revokeSessions(req.user.id, req.user.token);
+    if (ended) emitter.emit('sessions_changed', { userId: req.user.id });
+    await repo.auditAsync({ userId: req.user.id, entity: 'user', entityId: req.user.id, action: 'change_password',
       after: { other_sessions_ended: ended } });
     res.json({ ok: true, otherSessionsEnded: ended });
   })
@@ -335,68 +378,73 @@ router.post(
 // Where am I signed in? A person sees every live session of their own account (never the tokens)
 // and can end any of them — the phone they lost, the PC at the stores counter they forgot.
 
-router.get('/sessions', auth.requireAuth, (req, res) => {
-  res.json({ sessions: auth.listSessions(req.user.id, req.user.token), policy: sessionPolicy() });
-});
+router.get('/sessions', auth.requireAuth, asyncHandler(async (req, res) => {
+  res.json({ sessions: await repo.listSessions(req.user.id, req.user.token), policy: sessionPolicy() });
+}));
 
-router.post('/sessions/:id/revoke', auth.requireAuth, sessionIdValidation, asyncHandler((req, res) => {
+router.post('/sessions/:id/revoke', auth.requireAuth, sessionIdValidation, asyncHandler(async (req, res) => {
   const id = toInt(req.params.id);
-  const s = get('SELECT id, token, user_agent, ip FROM sessions WHERE id = ? AND user_id = ?', id, req.user.id);
+  const s = await repo.sessionById(id, req.user.id);
   if (!s) return res.status(404).json({ error: 'That session has already ended.' });
   const current = s.token === req.user.token;
-  auth.destroySession(s.token);
+  await repo.revokeSession(s.id);
+  emitter.emit('sessions_changed', { userId: req.user.id });
   if (current) res.clearCookie(auth.COOKIE);
-  audit.record({ userId: req.user.id, entity: 'session', entityId: id, action: 'session_revoked',
+  await repo.auditAsync({ userId: req.user.id, entity: 'session', entityId: id, action: 'session_revoked',
     after: { device: auth.describeAgent(s.user_agent), ip: s.ip, own: true }, notify: false });
   res.json({ ok: true, current });
 }));
 
-router.post('/sessions/revoke-others', auth.requireAuth, asyncHandler((req, res) => {
-  const ended = auth.revokeSessions(req.user.id, { exceptToken: req.user.token });
-  audit.record({ userId: req.user.id, entity: 'session', action: 'sessions_revoked_others', after: { ended }, notify: false });
+router.post('/sessions/revoke-others', auth.requireAuth, asyncHandler(async (req, res) => {
+  const ended = await repo.revokeSessions(req.user.id, req.user.token);
+  if (ended) emitter.emit('sessions_changed', { userId: req.user.id });
+  await repo.auditAsync({ userId: req.user.id, entity: 'session', action: 'sessions_revoked_others', after: { ended }, notify: false });
   res.json({ ok: true, ended });
 }));
 
-router.post('/logout', (req, res) => {
+router.post('/logout', asyncHandler(async (req, res) => {
   const token = req.cookies && req.cookies[auth.COOKIE];
-  auth.destroySession(token);
+  if (token) {
+    const core = repo.coreDb();
+    await core.run(`DELETE FROM ${core.table('sessions')} WHERE token = ?`, [token]);
+  }
+  emitter.emit('sessions_changed', {});
   res.clearCookie(auth.COOKIE);
   res.json({ ok: true });
-});
+}));
 
-router.get('/me', (req, res) => {
+router.get('/me', asyncHandler(async (req, res) => {
   if (!req.user) return res.status(401).json({ error: 'Not signed in' });
-  const u = get('SELECT signature FROM users WHERE id = ?', req.user.id);
+  const core = repo.coreDb();
+  const u = await core.get(`SELECT signature FROM ${core.table('users')} WHERE id = ?`, [req.user.id]);
   // The session token is the key to this account; it lives in an httpOnly cookie precisely so page
   // script cannot read it. Echoing it back in a JSON body would undo that.
   const { token: _token, ...me } = req.user;
-  // effectiveUserPermissions, not userPermissions: the first reads the person's OWN levels where
-  // they have any and falls back to their roles', the second only ever answers the roles' template.
-  // The sign-in reply already answers the effective set, so a level given or taken from one person
-  // applied until the page next asked /auth/me and was handed the role template back -- a level
-  // taken away reappeared, one granted vanished, and the per-person screen looked like it had done
-  // nothing. The whole point of that screen is that a person can differ from their role.
-  res.json({ ...me, permissions: permissions.effectiveUserPermissions(req.user), hasSignature: !!(u && u.signature),
-    ...workshopFields(req.user),
-    capNeeds: require('../lib/capabilities').needsFor(req.user.caps || []),
+  // Like sign-in, use the effective permissions (including per-person levels), not just the roles' template.
+  const { permissions } = await repo.getUserAccess(req.user);
+  res.json({ ...me, permissions, hasSignature: !!(u && u.signature),
+    ...await workshopFields(req.user),
+    capNeeds: capabilities.needsFor(req.user.caps || []),
     sessionPolicy: sessionPolicy(),
     passwordPolicy: passwordPolicy.describe() });
-});
+}));
 
 // Save (or clear) the signed-in user's e-signature image (drawn or uploaded PNG/JPEG data URL).
-router.post('/signature', auth.requireAuth, asyncHandler((req, res) => {
+router.post('/signature', auth.requireAuth, asyncHandler(async (req, res) => {
   const sig = req.body.signature;
   if (sig) {
     if (!/^data:image\/(png|jpeg|jpg);base64,/.test(String(sig))) return res.status(400).json({ error: 'Signature must be a PNG/JPEG image' });
     if (String(sig).length > 400000) return res.status(413).json({ error: 'Signature image too large (max ~300 KB)' });
   }
-  run('UPDATE users SET signature = ? WHERE id = ?', sig || null, req.user.id);
-  audit.record({ userId: req.user.id, entity: 'user', entityId: req.user.id, action: sig ? 'set_signature' : 'clear_signature' });
+  const core = repo.coreDb();
+  await core.run(`UPDATE ${core.table('users')} SET signature = ? WHERE id = ?`, [sig || null, req.user.id]);
+  await repo.auditAsync({ userId: req.user.id, entity: 'user', entityId: req.user.id, action: sig ? 'set_signature' : 'clear_signature' });
   res.json({ ok: true, hasSignature: !!sig });
 }));
 
-router.get('/signature', auth.requireAuth, asyncHandler((req, res) => {
-  const u = get('SELECT signature FROM users WHERE id = ?', req.user.id);
+router.get('/signature', auth.requireAuth, asyncHandler(async (req, res) => {
+  const core = repo.coreDb();
+  const u = await core.get(`SELECT signature FROM ${core.table('users')} WHERE id = ?`, [req.user.id]);
   res.json({ signature: u ? u.signature : null });
 }));
 

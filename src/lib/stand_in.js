@@ -21,11 +21,10 @@
 //   9. Ending: ends automatically on end_date; granter, stand-in or admin can revoke early.
 // ===========================================================================
 
-const dbMod = require('../db');
 const multidb = require('../db/multidb');
 const audit = require('./audit');
 
-const targetDb = () => (multidb.isMultiDb() ? multidb.getCoreDb() : dbMod.db);
+const targetDb = () => (multidb.isMultiDb() ? multidb.getCoreDb() : require('../db').db);
 const get = (sql, ...params) => targetDb().prepare(sql).get(...params);
 const all = (sql, ...params) => targetDb().prepare(sql).all(...params);
 const run = (sql, ...params) => targetDb().prepare(sql).run(...params);

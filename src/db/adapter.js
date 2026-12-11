@@ -116,7 +116,7 @@ function createPostgres(databaseUrl) {
         },
         async withTransaction(inner) { return inner(tx); }, async close() {},
       };
-      try { await client.query('BEGIN'); const result = await fn(tx); await client.query('COMMIT'); return result; }
+      try { await client.query('BEGIN'); const result = await fn(addHelpers(tx)); await client.query('COMMIT'); return result; }
       catch (error) { await client.query('ROLLBACK'); throw error; }
       finally { client.release(); }
     },
@@ -129,6 +129,8 @@ function createPostgres(databaseUrl) {
 function createSqlite(dbPath) {
   const Database = require('better-sqlite3');
   const db = new Database(dbPath);
+  db.pragma('journal_mode = WAL');
+  db.pragma('busy_timeout = 5000');
   db.pragma('foreign_keys = ON');
   /** @param {string} sql @param {unknown[]} [params] */
   const query = async (sql, params = []) => {
@@ -139,7 +141,7 @@ function createSqlite(dbPath) {
     return { rows: [], rowCount: result.changes, command: result.changes ? 'UPDATE' : 'INSERT' };
   };
   /** @type {DbAdapter} */
-  const adapter = {
+  const txAdapter = {
     client: 'sqlite', query,
     async get(sql, params = []) { return db.prepare(translateDialect(sql, 'sqlite')).get(...params); },
     async all(sql, params = []) { return db.prepare(translateDialect(sql, 'sqlite')).all(...params); },
@@ -154,24 +156,41 @@ function createSqlite(dbPath) {
       const result = stmt.run(...params);
       return { changes: result.changes, lastInsertRowid: result.lastInsertRowid };
     },
-    async withTransaction(fn) {
-      db.exec('BEGIN IMMEDIATE');
-      try { const value = await fn(adapter); db.exec('COMMIT'); return value; }
-      catch (error) { db.exec('ROLLBACK'); throw error; }
-    },
-    async close() { db.close(); },
+    async withTransaction(fn) { return fn(txAdapter); },
+    async close() {},
   };
-  return addHelpers(adapter);
+  addHelpers(txAdapter);
+
+  // Other requests must never run on this connection inside a suspended transaction.
+  let tail = Promise.resolve();
+  const enqueue = (fn) => {
+    const result = tail.then(fn);
+    tail = result.then(() => undefined, () => undefined);
+    return result;
+  };
+  return addHelpers({
+    ...txAdapter,
+    query: (...args) => enqueue(() => txAdapter.query(...args)),
+    get: (...args) => enqueue(() => txAdapter.get(...args)),
+    all: (...args) => enqueue(() => txAdapter.all(...args)),
+    run: (...args) => enqueue(() => txAdapter.run(...args)),
+    withTransaction: (fn) => enqueue(async () => {
+      db.exec('BEGIN IMMEDIATE');
+      try { const value = await fn(txAdapter); db.exec('COMMIT'); return value; }
+      catch (error) { db.exec('ROLLBACK'); throw error; }
+    }),
+    close: () => enqueue(() => db.close()),
+  });
 }
 
 /** @returns {DbAdapter} */
-function createAdapter() {
+function createAdapter(sqlitePath = config.dbPath) {
   if (clientName === 'postgres') {
     const url = process.env.DATABASE_URL;
     if (!url) throw new Error('DATABASE_URL is required when DB_CLIENT=postgres');
     return createPostgres(url);
   }
-  return createSqlite(path.resolve(config.root, process.env.DB_PATH || './data/workshopone_merged.db'));
+  return createSqlite(path.resolve(config.root, sqlitePath));
 }
 
 module.exports = { createAdapter, translatePlaceholders, clientName };

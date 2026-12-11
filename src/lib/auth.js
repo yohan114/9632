@@ -6,7 +6,9 @@
 const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
 const config = require('../config');
-const { get, all, run } = require('../db');
+const get = (...args) => require('../db').get(...args);
+const all = (...args) => require('../db').all(...args);
+const run = (...args) => require('../db').run(...args);
 
 const COOKIE = config.sessionCookieName || 'wo_session';
 
@@ -313,6 +315,7 @@ module.exports = {
   listSessions,
   describeAgent,
   authenticate,
+  authenticateAsync: (...args) => require('../middleware/asyncAuth').authenticate(...args),
   enforcePasswordChange,
   enforceMfaSetup,
   requireAuth,

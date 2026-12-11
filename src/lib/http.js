@@ -2,7 +2,10 @@
 
 /** Wrap an async route handler so thrown errors reach Express's error handler. */
 function asyncHandler(fn) {
-  return (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
+  return (req, res, next) => Promise.resolve().then(() => fn(req, res, next)).catch((err) => {
+    if (typeof next === 'function' && next.length > 0) return next(err);
+    throw err;
+  });
 }
 
 /** Throw a 400 unless every listed field is present and non-empty in obj. */
@@ -32,6 +35,10 @@ function toNum(v, def = null) {
 // on, with a 4xx so the screen shows it as "not saved" rather than "the server broke".
 function constraintError(err) {
   const code = typeof err.code === 'string' ? err.code : '';
+  if (code === '23505') return { status: 409, error: 'Not saved: another record already has this value.' };
+  if (code === '23503') return { status: 409, error: 'Not saved: it refers to a record that does not exist, or the record is still in use elsewhere.' };
+  if (code === '23502') return { status: 400, error: `Not saved: a required value is missing${err.column ? ` (${err.column})` : ''}.` };
+  if (code === '23514') return { status: 400, error: 'Not saved: a value is not allowed here.' };
   if (!code.startsWith('SQLITE_CONSTRAINT')) return null;
   const what = (String(err.message).split(':')[1] || '').trim();
   if (code === 'SQLITE_CONSTRAINT_UNIQUE' || code === 'SQLITE_CONSTRAINT_PRIMARYKEY') {

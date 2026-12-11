@@ -7,7 +7,7 @@
 // ===========================================================================
 
 const express = require('express');
-const { get, all } = require('../db');
+const { runtimeDb } = require('../db/runtime');
 const { requireCap, hasCap } = require('../lib/auth');
 const { asyncHandler, toInt } = require('../lib/http');
 const { sendXlsx } = require('../lib/export');
@@ -28,10 +28,38 @@ const hasFullExport = (user) => !!(user && ((user.roles && user.roles.includes('
 const guardAuditView = [requireCap('audit.logs.view', 'access.manage')];
 const guardAuditExport = [requireCap('audit.logs.export', 'access.manage')];
 
-function buildAuditWhere(q, user, forExport = false) {
+function criticalActions(column, like) {
+  return `(${['delete', 'void', 'scrap', 'revoke', 'kill', 'deactivate'].map((action) => `${column} ${like} '%${action}%'`).join(' OR ')})`;
+}
+
+function addDateBound(clauses, params, operator, value, isPostgres) {
+  if (!isPostgres) {
+    clauses.push(`datetime(a.created_at) ${operator} datetime(?)`);
+    params.push(value);
+    return;
+  }
+
+  // SQLite interprets a date or timestamp without an offset as UTC and ignores invalid dates.
+  const utcValue = /^\d{4}-\d{2}-\d{2}$/.test(value) ? `${value} 00:00:00+00`
+    : /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/.test(value) ? `${value}+00`
+    : value;
+  clauses.push(`date_trunc('second', a.created_at) ${operator} CASE
+    WHEN pg_input_is_valid(?, 'timestamp with time zone') THEN date_trunc('second', CAST(? AS TIMESTAMPTZ)) END`);
+  params.push(utcValue, utcValue);
+}
+
+// Preserve the numeric IDs and UTC timestamp text exposed by the SQLite route.
+const auditId = (id) => typeof id === 'string' && /^-?\d+$/.test(id) ? Number(id) : id;
+const auditTimestamp = (timestamp) => timestamp instanceof Date
+  ? timestamp.toISOString().slice(0, 19).replace('T', ' ')
+  : timestamp;
+
+function buildAuditWhere(q, user, db, forExport = false) {
   const clauses = [];
   const params = [];
   const fullAllowed = forExport ? hasFullExport(user) : hasFullAudit(user);
+  const isPostgres = db.client === 'postgres';
+  const like = isPostgres ? 'ILIKE' : 'LIKE';
 
   // Access managers without full audit capability stay scoped to governance & access events
   if (!fullAllowed) {
@@ -45,7 +73,7 @@ function buildAuditWhere(q, user, forExport = false) {
     } else if (cat === 'auth') {
       clauses.push("a.entity = 'session'");
     } else if (cat === 'critical') {
-      clauses.push("(a.action LIKE '%delete%' OR a.action LIKE '%void%' OR a.action LIKE '%scrap%' OR a.action LIKE '%revoke%' OR a.action LIKE '%kill%' OR a.action LIKE '%deactivate%')");
+      clauses.push(criticalActions('a.action', like));
     }
   }
 
@@ -71,17 +99,18 @@ function buildAuditWhere(q, user, forExport = false) {
   }
 
   if (q.dateFrom) {
-    clauses.push('datetime(a.created_at) >= datetime(?)');
-    params.push(String(q.dateFrom).trim());
+    addDateBound(clauses, params, '>=', String(q.dateFrom).trim(), isPostgres);
   }
   if (q.dateTo) {
-    clauses.push('datetime(a.created_at) <= datetime(?)');
-    params.push(String(q.dateTo).trim() + (q.dateTo.length === 10 ? ' 23:59:59' : ''));
+    const dateTo = String(q.dateTo).trim();
+    addDateBound(clauses, params, '<=', dateTo + (q.dateTo.length === 10 ? ' 23:59:59' : ''), isPostgres);
   }
 
-  if (q.search && q.search.trim()) {
-    const term = '%' + q.search.trim() + '%';
-    clauses.push('(a.reason LIKE ? OR a.entity LIKE ? OR a.action LIKE ? OR u.username LIKE ? OR u.full_name LIKE ?)');
+  const search = q.search && String(q.search).trim();
+  if (search) {
+    const term = '%' + search + '%';
+    const match = db.client === 'postgres' ? "ILIKE ? ESCAPE ''" : 'LIKE ?';
+    clauses.push(`(a.reason ${match} OR a.entity ${match} OR a.action ${match} OR u.username ${match} OR u.full_name ${match})`);
     params.push(term, term, term, term, term);
   }
 
@@ -133,34 +162,38 @@ function computeDiff(before, after) {
  * Paginated and filterable audit log stream.
  */
 router.get('/', ...guardAuditView, asyncHandler(async (req, res) => {
-  const { whereSql, params } = buildAuditWhere(req.query || {}, req.user, false);
+  const db = runtimeDb().withSchema('core');
+  const auditLog = db.table('audit_log');
+  const users = db.table('users');
+  const workshops = db.table('workshops');
+  const { whereSql, params } = buildAuditWhere(req.query || {}, req.user, db);
 
   // Count total matching records for pagination
-  const countRow = get(`
+  const countRow = await db.get(`
     SELECT COUNT(*) as total
-      FROM audit_log a
-      LEFT JOIN users u ON u.id = a.user_id
+      FROM ${auditLog} a
+      LEFT JOIN ${users} u ON u.id = a.user_id
      ${whereSql}
-  `, ...params);
-  const total = countRow ? countRow.total : 0;
+  `, params);
+  const total = Number(countRow?.total ?? 0);
 
   // Pagination bounds
   const limit = Math.min(Math.max(toInt(req.query.limit, 50), 10), 200);
   const offset = Math.max(toInt(req.query.offset, 0), 0);
 
   // Fetch paginated logs
-  const rows = all(`
+  const rows = await db.all(`
     SELECT a.id, a.user_id, a.entity, a.entity_id, a.action,
            a.before_json, a.after_json, a.reason, a.created_at,
            u.username, u.full_name,
            w.name AS workshop_name
-      FROM audit_log a
-      LEFT JOIN users u ON u.id = a.user_id
-      LEFT JOIN workshops w ON w.id = u.workshop_id
+      FROM ${auditLog} a
+      LEFT JOIN ${users} u ON u.id = a.user_id
+      LEFT JOIN ${workshops} w ON w.id = u.workshop_id
      ${whereSql}
      ORDER BY a.id DESC
      LIMIT ? OFFSET ?
-  `, ...params, limit, offset);
+  `, [...params, limit, offset]);
 
   // Parse JSON payloads and compute delta summaries for quick display
   const logs = rows.map((r) => {
@@ -175,18 +208,18 @@ router.get('/', ...guardAuditView, asyncHandler(async (req, res) => {
     const removedCount = Object.keys(diff.removed).length;
 
     return {
-      id: r.id,
-      user_id: r.user_id,
+      id: auditId(r.id),
+      user_id: auditId(r.user_id),
       username: r.username || (r.user_id ? `User #${r.user_id}` : 'System / Anonymous'),
       full_name: r.full_name || '',
       workshop_name: r.workshop_name || '',
       entity: r.entity,
-      entity_id: r.entity_id,
+      entity_id: auditId(r.entity_id),
       action: r.action,
       reason: r.reason || '',
       has_changes: (r.before_json != null || r.after_json != null),
       changes_summary: `${changedCount} changed, ${addedCount} added, ${removedCount} removed`,
-      created_at: r.created_at,
+      created_at: auditTimestamp(r.created_at),
     };
   });
 
@@ -194,15 +227,17 @@ router.get('/', ...guardAuditView, asyncHandler(async (req, res) => {
   const fullAllowed = hasFullAudit(req.user);
   const scopeWhere = fullAllowed ? '' : `WHERE entity IN (${ACCESS_ENTITIES.map(() => '?').join(', ')})`;
   const scopeParams = fullAllowed ? [] : [...ACCESS_ENTITIES];
-  const entities = all(`SELECT DISTINCT entity FROM audit_log ${scopeWhere} ORDER BY entity`, ...scopeParams).map((r) => r.entity);
-  const actions = all(`SELECT DISTINCT action FROM audit_log ${scopeWhere} ORDER BY action`, ...scopeParams).map((r) => r.action);
-  const actors = all(`
-    SELECT DISTINCT u.id, u.username, u.full_name
-      FROM audit_log a
-      JOIN users u ON u.id = a.user_id
-     ${fullAllowed ? '' : `WHERE a.entity IN (${ACCESS_ENTITIES.map(() => '?').join(', ')})`}
-     ORDER BY u.username
-  `, ...scopeParams);
+  const [entityRows, actionRows, actorRows] = await Promise.all([
+    db.all(`SELECT DISTINCT entity FROM ${auditLog} ${scopeWhere} ORDER BY entity`, scopeParams),
+    db.all(`SELECT DISTINCT action FROM ${auditLog} ${scopeWhere} ORDER BY action`, scopeParams),
+    db.all(`
+      SELECT DISTINCT u.id, u.username, u.full_name
+        FROM ${auditLog} a
+        JOIN ${users} u ON u.id = a.user_id
+       ${fullAllowed ? '' : `WHERE a.entity IN (${ACCESS_ENTITIES.map(() => '?').join(', ')})`}
+       ORDER BY u.username
+    `, scopeParams),
+  ]);
 
   res.json({
     logs,
@@ -216,9 +251,9 @@ router.get('/', ...guardAuditView, asyncHandler(async (req, res) => {
       currentPage: Math.floor(offset / limit) + 1,
     },
     filterOptions: {
-      entities,
-      actions,
-      actors,
+      entities: entityRows.map((r) => r.entity),
+      actions: actionRows.map((r) => r.action),
+      actors: actorRows.map((r) => ({ ...r, id: auditId(r.id) })),
     },
   });
 }));
@@ -228,56 +263,60 @@ router.get('/', ...guardAuditView, asyncHandler(async (req, res) => {
  * Real-time analytical KPI metrics (SAP Fiori KPI tiles).
  */
 router.get('/stats', ...guardAuditView, asyncHandler(async (req, res) => {
+  const db = runtimeDb().withSchema('core');
+  const auditLog = db.table('audit_log');
+  const users = db.table('users');
+  const isPostgres = db.client === 'postgres';
+  const like = isPostgres ? 'ILIKE' : 'LIKE';
+  const isToday = isPostgres
+    ? "CAST(a.created_at AT TIME ZONE 'UTC' AS DATE) = CAST(CURRENT_TIMESTAMP AT TIME ZONE 'UTC' AS DATE)"
+    : "date(a.created_at) = date('now')";
   const fullAllowed = hasFullAudit(req.user);
-  const scopeClause = fullAllowed ? '' : `entity IN (${ACCESS_ENTITIES.map(() => '?').join(', ')})`;
+  const scopeClause = fullAllowed ? '' : `a.entity IN (${ACCESS_ENTITIES.map(() => '?').join(', ')})`;
   const scopeParams = fullAllowed ? [] : [...ACCESS_ENTITIES];
   const andScope = scopeClause ? ` AND ${scopeClause}` : '';
   const whereScope = scopeClause ? `WHERE ${scopeClause}` : '';
+  const count = async (sql, params) => Number((await db.get(sql, params))?.c ?? 0);
 
-  const totalEvents = (get(`SELECT COUNT(*) as c FROM audit_log ${whereScope}`, ...scopeParams) || {}).c || 0;
-
-  const todayEvents = (get(`
-    SELECT COUNT(*) as c FROM audit_log
-     WHERE date(created_at) = date('now')${andScope}
-  `, ...scopeParams) || {}).c || 0;
-
-  const criticalDeletes = (get(`
-    SELECT COUNT(*) as c FROM audit_log
-     WHERE (action LIKE '%delete%' OR action LIKE '%void%' OR action LIKE '%scrap%' OR action LIKE '%revoke%' OR action LIKE '%kill%' OR action LIKE '%deactivate%')${andScope}
-  `, ...scopeParams) || {}).c || 0;
-
-  const todayLogins = fullAllowed ? ((get(`
-    SELECT COUNT(*) as c FROM audit_log
-     WHERE entity = 'session' AND (action = 'login' OR action = 'login_password_ok') AND date(created_at) = date('now')
-  `) || {}).c || 0) : 0;
-
-  const failedLoginsToday = fullAllowed ? ((get(`
-    SELECT COUNT(*) as c FROM audit_log
-     WHERE entity = 'session' AND action LIKE 'login_fail%' AND date(created_at) = date('now')
-  `) || {}).c || 0) : 0;
-
-  const activeUsersToday = (get(`
-    SELECT COUNT(DISTINCT user_id) as c FROM audit_log
-     WHERE user_id IS NOT NULL AND date(created_at) = date('now')${andScope}
-  `, ...scopeParams) || {}).c || 0;
-
-  const topEntities = all(`
-    SELECT entity, COUNT(*) as count
-      FROM audit_log ${whereScope}
-     GROUP BY entity
-     ORDER BY count DESC
-     LIMIT 5
-  `, ...scopeParams);
-
-  const topActorsToday = all(`
-    SELECT u.username, u.full_name, COUNT(*) as count
-      FROM audit_log a
-      JOIN users u ON u.id = a.user_id
-     WHERE date(a.created_at) = date('now')${fullAllowed ? '' : ` AND a.entity IN (${ACCESS_ENTITIES.map(() => '?').join(', ')})`}
-     GROUP BY a.user_id
-     ORDER BY count DESC
-     LIMIT 5
-  `, ...scopeParams);
+  const [totalEvents, todayEvents, criticalDeletes, todayLogins, failedLoginsToday, activeUsersToday, topEntities, topActorsToday] = await Promise.all([
+    count(`SELECT COUNT(*) as c FROM ${auditLog} a ${whereScope}`, scopeParams),
+    count(`
+      SELECT COUNT(*) as c FROM ${auditLog} a
+       WHERE ${isToday}${andScope}
+    `, scopeParams),
+    count(`
+      SELECT COUNT(*) as c FROM ${auditLog} a
+       WHERE ${criticalActions('a.action', like)}${andScope}
+    `, scopeParams),
+    fullAllowed ? count(`
+      SELECT COUNT(*) as c FROM ${auditLog} a
+       WHERE a.entity = 'session' AND (a.action = 'login' OR a.action = 'login_password_ok') AND ${isToday}
+    `) : 0,
+    fullAllowed ? count(`
+      SELECT COUNT(*) as c FROM ${auditLog} a
+       WHERE a.entity = 'session' AND a.action ${like} 'login_fail%' AND ${isToday}
+    `) : 0,
+    count(`
+      SELECT COUNT(DISTINCT a.user_id) as c FROM ${auditLog} a
+       WHERE a.user_id IS NOT NULL AND ${isToday}${andScope}
+    `, scopeParams),
+    db.all(`
+      SELECT a.entity, COUNT(*) as count
+        FROM ${auditLog} a ${whereScope}
+       GROUP BY a.entity
+       ORDER BY count DESC
+       LIMIT 5
+    `, scopeParams),
+    db.all(`
+      SELECT u.username, u.full_name, COUNT(*) as count
+        FROM ${auditLog} a
+        JOIN ${users} u ON u.id = a.user_id
+       WHERE ${isToday}${andScope}
+       GROUP BY a.user_id, u.username, u.full_name
+       ORDER BY count DESC
+       LIMIT 5
+    `, scopeParams),
+  ]);
 
   res.json({
     can_view_all: fullAllowed,
@@ -287,8 +326,8 @@ router.get('/stats', ...guardAuditView, asyncHandler(async (req, res) => {
     todayLogins,
     failedLoginsToday,
     activeUsersToday,
-    topEntities,
-    topActorsToday,
+    topEntities: topEntities.map((r) => ({ ...r, count: Number(r.count) })),
+    topActorsToday: topActorsToday.map((r) => ({ ...r, count: Number(r.count) })),
   });
 }));
 
@@ -297,22 +336,23 @@ router.get('/stats', ...guardAuditView, asyncHandler(async (req, res) => {
  * Export filtered audit log records to Excel (.xlsx).
  */
 router.get('/export.xlsx', ...guardAuditExport, asyncHandler(async (req, res) => {
-  const { whereSql, params } = buildAuditWhere(req.query || {}, req.user, true);
+  const db = runtimeDb().withSchema('core');
+  const { whereSql, params } = buildAuditWhere(req.query || {}, req.user, db, true);
 
-  const rows = all(`
+  const rows = await db.all(`
     SELECT a.id, a.created_at,
            COALESCE(u.username, 'System') AS actor_username,
            COALESCE(u.full_name, '') AS actor_full_name,
            COALESCE(w.name, '') AS workshop,
            a.entity, a.entity_id, a.action,
            a.reason, a.before_json, a.after_json
-      FROM audit_log a
-      LEFT JOIN users u ON u.id = a.user_id
-      LEFT JOIN workshops w ON w.id = u.workshop_id
+      FROM ${db.table('audit_log')} a
+      LEFT JOIN ${db.table('users')} u ON u.id = a.user_id
+      LEFT JOIN ${db.table('workshops')} w ON w.id = u.workshop_id
      ${whereSql}
      ORDER BY a.id DESC
      LIMIT 5000
-  `, ...params);
+  `, params);
 
   const exportRows = rows.map((r) => {
     let before = null;
@@ -323,13 +363,13 @@ router.get('/export.xlsx', ...guardAuditExport, asyncHandler(async (req, res) =>
     const summary = `${Object.keys(diff.changed).length} changed, ${Object.keys(diff.added).length} added, ${Object.keys(diff.removed).length} removed`;
 
     return {
-      id: r.id,
-      timestamp: r.created_at,
+      id: auditId(r.id),
+      timestamp: auditTimestamp(r.created_at),
       actor_username: r.actor_username,
       actor_full_name: r.actor_full_name,
       workshop: r.workshop,
       entity: r.entity,
-      entity_id: r.entity_id || '',
+      entity_id: auditId(r.entity_id) || '',
       action: r.action,
       reason: r.reason || '',
       changes_summary: summary,
@@ -360,16 +400,17 @@ router.get('/export.xlsx', ...guardAuditExport, asyncHandler(async (req, res) =>
  * Single record detail with full before/after JSON states and computed diff.
  */
 router.get('/:id(\\d+)', ...guardAuditView, asyncHandler(async (req, res) => {
+  const db = runtimeDb().withSchema('core');
   const id = toInt(req.params.id);
-  const row = get(`
+  const row = await db.get(`
     SELECT a.*,
            u.username, u.full_name,
            w.name AS workshop_name
-      FROM audit_log a
-      LEFT JOIN users u ON u.id = a.user_id
-      LEFT JOIN workshops w ON w.id = u.workshop_id
+      FROM ${db.table('audit_log')} a
+      LEFT JOIN ${db.table('users')} u ON u.id = a.user_id
+      LEFT JOIN ${db.table('workshops')} w ON w.id = u.workshop_id
      WHERE a.id = ?
-  `, id);
+  `, [id]);
 
   if (!row) return res.status(404).json({ error: 'Audit log entry not found' });
   if (!hasFullAudit(req.user) && !ACCESS_ENTITIES.includes(row.entity)) {
@@ -384,16 +425,16 @@ router.get('/:id(\\d+)', ...guardAuditView, asyncHandler(async (req, res) => {
   const diff = computeDiff(before, after);
 
   res.json({
-    id: row.id,
-    user_id: row.user_id,
+    id: auditId(row.id),
+    user_id: auditId(row.user_id),
     username: row.username || (row.user_id ? `User #${row.user_id}` : 'System / Anonymous'),
     full_name: row.full_name || '',
     workshop_name: row.workshop_name || '',
     entity: row.entity,
-    entity_id: row.entity_id,
+    entity_id: auditId(row.entity_id),
     action: row.action,
     reason: row.reason || '',
-    created_at: row.created_at,
+    created_at: auditTimestamp(row.created_at),
     before,
     after,
     diff,

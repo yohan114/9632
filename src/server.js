@@ -9,7 +9,7 @@ const { Server } = require('socket.io');
 
 const config = require('./config');
 const { migrate, get, multidb } = require('./db');
-const { authenticate, enforcePasswordChange, enforceMfaSetup, requireAuth, hasCap, rolesForUser, liveSession, COOKIE } = require('./lib/auth');
+const { authenticateAsync, enforcePasswordChange, enforceMfaSetup, requireAuth, hasCap, rolesForUser, liveSession, COOKIE } = require('./lib/auth');
 const { requireModule } = require('./lib/permissions');
 const { errorHandler, asyncHandler } = require('./lib/http');
 const { startScheduler } = require('./lib/backup');
@@ -78,7 +78,7 @@ const isUploadRoute = (req) => {
 };
 
 app.use(cookieParser());
-app.use(authenticate);
+app.use(authenticateAsync);
 // Bounded request body limits (DoS prevention), parsed AFTER authenticate on purpose:
 // 1mb for everyone, 50mb only on upload endpoints for a request authenticate() has actually signed
 // in. Checking for a session COOKIE instead (as this did) let anyone send `wo_session=x` and have a
