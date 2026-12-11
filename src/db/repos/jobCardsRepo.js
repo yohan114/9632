@@ -5,7 +5,7 @@ const { workshopDb } = require('../runtime');
 const { chainKey } = require('../../lib/idempotency');
 
 const CORE = new Set(`assets asset_aliases asset_moves projects sites workshops users user_roles roles
-  approval_limits user_approval_limits role_capabilities stand_in_delegations audit_log products store_items store_locations
+  approval_limits user_approval_limits role_capabilities stand_in_delegations audit_log products store_locations
   fleet_asset_assignments fuel_issues fuel_tanks fleet_bills lubricant_aliases product_prices outsourcing_requests outsourcing_vendors
   outsourcing_cost_links`.split(/\s+/));
 const NUMERIC = new Set([16, 20, 21, 23, 700, 701, 1700]);

@@ -19,7 +19,8 @@
 // Admins pass rules 1 and 2 by definition; rule 3 applies to everybody.
 // ===========================================================================
 
-const { get, all } = require('../db');
+const get = (...args) => require('../db').get(...args);
+const all = (...args) => require('../db').all(...args);
 const capabilities = require('./capabilities');
 const permissions = require('./permissions');
 

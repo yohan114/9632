@@ -79,6 +79,17 @@ function splitSql(sql) {
   return statements;
 }
 
+async function seedWorkshopCatalogue(tx) {
+  for (const schema of ['cw', 'mtr']) {
+    await tx.query(`INSERT INTO ${schema}.store_items
+      (id, name, part_number, category, unit, rack, min_stock, is_general, balance, created_at,
+       item_no, catalogue_kind, part_numbers, req_count, unit_cost, description, category_id)
+      SELECT id, name, part_number, category, unit, rack, min_stock, is_general, 0, created_at,
+             item_no, catalogue_kind, part_numbers, req_count, unit_cost, description, category_id
+        FROM core.store_items ON CONFLICT (id) DO NOTHING`);
+  }
+}
+
 async function migratePostgres(adapter = createAdapter()) {
   if (adapter.client !== 'postgres') throw new Error('PostgreSQL migration requires DB_CLIENT=postgres');
   const baseline = fs.readFileSync(path.join(__dirname, 'postgres_schema.sql'), 'utf8');
@@ -133,8 +144,23 @@ async function migratePostgres(adapter = createAdapter()) {
       }
       await tx.query('INSERT INTO public.schema_migrations (version) VALUES (?)', ['phase3b3c-battery-asset-references']);
     }
+    if (!await tx.get('SELECT version FROM public.schema_migrations WHERE version = ?', ['phase3b3e-stores'])) {
+      await tx.query('ALTER TABLE core.users ADD COLUMN IF NOT EXISTS store_location_id BIGINT');
+      for (const schema of ['cw', 'mtr']) {
+        // Existing document lines keep their catalogue IDs. Balances are read from each
+        // workshop's own movements; the legacy catalogue balance is shared history.
+        await tx.query(`CREATE TABLE ${schema}.store_items (LIKE core.store_items INCLUDING ALL)`);
+        await tx.query(`ALTER TABLE ${schema}.mtn ADD COLUMN raised_by_user BIGINT`);
+      }
+      await seedWorkshopCatalogue(tx);
+      for (const schema of ['cw', 'mtr']) {
+        await tx.query(`SELECT setval(pg_get_serial_sequence('${schema}.store_items', 'id'),
+          COALESCE(MAX(id), 1), COUNT(*) > 0) FROM ${schema}.store_items`);
+      }
+      await tx.query('INSERT INTO public.schema_migrations (version) VALUES (?)', ['phase3b3e-stores']);
+    }
   });
   return { statements: statements.length, version, client: adapter.client };
 }
 
-module.exports = { migratePostgres, postgresDdl, ddlFromSqlite, mapType, splitSql };
+module.exports = { migratePostgres, postgresDdl, ddlFromSqlite, mapType, splitSql, seedWorkshopCatalogue };

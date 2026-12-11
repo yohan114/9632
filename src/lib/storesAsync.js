@@ -1,0 +1,239 @@
+'use strict';
+
+const { createHash } = require('node:crypto');
+const { hasCap } = require('./auth');
+const { isAdmin } = require('./access_rules');
+const { getUserAccess, rolesForUser } = require('../db/repos/authRepo');
+const { resolveAsset } = require('../db/repos/assetsRepo');
+const { refreshJobTotalsAsync, recalcVehicleMonthAsync } = require('./costing');
+
+const fail = (status, message, data) => { throw Object.assign(new Error(message), { status, data }); };
+const clean = (value) => value == null ? null : String(value).trim() || null;
+const day = () => new Date().toISOString().slice(0, 10);
+const marks = (values) => values.map(() => '?').join(', ');
+const idOf = (value) => Number.isSafeInteger(Number(value)) && Number(value) > 0 ? Number(value) : null;
+
+async function storeScope(repo, user) {
+  const assigned = await repo.all(`SELECT l.*, a.can_view, a.can_request, a.can_receive, a.can_issue, a.can_dispatch
+    FROM store_location_access a JOIN store_locations l ON l.id = a.store_location_id
+    WHERE a.user_id = ? ORDER BY l.id`, user.id);
+  const global = isAdmin(user) || hasCap(user, 'stores.all', 'workshops.all') ||
+    (user.roles.includes('main_storekeeper') && assigned.some((s) => s.active && s.can_view && s.store_type === 'MAIN_STORE'));
+  const locations = new Map(assigned.filter((s) => s.active).map((s) => [s.id, s]));
+  const primary = (await repo.get('SELECT store_location_id FROM users WHERE id = ?', user.id))?.store_location_id;
+  // Explicit assignments take precedence, including revoked action grants and inactive locations.
+  if (!assigned.length) {
+    const home = primary ? await location(repo, primary) : await workshopStore(repo, user.workshop_id);
+    if (home) locations.set(home.id, { ...home, can_view: 1, can_request: 1, can_receive: 1, can_issue: 1, can_dispatch: 1 });
+  }
+  const ids = [...locations.values()].filter((s) => s.can_view).map((s) => s.id);
+  const can = (id, action = 'view') => global || locations.get(id)?.[`can_${action}`] === 1;
+  return {
+    global, ids, can,
+    primary: ids.includes(user.activeStoreId) || global && user.activeStoreId ? user.activeStoreId : ids.includes(primary) ? primary : ids[0],
+    assert(id, action) {
+      if (!id || !can(id, action)) fail(403, `Tenancy / store boundary violation: You do not have authorization to ${action} in store ${id || '(unassigned)'}.`);
+    },
+  };
+}
+
+const location = (repo, id) => id && repo.get('SELECT * FROM store_locations WHERE id = ? AND active = TRUE', id);
+async function workshopStore(repo, ws) {
+  if (!ws) return null;
+  return await repo.get(`SELECT l.* FROM store_location_mappings m JOIN store_locations l ON l.id = m.store_location_id
+    WHERE m.legacy_store_id = ? AND l.active = TRUE ORDER BY m.is_primary DESC, m.id LIMIT 1`, ws)
+    || await repo.get(`SELECT * FROM store_locations WHERE workshop_id = ? AND active = TRUE
+      ORDER BY is_default DESC, id LIMIT 1`, ws);
+}
+
+async function legacyStore(repo, loc) {
+  return loc.workshop_id || (await repo.get(`SELECT legacy_store_id FROM store_location_mappings
+    WHERE store_location_id = ? ORDER BY is_primary DESC, id LIMIT 1`, loc.id))?.legacy_store_id || null;
+}
+
+async function workshopId(repo, user) {
+  return user.activeWorkshopId || user.workshop_id || (await repo.get('SELECT id FROM workshops WHERE LOWER(code) = ?', repo.schema))?.id;
+}
+
+async function category(repo, body, item) {
+  const id = idOf(body.category_id) || item?.category_id || null;
+  if (id) {
+    const row = await repo.get(`SELECT c.id, COALESCE(p.name, c.name) AS category FROM item_categories c
+      LEFT JOIN item_categories p ON p.id = c.parent_id WHERE c.id = ?`, id);
+    if (!row) fail(400, 'Unknown item category');
+    return { category: row.category, category_id: id };
+  }
+  return { category: clean(body.category) || item?.category || null, category_id: null };
+}
+
+async function itemById(repo, value) {
+  const id = idOf(value);
+  if (!id) return null;
+  const item = await repo.get('SELECT * FROM store_items WHERE id = ?', id);
+  if (!item) fail(400, 'Unknown store item');
+  return item;
+}
+
+async function assetId(repo, body, side = '') {
+  const prefix = side ? `${side}_` : '';
+  const id = idOf(body[`${prefix}asset_id`]);
+  if (id) {
+    if (!await repo.get('SELECT id FROM assets WHERE id = ?', id)) fail(400, 'Unknown asset');
+    return id;
+  }
+  const value = clean(body[`${prefix}asset_code`] || body[`${prefix}vehicle`]);
+  return value ? (await resolveAsset(value, { record: false }, repo.coreDb())).assetId : null;
+}
+
+async function signer(repo, user, capability, delegateId) {
+  const actor = await repo.get('SELECT id, full_name, username, signature, active, access_until FROM users WHERE id = ?', user.id);
+  if (!actor?.active) fail(403, 'User account is inactive');
+  let actingFor = null;
+  if (capability) {
+    const db = repo.coreDb();
+    const own = await getUserAccess({ ...actor, roles: user.roles, skipDelegations: true }, { includeContext: false, db });
+    if (delegateId || !own.caps.includes(capability)) {
+      const granters = await repo.all(`SELECT DISTINCT u.id, u.full_name, u.username, u.access_until
+        FROM stand_in_delegations d JOIN users u ON u.id = d.granter_id
+        WHERE d.stand_in_id = ? AND u.active = TRUE AND d.active = TRUE AND d.revoked_at IS NULL
+          AND d.start_date <= ? AND d.end_date >= ? ORDER BY u.id`, user.id, day(), day());
+      for (const granter of granters) {
+        if (delegateId && granter.id !== idOf(delegateId)) continue;
+        granter.roles = await rolesForUser(granter.id, db);
+        const access = await getUserAccess({ ...granter, skipDelegations: true }, { includeContext: false, db });
+        if (access.caps.includes(capability)) { actingFor = granter; break; }
+      }
+      if (!actingFor) fail(403, 'You do not have an active delegation for this approval');
+    }
+  }
+  const name = actor.full_name || actor.username;
+  return { actingFor, name: actingFor ? `${name} for ${actingFor.full_name || actingFor.username}` : name, signature: actor.signature };
+}
+
+function noSelf(user, raiser, signer, action) {
+  if (raiser && !isAdmin(user) && [user.id, signer.actingFor?.id].includes(raiser)) {
+    fail(403, `Someone other than the person who raised this request must ${action} it.`, { own_request: true });
+  }
+}
+
+async function mrnSeal(repo, id) {
+  const m = await repo.get('SELECT purpose, requested_by, req_date, required_date, project_id, job_id FROM mrn WHERE id = ?', id);
+  const lines = await repo.all('SELECT id, description, qty, unit FROM mrn_lines WHERE mrn_id = ? ORDER BY id', id);
+  return createHash('sha256').update(JSON.stringify({ m, lines })).digest('hex');
+}
+
+async function approvalLimit(repo, user, signer, mrnId) {
+  if (isAdmin(user)) return;
+  const roles = signer.actingFor?.roles || user.roles;
+  if (!roles.length || roles.includes('admin')) return;
+  const limits = await repo.all(`SELECT l.max_amount FROM role_capabilities c JOIN roles r ON r.name = c.role AND r.active = TRUE
+    LEFT JOIN approval_limits l ON l.role = c.role AND l.kind = 'mrn_approve'
+    WHERE c.role IN (${marks(roles)}) AND c.capability = 'stores.mrn.approve' AND c.granted = TRUE`, ...roles);
+  if (!limits.length || limits.some((r) => r.max_amount == null)) return;
+  const limit = Math.max(...limits.map((r) => r.max_amount));
+  const { value } = await repo.get(`SELECT ROUND(COALESCE(SUM(l.qty * COALESCE(
+    (SELECT g.unit_price FROM grn g WHERE g.unit_price > 0 AND (g.mrn_line_id = l.id OR g.store_item_id = l.store_item_id
+      OR LOWER(TRIM(g.description)) = LOWER(TRIM(l.description))) ORDER BY (g.mrn_line_id = l.id) DESC NULLS LAST, g.id DESC LIMIT 1),
+    i.unit_cost, 0)), 0), 2) AS value FROM mrn_lines l LEFT JOIN store_items i ON i.id = l.store_item_id
+    WHERE l.mrn_id = ? AND NOT COALESCE(l.is_cancelled, FALSE)`, mrnId);
+  if (value > limit) fail(403, `This MRN is worth about Rs ${value}. Your limit is Rs ${limit}.`, { over_limit: true, kind: 'mrn_approve', value, limit });
+}
+
+function sectionOf(category) {
+  const text = String(category || '').toLowerCase();
+  if (text.includes('filter')) return 'filter';
+  if (text.includes('batter')) return 'battery';
+  if (/tyre|tire/.test(text)) return 'tyre';
+  if (/lubric|oil/.test(text)) return 'oil';
+  return 'general';
+}
+
+function identity(item, description, category) {
+  const name = item?.name || description;
+  const section = sectionOf(category || item?.category || name);
+  const bracket = section === 'filter' && /\(([^)]+)\)/.exec(name || '');
+  const key = (bracket ? bracket[1] : String(name || '').replace(/\([^)]*\)/g, '')).toUpperCase().replace(/[^A-Z0-9]/g, '');
+  return { section, key: key || 'UNKNOWN', name, itemId: item?.id || null };
+}
+
+const quantitySql = `CASE WHEN counts = 1 THEN CASE WHEN kind IN ('in', 'opening', 'adjust') THEN qty ELSE -qty END ELSE 0 END`;
+async function balance(repo, shelf, loc) {
+  const { qty } = await repo.get(`SELECT COALESCE(SUM(${quantitySql}), 0) AS qty FROM stock_moves
+    WHERE section = ? AND (item_key = ? OR store_item_id = ?) AND physical_store_id = ?`,
+  shelf.section, shelf.key, shelf.itemId, loc);
+  return qty;
+}
+
+async function move(repo, shelf, loc, details) {
+  const rule = await repo.get('SELECT mode, cutover FROM stock_opening WHERE section = ?', shelf.section);
+  const counts = rule?.mode === 'cutover' && rule.cutover && details.date < rule.cutover ? 0 : 1;
+  await repo.run(`INSERT INTO stock_moves (section, item_key, item_name, store_item_id, kind, qty, unit_price,
+    txn_date, source_table, source_id, counts, store_id, physical_store_id, ref, asset_id, job_id, mrn_line_id, grn_id)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, shelf.section, shelf.key, shelf.name, shelf.itemId,
+  details.kind, details.qty, details.price ?? null, details.date, details.source, details.id, counts, await legacyStore(repo, loc),
+  loc.id, details.ref ?? null, details.asset ?? null, details.job ?? null, details.line ?? null, details.grn ?? null);
+  return counts;
+}
+
+async function checkStock(repo, req, shelf, loc, qty, { always = false, counted = true } = {}) {
+  if (!counted && !always) return;
+  const global = await repo.get("SELECT value FROM settings WHERE key = 'stock.block_negative_issue'");
+  const full = !always && global?.value !== '1' && await repo.get(`SELECT 1 AS counted FROM count_sessions
+    WHERE store_id = ? AND scope = 'full' AND status = 'approved' AND kind IN ('all', ?) LIMIT 1`, loc.id, shelf.section);
+  if (!always && global?.value !== '1' && !full) return;
+  const available = await balance(repo, shelf, loc.id);
+  if (available >= qty - 0.001) return;
+  const short = [{ section: shelf.section, item_key: shelf.key, store_id: loc.id, name: shelf.name,
+    wanted: qty, in_stock: Math.max(available, 0), store: loc.name }];
+  const canOverride = !always && hasCap(req.user, 'stores.stock.override_negative');
+  if (canOverride && req.body.allow_negative_override) {
+    const reason = clean(req.body.override_reason);
+    if (!reason || reason.length < 5) fail(400, 'Override reason (at least 5 characters) is required.');
+    await repo.audit(req.user, 'stock_guard', null, 'negative_override', { short }, reason);
+    return;
+  }
+  fail(409, `Not enough in stock. ${shelf.name}: ${available} in stock at ${loc.name}, ${qty} asked for.`, { short, can_override: canOverride });
+}
+
+// Keep prices as decimal strings at the write boundary. PostgreSQL stores them as NUMERIC(14,2).
+function price(value) {
+  if (value == null || value === '') return null;
+  const match = /^(\d{1,12})(?:\.(\d{1,2}))?$/.exec(String(value).trim());
+  if (!match) fail(400, 'Unit price must be a non-negative LKR amount with at most two decimal places');
+  return `${match[1]}.${(match[2] || '').padEnd(2, '0')}`;
+}
+
+async function refreshCosts(repo, jobs, issues) {
+  for (const id of [...new Set(jobs.filter(Boolean))].sort((a, b) => a - b)) await refreshJobTotalsAsync(repo, id);
+  const buckets = new Map();
+  for (const { asset_id, issue_date } of issues) {
+    if (!asset_id || !issue_date) continue;
+    const [year, month] = issue_date.split('-').map(Number);
+    buckets.set(`${asset_id}:${year}:${month}`, [asset_id, year, month]);
+  }
+  for (const args of buckets.values()) await recalcVehicleMonthAsync(repo, ...args);
+}
+
+async function cascadePrice(repo, receipt, amount) {
+  const { id, mrn_line_id: line, store_item_id: item } = receipt;
+  const issues = await repo.all(`UPDATE issues SET unit_price = ?, grn_id = CASE WHEN mrn_line_id = ? THEN COALESCE(grn_id, ?) ELSE grn_id END
+    WHERE grn_id = ? OR mrn_line_id = ? OR (store_item_id = ? AND COALESCE(unit_price, 0) <= 0)
+    RETURNING id, job_id, asset_id, issue_date`, amount, line, id, id, line, item);
+  for (const issue of issues) {
+    await repo.run("UPDATE stock_moves SET unit_price = ? WHERE source_table = 'issues' AND source_id = ?", amount, issue.id);
+    await repo.run('UPDATE general_item_txns SET unit_price = ? WHERE source_issue_id = ?', amount, issue.id);
+  }
+  const ids = issues.map((i) => i.id);
+  const parts = await repo.all(`UPDATE job_parts SET unit_price = ? WHERE (source_type = 'grn' AND source_id = ?) OR mrn_line_id = ?
+    ${ids.length ? `OR (source_type = 'issue' AND source_id IN (${marks(ids)}))` : ''} RETURNING job_id`, amount, id, line, ...ids);
+  const general = await repo.all(`UPDATE general_item_txns SET unit_price = ? WHERE store_item_id = ?
+    AND COALESCE(unit_price, 0) <= 0 RETURNING job_id`, amount, item);
+  await repo.run('UPDATE store_items SET unit_cost = ? WHERE id = ?', amount, item);
+  await repo.run("UPDATE stock_moves SET unit_price = ? WHERE source_table = 'grn' AND source_id = ?", amount, id);
+  const mrn = receipt.mrn_id && await repo.get('SELECT job_id FROM mrn WHERE id = ?', receipt.mrn_id);
+  await refreshCosts(repo, [...parts, ...issues, ...general].map((r) => r.job_id).concat(mrn?.job_id), issues);
+}
+
+module.exports = { fail, clean, day, marks, idOf, storeScope, location, workshopStore, legacyStore, workshopId,
+  category, itemById, assetId, signer, noSelf, mrnSeal, approvalLimit, identity, quantitySql, balance, move, checkStock,
+  price, refreshCosts, cascadePrice };

@@ -51,14 +51,13 @@ async function userByUsername(username) {
 async function userById(id, db = coreDb()) {
   return normalizeRow(await db.get('SELECT * FROM core.users WHERE id = ?', [id]));
 }
-async function rolesForUser(id) {
-  return (await coreDb().all(`SELECT r.name FROM core.roles r JOIN core.user_roles ur ON ur.role_id = r.id
+async function rolesForUser(id, db = coreDb()) {
+  return (await db.all(`SELECT r.name FROM core.roles r JOIN core.user_roles ur ON ur.role_id = r.id
     WHERE ur.user_id = ? AND COALESCE(r.active, TRUE) ORDER BY r.id`, [id])).map((row) => row.name);
 }
 
 const DELEGATABLE = () => require('../../lib/stand_in').DELEGATABLE_CAPS;
-async function grantsFor(user) {
-  const db = coreDb();
+async function grantsFor(user, db) {
   const roles = user.roles || [];
   const roleCaps = roles.length ? await db.all(`SELECT DISTINCT capability FROM core.role_capabilities
     WHERE granted = TRUE AND role IN (${marks(roles)})`, roles) : [];
@@ -98,7 +97,7 @@ async function grantsFor(user) {
       if (!/no such table|does not exist/i.test(String(err && err.message))) throw err;
     }
     for (const granter of granters) {
-      const grants = await getUserAccess({ ...granter, roles: await rolesForUser(granter.id), skipDelegations: true }, { includeContext: false });
+      const grants = await getUserAccess({ ...granter, roles: await rolesForUser(granter.id, db), skipDelegations: true }, { includeContext: false, db });
       for (const cap of grants.caps) {
         if (!DELEGATABLE().has(cap)) continue;
         caps.add(cap);
@@ -117,11 +116,11 @@ async function requiredByRoles(roles) {
   return Boolean(await coreDb().get(`SELECT 1 FROM core.roles WHERE require_mfa = 1 AND COALESCE(active, TRUE)
     AND name IN (${marks(roles)}) LIMIT 1`, roles));
 }
-async function getUserAccess(user, { includeContext = true } = {}) {
+async function getUserAccess(user, { includeContext = true, db = coreDb() } = {}) {
   const roles = user.roles || [];
   const access = roles.includes('admin') ? {
     caps: capabilities.CAP_KEYS.slice(), permissions: Object.fromEntries(permissions.MODULE_KEYS.map((module) => [module, 'full'])),
-  } : await grantsFor(user);
+  } : await grantsFor(user, db);
   if (!includeContext) return access;
   let rows = [];
   let home = null;

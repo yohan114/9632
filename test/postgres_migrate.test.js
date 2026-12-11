@@ -48,8 +48,11 @@ test('live PostgreSQL migration is idempotent when DATABASE_URL is supplied', { 
       WHERE c.relkind = 'r' AND n.nspname IN ('core', 'cw', 'mtr', 'hydraulic', 'public')
       GROUP BY n.nspname ORDER BY n.nspname`);
     assert.deepEqual(counts, [
-      { schema: 'core', tables: 118 }, { schema: 'cw', tables: 146 },
-      { schema: 'hydraulic', tables: 56 }, { schema: 'mtr', tables: 143 }, { schema: 'public', tables: 2 },
+      { schema: 'core', tables: 119 }, { schema: 'cw', tables: 147 },
+      { schema: 'hydraulic', tables: 56 }, { schema: 'mtr', tables: 144 }, { schema: 'public', tables: 2 },
     ]);
+    assert.deepEqual(await adapter.all(`SELECT table_schema FROM information_schema.tables
+      WHERE table_name = 'store_items' AND table_schema IN ('core', 'cw', 'mtr') ORDER BY table_schema`),
+    ['core', 'cw', 'mtr'].map((table_schema) => ({ table_schema })));
   } finally { await adapter.close(); }
 });

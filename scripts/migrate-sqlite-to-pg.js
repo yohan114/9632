@@ -4,7 +4,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const Database = require('better-sqlite3');
 const { Pool } = require('pg');
-const { migratePostgres } = require('../src/db/postgres_migrate');
+const { migratePostgres, seedWorkshopCatalogue } = require('../src/db/postgres_migrate');
+const { translatePlaceholders } = require('../src/db/adapter');
 const { pgType: schemaPgType } = require('./generate-pg-schema');
 
 const SCHEMAS = ['core', 'cw', 'mtr', 'hydraulic', 'public'];
@@ -167,8 +168,8 @@ async function migrateSources(pool, sources, reconcileFn = reconcile) {
   const migrationClient = await pool.connect();
   const migrationAdapter = {
     client: 'postgres',
-    async query(sql, params = []) { return migrationClient.query(sql, params); },
-    async get(sql, params = []) { return (await migrationClient.query(sql, params)).rows[0]; },
+    async query(sql, params = []) { return migrationClient.query(translatePlaceholders(sql), params); },
+    async get(sql, params = []) { return (await this.query(sql, params)).rows[0]; },
     async withTransaction(fn) {
       await migrationClient.query('BEGIN');
       try { const result = await fn(this); await migrationClient.query('COMMIT'); return result; }
@@ -250,6 +251,7 @@ async function migrateSources(pool, sources, reconcileFn = reconcile) {
     await client.query('SET LOCAL session_replication_role = origin');
     const reconciliation = await reconcileFn(client, sources, await targetTables(client));
     if (reconciliation.mismatches.length) throw new Error(`Post-import reconciliation failed: ${JSON.stringify(reconciliation.mismatches)}`);
+    await seedWorkshopCatalogue(client);
     let foreignKeys;
     try { foreignKeys = await verifyForeignKeys(client); }
     catch (error) { error.reconciliation = reconciliation; throw error; }

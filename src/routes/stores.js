@@ -1,6 +1,15 @@
 'use strict';
 
 const express = require('express');
+const storesRepo = require('../db/repos/storesRepo');
+// The fixture app can mount Stores without initializing the full SQLite server.
+if (storesRepo.clientName === 'postgres') {
+  module.exports = require('./storesPostgres');
+} else {
+module.exports = sqliteRouter();
+}
+
+function sqliteRouter() {
 const { get, all, run, tx } = require('../db');
 const { requireCap, hasCap, requireAuth } = require('../lib/auth');
 // The segregation-of-duties checks below exempt the admin. isAdmin() is the one admin test: routes
@@ -211,6 +220,18 @@ const issueCreateValidation = validate({ body: z.object({ asset_id: positiveId.o
 const mtnCreateValidation = validate({ body: z.object({ from_store_location_id: positiveId.optional(), to_store_location_id: positiveId.optional(), items: z.array(z.object({ qty: z.any().optional() }).passthrough()).optional(), lines: z.array(z.object({ qty: z.any().optional() }).passthrough()).optional() }).passthrough() });
 
 const router = express.Router();
+
+function atomic(action, handler) {
+  return asyncHandler((req, res) => storesRepo.sendResult(res, storesRepo.sqliteMutation(req, action, () => {
+    const result = { status: 200 };
+    const response = {
+      status(code) { result.status = code; return response; },
+      json(body) { result.body = body; return response; },
+    };
+    handler(req, response);
+    return result;
+  })));
+}
 
 // ---- Improvement plan, Step 2c: the Stores lists are your own workshops' ----------------------
 // With the workshops kept apart, someone outside head office sees the receipts, issues, transfers
@@ -560,7 +581,7 @@ router.get('/numbers', asyncHandler((_req, res) => res.json({
 })));
 
 // ---- store items ----------------------------------------------------------
-router.get('/items', asyncHandler((req, res) => {
+router.get('/items', asyncHandler(async (req, res) => {
   const clauses = [];
   const params = [];
   if (req.query.q) { clauses.push('(s.name LIKE ? OR s.part_number LIKE ?)'); params.push('%' + req.query.q + '%', '%' + req.query.q + '%'); }
@@ -571,7 +592,8 @@ router.get('/items', asyncHandler((req, res) => {
   }
   const where = clauses.length ? 'WHERE ' + clauses.join(' AND ') : '';
   // Step 2c: the balance and level of your own store, when you are kept to it.
-  res.json(require('../lib/store_shelf').ownStoreRows(req.user, all(
+  const repo = await storesRepo.forUser(req.user);
+  res.json(require('../lib/store_shelf').ownStoreRows(req.user, await repo.all(
     `SELECT s.*, sub.name AS sub_category, p.name AS parent_category
        FROM store_items s
        LEFT JOIN item_categories sub ON sub.id = s.category_id
@@ -1239,7 +1261,7 @@ router.get('/mrn/counts', asyncHandler((req, res) => {
   res.json({ all_todo: allTodo, to_certify: toCertify, to_approve: toApprove, to_receive: toReceive, partial, done, closed, rejected, all: total });
 }));
 
-router.post('/mrn', requireCap('stores.mrn.create'), mrnCreateValidation, chainPipeline.idempotencyGuard('mrn_create'), asyncHandler((req, res) => {
+router.post('/mrn', requireCap('stores.mrn.create'), mrnCreateValidation, atomic('mrn_create', (req, res) => {
   const b = req.body;
   // Request target: 'general' (store stock) or 'vehicle'. The VEHICLE is authoritative —
   // any vehicle can be requested for, whether or not it has a job card open. A job card
@@ -2376,7 +2398,7 @@ function tbGrnAllowed(user, mrnLineId) {
   return permissions.meets(permissions.levelFor(user, 'tb_grn'), 'edit');
 }
 
-router.post('/grn', requireCap('stores.grn.receive'), grnCreateValidation, chainPipeline.idempotencyGuard('grn_receive'), asyncHandler((req, res) => {
+router.post('/grn', requireCap('stores.grn.receive'), grnCreateValidation, atomic('grn_receive', (req, res) => {
   const b = req.body;
   require_(b, ['qty']);
   const source = b.purchase_source;
@@ -2720,7 +2742,7 @@ router.get('/grn-vouchers/:id', guardVoucher, asyncHandler((req, res) => {
   res.json({ voucher, lines, approvals, attachments: voucherAttachments });
 }));
 
-router.post('/grn-vouchers', requireCap('stores.grn.receive'), chainPipeline.idempotencyGuard('grn_voucher_create'), asyncHandler((req, res) => {
+router.post('/grn-vouchers', requireCap('stores.grn.receive'), atomic('grn_voucher_create', (req, res) => {
   const b = req.body || {};
   let grnNo = clean(b.grn_no);
   if (!grnNo) grnNo = 'GRN-' + nextGrnVoucherNo();
@@ -4154,7 +4176,7 @@ function syncMtnReceiveStock(mtnId) {
 // Several lines in one go, against a job card OR a vehicle (either is enough). Each line
 // deducts its section's balance. Going negative is reported, not blocked — the part is in
 // the storekeeper's hand, so the record follows reality and gets corrected later.
-router.post('/stock-issue', requireCap('stores.stock_issue'), asyncHandler((req, res) => {
+router.post('/stock-issue', requireCap('stores.stock_issue'), atomic('stock_issue', (req, res) => {
   const b = req.body || {};
   const lines = Array.isArray(b.lines) ? b.lines : [];
   if (!lines.length) return res.status(400).json({ error: 'Add at least one item to issue' });
@@ -4420,7 +4442,7 @@ router.post('/stock-issue', requireCap('stores.stock_issue'), asyncHandler((req,
 
 // Price (and invoice details) for many existing receipts at once.
 // Body: { rows: [{ id, unit_price, supplier?, invoice_no?, invoice_date?, purchase_source? }] }
-router.post('/grn/bulk-price', requireCap('stores.grn.edit'), asyncHandler((req, res) => {
+router.post('/grn/bulk-price', requireCap('stores.grn.edit'), atomic('grn_bulk_price', (req, res) => {
   const rows = Array.isArray(req.body && req.body.rows) ? req.body.rows : [];
   if (!rows.length) return res.status(400).json({ error: 'Nothing to save' });
   for (const r of rows) {
@@ -4487,7 +4509,7 @@ router.post('/grn/bulk-price', requireCap('stores.grn.edit'), asyncHandler((req,
 // Receive many MRN lines at once (one row per line the storekeeper filled in).
 // Body: { rows: [{ mrn_line_id, qty, unit_price?, supplier?, invoice_no?, invoice_date?,
 //                  delivery_date?, grn_no?, purchase_source? }] }
-router.post('/grn/bulk-receive', requireCap('stores.grn.receive'), asyncHandler((req, res) => {
+router.post('/grn/bulk-receive', requireCap('stores.grn.receive'), atomic('grn_bulk_receive', (req, res) => {
   const rows = Array.isArray(req.body && req.body.rows) ? req.body.rows : [];
   if (!rows.length) return res.status(400).json({ error: 'Nothing to receive' });
   const bulkPhysStoreId = req.body.physical_store_id != null && req.body.physical_store_id !== ''
@@ -4576,7 +4598,7 @@ router.post('/grn/bulk-receive', requireCap('stores.grn.receive'), asyncHandler(
   res.json({ ok: true, received: created.length, mrns: mrnIds.size, skipped });
 }));
 
-router.patch('/grn/:id', requireCap('stores.grn.edit'), guardReceipt, asyncHandler((req, res) => {
+router.patch('/grn/:id', requireCap('stores.grn.edit'), guardReceipt, atomic('grn_edit', (req, res) => {
   const id = toInt(req.params.id);
   const before = get('SELECT * FROM grn WHERE id = ?', id);
   if (!before) return res.status(404).json({ error: 'GRN not found' });
@@ -4779,7 +4801,7 @@ router.get('/issues/counts', asyncHandler((req, res) => {
 // A part handed over to a job and brought back unused — typically from a field job: back into the
 // store it left, and off the cost of the job that carried it. The issue stays exactly as written;
 // the return note sits beside it, so both the handover and the return can be read back.
-router.post('/issues/:id/return', requireCap('stores.issue_return'), asyncHandler((req, res) => {
+router.post('/issues/:id/return', requireCap('stores.issue_return'), atomic('issue_return', (req, res) => {
   const b = req.body || {};
   const issueId = toInt(req.params.id);
   const i = get('SELECT * FROM issues WHERE id = ?', issueId);
@@ -4863,7 +4885,7 @@ router.post('/issues/:id/return', requireCap('stores.issue_return'), asyncHandle
 router.get('/issue-categories', asyncHandler((_req, res) =>
   res.json(all(`SELECT DISTINCT category FROM issues WHERE category IS NOT NULL AND TRIM(category) <> '' ORDER BY category`).map((r) => r.category))));
 
-router.post('/issues', requireCap('stores.issue'), issueCreateValidation, chainPipeline.idempotencyGuard('issue_create'), asyncHandler((req, res) => {
+router.post('/issues', requireCap('stores.issue'), issueCreateValidation, atomic('issue_create', (req, res) => {
   const b = req.body;
   require_(b, ['description']);
   // Cost object: every issue lands on a JOB CARD — no exceptions — and the vehicle is
@@ -5073,7 +5095,7 @@ router.get('/min/:id', guardMin, asyncHandler((req, res) => {
   res.json({ note, lines, approvals });
 }));
 
-router.post('/min', requireCap('stores.issue'), chainPipeline.idempotencyGuard('min_create'), asyncHandler((req, res) => {
+router.post('/min', requireCap('stores.issue'), atomic('min_create', (req, res) => {
   const b = req.body || {};
   const items = Array.isArray(b.items) ? b.items : [];
   if (!items.length) return res.status(400).json({ error: 'A Material Issue Note requires at least one item' });
@@ -5602,7 +5624,7 @@ function endsOf(b) {
   return out;
 }
 
-router.post('/mtn', requireCap('stores.mtn.edit'), mtnCreateValidation, chainPipeline.idempotencyGuard('mtn_create'), asyncHandler((req, res) => {
+router.post('/mtn', requireCap('stores.mtn.edit'), mtnCreateValidation, atomic('mtn_create', (req, res) => {
   const b = req.body;
   const items = incomingMtnLines(b);
   if (!items.length) return res.status(400).json({ error: 'A transfer needs at least one item' });
@@ -5926,7 +5948,7 @@ router.post('/mtn/:id/reject', requireCap('stores.mtn.reject'), guardMtn, asyncH
 }));
 
 // Stage 2: Dispatch / In Transit (Driver or Dispatching Clerk signs)
-router.post('/mtn/:id/dispatch', requireCap('stores.mtn.edit'), guardMtn, chainPipeline.idempotencyGuard('mtn_dispatch'), asyncHandler((req, res) => {
+router.post('/mtn/:id/dispatch', requireCap('stores.mtn.edit'), guardMtn, atomic('mtn_dispatch', (req, res) => {
   const id = toInt(req.params.id);
   const m = get('SELECT * FROM mtn WHERE id = ?', id);
   if (!m) return res.status(404).json({ error: 'MTN not found' });
@@ -5942,6 +5964,9 @@ router.post('/mtn/:id/dispatch', requireCap('stores.mtn.edit'), guardMtn, chainP
     if (fromStoreId && !issueStoreScope.canAccess(fromStoreId, 'dispatch')) {
       return res.status(403).json({ error: 'You do not have authorization to dispatch MTNs from this store location.' });
     }
+  }
+  if (m.stock_synced_at) {
+    return res.json({ ok: true, status: m.status, received_by: m.received_by, received_at: m.received_at });
   }
   const s = signer(req.user.id);
   const appBy = clean(req.body.approved_by) || s.name;
@@ -5961,6 +5986,12 @@ router.post('/mtn/:id/dispatch', requireCap('stores.mtn.edit'), guardMtn, chainP
          VALUES (?, 'dispatch', 'driver', ?, ?, ?, 'approved', ?)`,
       id, req.user.id, recBy, recSig, req.body.reason || 'Handed over for transit');
     stock.rebuild({ transfersOf: id });     // out of the sending store: it is on the lorry
+    const outgoing = all(`SELECT sm.section, sm.item_key, COALESCE(sm.physical_store_id, sm.store_id) AS store_id,
+                                  -SUM(sm.qty) AS delta
+      FROM stock_moves sm JOIN mtn_lines l ON l.id = sm.source_id
+      WHERE sm.source_table = 'mtn_lines' AND sm.kind = 'out' AND sm.counts = 1 AND l.mtn_id = ?
+      GROUP BY sm.section, sm.item_key, COALESCE(sm.physical_store_id, sm.store_id)`, id);
+    stockRule.check(outgoing, { actor: req.user });
     syncMtnStock(id);
     supplyRoutes.onMtnDispatched(id);
   });
@@ -5983,7 +6014,7 @@ router.post('/mtn/:id/dispatch', requireCap('stores.mtn.edit'), guardMtn, chainP
 }));
 
 // Stage 3: In Transit / Received By (Driver or Receiving Store Clerk)
-router.post('/mtn/:id/receive', requireCap('stores.mtn.edit'), guardMtn, asyncHandler((req, res) => {
+router.post('/mtn/:id/receive', requireCap('stores.mtn.edit'), guardMtn, atomic('mtn_receive', (req, res) => {
   const id = toInt(req.params.id);
   const m = get('SELECT * FROM mtn WHERE id = ?', id);
   if (!m) return res.status(404).json({ error: 'MTN not found' });
@@ -6034,7 +6065,7 @@ router.post('/mtn/:id/receive', requireCap('stores.mtn.edit'), guardMtn, asyncHa
 }));
 
 // Stage 4: Destination Accepted By (Destination Store Manager / In-Charge)
-router.post('/mtn/:id/accept', requireCap('stores.mtn.edit'), guardMtn, chainPipeline.idempotencyGuard('mtn_accept'), asyncHandler((req, res) => {
+router.post('/mtn/:id/accept', requireCap('stores.mtn.edit'), guardMtn, atomic('mtn_accept', (req, res) => {
   const id = toInt(req.params.id);
   const m = get('SELECT * FROM mtn WHERE id = ?', id);
   if (!m) return res.status(404).json({ error: 'MTN not found' });
@@ -6365,4 +6396,5 @@ router.get('/cockpit', permissions.requireModule('stores', 'view'), asyncHandler
 }));
 
 router.syncIssueToLedgers = syncIssueToLedgers;
-module.exports = router;
+return router;
+}
