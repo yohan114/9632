@@ -658,4 +658,62 @@ describe('1949 Merged Server — Running Charts & Meter Reading Sync', () => {
     assert.equal(condRes.status, 200);
     assert.ok(Array.isArray(condRes.body.rows) && condRes.body.rows.some((r) => r.asset_code === 'PH-9072' && r.state === 'WORKING'));
   });
+
+  test('cross-sync clears omitted-summary meter_faulty flags while preserving physical METER NOT WORK flags', async () => {
+    const hex48Id = Number(
+      rawDb
+        .prepare(
+          "INSERT INTO assets (code, code_norm, ec_code, type, asset_class, ownership, meter_type, current_project_id, status, running_hours, current_hours, in_register) VALUES ('HEX-48', 'HEX48', 'HEX-48', 'Excavator', 'plant', 'OWNED', 'HOURS', ?, 'active', 16.41, 16.41, 1)"
+        )
+        .run(cepProjectId).lastInsertRowid
+    );
+
+    const fiCols = new Set(rawDb.prepare('PRAGMA table_info(fuel_issues)').all().map((c) => c.name));
+    if (!fiCols.has('meter_faulty')) rawDb.exec('ALTER TABLE fuel_issues ADD COLUMN meter_faulty INTEGER NOT NULL DEFAULT 0');
+    if (!fiCols.has('meter_fault_reason')) rawDb.exec('ALTER TABLE fuel_issues ADD COLUMN meter_fault_reason TEXT');
+
+    rawDb
+      .prepare(
+        `INSERT INTO fuel_issues (id, issue_no, asset_id, asset_code, vehicle_ref, litres, fuel_type, fuel_price_cents, total_cost_cents, meter_reading, meter_type, meter_faulty, meter_fault_reason, project_id, issue_date, running_chart_no, is_voided)
+         VALUES
+           ('fi-gala-sum-1', 'FI-GS1', ?, 'HEX-48', 'HEX-48', 295, 'AUTO_DIESEL', 39700, 11711500, NULL, 'KM', 1, 'Monthly summary workbook (daily meter reading omitted)', ?, '2026-11-20 00:30:00', NULL, 0),
+           ('fi-phys-brk-1', 'FI-PB1', ?, 'HEX-48', 'HEX-48', 155, 'AUTO_DIESEL', 39700, 6153500, NULL, 'HOURS', 1, 'METER NOT WORK', ?, '2026-11-21 00:30:00', NULL, 0)`
+      )
+      .run(hex48Id, cepProjectId, hex48Id, cepProjectId);
+
+    const hex48Csv = [
+      '2,MACHINE TYPE,FOR MACHINES ACTUAL FUEL CONSUMPTION RATE (L/Hr) SHOULD BE LESS THAN ,UNIT',
+      ',EXCAVATOR-200/220,10,L/Hr',
+      'COMPANY MACHINE,,2026-11-01',
+      'Sr.No,Machine Type,Company Code,Vhicle No,Comsuption Rate (Km/L),Driver/Oparator,Day rate,Hour rate,Fuel Rate',
+      '1,EXCAVATOR-200/220,22,HEX-48,10,,,,382',
+      'Sr.No,Vhicle Type,Vhicle No,Working Days,Distance (Km),Time Run (H),Fuel (Ltrs),Consumption (B/C)',
+      '1,EXCAVATOR-200/220,HEX-48,2,12.59,,450,35.74',
+      'Vehical ID :,,HEX-48',
+      'Month :,,2026-11-01',
+      'Ref.,Date,Distance Run,Distance Run,Distance Run,Time Run,Time Run,Time Run,Fuel Issu Meeter,Fuel (Ltr),15W 40 (Ltr),DS 40 (Ltr),Hydrolic (Ltr),Gire Oil (Ltr),Adblve (Ltr),Differensel oil (Ltr),Grees (Kg),R chart no,RUNNING,Remaks',
+      '20,2026-11-20,16.41,22.5,6.09,,,,20.1,295,,,,,,,,18201,RUNNING,',
+      '21,2026-11-21,22.5,29.0,6.5,,,,26.4,155,,,,,,,,18202,RUNNING,',
+    ].join('\n');
+
+    const res = await req('POST', '/api/running-charts/commit', {
+      cookie: adminCookie,
+      body: { filename: 'HEX48_NOV.csv', csv_text: hex48Csv, project_id: cepProjectId },
+    });
+    assert.equal(res.status, 201, res.text);
+    assert.equal(res.body.cross_sync.faultyCleared, 1);
+
+    const sumRow = rawDb.prepare("SELECT meter_reading, running_chart_no, meter_type, meter_faulty, meter_fault_reason FROM fuel_issues WHERE id = 'fi-gala-sum-1'").get();
+    assert.equal(sumRow.meter_reading, 20.1);
+    assert.equal(sumRow.running_chart_no, '18201');
+    assert.equal(sumRow.meter_type, 'HOURS');
+    assert.equal(sumRow.meter_faulty, 0);
+    assert.equal(sumRow.meter_fault_reason, null);
+
+    const physRow = rawDb.prepare("SELECT meter_reading, running_chart_no, meter_faulty, meter_fault_reason FROM fuel_issues WHERE id = 'fi-phys-brk-1'").get();
+    assert.equal(physRow.meter_reading, 26.4);
+    assert.equal(physRow.running_chart_no, '18202');
+    assert.equal(physRow.meter_faulty, 1);
+    assert.equal(physRow.meter_fault_reason, 'METER NOT WORK');
+  });
 });

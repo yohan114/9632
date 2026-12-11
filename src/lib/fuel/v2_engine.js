@@ -543,6 +543,7 @@ function reviewCorrection(correctionId, { action, reviewNote }, actorId = 1) {
               }
             }
 
+            const clearFaultyForCc = Boolean(issue.meter_faulty) && newMeter != null && Number.isFinite(newMeter) && newMeter > 1;
             const transportRequests = require('./transport_requests');
             cc = transportRequests.computeCrossCheck({
               actualLitres: newLitres,
@@ -552,15 +553,21 @@ function reviewCorrection(correctionId, { action, reviewNote }, actorId = 1) {
               isFullTank: !!fr.is_full_tank,
               prevMeterReading: fr.prev_meter_reading,
               issueMeterReading: newMeter != null ? newMeter : effReqMeter,
-              meterFaulty: !!issue.meter_faulty,
+              meterFaulty: clearFaultyForCc ? false : !!issue.meter_faulty,
             });
           }
         }
+
+        const clearMeterFaulty = Boolean(issue.meter_faulty) && newMeter != null && Number.isFinite(newMeter) && newMeter > 1;
+        const nextMeterFaulty = clearMeterFaulty ? 0 : (issue.meter_faulty ? 1 : 0);
+        const nextMeterFaultReason = clearMeterFaulty ? null : (issue.meter_fault_reason || null);
 
         run(`
           UPDATE fuel_issues
              SET litres = ?,
                  meter_reading = ?,
+                 meter_faulty = ?,
+                 meter_fault_reason = ?,
                  fuel_type = ?,
                  fuel_kind = ?,
                  issue_date = ?,
@@ -578,7 +585,7 @@ function reviewCorrection(correctionId, { action, reviewNote }, actorId = 1) {
                  cross_check_status = ?,
                  updated_at = datetime('now')
            WHERE id = ?
-        `, newLitres, newMeter, newFuel, newFuel, newDate,
+        `, newLitres, newMeter, nextMeterFaulty, nextMeterFaultReason, newFuel, newFuel, newDate,
            unitPrice, unitPrice, unitPrice / 100,
            newTotalCents, newTotalCents, newTotalCents / 100,
            fr ? effApproxKm : issue.approx_km_snapshot,
@@ -594,11 +601,13 @@ function reviewCorrection(correctionId, { action, reviewNote }, actorId = 1) {
             UPDATE fuel_requests
                SET actual_issued_litres = ?,
                    meter_reading = ?,
+                   meter_faulty = CASE WHEN ? = 1 THEN 0 ELSE meter_faulty END,
+                   meter_fault_reason = CASE WHEN ? = 1 THEN NULL ELSE meter_fault_reason END,
                    approx_km = ?,
                    recommended_litres = ?,
                    requested_litres = ?
              WHERE id = ? AND status = 'FULFILLED'
-          `, newLitres, effReqMeter, effApproxKm, effRecLitres, effReqLitres, fr.id);
+          `, newLitres, effReqMeter, clearMeterFaulty ? 1 : 0, clearMeterFaulty ? 1 : 0, effApproxKm, effRecLitres, effReqLitres, fr.id);
         }
 
         try {

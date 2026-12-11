@@ -144,25 +144,51 @@ function backfillRcFuelMeterFromFuelIssues(coreDb, entries, fiCols) {
   return updated;
 }
 
+function isOmittedSummaryFaultReason(reason) {
+  const s = String(reason || '').trim().toLowerCase();
+  if (!s) return true;
+  return (
+    s.includes('monthly summary workbook') ||
+    s.includes('daily meter reading omitted') ||
+    s.includes('meter reading omitted') ||
+    s.includes('omitted')
+  );
+}
+
 function enrichFuelIssuesFromEntries(coreDb, entries, summaryDriverMap, fiCols, actorId) {
-  if (!fiCols.size) return { fuelIssuesUpdated: 0, fuelChartsFilled: 0, fuelMetersFilled: 0, dummyCleared: 0 };
+  if (!fiCols.size) {
+    return { fuelIssuesUpdated: 0, fuelChartsFilled: 0, fuelMetersFilled: 0, dummyCleared: 0, faultyCleared: 0 };
+  }
 
   const hasRChartCol = fiCols.has('running_chart_no');
   const hasDriverCol = fiCols.has('driver_name');
   const hasMeterTypeCol = fiCols.has('meter_type');
+  const hasMeterFaultyCol = fiCols.has('meter_faulty');
+  const hasMeterFaultReasonCol = fiCols.has('meter_fault_reason');
   const hasFmr = hasTable(coreDb, 'fuel_meter_readings');
+  const hasFuelTanks = hasTable(coreDb, 'fuel_tanks');
+  const hasTankRef = fiCols.has('source_tank_id') || fiCols.has('bulk_tank_id');
+  const tankJoin = hasFuelTanks && hasTankRef
+    ? `LEFT JOIN fuel_tanks ft ON ft.id = ${fiCols.has('source_tank_id') && fiCols.has('bulk_tank_id') ? 'COALESCE(fi.source_tank_id, fi.bulk_tank_id)' : (fiCols.has('source_tank_id') ? 'fi.source_tank_id' : 'fi.bulk_tank_id')}`
+    : '';
+  const projectMatch = hasFuelTanks && hasTankRef
+    ? '(fi.project_id = ? OR fi.source_project_id = ? OR fi.target_project_id = ? OR ft.project_id = ?)'
+    : '(fi.project_id = ? OR fi.source_project_id = ? OR fi.target_project_id = ?)';
 
   const selectFi = coreDb.prepare(`
-    SELECT id, asset_id, asset_code, issue_date, meter_reading,
-           ${hasMeterTypeCol ? 'meter_type' : "NULL AS meter_type"},
-           ${hasRChartCol ? 'running_chart_no' : "NULL AS running_chart_no"},
-           ${hasDriverCol ? 'driver_name' : "NULL AS driver_name"}
-    FROM fuel_issues
-    WHERE asset_id = ?
-      AND substr(issue_date, 1, 10) = ?
-      AND (project_id = ? OR source_project_id = ? OR target_project_id = ?)
-      AND COALESCE(voided, 0) = 0
-      AND COALESCE(is_voided, 0) = 0
+    SELECT fi.id, fi.asset_id, fi.asset_code, fi.issue_date, fi.meter_reading,
+           ${hasMeterTypeCol ? 'fi.meter_type' : "NULL AS meter_type"},
+           ${hasRChartCol ? 'fi.running_chart_no' : "NULL AS running_chart_no"},
+           ${hasDriverCol ? 'fi.driver_name' : "NULL AS driver_name"},
+           ${hasMeterFaultyCol ? 'fi.meter_faulty' : '0 AS meter_faulty'},
+           ${hasMeterFaultReasonCol ? 'fi.meter_fault_reason' : 'NULL AS meter_fault_reason'}
+    FROM fuel_issues fi
+    ${tankJoin}
+    WHERE fi.asset_id = ?
+      AND substr(fi.issue_date, 1, 10) = ?
+      AND ${projectMatch}
+      AND COALESCE(fi.voided, 0) = 0
+      AND COALESCE(fi.is_voided, 0) = 0
   `);
 
   const fmrExistsStmt = hasFmr
@@ -183,12 +209,15 @@ function enrichFuelIssuesFromEntries(coreDb, entries, summaryDriverMap, fiCols, 
   let fuelChartsFilled = 0;
   let fuelMetersFilled = 0;
   let dummyCleared = 0;
+  let faultyCleared = 0;
 
   for (const e of entries) {
     if (!e.asset_id) continue;
     const safeMeter = resolveSafeEntryMeter(e);
     const driver = e.driver_name || summaryDriverMap.get(`${e.import_id}|${e.raw_vehicle_label}`) || null;
-    const fiRows = selectFi.all(e.asset_id, e.entry_date, e.project_id, e.project_id, e.project_id);
+    const fiRows = hasFuelTanks && hasTankRef
+      ? selectFi.all(e.asset_id, e.entry_date, e.project_id, e.project_id, e.project_id, e.project_id)
+      : selectFi.all(e.asset_id, e.entry_date, e.project_id, e.project_id, e.project_id);
 
     for (const fi of fiRows) {
       const sets = [];
@@ -201,10 +230,12 @@ function enrichFuelIssuesFromEntries(coreDb, entries, summaryDriverMap, fiCols, 
       }
 
       const curMeter = fi.meter_reading != null ? Number(fi.meter_reading) : null;
+      let hasValidMeter = curMeter !== null && curMeter > 1;
       if ((curMeter === null || curMeter <= 1) && safeMeter != null && safeMeter > 1) {
         sets.push('meter_reading = ?');
         params.push(safeMeter);
         fuelMetersFilled++;
+        hasValidMeter = true;
         if (curMeter !== null && curMeter <= 1) dummyCleared++;
 
         if (hasFmr && !fmrExistsStmt.get(fi.asset_id, e.entry_date, safeMeter)) {
@@ -221,6 +252,14 @@ function enrichFuelIssuesFromEntries(coreDb, entries, summaryDriverMap, fiCols, 
       } else if (curMeter !== null && curMeter > 0 && curMeter <= 1) {
         sets.push('meter_reading = NULL');
         dummyCleared++;
+      }
+
+      if (hasMeterFaultyCol && Number(fi.meter_faulty || 0) === 1 && hasValidMeter && isOmittedSummaryFaultReason(fi.meter_fault_reason)) {
+        sets.push('meter_faulty = 0');
+        if (hasMeterFaultReasonCol) {
+          sets.push('meter_fault_reason = NULL');
+        }
+        faultyCleared++;
       }
 
       if (hasMeterTypeCol && e.unit_type && (!fi.meter_type || fi.meter_type !== e.unit_type)) {
@@ -242,7 +281,7 @@ function enrichFuelIssuesFromEntries(coreDb, entries, summaryDriverMap, fiCols, 
     }
   }
 
-  return { fuelIssuesUpdated, fuelChartsFilled, fuelMetersFilled, dummyCleared };
+  return { fuelIssuesUpdated, fuelChartsFilled, fuelMetersFilled, dummyCleared, faultyCleared };
 }
 
 function syncMeterLedgersAndConditions(coreDb, entries, actorId) {
