@@ -11,8 +11,10 @@
  */
 
 const config = require('../../config');
-const { get, run, tx } = require('../../db');
-const audit = require('../audit');
+const get = (...args) => require('../../db').get(...args);
+const run = (...args) => require('../../db').run(...args);
+const tx = (...args) => require('../../db').tx(...args);
+const audit = { record: (...args) => require('../audit').record(...args) };
 
 const CEYPETCO_ACTIVE_API_URL = 'https://api.ceypetco.gov.lk/api/admin/fuel-prices/active?limit=100';
 const CEYPETCO_HISTORICAL_API_URL = 'https://api.ceypetco.gov.lk/api/admin/historical-prices/active';

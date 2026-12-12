@@ -12,12 +12,14 @@
  *   4. Cross-check variance & audit engine + ExcelJS workbook export.
  */
 
-const { get, all, run } = require('../../db');
-const audit = require('../audit');
+const get = (...args) => require('../../db').get(...args);
+const all = (...args) => require('../../db').all(...args);
+const run = (...args) => require('../../db').run(...args);
+const audit = new Proxy({}, { get: (_target, key) => require('../audit')[key] });
 const { hasCap } = require('../auth');
 const { attachVehicleLabels, resolveVehicleIdentity } = require('../vehicle_label');
-const fuelScope = require('./scope');
-const v2Engine = require('./v2_engine');
+const fuelScope = new Proxy({}, { get: (_target, key) => require('./scope')[key] });
+const v2Engine = new Proxy({}, { get: (_target, key) => require('./v2_engine')[key] });
 
 const APPROVAL_OVER_PCT = 0.20;
 const CROSS_CHECK_OVER_PCT = 0.15;

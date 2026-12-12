@@ -1,9 +1,8 @@
 'use strict';
 
-const dbModule = require('../db');
-
 function resolveCoreDb(explicitCoreDb = null) {
   if (explicitCoreDb) return explicitCoreDb;
+  const dbModule = require('../db');
   if (dbModule.multidb && typeof dbModule.multidb.isMultiDb === 'function' && dbModule.multidb.isMultiDb()) {
     const core = dbModule.multidb.getCoreDb();
     if (core) return core;
@@ -271,7 +270,47 @@ function syncFromText(coreDb, { assetId, meterText, dateStr = null } = {}) {
   });
 }
 
+async function syncAssetMeterSnapshotAsync(repo, { assetId, value, unit, dateStr, force = false }) {
+  const reading = normNum(value);
+  if (!assetId || reading === null || reading <= 0 || reading > 10000000) return false;
+  const asset = await repo.get(`SELECT * FROM assets WHERE id = ?${repo.client === 'postgres' ? ' FOR UPDATE' : ''}`, assetId);
+  if (!asset) return false;
+  const primary = (unit || inferMeterUnit(asset)) === 'KM' ? 'running_km' : 'running_hours';
+  const rounded = Math.round((reading + Number.EPSILON) * 100) / 100;
+  const columns = [primary, 'current_hours'].filter((column) => force || asset[column] == null || rounded > asset[column]);
+  if (!columns.length) return false;
+  await repo.run(`UPDATE assets SET ${columns.map((column) => `${column} = ?`).join(', ')},
+    meter_updated_at = ${dateStr ? '?' : "datetime('now')"}, updated_at = datetime('now') WHERE id = ?`,
+  ...columns.map(() => rounded), ...(dateStr ? [dateStr] : []), assetId);
+  return true;
+}
+
+async function recomputeAssetMeterSnapshotAsync(repo, { assetId, unit, staleValue }) {
+  const asset = await repo.get(`SELECT * FROM assets WHERE id = ?${repo.client === 'postgres' ? ' FOR UPDATE' : ''}`, assetId);
+  if (!asset) return false;
+  const candidates = await repo.all(`SELECT value, dt FROM (
+    SELECT meter_reading AS value, CAST(issue_date AS TEXT) AS dt FROM fuel_issues
+      WHERE asset_id = ? AND COALESCE(is_voided, FALSE) = FALSE AND COALESCE(voided, FALSE) = FALSE
+    UNION ALL SELECT reading, CAST(reading_date AS TEXT) FROM meter_readings WHERE asset_id = ?
+    UNION ALL SELECT meter_reading, CAST(reading_date AS TEXT) FROM fuel_meter_readings WHERE asset_id = ?
+    ) readings WHERE value > 0 ORDER BY substr(dt, 1, 10) DESC, value DESC LIMIT 1`, assetId, assetId, assetId);
+  const best = candidates[0];
+  const primary = (unit || inferMeterUnit(asset)) === 'KM' ? 'running_km' : 'running_hours';
+  const secondary = primary === 'running_km' ? 'running_hours' : 'running_km';
+  const stale = normNum(staleValue);
+  const holdsStale = (column) => stale != null && asset[column] != null && Math.abs(asset[column] - stale) < 0.05;
+  if (best) await syncAssetMeterSnapshotAsync(repo, { assetId, value: best.value, unit, dateStr: best.dt, force: true });
+  const clear = [];
+  if (!best && holdsStale(primary)) clear.push(`${primary} = NULL`);
+  if (holdsStale(secondary) && (!best || Math.abs(best.value - stale) >= 0.05)) clear.push(`${secondary} = NULL`);
+  if (!best && holdsStale('current_hours')) clear.push('current_hours = 0');
+  if (clear.length) await repo.run(`UPDATE assets SET ${clear.join(', ')}, updated_at = datetime('now') WHERE id = ?`, assetId);
+  return !!best || clear.length > 0;
+}
+
 module.exports = {
+  syncAssetMeterSnapshotAsync,
+  recomputeAssetMeterSnapshotAsync,
   resolveCoreDb,
   inferMeterUnit,
   parseMeterReadingText,

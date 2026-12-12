@@ -1,10 +1,9 @@
 'use strict';
 
 const express = require('express');
-const { get, all, run, tx } = require('../db');
+const oilRepo = require('../db/repos/oilRepo');
 const { requireAuth, requireCap } = require('../lib/auth');
-const { asyncHandler, require_, toInt, toNum } = require('../lib/http');
-const audit = require('../lib/audit');
+const { require_, toInt, toNum } = require('../lib/http');
 
 const router = express.Router();
 
@@ -23,7 +22,8 @@ const strOrNull = (v) => {
 };
 
 // ---- 1. List Vehicle Capacities & Summary -----------------------------------
-router.get('/', requireCap('lubricants.view'), asyncHandler((req, res) => {
+router.get('/', requireCap('lubricants.view'),
+  oilRepo.read(async (req, res, repo) => {
   const q = String(req.query.q || '').trim();
   const category = String(req.query.category || '').trim();
   const basis = String(req.query.basis || '').trim();
@@ -58,16 +58,16 @@ router.get('/', requireCap('lubricants.view'), asyncHandler((req, res) => {
 
   const whereClause = where.length ? `WHERE ${where.join(' AND ')}` : '';
 
-  const totalRow = get(
+  const totalRow = (await repo.get(
     `SELECT COUNT(*) AS total
        FROM vehicle_lubricant_capacities v
        LEFT JOIN assets a ON a.id = v.asset_id
      ${whereClause}`,
     ...params
-  );
+  ));
   const total = totalRow ? totalRow.total : 0;
 
-  const items = all(
+  const items = (await repo.all(
     `SELECT
         v.*,
         a.code AS asset_code,
@@ -93,10 +93,10 @@ router.get('/', requireCap('lubricants.view'), asyncHandler((req, res) => {
     ...params,
     limit,
     offset
-  );
+  ));
 
   // Overall KPI aggregates (for top metric board)
-  const summary = get(`SELECT
+  const summary = (await repo.get(`SELECT
       COUNT(*) AS total_vehicles,
       COUNT(DISTINCT category) AS total_categories,
       COUNT(DISTINCT brand) AS total_brands,
@@ -105,15 +105,15 @@ router.get('/', requireCap('lubricants.view'), asyncHandler((req, res) => {
       SUM(CASE WHEN gearbox_oil_l IS NOT NULL AND gearbox_oil_l > 0 THEN 1 ELSE 0 END) AS count_gearbox,
       SUM(CASE WHEN diff_oil_l IS NOT NULL AND diff_oil_l > 0 THEN 1 ELSE 0 END) AS count_diff,
       SUM(CASE WHEN engine_oil_basis LIKE 'Own record%' THEN 1 ELSE 0 END) AS count_own_records
-    FROM vehicle_lubricant_capacities`);
+    FROM vehicle_lubricant_capacities`));
 
-  const categories = all(
+  const categories = (await repo.all(
     `SELECT category, COUNT(*) AS count
        FROM vehicle_lubricant_capacities
       WHERE category IS NOT NULL AND category != ''
       GROUP BY category
       ORDER BY category ASC`
-  );
+  ));
 
   res.json({
     items,
@@ -126,22 +126,24 @@ router.get('/', requireCap('lubricants.view'), asyncHandler((req, res) => {
 }));
 
 // ---- 2. Single Vehicle Capacity Detail -------------------------------------
-router.get('/:id', requireCap('lubricants.view'), asyncHandler((req, res) => {
+router.get('/:id', requireCap('lubricants.view'),
+  oilRepo.read(async (req, res, repo) => {
   const id = toInt(req.params.id);
-  const item = get(
+  const item = (await repo.get(
     `SELECT v.*, a.code AS asset_code, a.registration AS asset_registration, a.brand AS asset_brand, a.model_no AS asset_model
        FROM vehicle_lubricant_capacities v
        LEFT JOIN assets a ON a.id = v.asset_id
       WHERE v.id = ?`,
     id
-  );
+  ));
   if (!item) return res.status(404).json({ error: 'Vehicle capacity record not found' });
 
   res.json({ item });
 }));
 
 // ---- 5. Admin Create Vehicle Capacity --------------------------------------
-router.post('/', requireCap('lubricants.create', 'lubricants.edit', 'fleet.capacities.edit'), asyncHandler((req, res) => {
+router.post('/', requireCap('lubricants.create', 'lubricants.edit', 'fleet.capacities.edit'),
+  oilRepo.write('post:/', async (req, res, repo) => {
   const b = req.body || {};
   const ec_no = strOrNull(b.ec_no);
   const registration = strOrNull(b.registration);
@@ -155,16 +157,16 @@ router.post('/', requireCap('lubricants.create', 'lubricants.edit', 'fleet.capac
   let asset_id = toInt(b.asset_id);
   if (!asset_id) {
     if (ec_no) {
-      const match = get('SELECT id FROM assets WHERE code = ? OR code_norm = ?', ec_no, ec_no.toUpperCase().replace(/[^A-Z0-9]/g, ''));
+      const match = (await repo.get('SELECT id FROM assets WHERE code = ? OR code_norm = ?', ec_no, ec_no.toUpperCase().replace(/[^A-Z0-9]/g, '')));
       if (match) asset_id = match.id;
     }
     if (!asset_id && registration) {
-      const match = get('SELECT id FROM assets WHERE registration = ?', registration);
+      const match = (await repo.get('SELECT id FROM assets WHERE registration = ?', registration));
       if (match) asset_id = match.id;
     }
   }
 
-  const info = run(
+  const info = (await repo.insert(
     `INSERT INTO vehicle_lubricant_capacities (
       asset_id, ec_no, registration, category, brand, model, year,
       engine_oil_l, engine_oil_grade, gearbox_oil_l, gearbox_oil_grade,
@@ -196,24 +198,25 @@ router.post('/', requireCap('lubricants.create', 'lubricants.edit', 'fleet.capac
     toInt(b.engine_oil_records) || 0,
     strOrNull(b.notes),
     req.user.username
-  );
+  ));
 
-  const created = get('SELECT * FROM vehicle_lubricant_capacities WHERE id = ?', info.lastInsertRowid);
-  audit.record({
+  const created = (await repo.get('SELECT * FROM vehicle_lubricant_capacities WHERE id = ?', info.lastInsertRowid));
+  (await repo.audit({
     userId: req.user.id,
     entity: 'vehicle_lubricant_capacity',
     entityId: info.lastInsertRowid,
     action: 'create',
     after: created,
-  });
+  }));
 
   res.status(201).json(created);
 }));
 
 // ---- 6. Admin Update Vehicle Capacity --------------------------------------
-router.put('/:id', requireCap('lubricants.edit', 'fleet.capacities.edit'), asyncHandler((req, res) => {
+router.put('/:id', requireCap('lubricants.edit', 'fleet.capacities.edit'),
+  oilRepo.write('put:/:id', async (req, res, repo) => {
   const id = toInt(req.params.id);
-  const existing = get('SELECT * FROM vehicle_lubricant_capacities WHERE id = ?', id);
+  const existing = (await repo.get('SELECT * FROM vehicle_lubricant_capacities WHERE id = ?', id));
   if (!existing) return res.status(404).json({ error: 'Vehicle capacity record not found' });
 
   const b = req.body || {};
@@ -224,12 +227,12 @@ router.put('/:id', requireCap('lubricants.edit', 'fleet.capacities.edit'), async
   let asset_id = toInt(b.asset_id) || existing.asset_id;
   if (!asset_id) {
     if (ec_no) {
-      const match = get('SELECT id FROM assets WHERE code = ?', ec_no);
+      const match = (await repo.get('SELECT id FROM assets WHERE code = ?', ec_no));
       if (match) asset_id = match.id;
     }
   }
 
-  run(
+  (await repo.run(
     `UPDATE vehicle_lubricant_capacities SET
       asset_id = ?,
       ec_no = ?,
@@ -282,36 +285,37 @@ router.put('/:id', requireCap('lubricants.edit', 'fleet.capacities.edit'), async
     strOrNull(b.notes),
     req.user.username,
     id
-  );
+  ));
 
-  const updated = get('SELECT * FROM vehicle_lubricant_capacities WHERE id = ?', id);
-  audit.record({
+  const updated = (await repo.get('SELECT * FROM vehicle_lubricant_capacities WHERE id = ?', id));
+  (await repo.audit({
     userId: req.user.id,
     entity: 'vehicle_lubricant_capacity',
     entityId: id,
     action: 'update',
     before: existing,
     after: updated,
-  });
+  }));
 
   res.json(updated);
 }));
 
 // ---- 7. Admin Delete Vehicle Capacity --------------------------------------
-router.delete('/:id', requireCap('lubricants.delete', 'fleet.capacities.edit'), asyncHandler((req, res) => {
+router.delete('/:id', requireCap('lubricants.delete', 'fleet.capacities.edit'),
+  oilRepo.write('delete:/:id', async (req, res, repo) => {
   const id = toInt(req.params.id);
-  const existing = get('SELECT * FROM vehicle_lubricant_capacities WHERE id = ?', id);
+  const existing = (await repo.get('SELECT * FROM vehicle_lubricant_capacities WHERE id = ?', id));
   if (!existing) return res.status(404).json({ error: 'Vehicle capacity record not found' });
 
-  run('DELETE FROM vehicle_lubricant_capacities WHERE id = ?', id);
+  (await repo.run('DELETE FROM vehicle_lubricant_capacities WHERE id = ?', id));
 
-  audit.record({
+  (await repo.audit({
     userId: req.user.id,
     entity: 'vehicle_lubricant_capacity',
     entityId: id,
     action: 'delete',
     before: existing,
-  });
+  }));
 
   res.json({ ok: true });
 }));

@@ -96,6 +96,7 @@ async function migratePostgres(adapter = createAdapter()) {
   const version = `phase3b1-${crypto.createHash('sha256').update(baseline).digest('hex').slice(0, 16)}`;
   const statements = splitSql(baseline);
   await adapter.withTransaction(async (tx) => {
+    await tx.query("SELECT pg_advisory_xact_lock(hashtext('wo_postgres_migrate'))");
     await tx.query(`CREATE TABLE IF NOT EXISTS public.schema_migrations (
       version TEXT PRIMARY KEY,
       applied_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -158,6 +159,13 @@ async function migratePostgres(adapter = createAdapter()) {
           COALESCE(MAX(id), 1), COUNT(*) > 0) FROM ${schema}.store_items`);
       }
       await tx.query('INSERT INTO public.schema_migrations (version) VALUES (?)', ['phase3b3e-stores']);
+    }
+    if (!await tx.get('SELECT version FROM public.schema_migrations WHERE version = ?', ['phase3b4a-fuel-void-actor'])) {
+      // The baseline inferred a boolean from the column name. New voids must retain the actor ID.
+      for (const schema of ['core', 'cw', 'mtr']) {
+        await tx.query(`ALTER TABLE ${schema}.fuel_issues ALTER COLUMN voided_by TYPE BIGINT USING NULL::BIGINT`);
+      }
+      await tx.query('INSERT INTO public.schema_migrations (version) VALUES (?)', ['phase3b4a-fuel-void-actor']);
     }
   });
   return { statements: statements.length, version, client: adapter.client };

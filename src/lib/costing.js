@@ -979,7 +979,7 @@ async function snapshotJobCostAsync(repo, jobId) {
 }
 
 module.exports = {
-  computeJobCostAsync, reconciledCostAsync, closureReadinessAsync, refreshJobTotalsAsync, recalcVehicleMonthAsync, vehicleMonthsForJobAsync, snapshotJobCostAsync,
+  productPriceOnAsync, computeJobCostAsync, reconciledCostAsync, closureReadinessAsync, refreshJobTotalsAsync, recalcVehicleMonthAsync, vehicleMonthsForJobAsync, snapshotJobCostAsync,
   labourRateFor,
   productPriceOn,
   computeJobCost,
