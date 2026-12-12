@@ -11,6 +11,7 @@ const costing = require('./costing');
 const mechanics = require('./mechanics');
 const lubricants = require('./lubricants');
 const jobstate = require('./jobstate');
+const wsVehOverheads = require('./workshop_vehicle_overheads');
 
 const COMPANY = 'Edward and Christie (Pvt) Ltd — Badalgama W/S';
 // Stage 5: the workbook for ONE workshop (buildWorkbook's `ws`). Every cost goes to the workshop of
@@ -1184,23 +1185,64 @@ function buildSalaries(wb, year, month, ym, period, wsId) {
 // ---------------------------------------------------------------------------
 function buildOther(wb, year, month, period, wsId) {
   const ws = wb.addWorksheet('Other Cost');
-  [6, 24, 22, 16, 14].forEach((w, i) => { ws.getColumn(i + 1).width = w; });
-  titleBand(ws, 5, 'Other (overhead) cost', period);
-  ['Se: no', 'Cost Type', 'Project / Plant', 'Total Cost', 'Remarks'].forEach((t, i) => { ws.mergeCells(4, i + 1, 5, i + 1); const c = ws.getCell(4, i + 1); c.value = t; headerCell(c); });
+  [6, 34, 26, 16, 36].forEach((w, i) => { ws.getColumn(i + 1).width = w; });
+  titleBand(ws, 5, 'Other (overhead) cost — including Workshop Vehicles (Fuel & Hire)', period);
+  ['Se: no', 'Cost Type', 'Project / Plant / Period', 'Total Cost', 'Remarks'].forEach((t, i) => { ws.mergeCells(4, i + 1, 5, i + 1); const c = ws.getCell(4, i + 1); c.value = t; headerCell(c); });
   const rows = inputRows(year, month, 'other', wsId);
-  let r = 6, se = 1, sum = 0;
+  const vehData = wsVehOverheads.calculateWorkshopVehicleOverheads(year, month, wsId);
+  let r = 6, se = 1, sum = 0, manualSum = 0;
   for (const x of rows) {
     const amt = num(x.amount1);
-    textCell(ws, r, 1, se); textCell(ws, r, 2, x.label || ''); textCell(ws, r, 3, x.project || ''); moneyCell(ws, r, 4, amt); textCell(ws, r, 5, '');
-    sum += amt; r++; se++;
+    textCell(ws, r, 1, se); textCell(ws, r, 2, x.label || ''); textCell(ws, r, 3, x.project || ''); moneyCell(ws, r, 4, amt); textCell(ws, r, 5, x.note || '');
+    sum += amt; manualSum += amt; r++; se++;
+  }
+  // Workshop Vehicles (Fixed: LO-9810, FL-03, 28-4314 + Rotating Date-Range Vehicles) — itemized Fuel & Hire
+  let vehLineCount = 0;
+  for (const v of vehData.all_entries) {
+    const tag = v.kind === 'FIXED' ? 'Fixed Workshop Vehicle' : 'Temp Workshop Vehicle';
+    const scope = `${v.workshop_name || 'Workshop'} · ${v.period_label}`;
+    // 1) Fuel Cost line
+    const fuelRemark = v.fuel_source === 'MANUAL'
+      ? `${tag} · Manual fuel override${v.remarks ? ' · ' + v.remarks : ''}`
+      : `${tag} · ${v.litres} L (${v.fuel_issue_count} issue${v.fuel_issue_count === 1 ? '' : 's'})`;
+    textCell(ws, r, 1, se);
+    textCell(ws, r, 2, `Vehicle Fuel Cost — ${v.reg_no}${v.type ? ' (' + v.type + ')' : ''}`);
+    textCell(ws, r, 3, scope);
+    moneyCell(ws, r, 4, v.fuel_cost_rs);
+    textCell(ws, r, 5, fuelRemark, { wrap: true });
+    sum += num(v.fuel_cost_rs); r++; se++; vehLineCount++;
+
+    // 2) Hire Cost line
+    const hireRemark = `${tag} · ${v.hire_basis_detail}${v.remarks ? ' · ' + v.remarks : (v.notes ? ' · ' + v.notes : '')}`;
+    textCell(ws, r, 1, se);
+    textCell(ws, r, 2, `Vehicle Hire Cost — ${v.reg_no}${v.type ? ' (' + v.type + ')' : ''}`);
+    textCell(ws, r, 3, scope);
+    moneyCell(ws, r, 4, v.hire_cost_rs);
+    textCell(ws, r, 5, hireRemark, { wrap: true });
+    sum += num(v.hire_cost_rs); r++; se++; vehLineCount++;
   }
   const last = r - 1, gr = r;
   ws.mergeCells(gr, 1, gr, 3); const gl = ws.getCell(gr, 1); gl.value = 'Grand total cost'; gl.font = { bold: true }; gl.alignment = { horizontal: 'right' }; border(gl);
   for (let col = 2; col <= 3; col++) border(ws.getCell(gr, col));
   if (last >= 6) formulaMoney(ws, gr, 4, `SUM(D6:D${last})`, sum, true); else moneyCell(ws, gr, 4, 0).font = { bold: true };
-  textCell(ws, gr, 5, '');
+  textCell(ws, gr, 5, vehData.summary.total_count > 0 ? `Includes ${vehData.summary.fixed_count} fixed + ${vehData.summary.stays_count} date-range vehicle(s)` : '');
   signatures(ws, gr + 3, 5);
-  return { name: 'Other Cost', sums: { total: sum }, count: rows.length, grand_row: gr, refs: { total: `'Other Cost'!D${gr}` } };
+  return {
+    name: 'Other Cost',
+    sums: {
+      total: r2(sum),
+      manual_total: r2(manualSum),
+      vehicle_fuel: vehData.summary.fuel_total,
+      vehicle_hire: vehData.summary.hire_total,
+      vehicle_total: vehData.summary.grand_total,
+    },
+    count: rows.length + vehLineCount,
+    manual_count: rows.length,
+    vehicle_summary: vehData.summary,
+    overlap_warnings: vehData.sheet8_overlap_warnings,
+    grand_row: gr,
+    refs: { total: `'Other Cost'!D${gr}` },
+  };
 }
 
 // ---------------------------------------------------------------------------

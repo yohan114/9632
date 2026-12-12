@@ -500,6 +500,138 @@ const CAPABILITIES = [
 ];
 
 
+// Remediation 092: ensure transport_assistant_manager, engineer, assistant_engineer & storekeeper
+// baseline legacy defaults stay aligned with DEFAULT_MATRIX and live migrations.
+const LEGACY_ROLE_ADDITIONS = {
+  "dashboard.view": [
+    "transport_assistant_manager",
+    "engineer",
+    "assistant_engineer"
+  ],
+  "jobs.view": [
+    "transport_assistant_manager",
+    "engineer",
+    "assistant_engineer"
+  ],
+  "jobs.create": [
+    "transport_assistant_manager",
+    "engineer"
+  ],
+  "jobs.edit": [
+    "transport_assistant_manager",
+    "engineer"
+  ],
+  "jobrequests.view": [
+    "transport_assistant_manager",
+    "engineer",
+    "assistant_engineer"
+  ],
+  "field.view": [
+    "transport_assistant_manager",
+    "engineer",
+    "assistant_engineer"
+  ],
+  "operations.view": [
+    "transport_assistant_manager",
+    "engineer",
+    "assistant_engineer"
+  ],
+  "dailywork.view": [
+    "engineer",
+    "assistant_engineer"
+  ],
+  "services.view": [
+    "transport_assistant_manager",
+    "engineer",
+    "assistant_engineer"
+  ],
+  "services.create": [
+    "storekeeper",
+    "engineer"
+  ],
+  "services.edit": [
+    "engineer"
+  ],
+  "services.checklist.verify": [
+    "engineer"
+  ],
+  "service_plan.view": [
+    "engineer",
+    "assistant_engineer"
+  ],
+  "lubricants.view": [
+    "engineer",
+    "assistant_engineer"
+  ],
+  "assets.view": [
+    "transport_assistant_manager",
+    "engineer",
+    "assistant_engineer"
+  ],
+  "stores.view": [
+    "engineer",
+    "assistant_engineer"
+  ],
+  "stores.locations.view": [
+    "transport_assistant_manager",
+    "engineer",
+    "assistant_engineer"
+  ],
+  "projects.view": [
+    "transport_assistant_manager",
+    "engineer",
+    "assistant_engineer"
+  ],
+  "tb.reports.view": [
+    "transport_assistant_manager",
+    "engineer",
+    "assistant_engineer"
+  ],
+  "tb.request.view": [
+    "transport_assistant_manager"
+  ],
+  "reports.view": [
+    "transport_assistant_manager",
+    "engineer",
+    "assistant_engineer"
+  ],
+  "vehicle_docs.view": [
+    "transport_assistant_manager",
+    "engineer",
+    "assistant_engineer"
+  ],
+  "vehicle_docs.create": [
+    "transport_assistant_manager"
+  ],
+  "vehicle_docs.edit": [
+    "transport_assistant_manager"
+  ],
+  "vehicle_docs.upload": [
+    "transport_assistant_manager"
+  ],
+  "vehicle_docs.renew": [
+    "transport_assistant_manager"
+  ],
+  "vehicle_docs.verify": [
+    "transport_assistant_manager"
+  ],
+  "vehicle_docs.download": [
+    "transport_assistant_manager",
+    "engineer",
+    "assistant_engineer"
+  ],
+  "vehicle_docs.export": [
+    "transport_assistant_manager"
+  ]
+};
+for (const c of CAPABILITIES) {
+  const extra = LEGACY_ROLE_ADDITIONS[c.key];
+  if (!extra) continue;
+  for (const r of extra) {
+    if (!c.legacy.includes(r)) c.legacy.push(r);
+  }
+}
+
 const CAP_KEYS = CAPABILITIES.map((c) => c.key);
 const BY_KEY = new Map(CAPABILITIES.map((c) => [c.key, c]));
 const isCapability = (k) => BY_KEY.has(k);

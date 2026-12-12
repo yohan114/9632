@@ -50,6 +50,7 @@ const reorderRebalance = require('../lib/reorder_rebalance');
 const storeLocations = require('../lib/store_locations');
 const pricingQueue = require('../lib/pricing_queue');
 const siteAttribution = require('../lib/site_attribution');
+const partLedger = require('../lib/part_number_ledger');
 
 // The store a list is narrowed to: the one asked for (the screens send X-Store-Location-Id), else
 // the person's own store. Someone in all-sites mode (head office, the Central Main Stores) who asks
@@ -743,69 +744,173 @@ function lubeCategoryId() {
   return _lubeCat;
 }
 
+// ---- Canonical Stock Master, Unique Part Numbers, Bulk Assign, Bin Card & Opening Baseline ----
+
+router.get('/stock-master/prefixes', asyncHandler((_req, res) => {
+  const list = partLedger.CATEGORY_PREFIXES.map((p) => ({
+    ...p,
+    next_preview: partLedger.peekNextPartNumber(p.prefix).part_number,
+  }));
+  res.json(list);
+}));
+
+router.get('/stock-master/next-part-number', asyncHandler((req, res) => {
+  const prefix = String(req.query.prefix || 'GEN');
+  res.json(partLedger.peekNextPartNumber(prefix));
+}));
+
+router.get('/stock-master/check-part-number', asyncHandler((req, res) => {
+  res.json(partLedger.checkPartNumberDuplicate(req.query.part_number, req.query.exclude_id));
+}));
+
+router.get('/stock-master', asyncHandler((req, res) => {
+  const storeParam = req.query.store_id === 'all' ? null : (toInt(req.query.store_id) || listStoreId(req, { physical: true }));
+  const result = partLedger.searchStockMaster({
+    q: req.query.q || '',
+    section: req.query.section || '',
+    category_prefix: req.query.category_prefix || '',
+    missing_part_no: req.query.missing_part_no === '1' || req.query.missing_part_no === 'true',
+    assigned_only: req.query.assigned_only === '1' || req.query.assigned_only === 'true',
+    has_stock: req.query.has_stock === '1' || req.query.has_stock === 'true',
+    store_id: storeParam,
+    limit: toInt(req.query.limit, 150),
+    offset: toInt(req.query.offset, 0),
+  });
+  res.json({
+    ...result,
+    store_id: storeParam,
+    stores: all('SELECT id, code, name, store_type, is_default FROM store_locations WHERE active = 1 ORDER BY is_default DESC, id'),
+  });
+}));
+
+router.patch('/stock-master/:id/part-number', requireCap('stores.items.edit', 'stores.issue', 'stores.stock_issue'), asyncHandler((req, res) => {
+  const updated = partLedger.assignPartNumber(toInt(req.params.id), req.body || {}, req.user);
+  emitter.emit('stock_updated', { stock_item_id: updated.id, action: 'assign_part_number' });
+  res.json(updated);
+}));
+
+router.post('/stock-master/bulk-assign-part-numbers', requireCap('stores.items.edit'), asyncHandler((req, res) => {
+  const items = Array.isArray(req.body && req.body.items) ? req.body.items : [];
+  const result = partLedger.bulkAssignPartNumbers(items, req.user);
+  emitter.emit('stock_updated', { action: 'bulk_assign_part_numbers', count: result.count });
+  res.json({ ok: true, ...result });
+}));
+
+router.post('/stock-master/quick-create', requireCap('stores.items.edit', 'stores.items.create', 'stores.issue', 'stores.stock_issue'), asyncHandler((req, res) => {
+  const created = partLedger.quickCreateStockItem({
+    ...(req.body || {}),
+    store_id: (req.body && req.body.store_id) || listStoreId(req, { physical: true }),
+  }, req.user);
+  emitter.emit('stock_updated', { stock_item_id: created.id, action: 'quick_create' });
+  res.status(201).json(created);
+}));
+
+router.get('/stock-master/:id/bin-card', asyncHandler((req, res) => {
+  const storeParam = req.query.store_id === 'all' ? null : (toInt(req.query.store_id) || null);
+  const data = partLedger.getBinCard(toInt(req.params.id), {
+    store_id: storeParam,
+    limit: toInt(req.query.limit, 100),
+    offset: toInt(req.query.offset, 0),
+  });
+  res.json(data);
+}));
+
+router.post('/stock-master/opening-baseline', requireCap('stores.items.edit', 'stores.stock.count', 'stores.count.approve'), asyncHandler((req, res) => {
+  const b = req.body || {};
+  const result = partLedger.postOpeningBaseline({
+    items: Array.isArray(b.items) ? b.items : [],
+    store_id: toInt(b.store_id) || listStoreId(req, { physical: true }),
+    baseline_date: b.baseline_date,
+    notes: b.notes,
+  }, req.user);
+  emitter.emit('stock_updated', { action: 'opening_baseline', store_id: result.store_id, count: result.count });
+  res.status(201).json({ ok: true, ...result });
+}));
+
 router.get('/items/search', asyncHandler((req, res) => {
   const raw = String(req.query.q || '').trim();
   if (!raw) return res.json([]);
-  const like = '%' + raw + '%';
-  const starts = raw + '%';
-  const rows = all(
-    `SELECT s.id, s.item_no, s.name, s.part_number, s.part_numbers, s.unit, s.is_general, s.balance,
-            s.category, s.category_id, s.req_count, s.unit_cost,
-            sub.name AS sub_category, p.name AS parent_category,
-            -- What it last actually cost. Imported GRNs carry no store_item_id (they
-            -- predate the catalogue), so fall back to the newest priced receipt whose
-            -- description IS the item name, then to the maintained general-stock cost.
-            COALESCE(
-              (SELECT g.unit_price FROM grn g
-                WHERE g.store_item_id = s.id AND g.unit_price IS NOT NULL
-                ORDER BY g.id DESC LIMIT 1),
-              (SELECT g.unit_price FROM grn g
-                WHERE g.unit_price IS NOT NULL AND LOWER(TRIM(g.description)) = LOWER(TRIM(s.name))
-                ORDER BY g.id DESC LIMIT 1),
-              NULLIF(s.unit_cost, 0)) AS last_price
-       FROM store_items s
-       LEFT JOIN item_categories sub ON sub.id = s.category_id
-       LEFT JOIN item_categories p ON p.id = sub.parent_id
-      WHERE s.name LIKE ? OR s.item_no LIKE ? OR s.part_number LIKE ? OR s.part_numbers LIKE ? OR s.category LIKE ?
-      ORDER BY (s.name LIKE ?) DESC, COALESCE(s.req_count, 0) DESC, s.name
-      LIMIT ${toInt(req.query.limit, 20)}`,
-    like, like, like, like, like, starts);
+  const lim = Math.min(toInt(req.query.limit, 25), 100);
+  const storeParam = toInt(req.query.store_id) || listStoreId(req, { physical: true });
 
-  // Lubricants live in the oil book, not the stores catalogue — 19 of the 30 have no
-  // store_items row at all, so until now HD-68 could only be typed free-hand on a request or
-  // a transfer. That is precisely how the same drum came to be written five different ways.
-  // They are offered here by their own code (OIL-0021), and picking one writes the CANONICAL
-  // product name, so the line resolves to that product with no alias needed. No second
-  // catalogue row is created: the oil book stays the one place a lubricant is defined.
-  // Searched by every name it has ever been known by, not just its catalogue spelling: the
-  // storekeeper types "Kerosine" and the book calls it "Karosine Oil". That is what the alias
-  // table is for, and without it the picker sends them back to typing free-hand.
-  const lubes = all(
-    `SELECT p.id, p.code, p.name, p.unit, p.category, p.unit_price
+  // Unified search across canonical stock_items (General, Lubricants/Oil, Filters, Tyres, Batteries)
+  // ranked by exact Part Number -> prefix Part Number -> OEM/alias -> Name
+  const master = partLedger.searchStockMaster({
+    q: raw,
+    section: req.query.section || '',
+    store_id: storeParam,
+    limit: lim,
+  }).items;
+
+  // Also include lubricant alias hits (e.g., "Kerosine" -> "Karosine Oil") if not already matched
+  const seenIds = new Set(master.map((m) => m.stock_item_id));
+  const lubeAliasHits = all(
+    `SELECT p.id AS product_id, p.stock_item_id, p.code, p.name, p.unit, p.unit_price
        FROM products p
-      WHERE COALESCE(p.active, 1) = 1
-        AND (p.name LIKE ? OR p.code LIKE ? OR p.category LIKE ?
-             OR EXISTS (SELECT 1 FROM lubricant_aliases a
-                         WHERE a.product_id = p.id AND a.resolved = 1 AND a.raw_norm LIKE ?))
-      ORDER BY (p.name LIKE ?) DESC, p.code
-      LIMIT 10`, like, like, like, '%' + lubricants.normLube(raw) + '%', starts)
-    .map((p) => ({
-      id: null,                       // not a store_items row — the name carries the identity
-      lubricant_id: p.id,
-      item_no: p.code,
-      name: p.name,
-      unit: p.unit,
-      category: 'Lubricants & Fluids',
-      // So the line is filed under Lubricants & Fluids like the rest. The stock section does
-      // not depend on it — a lubricant is promoted to the oil book by its name whatever the
-      // category says — but a request that reads "(uncategorised)" is a request nobody trusts.
-      category_id: lubeCategoryId(),
-      last_price: p.unit_price,
-      is_lubricant: 1,
-      balance: null,
-    }));
+       JOIN lubricant_aliases a ON a.product_id = p.id
+      WHERE COALESCE(p.active, 1) = 1 AND a.resolved = 1 AND a.raw_norm LIKE ?
+      LIMIT 10`,
+    '%' + lubricants.normLube(raw) + '%'
+  );
+  for (const p of lubeAliasHits) {
+    if (!p.stock_item_id || seenIds.has(p.stock_item_id)) continue;
+    const sk = partLedger.getStockItemById(p.stock_item_id, storeParam);
+    if (sk) {
+      seenIds.add(sk.id);
+      master.unshift({
+        id: sk.id,
+        stock_item_id: sk.id,
+        store_item_id: null,
+        product_id: p.product_id,
+        code: sk.code,
+        section: 'oil',
+        name: sk.name,
+        part_number: sk.part_number,
+        oem_part_numbers: sk.oem_part_numbers,
+        category_prefix: sk.category_prefix || 'LUB',
+        category_id: sk.category_id || lubeCategoryId(),
+        category_name: 'Lubricants & Fluids',
+        sub_category_name: null,
+        unit: sk.unit || p.unit || 'L',
+        unit_price: sk.unit_price || p.unit_price || 0,
+        on_hand_qty: sk.on_hand_qty,
+        reserved_qty: sk.reserved_qty,
+        available_qty: sk.available_qty,
+        baseline_at: sk.baseline_at,
+      });
+    }
+  }
 
-  res.json(lubes.concat(require('../lib/store_shelf').ownStoreRows(req.user, rows)));   // Step 2c: your own store's balance
+  const out = master.slice(0, lim).map((r) => ({
+    id: r.store_item_id || null,
+    stock_item_id: r.stock_item_id,
+    store_item_id: r.store_item_id || null,
+    lubricant_id: r.product_id || null,
+    item_no: r.part_number || r.code,
+    code: r.code,
+    part_number: r.part_number || null,
+    oem_part_numbers: r.oem_part_numbers || null,
+    part_numbers: r.oem_part_numbers || null,
+    category_prefix: r.category_prefix || null,
+    section: r.section,
+    name: r.name,
+    unit: r.unit || (r.section === 'oil' ? 'L' : 'nos'),
+    category: r.category_name || r.section,
+    parent_category: r.category_name || null,
+    sub_category: r.sub_category_name || null,
+    category_id: r.category_id || (r.section === 'oil' ? lubeCategoryId() : null),
+    is_lubricant: r.section === 'oil' ? 1 : 0,
+    is_general: r.section === 'general' ? 1 : 0,
+    last_price: r.unit_price || null,
+    unit_price: r.unit_price || null,
+    on_hand_qty: r.on_hand_qty,
+    reserved_qty: r.reserved_qty,
+    available_qty: r.available_qty,
+    balance: r.on_hand_qty,
+    baseline_at: r.baseline_at || null,
+  }));
+
+  res.json(out);
 }));
 
 // Next catalogue number for a category, e.g. FIL-0037. The 3-letter prefix comes from
@@ -828,33 +933,81 @@ function nextItemNo(categoryId) {
  * the catalogue (numbered in its category) and links the line to it. Free text with
  * neither still works exactly as before.
  */
-function itemLine(l) {
+function itemLine(l, storeId = null) {
   const cat = categories.resolve(l);
   let itemId = toInt(l.store_item_id) || null;
+  let stockItemId = toInt(l.stock_item_id) || null;
+  let partNumber = null;
+  let availableQtyAtRequest = null;
+  let mappingStatus = 'PENDING_MAPPING';
+  let nonStockReason = clean(l.non_stock_reason) || null;
   let description = String(l.description || '').trim();
   let unit = l.unit || null;
 
-  if (itemId) {
-    const it = get('SELECT name, unit, category, category_id FROM store_items WHERE id = ?', itemId);
-    if (it) {
-      if (!description) description = it.name;
-      if (!unit) unit = it.unit;
-      if (!cat.category_id && it.category_id) { cat.category_id = it.category_id; cat.category = it.category; }
-    } else {
-      itemId = null; // stale id — keep the typed text rather than failing the request
+  if (String(l.mapping_status || '').toUpperCase() === 'NON_STOCK') {
+    mappingStatus = 'NON_STOCK';
+    stockItemId = null;
+    partNumber = null;
+  } else {
+    // Resolve canonical stock_items row either directly via stock_item_id or via store_item_id
+    let sk = stockItemId ? get('SELECT * FROM stock_items WHERE id = ?', stockItemId) : null;
+    if (!sk && itemId) {
+      const si = get('SELECT id, stock_item_id, name, unit, category, category_id FROM store_items WHERE id = ?', itemId);
+      if (si) {
+        if (!description) description = si.name;
+        if (!unit) unit = si.unit;
+        if (!cat.category_id && si.category_id) { cat.category_id = si.category_id; cat.category = si.category; }
+        if (si.stock_item_id) sk = get('SELECT * FROM stock_items WHERE id = ?', si.stock_item_id);
+      } else {
+        itemId = null;
+      }
     }
-  } else if (l.create_item && description) {
-    const dupe = get('SELECT id FROM store_items WHERE LOWER(TRIM(name)) = LOWER(?)', description);
-    if (dupe) itemId = dupe.id;
-    else {
-      itemId = run(
-        `INSERT INTO store_items (name, category, category_id, unit, item_no, catalogue_kind, req_count, is_general, balance)
-         VALUES (?, ?, ?, ?, ?, 'part', 0, 0, 0)`,
-        description, cat.category, cat.category_id, unit || 'nos', nextItemNo(cat.category_id)
-      ).lastInsertRowid;
+    if (!sk && l.create_item && description) {
+      const dupe = get('SELECT id, stock_item_id FROM store_items WHERE LOWER(TRIM(name)) = LOWER(?)', description);
+      if (dupe) {
+        itemId = dupe.id;
+        if (dupe.stock_item_id) sk = get('SELECT * FROM stock_items WHERE id = ?', dupe.stock_item_id);
+      } else {
+        itemId = run(
+          `INSERT INTO store_items (name, category, category_id, unit, item_no, catalogue_kind, req_count, is_general, balance)
+           VALUES (?, ?, ?, ?, ?, 'part', 0, 0, 0)`,
+          description, cat.category, cat.category_id, unit || 'nos', nextItemNo(cat.category_id)
+        ).lastInsertRowid;
+      }
+    }
+    if (sk) {
+      stockItemId = sk.id;
+      if (!itemId && sk.source_table === 'store_items') itemId = sk.source_id;
+      if (!description) description = sk.name;
+      if (!unit) unit = sk.unit;
+      if (!cat.category_id && sk.category_id) {
+        const resolvedCat = categories.resolve({ category_id: sk.category_id });
+        cat.category_id = resolvedCat.category_id;
+        cat.category = resolvedCat.category;
+      }
+      const bal = partLedger.getBalance(sk.id, storeId);
+      availableQtyAtRequest = bal.available_qty;
+      if (sk.part_number && sk.part_number_norm) {
+        partNumber = sk.part_number;
+        mappingStatus = 'MAPPED';
+      } else {
+        mappingStatus = 'PENDING_MAPPING';
+      }
     }
   }
-  return { store_item_id: itemId, description, unit: unit || 'nos', category: cat.category, category_id: cat.category_id };
+
+  return {
+    store_item_id: itemId,
+    stock_item_id: stockItemId,
+    part_number: partNumber,
+    mapping_status: mappingStatus,
+    available_qty_at_request: availableQtyAtRequest,
+    non_stock_reason: nonStockReason,
+    description,
+    unit: unit || 'nos',
+    category: cat.category,
+    category_id: cat.category_id,
+  };
 }
 
 // ---- Category tree (Category → Sub-category) ------------------------------
@@ -1344,12 +1497,22 @@ router.post('/mrn', requireCap('stores.mrn.create'), mrnCreateValidation, atomic
       }
       const ls = (route === 'head_office' || route === 'local_purchase') ? route : (PURCHASE_SOURCES.includes(l.purchase_source) ? l.purchase_source : (source || null));
       if (ls) lineSrcs.add(ls);
-      const line = itemLine(l);
+      const line = itemLine(l, targetStoreLocationId);
       const lineTargetLoc = l.target_store_location_id != null && l.target_store_location_id !== ''
         ? toInt(l.target_store_location_id)
         : targetStoreLocationId;
-      run('INSERT INTO mrn_lines (mrn_id, store_item_id, description, qty, unit, category, category_id, purchase_source, supply_route, target_store_location_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-        mrnId, line.store_item_id, line.description, toNum(l.qty, 0), line.unit, line.category, line.category_id, ls, route, lineTargetLoc);
+      run(
+        `INSERT INTO mrn_lines (
+           mrn_id, store_item_id, stock_item_id, part_number, mapping_status,
+           available_qty_at_request, non_stock_reason, mapped_by, mapped_at,
+           description, qty, unit, category, category_id, purchase_source, supply_route, target_store_location_id
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        mrnId, line.store_item_id, line.stock_item_id, line.part_number, line.mapping_status,
+        line.available_qty_at_request, line.non_stock_reason,
+        line.mapping_status === 'MAPPED' ? req.user.id : null,
+        line.mapping_status === 'MAPPED' ? new Date().toISOString() : null,
+        line.description, toNum(l.qty, 0), line.unit, line.category, line.category_id, ls, route, lineTargetLoc
+      );
     }
     // Header source = the single source if every line agrees, else leave the given/default.
     if (lineSrcs.size === 1) run('UPDATE mrn SET purchase_source = ? WHERE id = ?', [...lineSrcs][0], mrnId);
@@ -1381,6 +1544,28 @@ router.get('/mrn/pending-count', asyncHandler((req, res) => {
   res.json({ pending, certified, total_open: pending + certified });
 }));
 
+// Unmapped MRN Queue — registered BEFORE '/mrn/:id' so the literal path isn't captured by :id.
+router.get('/mrn/unmapped-queue', asyncHandler((req, res) => {
+  const includeLegacy = req.query.include_legacy !== '0';
+  const result = partLedger.getUnmappedMrnQueue({
+    include_legacy_awaiting: includeLegacy,
+    limit: toInt(req.query.limit, 250),
+  });
+  res.json(result);
+}));
+
+// 1-Click Map an unmapped MRN line (and linked unissued GRNs) to a stock Part Number or mark NON_STOCK.
+router.post('/mrn/line/:id/map-stock', requireCap('stores.items.edit', 'stores.issue', 'stores.stock_issue', 'stores.mrn.edit'), asyncHandler((req, res) => {
+  const lineId = toInt(req.params.id);
+  const ln = get('SELECT mrn_id FROM mrn_lines WHERE id = ?', lineId);
+  if (!ln) return res.status(404).json({ error: 'MRN line not found' });
+  { const no = scope.mrnRefusal(req.user, ln.mrn_id); if (no) return res.status(403).json(no); }
+  const result = partLedger.mapMrnLineToStock(lineId, req.body || {}, req.user);
+  emitter.emit('request_updated', { mrn_id: ln.mrn_id, mrn_line_id: lineId, action: 'map_stock' });
+  emitter.emit('stock_updated', { mrn_line_id: lineId, action: 'map_stock' });
+  res.json({ ok: true, ...result });
+}));
+
 router.get('/mrn/:id', asyncHandler((req, res) => {
   const id = toInt(req.params.id);
   { const no = scope.mrnRefusal(req.user, id); if (no) return res.status(403).json(no); }
@@ -1402,11 +1587,19 @@ router.get('/mrn/:id', asyncHandler((req, res) => {
   const lines = all(`
     SELECT ml.*, sl.name AS target_store_name, sl.code AS target_store_code,
            src_loc.name AS source_store_name, src_loc.code AS source_store_code,
+           sk.part_number AS live_part_number,
+           sk.oem_part_numbers AS stock_oem_part_numbers,
+           sk.name AS stock_item_name,
+           sk.section AS stock_section,
+           ROUND(COALESCE(sk.on_hand_qty, 0), 2) AS stock_on_hand,
+           ROUND(COALESCE(sk.reserved_qty, 0), 2) AS stock_reserved,
+           ROUND(MAX(0, COALESCE(sk.on_hand_qty, 0) - COALESCE(sk.reserved_qty, 0)), 2) AS stock_available,
            ${lineReceiptSql('ml.id')},
            (SELECT mtn_no FROM mtn WHERE mtn.id = ml.auto_mtn_id) AS auto_mtn_no,
            (SELECT mrn_no FROM mrn WHERE mrn.id = ml.child_mrn_id) AS child_mrn_no,
            (SELECT mrn_no FROM mrn WHERE mrn.id = (SELECT mrn_id FROM mrn_lines WHERE id = ml.parent_mrn_line_id)) AS parent_mrn_no
       FROM mrn_lines ml
+      LEFT JOIN stock_items sk ON sk.id = ml.stock_item_id
       LEFT JOIN store_locations sl ON sl.id = ml.target_store_location_id
       LEFT JOIN store_locations src_loc ON src_loc.id = ml.source_store_location_id
      WHERE ml.mrn_id = ?
@@ -1517,6 +1710,7 @@ router.post('/mrn/:id/approve', requireCap('stores.mrn.approve'), asyncHandler((
       }
     }
     supplyRoutes.onMrnApproved(id, req.user);
+    partLedger.syncReservationsForMrn(id);
   });
   audit.record({ userId: req.user.id, entity: 'mrn', entityId: id, action: 'approve', after: { approved_by: s.name, stand_in_for: actingFor ? actingFor.id : null }, reason: req.body.reason });
   emitter.emit('request_updated', { mrn_id: id, action: 'approve', approval_status: 'approved' });
@@ -1603,11 +1797,12 @@ router.get('/mrn/:id/closure-check', requireAuth, asyncHandler((req, res) => {
 router.post('/mrn/:id/close', requireAuth, chainPipeline.idempotencyGuard('mrn_close'), asyncHandler((req, res) => {
   const id = toInt(req.params.id);
   { const no = scope.mrnRefusal(req.user, id); if (no) return res.status(403).json(no); }
-  if (!hasCap(req.user, 'stores.mrn.approve') && !req.user.is_admin) {
+  if (!hasCap(req.user, 'stores.mrn.approve') && !isAdmin(req.user)) {
     return res.status(403).json({ error: 'Permission denied: only authorized managers or admins can close a request' });
   }
   try {
     const result = chainPipeline.closeMrn(id, { notes: req.body.notes }, req.user);
+    partLedger.syncReservationsForMrn(id);
     res.json(result);
   } catch (err) {
     res.status(err.status || 400).json({ error: err.message, reasons: err.reasons || [] });
@@ -1617,11 +1812,12 @@ router.post('/mrn/:id/close', requireAuth, chainPipeline.idempotencyGuard('mrn_c
 router.post('/mrn/:id/reopen', requireAuth, chainPipeline.idempotencyGuard('mrn_reopen'), asyncHandler((req, res) => {
   const id = toInt(req.params.id);
   { const no = scope.mrnRefusal(req.user, id); if (no) return res.status(403).json(no); }
-  if (!hasCap(req.user, 'stores.mrn.approve') && !req.user.is_admin) {
+  if (!hasCap(req.user, 'stores.mrn.approve') && !isAdmin(req.user)) {
     return res.status(403).json({ error: 'Permission denied: only authorized managers or admins can reopen a closed request' });
   }
   try {
     const result = chainPipeline.reopenMrn(id, { reason: req.body.reason }, req.user);
+    partLedger.syncReservationsForMrn(id);
     res.json(result);
   } catch (err) {
     res.status(err.status || 400).json({ error: err.message });
@@ -1710,7 +1906,10 @@ router.post('/mrn/:id/lines', requireCap('stores.mrn.edit'), asyncHandler((req, 
   }
   const approved = settled;   // the line is marked, and the trail written, the same way for both
 
-  const line = itemLine(req.body);
+  const lineTargetLoc = req.body.target_store_location_id != null && req.body.target_store_location_id !== ''
+    ? toInt(req.body.target_store_location_id)
+    : (mrn.target_store_location_id || null);
+  const line = itemLine(req.body, lineTargetLoc);
   const qty = toNum(req.body.qty, 0);
   let route = supplyRoutes.validateRoute(req.body.supply_route) ? req.body.supply_route : 'main_store';
   if (route === 'local_purchase') {
@@ -1719,17 +1918,20 @@ router.post('/mrn/:id/lines', requireCap('stores.mrn.edit'), asyncHandler((req, 
     if (!chk.ok) return res.status(403).json({ error: chk.error });
   }
   const purchaseSrc = (route === 'head_office' || route === 'local_purchase') ? route : null;
-  const lineTargetLoc = req.body.target_store_location_id != null && req.body.target_store_location_id !== ''
-    ? toInt(req.body.target_store_location_id)
-    : (mrn.target_store_location_id || null);
   let recert = false;
   const info = tx(() => {
     const r = run(
-      `INSERT INTO mrn_lines (mrn_id, store_item_id, description, qty, unit, category, category_id,
+      `INSERT INTO mrn_lines (mrn_id, store_item_id, stock_item_id, part_number, mapping_status,
+                              available_qty_at_request, non_stock_reason, mapped_by, mapped_at,
+                              description, qty, unit, category, category_id,
                               added_after_approval, added_by, added_at, added_reason,
                               supply_route, qty_approved, purchase_source, target_store_location_id)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      id, line.store_item_id, line.description, qty, line.unit, line.category, line.category_id,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      id, line.store_item_id, line.stock_item_id, line.part_number, line.mapping_status,
+      line.available_qty_at_request, line.non_stock_reason,
+      line.mapping_status === 'MAPPED' ? req.user.id : null,
+      line.mapping_status === 'MAPPED' ? new Date().toISOString() : null,
+      line.description, qty, line.unit, line.category, line.category_id,
       approved ? 1 : 0, approved ? (req.user.username || null) : null,
       approved ? new Date().toISOString().slice(0, 16).replace('T', ' ') : null, approved ? reason : null,
       route, approved ? qty : 0, purchaseSrc, lineTargetLoc);
@@ -1740,6 +1942,7 @@ router.post('/mrn/:id/lines', requireCap('stores.mrn.edit'), asyncHandler((req, 
            VALUES (?, 'amend', 'admin', ?, ?, 'approved', ?)`,
       id, req.user.id, req.user.username || null,
       `item added after approval: ${line.description} x${qty} — ${reason}`);
+      partLedger.syncReservationForMrnLine(r.lastInsertRowid);
     } else {
       recert = resetCertification(mrn, req.user.id, 'an item');
     }
@@ -2207,6 +2410,14 @@ router.patch('/mrn/line/:id', requireCap('stores.mrn.edit'), asyncHandler((req, 
     sets.push(`${c} = ?`); params.push(clean(req.body[c]));
     before[c] = line[c]; after[c] = clean(req.body[c]);
   }
+  if (req.body.stock_item_id !== undefined || req.body.mapping_status !== undefined) {
+    const resolved = itemLine({ ...line, ...req.body }, line.target_store_location_id);
+    sets.push('stock_item_id = ?', 'store_item_id = ?', 'part_number = ?', 'mapping_status = ?', 'available_qty_at_request = ?', 'non_stock_reason = ?');
+    params.push(resolved.stock_item_id, resolved.store_item_id, resolved.part_number, resolved.mapping_status, resolved.available_qty_at_request, resolved.non_stock_reason);
+    before.stock_item_id = line.stock_item_id; after.stock_item_id = resolved.stock_item_id;
+    before.part_number = line.part_number; after.part_number = resolved.part_number;
+    before.mapping_status = line.mapping_status; after.mapping_status = resolved.mapping_status;
+  }
   if (!sets.length) return res.json(get('SELECT * FROM mrn_lines WHERE id = ?', id));
 
   const material = Object.keys(after).some((k) => k !== 'purchase_source');
@@ -2214,6 +2425,7 @@ router.patch('/mrn/line/:id', requireCap('stores.mrn.edit'), asyncHandler((req, 
   tx(() => {
     run(`UPDATE mrn_lines SET ${sets.join(', ')} WHERE id = ?`, ...params, id);
     if (material) recert = resetCertification(g.mrn, req.user.id, 'an item');
+    partLedger.syncReservationForMrnLine(id);
   });
   audit.record({ userId: req.user.id, entity: 'mrn_line', entityId: id, action: 'update', before, after,
     reason: recert ? 'edited before approval — certification withdrawn' : 'edited before approval' });
@@ -2227,6 +2439,7 @@ router.patch('/mrn/line/:id/route', requireCap('stores.mrn.edit'), asyncHandler(
   { const no = scope.mrnRefusal(req.user, ln.mrn_id); if (no) return res.status(403).json(no); }
   try {
     const updated = supplyRoutes.setLineRoute(id, req.body.supply_route, req.user, req.body.reason);
+    partLedger.syncReservationForMrnLine(id);
     res.json({ ok: true, line: updated });
   } catch (e) {
     res.status(e.statusCode || 400).json({ error: e.message });
@@ -2252,6 +2465,7 @@ router.delete('/mrn/line/:id', requireCap('stores.mrn.edit'), asyncHandler((req,
   tx(() => {
     run('DELETE FROM mrn_lines WHERE id = ?', id);
     recert = resetCertification(g.mrn, req.user.id, 'an item');
+    if (line.stock_item_id) partLedger.recomputeReservedForStockItem(line.stock_item_id);
   });
   audit.record({ userId: req.user.id, entity: 'mrn_line', entityId: id, action: 'delete',
     before: { description: line.description, qty: line.qty, mrn_id: line.mrn_id },
@@ -2265,11 +2479,12 @@ router.post('/mrn-lines/:id/cancel', requireAuth, chainPipeline.idempotencyGuard
   const line = get('SELECT mrn_id FROM mrn_lines WHERE id = ?', id);
   if (!line) return res.status(404).json({ error: 'MRN line not found' });
   { const no = scope.mrnRefusal(req.user, line.mrn_id); if (no) return res.status(403).json(no); }
-  if (!hasCap(req.user, 'stores.mrn.edit', 'stores.mrn.approve') && !req.user.is_admin) {
+  if (!hasCap(req.user, 'stores.mrn.edit', 'stores.mrn.approve') && !isAdmin(req.user)) {
     return res.status(403).json({ error: 'Permission denied: only users who can edit or approve MRNs may cancel line items' });
   }
   try {
     const result = chainPipeline.cancelMrnLine(id, { reason: req.body.reason }, req.user);
+    partLedger.syncReservationForMrnLine(id);
     res.json(result);
   } catch (err) {
     res.status(err.status || 400).json({ error: err.message });
@@ -2281,11 +2496,12 @@ router.post('/mrn/line/:id/cancel', requireAuth, chainPipeline.idempotencyGuard(
   const line = get('SELECT mrn_id FROM mrn_lines WHERE id = ?', id);
   if (!line) return res.status(404).json({ error: 'MRN line not found' });
   { const no = scope.mrnRefusal(req.user, line.mrn_id); if (no) return res.status(403).json(no); }
-  if (!hasCap(req.user, 'stores.mrn.edit', 'stores.mrn.approve') && !req.user.is_admin) {
+  if (!hasCap(req.user, 'stores.mrn.edit', 'stores.mrn.approve') && !isAdmin(req.user)) {
     return res.status(403).json({ error: 'Permission denied: only users who can edit or approve MRNs may cancel line items' });
   }
   try {
     const result = chainPipeline.cancelMrnLine(id, { reason: req.body.reason }, req.user);
+    partLedger.syncReservationForMrnLine(id);
     res.json(result);
   } catch (err) {
     res.status(err.status || 400).json({ error: err.message });
@@ -2404,6 +2620,38 @@ function tbGrnAllowed(user, mrnLineId) {
   return permissions.meets(permissions.levelFor(user, 'tb_grn'), 'edit');
 }
 
+function resolveGrnLink({ mrnLineId, stockItemId, storeItemId }) {
+  let skId = toInt(stockItemId) || null;
+  let siId = toInt(storeItemId) || null;
+  let partNumber = null;
+  let mappingStatus = 'PENDING_MAPPING';
+
+  if (mrnLineId) {
+    const ml = get('SELECT stock_item_id, store_item_id, part_number, mapping_status FROM mrn_lines WHERE id = ?', mrnLineId);
+    if (ml) {
+      if (!skId && ml.stock_item_id) skId = ml.stock_item_id;
+      if (!siId && ml.store_item_id) siId = ml.store_item_id;
+      if (ml.part_number) partNumber = ml.part_number;
+      if (ml.mapping_status) mappingStatus = ml.mapping_status;
+    }
+  }
+  if (!skId && siId) {
+    const si = get('SELECT stock_item_id FROM store_items WHERE id = ?', siId);
+    if (si && si.stock_item_id) skId = si.stock_item_id;
+  }
+  if (skId && mappingStatus !== 'NON_STOCK') {
+    const sk = get('SELECT id, part_number, part_number_norm, source_table, source_id FROM stock_items WHERE id = ?', skId);
+    if (sk) {
+      if (!siId && sk.source_table === 'store_items') siId = sk.source_id;
+      if (sk.part_number && sk.part_number_norm) {
+        partNumber = sk.part_number;
+        mappingStatus = 'MAPPED';
+      }
+    }
+  }
+  return { stock_item_id: skId, store_item_id: siId, part_number: partNumber, mapping_status: mappingStatus };
+}
+
 router.post('/grn', requireCap('stores.grn.receive'), grnCreateValidation, atomic('grn_receive', (req, res) => {
   const b = req.body;
   require_(b, ['qty']);
@@ -2451,16 +2699,32 @@ router.post('/grn', requireCap('stores.grn.receive'), grnCreateValidation, atomi
     grnStoreScope.assertAccess(physStoreId, 'receive');
   }
 
+  const grnLink = resolveGrnLink({ mrnLineId, stockItemId: b.stock_item_id, storeItemId: b.store_item_id });
+
   const result = tx(() => {
     const info = run(
-      `INSERT INTO grn (status, grn_no, grn_date, mrn_id, mrn_line_id, store_item_id, description, qty, unit_price, supplier, invoice_no, invoice_date, delivery_date, purchase_source, purchase_source_norm, chain_no, store_id, physical_store_id)
-       VALUES ('pending_approval', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      b.grn_no || null, b.grn_date || null, mrnId, mrnLineId, toInt(b.store_item_id), b.description || null,
+      `INSERT INTO grn (status, grn_no, grn_date, mrn_id, mrn_line_id, store_item_id, stock_item_id, part_number, mapping_status, description, qty, unit_price, supplier, invoice_no, invoice_date, delivery_date, purchase_source, purchase_source_norm, chain_no, store_id, physical_store_id)
+       VALUES ('pending_approval', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      b.grn_no || null, b.grn_date || null, mrnId, mrnLineId, grnLink.store_item_id, grnLink.stock_item_id, grnLink.part_number, grnLink.mapping_status, b.description || null,
       toNum(b.qty, 0), b.unit_price === undefined || b.unit_price === '' ? null : toNum(b.unit_price),
       b.supplier || null, b.invoice_no || null, b.invoice_date || null,
       b.delivery_date || new Date().toISOString().slice(0, 10), source || null, purchaseSourceNorm(source),
       chainNo, legStoreId, physStoreId
     );
+    if (grnLink.mapping_status === 'MAPPED' && grnLink.stock_item_id && grnLink.part_number && toNum(b.qty, 0) > 0) {
+      partLedger.postStockTransaction({
+        stockItemId: grnLink.stock_item_id,
+        storeId: physStoreId,
+        txnType: 'GRN_IN',
+        qtyDelta: toNum(b.qty, 0),
+        unitCost: b.unit_price === undefined || b.unit_price === '' ? null : toNum(b.unit_price),
+        refType: 'grn',
+        refId: info.lastInsertRowid,
+        refNo: b.grn_no || `GRN-${info.lastInsertRowid}`,
+        notes: [b.supplier ? `Supplier: ${b.supplier}` : null, b.invoice_no ? `Inv: ${b.invoice_no}` : null].filter(Boolean).join(' · ') || 'Goods Received (GRN)',
+        actor: req.user,
+      });
+    }
     if (mrnLineId) {
       run('UPDATE mrn_lines SET qty_received = qty_received + ? WHERE id = ?', toNum(b.qty, 0), mrnLineId);
       const line = get('SELECT mrn_id FROM mrn_lines WHERE id = ?', mrnLineId);
@@ -2851,20 +3115,35 @@ router.post('/grn-vouchers', requireCap('stores.grn.receive'), atomic('grn_vouch
           directDelivery: line.direct_delivery || b.direct_delivery
         });
         const lineStoreId = storeLocations.resolveLegacyStoreId(linePhysStoreId) || 1;
+        const vLink = resolveGrnLink({ mrnLineId, stockItemId: line.stock_item_id, storeItemId });
 
         const res = run(
-          `INSERT INTO grn (voucher_id, status, grn_no, grn_date, mrn_id, mrn_line_id, store_item_id, description,
+          `INSERT INTO grn (voucher_id, status, grn_no, grn_date, mrn_id, mrn_line_id, store_item_id, stock_item_id, part_number, mapping_status, description,
                             qty, unit, unit_price, supplier, invoice_no, invoice_date, delivery_date,
                             po_no, delivery_note_no, bin_card_page, prepared_by, prepared_sig, prepared_at,
                             purchase_source, purchase_source_norm, project_site, chain_no, store_id, physical_store_id)
-           VALUES (?, 'pending_approval', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), ?, ?, ?, ?, ?, ?)`,
-          vid, grnNo, receivedDate, mrnId || null, mrnLineId || null, storeItemId || null, desc,
+           VALUES (?, 'pending_approval', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), ?, ?, ?, ?, ?, ?)`,
+          vid, grnNo, receivedDate, mrnId || null, mrnLineId || null, vLink.store_item_id || null, vLink.stock_item_id || null, vLink.part_number || null, vLink.mapping_status, desc,
           qty, unit, price, supplier, invoiceNo, b.invoice_date || null, receivedDate,
           poNo, deliveryNoteNo, binCardPage, preparedBy, preparedSig,
           source || null, purchaseSourceNorm(source), projectSite, chainNo,
           lineStoreId, linePhysStoreId
         );
         newIds.push(res.lastInsertRowid);
+        if (vLink.mapping_status === 'MAPPED' && vLink.stock_item_id && vLink.part_number && qty > 0) {
+          partLedger.postStockTransaction({
+            stockItemId: vLink.stock_item_id,
+            storeId: linePhysStoreId,
+            txnType: 'GRN_IN',
+            qtyDelta: qty,
+            unitCost: price,
+            refType: 'grn',
+            refId: res.lastInsertRowid,
+            refNo: grnNo || `GRN-${res.lastInsertRowid}`,
+            notes: [supplier ? `Supplier: ${supplier}` : null, invoiceNo ? `Inv: ${invoiceNo}` : null].filter(Boolean).join(' · ') || 'Goods Received Voucher (GRN)',
+            actor: req.user,
+          });
+        }
 
         if (mrnLineId) {
           run('UPDATE mrn_lines SET qty_received = qty_received + ? WHERE id = ?', qty, mrnLineId);
@@ -3096,16 +3375,43 @@ router.post('/grn/:id/reject', requireCap('stores.grn.reject'), guardReceipt, as
   res.json(get('SELECT * FROM grn WHERE id = ?', id));
 }));
 
+function validateSigInput(raw) {
+  const s = clean(raw);
+  if (!s) return { ok: true, value: null };
+  if (s.length > 500000) return { ok: false, error: 'Signature payload exceeds size limit' };
+  if (/^data:/i.test(s)) {
+    if (!/^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=\r\n]+$/i.test(s)) {
+      return { ok: false, error: 'Invalid signature image format' };
+    }
+    return { ok: true, value: s };
+  }
+  if (/<\s*script|javascript:|on\w+\s*=/i.test(s)) {
+    return { ok: false, error: 'Invalid signature characters' };
+  }
+  return { ok: true, value: s };
+}
+
 router.post('/grn-vouchers/:id/sign', requireCap('stores.grn.receive'), guardVoucher, asyncHandler((req, res) => {
   const id = toInt(req.params.id);
   const v = get('SELECT * FROM grn_vouchers WHERE id = ?', id);
   if (!v) return res.status(404).json({ error: 'GRN voucher not found' });
+  if ((req.body.approved_by !== undefined || req.body.approved_sig !== undefined) && !hasCap(req.user, 'stores.grn.approve') && !isAdmin(req.user)) {
+    return res.status(403).json({ error: 'Segregation of duties: GRN approval signature requires stores.grn.approve capability' });
+  }
   const sets = [];
   const params = [];
   if (req.body.prepared_by !== undefined) { sets.push('prepared_by = ?'); params.push(clean(req.body.prepared_by)); }
-  if (req.body.prepared_sig !== undefined) { sets.push('prepared_sig = ?', 'prepared_at = datetime("now")'); params.push(clean(req.body.prepared_sig)); }
+  if (req.body.prepared_sig !== undefined) {
+    const chk = validateSigInput(req.body.prepared_sig);
+    if (!chk.ok) return res.status(400).json({ error: chk.error });
+    sets.push('prepared_sig = ?', "prepared_at = datetime('now')"); params.push(chk.value);
+  }
   if (req.body.approved_by !== undefined) { sets.push('approved_by = ?'); params.push(clean(req.body.approved_by)); }
-  if (req.body.approved_sig !== undefined) { sets.push('approved_sig = ?', 'approved_at = datetime("now")'); params.push(clean(req.body.approved_sig)); }
+  if (req.body.approved_sig !== undefined) {
+    const chk = validateSigInput(req.body.approved_sig);
+    if (!chk.ok) return res.status(400).json({ error: chk.error });
+    sets.push('approved_sig = ?', "approved_at = datetime('now')"); params.push(chk.value);
+  }
   if (sets.length) {
     run(`UPDATE grn_vouchers SET ${sets.join(', ')} WHERE id = ?`, ...params, id);
   }
@@ -4123,6 +4429,14 @@ function syncMtnStock(mtnId) {
       run(`INSERT INTO general_item_txns (store_item_id, txn_type, qty, balance_after, unit_price, ref, txn_date, store_id, physical_store_id, mtn_id)
            VALUES (?, 'issue', ?, ?, ?, ?, ?, ?, ?, ?)`,
         l.store_item_id, -l.qty, newBal, l.value, 'MTN Transfer', m ? m.txn_date : new Date().toISOString().slice(0, 10), fromStoreId, fromStoreLocId, mtnId);
+      const siLink = get('SELECT sk.id, sk.part_number FROM store_items si JOIN stock_items sk ON sk.id = si.stock_item_id WHERE si.id = ?', l.store_item_id);
+      if (siLink && siLink.part_number && l.qty > 0) {
+        partLedger.postStockTransaction({
+          stockItemId: siLink.id, storeId: fromStoreLocId, txnType: 'TRANSFER_OUT', qtyDelta: -Math.abs(Number(l.qty)),
+          unitCost: l.value || null, refType: 'mtn', refId: mtnId, refNo: m ? m.mtn_no : `MTN-${mtnId}`,
+          notes: `Transfer out to ${l.to_location || 'destination store'}`, allowNegative: true,
+        });
+      }
     } else {
       const match = lubricants.resolveLubricant(l.description, { record: false });
       if (match.resolved && match.productId) {
@@ -4131,6 +4445,14 @@ function syncMtnStock(mtnId) {
         run(`INSERT INTO stock_ledger (product_id, kind, qty, balance_after, unit_price, consumer, mtn_no, txn_date, store_id, physical_store_id, mtn_id)
              VALUES (?, 'issue', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           match.productId, -l.qty, newBal, l.value, l.to_location || 'Site Transfer', m ? m.mtn_no : null, m ? m.txn_date : new Date().toISOString().slice(0, 10), fromStoreId, fromStoreLocId, mtnId);
+        const pLink = get('SELECT sk.id, sk.part_number FROM products p JOIN stock_items sk ON sk.id = p.stock_item_id WHERE p.id = ?', match.productId);
+        if (pLink && pLink.part_number && l.qty > 0) {
+          partLedger.postStockTransaction({
+            stockItemId: pLink.id, storeId: fromStoreLocId, txnType: 'TRANSFER_OUT', qtyDelta: -Math.abs(Number(l.qty)),
+            unitCost: l.value || null, refType: 'mtn', refId: mtnId, refNo: m ? m.mtn_no : `MTN-${mtnId}`,
+            notes: `Lubricant transfer out to ${l.to_location || 'destination store'}`, allowNegative: true,
+          });
+        }
       }
     }
   }
@@ -4165,6 +4487,14 @@ function syncMtnReceiveStock(mtnId) {
       run(`INSERT INTO general_item_txns (store_item_id, txn_type, qty, balance_after, unit_price, ref, txn_date, store_id, physical_store_id, mtn_id)
            VALUES (?, 'receipt', ?, ?, ?, ?, ?, ?, ?, ?)`,
         l.store_item_id, inQty, newBal, l.value, 'MTN Transfer', m ? m.txn_date : new Date().toISOString().slice(0, 10), toStoreId, toStoreLocId, mtnId);
+      const siLink = get('SELECT sk.id, sk.part_number FROM store_items si JOIN stock_items sk ON sk.id = si.stock_item_id WHERE si.id = ?', l.store_item_id);
+      if (siLink && siLink.part_number && toStoreLocId) {
+        partLedger.postStockTransaction({
+          stockItemId: siLink.id, storeId: toStoreLocId, txnType: 'TRANSFER_IN', qtyDelta: Math.abs(inQty),
+          unitCost: l.value || null, refType: 'mtn', refId: mtnId, refNo: m ? m.mtn_no : `MTN-${mtnId}`,
+          notes: 'Transfer accepted into destination store',
+        });
+      }
     } else {
       const match = lubricants.resolveLubricant(l.description, { record: false });
       if (match.resolved && match.productId) {
@@ -4173,15 +4503,114 @@ function syncMtnReceiveStock(mtnId) {
         run(`INSERT INTO stock_ledger (product_id, kind, qty, balance_after, unit_price, consumer, mtn_no, txn_date, store_id, physical_store_id, mtn_id)
              VALUES (?, 'receipt', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           match.productId, inQty, newBal, l.value, 'Site Transfer', m ? m.mtn_no : null, m ? m.txn_date : new Date().toISOString().slice(0, 10), toStoreId, toStoreLocId, mtnId);
+        const pLink = get('SELECT sk.id, sk.part_number FROM products p JOIN stock_items sk ON sk.id = p.stock_item_id WHERE p.id = ?', match.productId);
+        if (pLink && pLink.part_number && toStoreLocId) {
+          partLedger.postStockTransaction({
+            stockItemId: pLink.id, storeId: toStoreLocId, txnType: 'TRANSFER_IN', qtyDelta: Math.abs(inQty),
+            unitCost: l.value || null, refType: 'mtn', refId: mtnId, refNo: m ? m.mtn_no : `MTN-${mtnId}`,
+            notes: 'Lubricant transfer accepted into destination store',
+          });
+        }
       }
     }
   }
 }
 
+/**
+ * Strict Issue Gate (Two-Gate MRN -> Issue workflow):
+ * Blocks completing any stock issue unless each line is either:
+ *   (a) Linked to a valid stock_items row that has a unique assigned part_number ('MAPPED'), OR
+ *   (b) Explicitly flagged as a Direct Purchase / Non-Stock item ('NON_STOCK') with a reason.
+ */
+function enforceStrictIssueMapping({
+  lineIndex = 0,
+  grnRec = null,
+  stockItemId = null,
+  storeItemId = null,
+  mappingStatus = null,
+  nonStockReason = null,
+  description = '',
+} = {}) {
+  const explicitMode = String(mappingStatus || '').trim().toUpperCase();
+  const effectiveMode = explicitMode || (grnRec && grnRec.mapping_status === 'NON_STOCK' ? 'NON_STOCK' : '');
+
+  if (effectiveMode === 'NON_STOCK') {
+    const reason = clean(nonStockReason) || (grnRec && clean(grnRec.non_stock_reason)) || null;
+    if (!reason) {
+      const err = new Error(`Line ${lineIndex + 1} (${description || 'item'}): provide a reason when issuing as Direct / Non-Stock.`);
+      err.status = 400;
+      err.data = { code: 'NON_STOCK_REASON_REQUIRED', line_index: lineIndex };
+      throw err;
+    }
+    return {
+      mode: 'NON_STOCK',
+      stock_item_id: null,
+      store_item_id: null,
+      part_number: null,
+      mapping_status: 'NON_STOCK',
+      non_stock_reason: reason,
+      stock_item: null,
+    };
+  }
+
+  let resolvedSkId = toInt(stockItemId) || (grnRec && toInt(grnRec.stock_item_id)) || null;
+  let resolvedSiId = toInt(storeItemId) || (grnRec && toInt(grnRec.store_item_id)) || null;
+  if (!resolvedSkId && resolvedSiId) {
+    const si = get('SELECT stock_item_id FROM store_items WHERE id = ?', resolvedSiId);
+    if (si && si.stock_item_id) resolvedSkId = si.stock_item_id;
+  }
+
+  if (!resolvedSkId) {
+    const err = new Error(`Line ${lineIndex + 1} ("${description || 'item'}") is not linked to a Stock Part Number. Map it to a Stock Part Number, Quick-Create a stock item, or flag it as Direct / Non-Stock before issuing.`);
+    err.status = 409;
+    err.data = {
+      code: 'STOCK_MAPPING_REQUIRED',
+      line_index: lineIndex,
+      grn_id: grnRec ? grnRec.grn_id : null,
+      mrn_line_id: grnRec ? grnRec.mrn_line_id : null,
+      description: description || (grnRec && grnRec.description) || '',
+    };
+    throw err;
+  }
+
+  const sk = get('SELECT * FROM stock_items WHERE id = ?', resolvedSkId);
+  if (!sk) {
+    const err = new Error(`Line ${lineIndex + 1}: Stock item #${resolvedSkId} no longer exists.`);
+    err.status = 404;
+    err.data = { code: 'STOCK_MAPPING_REQUIRED', line_index: lineIndex };
+    throw err;
+  }
+
+  if (!sk.part_number || !sk.part_number_norm) {
+    const err = new Error(`Line ${lineIndex + 1} ("${sk.name}") does not have a unique Part Number assigned yet. Assign a Part Number in Stock Master or map to a numbered SKU first.`);
+    err.status = 409;
+    err.data = {
+      code: 'PART_NUMBER_REQUIRED',
+      line_index: lineIndex,
+      stock_item_id: sk.id,
+      grn_id: grnRec ? grnRec.grn_id : null,
+      mrn_line_id: grnRec ? grnRec.mrn_line_id : null,
+      description: sk.name,
+    };
+    throw err;
+  }
+
+  if (!resolvedSiId && sk.source_table === 'store_items') resolvedSiId = sk.source_id;
+  return {
+    mode: 'MAPPED',
+    stock_item_id: sk.id,
+    store_item_id: resolvedSiId,
+    part_number: sk.part_number,
+    mapping_status: 'MAPPED',
+    non_stock_reason: null,
+    stock_item: sk,
+  };
+}
+
 // ---- Issue stock ------------------------------------------------------------
-// Several lines in one go, against a job card OR a vehicle (either is enough). Each line
-// deducts its section's balance. Going negative is reported, not blocked — the part is in
-// the storekeeper's hand, so the record follows reality and gets corrected later.
+// Several lines in one go, against a job card OR a vehicle (either is enough).
+// Strictly enforces unique Part Number linkage (or explicit NON_STOCK flag), captures recipient
+// name (received_by), and commits MIN + issues + immutable stock_transactions atomically.
 router.post('/stock-issue', requireCap('stores.stock_issue'), atomic('stock_issue', (req, res) => {
   const b = req.body || {};
   const lines = Array.isArray(b.lines) ? b.lines : [];
@@ -4213,14 +4642,17 @@ router.post('/stock-issue', requireCap('stores.stock_issue'), atomic('stock_issu
   // Stage 3: someone outside head office and the store issues only to their own workshop's cards.
   { const no = scope.jobRefusal(req.user, jobId); if (no) return res.status(403).json(no); }
   const issueDate = /^\d{4}-\d{2}-\d{2}$/.test(String(b.issue_date || '')) ? b.issue_date : new Date().toISOString().slice(0, 10);
-  const issuedBy = clean(b.issued_by) || null;
+  const issuedBy = clean(b.issued_by) || (req.user ? (req.user.fullName || req.user.username) : null);
+  const receivedBy = clean(b.received_by);
+  if (!receivedBy) {
+    return res.status(400).json({ error: 'Recipient Name (item getting person) is required.' });
+  }
   const [yr, mo] = issueDate.split('-').map((n) => parseInt(n, 10)); // rollup period
   const validPeriod = yr >= 1900 && mo >= 1 && mo <= 12;
 
   let minNo = clean(b.min_no);
   if (!minNo) minNo = 'MIN-' + nextMinNo();
   const purposeText = clean(b.purpose) || landedOn || (jobId ? `Job Card ${jobId}` : 'Store Issue');
-  let minId;
 
   const done = [];
   const warnings = [];
@@ -4229,32 +4661,44 @@ router.post('/stock-issue', requireCap('stores.stock_issue'), atomic('stock_issu
   // that received it, stamped on the issue row itself).
   const isFabricationCard = jobCardObj && jobCardObj.type === 'fabrication';
   const fabStoreId = isFabricationCard ? (jobCardObj.issue_store_location_id || 1) : null;
-  const targetPhysStoreId = fabStoreId || (b.physical_store_id ? toInt(b.physical_store_id) : (req.user?.activeStoreId || 2));
+  const targetPhysStoreId = fabStoreId || (b.physical_store_id ? toInt(b.physical_store_id) : (req.user?.activeStoreId || partLedger.defaultStoreId()));
   const stockIssueScope = require('../lib/context').storeScopeFor(req.user);
   stockIssueScope.assertAccess(targetPhysStoreId, 'issue');
   checkFabricationOrStoreIssueAccess(req.user, targetPhysStoreId, jobId);
 
   const multiStore = stores.isMulti();
   const issueStore = stores.forEntry(req.user, jobId, issueDate);
+  let minId = null;
 
-  // Hand over something that was bought for this vehicle.
-  //
-  // The cost is NOT re-booked. A received line is already a source_type='grn' job_part on the
-  // job the MRN was raised for (3,444 of them), and computeJobCost sums every job_part — so
-  // adding an 'issue' part here would charge the job twice for one part. Issuing records the
-  // physical handover and takes the stock out; only a receipt that never landed on a job (no
-  // job_part exists) gets one created, because that cost is genuinely unaccounted for.
-  const issueReceivedLine = (ln, qty) => {
+  // Hand over something that was bought for this vehicle (GRN receipt line).
+  const issueReceivedLine = (ln, qty, lineIndex) => {
     const rec = stock.receivedLine(toInt(ln.grn_id));
     if (!rec) { skipped.push(`receipt ${ln.grn_id} no longer exists — nothing issued for it`); return; }
-    // The shelf the receipt went onto (stores plan, Part 3): its own movement's section and key.
-    // A filter received as "Oil Filter (C-206)" sits under C206, not under OILFILTER.
+    const mapping = enforceStrictIssueMapping({
+      lineIndex,
+      grnRec: rec,
+      stockItemId: ln.stock_item_id,
+      storeItemId: ln.store_item_id,
+      mappingStatus: ln.mapping_status,
+      nonStockReason: ln.non_stock_reason || ln.note,
+      description: rec.description,
+    });
+
+    // If the storekeeper passed an updated stock_item_id or NON_STOCK flag inline, persist it onto mrn_line & grn
+    if (rec.mrn_line_id && ((ln.stock_item_id && Number(ln.stock_item_id) !== Number(rec.stock_item_id)) || ln.mapping_status === 'NON_STOCK')) {
+      partLedger.mapMrnLineToStock(rec.mrn_line_id, {
+        stock_item_id: mapping.stock_item_id,
+        mapping_status: mapping.mapping_status,
+        non_stock_reason: mapping.non_stock_reason,
+      }, req.user);
+    }
+
     const onShelf = get("SELECT section, item_key, counts FROM stock_moves WHERE source_table = 'grn' AND source_id = ? AND kind = 'in' LIMIT 1", rec.grn_id);
     if (onShelf) Object.assign(rec, { section: onShelf.section, item_key: onShelf.item_key, counts: onShelf.counts });
     const price = ln.unit_price === '' || ln.unit_price == null ? rec.unit_price : toNum(ln.unit_price);
     const linePrice = price == null ? null : n2price(price);
+    const lineTotal = linePrice == null ? null : Math.round(qty * linePrice * 100) / 100;
     if (qty > rec.remaining + 0.001) {
-      // Once the store's stock rule has started, a receipt cannot hand over more than it brought in.
       if (stockRule.since(rec.store_id, rec.section)) {
         const e = new Error(`${rec.description}: only ${rec.remaining} of MRN ${rec.mrn_no} is left to issue.`); e.status = 409; throw e;
       }
@@ -4262,22 +4706,25 @@ router.post('/stock-issue', requireCap('stores.stock_issue'), atomic('stock_issu
     }
     const cat = categories.resolve({ category: rec.category || SECTION_CATEGORY[rec.section] });
 
-    let physStoreId = fabStoreId || rec.physical_store_id || null;
-    let legStoreId = isFabricationCard ? 1 : (rec.store_id || null);
+    let physStoreId = fabStoreId || rec.physical_store_id || targetPhysStoreId;
+    let legStoreId = isFabricationCard ? 1 : (rec.store_id || storeLocations.resolveLegacyStoreId(physStoreId) || 1);
     const issSite = siteAttribution.resolveSiteAtDate(assetId, issueDate, {
       explicitProjectId: toInt(ln.project_id || b.project_id),
       jobCardId: jobId,
       physicalStoreId: physStoreId,
     });
     const info = run(
-      `INSERT INTO issues (asset_id, project_id, project_id_source, job_id, grn_id, store_item_id, description, qty, unit_price, issue_date, issued_by, category, category_id, min_id, min_no, purpose, physical_store_id, store_id)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      assetId, issSite.project_id, issSite.project_id_source, jobId, rec.grn_id, rec.store_item_id || null, rec.description, qty, linePrice, issueDate, issuedBy,
-      cat.category, cat.category_id, minId, minNo, purposeText, physStoreId, legStoreId);
+      `INSERT INTO issues (
+         asset_id, project_id, project_id_source, job_id, grn_id, mrn_line_id, mrn_no,
+         store_item_id, stock_item_id, part_number, mapping_status, non_stock_reason,
+         description, unit, qty, unit_price, line_total, issue_date, issued_by, received_by,
+         category, category_id, min_id, min_no, purpose, physical_store_id, store_id
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      assetId, issSite.project_id, issSite.project_id_source, jobId, rec.grn_id, rec.mrn_line_id || null, rec.mrn_no || null,
+      mapping.store_item_id, mapping.stock_item_id, mapping.part_number, mapping.mapping_status, mapping.non_stock_reason,
+      rec.description, rec.unit || 'nos', qty, linePrice, lineTotal, issueDate, issuedBy, receivedBy,
+      cat.category, cat.category_id, minId, minNo, clean(ln.note) || purposeText, physStoreId, legStoreId);
 
-    // Was the cost already booked AT RECEIPT? That is specifically a source_type='grn' part —
-    // matching any job_part would also match the 'issue' part this very handler writes, so the
-    // second half of a split handover would silently lose its cost.
     const alreadyCosted = get(
       "SELECT 1 v FROM job_parts WHERE mrn_line_id = ? AND source_type = 'grn' LIMIT 1", rec.mrn_line_id);
     if (!alreadyCosted) {
@@ -4287,11 +4734,6 @@ router.post('/stock-issue', requireCap('stores.stock_issue'), atomic('stock_issu
         jobId, info.lastInsertRowid, rec.mrn_line_id, rec.description, qty, linePrice);
     }
 
-    // The per-vehicle rollup is bumped EVERY time, including when the job was already charged.
-    // The two are different views on purpose: computeJobCost reads job_parts, while
-    // vehicle_monthly_costs.parts_cost is an absolute Σ(issues.qty × unit_price) — that is the
-    // basis migrate/015 recomputes from, so skipping the bump here would make the stored rollup
-    // disagree with its own definition and shift silently the next time migrations are run.
     const lineCost = qty * (linePrice || 0);
     const isLubeIssue = String(cat.category || '').toLowerCase().includes('lubric') || String(cat.category || '').toLowerCase().includes('oil');
     if (assetId && validPeriod && lineCost) {
@@ -4305,31 +4747,60 @@ router.post('/stock-issue', requireCap('stores.stock_issue'), atomic('stock_issu
         assetId, yr, mo, lineCost, lineCost);
     }
 
-    // Out of the same bucket the receipt went into, so the ledger stays self-consistent even
-    // where the catalogue key is coarser than the receipt description — and (Stage 4) out of the
-    // store that received it, which is the store the issue row was stamped with.
-    run(
-      `INSERT INTO stock_moves (section, kind, item_key, item_name, qty, unit_price, txn_date,
-                                asset_id, job_id, mrn_line_id, grn_id, store_item_id, ref, note, source_table, source_id, counts, store_id, physical_store_id)
-       VALUES (?, 'out', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'issues', ?, ?, ?, ?)`,
-      rec.section, rec.item_key, rec.description, qty, linePrice, issueDate,
-      assetId, jobId, rec.mrn_line_id, rec.grn_id, rec.store_item_id || null,
-      rec.mrn_no ? 'MRN ' + rec.mrn_no : null, clean(ln.note) || null, info.lastInsertRowid, rec.counts,
-      legStoreId || get('SELECT store_id FROM issues WHERE id = ?', info.lastInsertRowid).store_id,
-      physStoreId || get('SELECT physical_store_id FROM issues WHERE id = ?', info.lastInsertRowid).physical_store_id);
-    // The one issue rule (Part 3): not more than the shelf holds.
-    stockRule.check([{ section: rec.section, item_key: rec.item_key, store_id: get('SELECT store_id FROM issues WHERE id = ?', info.lastInsertRowid).store_id,
-      delta: rec.counts ? -qty : 0 }], {
-      actor: req.user,
-      allowNegativeOverride: !!b.allow_negative_override,
-      overrideReason: b.override_reason,
-    });
-    syncIssueToLedgers(info.lastInsertRowid);
+    let ledBalAfter = Math.round((rec.remaining - qty) * 100) / 100;
+    let ledBalBefore = rec.remaining;
+
+    if (mapping.mode === 'MAPPED') {
+      const stx = partLedger.postStockTransaction({
+        stockItemId: mapping.stock_item_id,
+        storeId: physStoreId,
+        txnType: 'ISSUE_OUT',
+        qtyDelta: -qty,
+        unitCost: linePrice,
+        refType: 'issue',
+        refId: info.lastInsertRowid,
+        refNo: minNo,
+        jobId,
+        assetId,
+        recipientName: receivedBy,
+        notes: [rec.mrn_no ? `MRN ${rec.mrn_no}` : null, clean(ln.note)].filter(Boolean).join(' · ') || purposeText,
+        actor: req.user,
+        allowNegative: !!b.allow_negative_override,
+      });
+      ledBalBefore = stx.transaction.balance_before;
+      ledBalAfter = stx.transaction.balance_after;
+
+      run(
+        `INSERT INTO stock_moves (section, kind, item_key, item_name, qty, unit_price, txn_date,
+                                  asset_id, job_id, mrn_line_id, grn_id, store_item_id, ref, note, source_table, source_id, counts, store_id, physical_store_id)
+         VALUES (?, 'out', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'issues', ?, ?, ?, ?)`,
+        rec.section, rec.item_key, rec.description, qty, linePrice, issueDate,
+        assetId, jobId, rec.mrn_line_id, rec.grn_id, mapping.store_item_id,
+        rec.mrn_no ? 'MRN ' + rec.mrn_no : mapping.part_number, clean(ln.note) || null, info.lastInsertRowid, rec.counts,
+        legStoreId, physStoreId);
+      syncIssueToLedgers(info.lastInsertRowid);
+    }
+
+    if (rec.mrn_line_id) {
+      supplyRoutes.onIssueCreated(rec.mrn_line_id, qty);
+      partLedger.syncReservationForMrnLine(rec.mrn_line_id, physStoreId);
+    }
 
     done.push({
-      code: 'MRN ' + rec.mrn_no, name: rec.description, section: rec.section, qty,
-      from_receipt: true, costed_now: !alreadyCosted,
-      balance_before: rec.remaining, balance_after: Math.round((rec.remaining - qty) * 100) / 100,
+      issue_id: info.lastInsertRowid,
+      part_number: mapping.part_number,
+      mapping_status: mapping.mapping_status,
+      code: mapping.part_number || ('MRN ' + rec.mrn_no),
+      name: rec.description,
+      section: rec.section,
+      qty,
+      unit_price: linePrice,
+      line_total: lineTotal,
+      received_by: receivedBy,
+      from_receipt: true,
+      costed_now: !alreadyCosted,
+      balance_before: ledBalBefore,
+      balance_after: ledBalAfter,
     });
   };
 
@@ -4338,55 +4809,59 @@ router.post('/stock-issue', requireCap('stores.stock_issue'), atomic('stock_issu
       `INSERT INTO min_notes (min_no, issue_date, asset_id, job_id, purpose, requested_by, approved_by, received_by, status)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       minNo, issueDate, assetId, jobId, purposeText,
-      issuedBy || req.user.fullName || req.user.username, 'Store Supervisor', clean(b.received_by) || issuedBy || req.user.fullName || 'Recipient', 'issued'
+      issuedBy || req.user.fullName || req.user.username, 'Store Supervisor', receivedBy, 'issued'
     );
     minId = minInfo.lastInsertRowid;
 
-    for (const ln of lines) {
+    for (let idx = 0; idx < lines.length; idx++) {
+      const ln = lines[idx];
       const qty = toNum(ln.qty, 0);
       if (!(qty > 0)) continue;
 
-      // A line is either a catalogue item or a specific RECEIPT being handed over. The two
-      // behave differently on cost — see the grn branch below — so they are resolved apart.
-      if (ln.grn_id) { issueReceivedLine(ln, qty); continue; }
+      if (ln.grn_id) { issueReceivedLine(ln, qty, idx); continue; }
 
-      const item = get('SELECT * FROM stock_items WHERE id = ?', toInt(ln.stock_item_id));
-      if (!item) { skipped.push(`item ${ln.stock_item_id} is not in the catalogue — nothing issued for it`); continue; }
+      const mapping = enforceStrictIssueMapping({
+        lineIndex: idx,
+        stockItemId: ln.stock_item_id,
+        storeItemId: ln.store_item_id,
+        mappingStatus: ln.mapping_status,
+        nonStockReason: ln.non_stock_reason || ln.note,
+        description: clean(ln.description) || clean(ln.name) || '',
+      });
 
-      // Stage 4: the balance of the shelf it comes off — the job card's workshop's store.
-      const before = stock.balanceOf(item.section, item.item_key, isFabricationCard ? { physical_store_id: fabStoreId } : (multiStore ? issueStore : null));
-      if (isFabricationCard && before < qty - 0.001) {
-        const e = new Error(`${item.code || item.name}: not enough stock in Central Main Stores (available: ${before}, requested: ${qty}).`);
-        e.status = 409;
-        throw e;
-      }
-      const price = ln.unit_price === '' || ln.unit_price == null ? item.unit_price : toNum(ln.unit_price);
-
+      const item = mapping.stock_item;
+      const itemName = item ? item.name : (clean(ln.description) || clean(ln.name) || 'Direct Purchase Item');
+      const itemUnit = item ? (item.unit || 'nos') : (clean(ln.unit) || 'nos');
+      const itemSection = item ? item.section : 'general';
+      const price = ln.unit_price === '' || ln.unit_price == null ? (item ? item.unit_price : null) : toNum(ln.unit_price);
       const linePrice = price == null ? null : n2price(price);
-      const cat = categories.resolve({ category_id: ln.category_id, category: ln.category || SECTION_CATEGORY[item.section] });
+      const lineTotal = linePrice == null ? null : Math.round(qty * linePrice * 100) / 100;
+      const cat = categories.resolve({ category_id: ln.category_id || (item && item.category_id), category: ln.category || SECTION_CATEGORY[itemSection] });
 
-      // The issue document.
-      let physStoreId = fabStoreId || null;
-      let legStoreId = isFabricationCard ? 1 : null;
+      let physStoreId = fabStoreId || targetPhysStoreId;
+      let legStoreId = isFabricationCard ? 1 : (storeLocations.resolveLegacyStoreId(physStoreId) || issueStore || 1);
       const catIssSite = siteAttribution.resolveSiteAtDate(assetId, issueDate, {
         explicitProjectId: toInt(ln.project_id || b.project_id),
         jobCardId: jobId,
         physicalStoreId: physStoreId,
       });
+      const mrnLineId = toInt(ln.mrn_line_id) || null;
       const info = run(
-        `INSERT INTO issues (asset_id, project_id, project_id_source, job_id, store_item_id, description, qty, unit_price, issue_date, issued_by, category, category_id, min_id, min_no, purpose, physical_store_id, store_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        assetId, catIssSite.project_id, catIssSite.project_id_source, jobId, item.source_table === 'store_items' ? item.source_id : null,
-        item.name, qty, linePrice, issueDate, issuedBy, cat.category, cat.category_id, minId, minNo, clean(ln.note) || purposeText,
-        physStoreId, legStoreId);
+        `INSERT INTO issues (
+           asset_id, project_id, project_id_source, job_id, mrn_line_id,
+           store_item_id, stock_item_id, part_number, mapping_status, non_stock_reason,
+           description, unit, qty, unit_price, line_total, issue_date, issued_by, received_by,
+           category, category_id, min_id, min_no, purpose, physical_store_id, store_id
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        assetId, catIssSite.project_id, catIssSite.project_id_source, jobId, mrnLineId,
+        mapping.store_item_id, mapping.stock_item_id, mapping.part_number, mapping.mapping_status, mapping.non_stock_reason,
+        itemName, itemUnit, qty, linePrice, lineTotal, issueDate, issuedBy, receivedBy,
+        cat.category, cat.category_id, minId, minNo, clean(ln.note) || purposeText, physStoreId, legStoreId);
 
-      // Same three writes POST /issues makes, for the same reasons: the job_part is what
-      // makes the line count EXACTLY ONCE in computeJobCost, and the rollup upsert moves a
-      // component and the total together so total_cost = Σ(components) holds.
       run(
-        `INSERT INTO job_parts (job_id, source_type, source_id, description, qty, unit_price, is_external_repair)
-         VALUES (?, 'issue', ?, ?, ?, ?, 0)`,
-        jobId, info.lastInsertRowid, item.name, qty, linePrice);
+        `INSERT INTO job_parts (job_id, source_type, source_id, mrn_line_id, description, qty, unit_price, is_external_repair)
+         VALUES (?, 'issue', ?, ?, ?, ?, ?, 0)`,
+        jobId, info.lastInsertRowid, mrnLineId, itemName, qty, linePrice);
       const lineCost = qty * (linePrice || 0);
       const isLubeIssue = String(cat.category || '').toLowerCase().includes('lubric') || String(cat.category || '').toLowerCase().includes('oil');
       if (assetId && validPeriod) {
@@ -4400,46 +4875,73 @@ router.post('/stock-issue', requireCap('stores.stock_issue'), atomic('stock_issu
         assetId, yr, mo, lineCost, lineCost);
       }
 
-      // The stock movement — this is what deducts the balance and shows in the section view.
-      run(
-        `INSERT INTO stock_moves (section, kind, item_key, item_name, qty, unit_price, txn_date,
-                                  asset_id, job_id, store_item_id, ref, note, source_table, source_id, counts, store_id, physical_store_id)
-         VALUES (?, 'out', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'issues', ?, 1, ?, ?)`,
-        item.section, item.item_key, item.name, qty, price == null ? null : n2price(price), issueDate,
-        assetId, jobId, item.source_table === 'store_items' ? item.source_id : null,
-        item.code, clean(ln.note) || null, info.lastInsertRowid,
-        legStoreId || get('SELECT store_id FROM issues WHERE id = ?', info.lastInsertRowid).store_id,
-        physStoreId || get('SELECT physical_store_id FROM issues WHERE id = ?', info.lastInsertRowid).physical_store_id);
-      // The one issue rule (Part 3): once it has started in this store, nothing past zero.
-      stockRule.check([{ section: item.section, item_key: item.item_key,
-        store_id: legStoreId || get('SELECT store_id FROM issues WHERE id = ?', info.lastInsertRowid).store_id,
-        physical_store_id: physStoreId || get('SELECT physical_store_id FROM issues WHERE id = ?', info.lastInsertRowid).physical_store_id,
-        delta: -qty }], {
-        actor: req.user,
-        allowNegativeOverride: !!b.allow_negative_override,
-        overrideReason: b.override_reason,
-      });
-      syncIssueToLedgers(info.lastInsertRowid);
+      let before = 0;
+      let after = 0;
+      if (mapping.mode === 'MAPPED' && item) {
+        const stx = partLedger.postStockTransaction({
+          stockItemId: item.id,
+          storeId: physStoreId,
+          txnType: 'ISSUE_OUT',
+          qtyDelta: -qty,
+          unitCost: linePrice,
+          refType: 'issue',
+          refId: info.lastInsertRowid,
+          refNo: minNo,
+          jobId,
+          assetId,
+          recipientName: receivedBy,
+          notes: clean(ln.note) || purposeText,
+          actor: req.user,
+          allowNegative: !!b.allow_negative_override,
+        });
+        before = stx.transaction.balance_before;
+        after = stx.transaction.balance_after;
 
-      const after = Math.round((before - qty) * 100) / 100;
-      done.push({ code: item.code, name: item.name, section: item.section, qty, balance_before: before, balance_after: after,
-        store: multiStore ? stores.label(issueStore) : undefined });
-      if (after < 0) warnings.push(`${item.code} ${item.name}: stock${multiStore ? ` in ${stores.label(issueStore)}` : ''} is now ${after}`);
+        run(
+          `INSERT INTO stock_moves (section, kind, item_key, item_name, qty, unit_price, txn_date,
+                                    asset_id, job_id, mrn_line_id, store_item_id, ref, note, source_table, source_id, counts, store_id, physical_store_id)
+           VALUES (?, 'out', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'issues', ?, 1, ?, ?)`,
+          item.section, item.item_key, item.name, qty, linePrice, issueDate,
+          assetId, jobId, mrnLineId, mapping.store_item_id,
+          item.part_number || item.code, clean(ln.note) || null, info.lastInsertRowid, legStoreId, physStoreId);
+        syncIssueToLedgers(info.lastInsertRowid);
+        if (after < 0) warnings.push(`${item.part_number} ${item.name}: stock is now ${after}`);
+      }
+
+      if (mrnLineId) {
+        supplyRoutes.onIssueCreated(mrnLineId, qty);
+        partLedger.syncReservationForMrnLine(mrnLineId, physStoreId);
+      }
+
+      done.push({
+        issue_id: info.lastInsertRowid,
+        part_number: mapping.part_number,
+        mapping_status: mapping.mapping_status,
+        code: mapping.part_number || 'NON-STOCK',
+        name: itemName,
+        section: itemSection,
+        qty,
+        unit_price: linePrice,
+        line_total: lineTotal,
+        received_by: receivedBy,
+        balance_before: before,
+        balance_after: after,
+        store: multiStore ? stores.label(issueStore) : undefined,
+      });
+    }
+    if (!done.length) {
+      const err = new Error(skipped.length ? skipped.join('; ') : 'Nothing to issue — pick an item and a quantity');
+      err.status = 400;
+      throw err;
     }
   });
-  if (!done.length) {
-    return res.status(400).json({ error: skipped.length ? skipped.join('; ') : 'Nothing to issue — pick an item and a quantity' });
-  }
-  // A line that could not be resolved is reported, never dropped in silence — a 201 with a
-  // short list reads as "all done" and the storekeeper would never know one item is missing.
   for (const s of skipped) warnings.push(s);
 
-  // Stored job totals feed the job-based reports; computeJobCost is live but the reports
-  // read the snapshot columns.
   try { costing.refreshJobTotals(jobId); } catch (e) { /* non-fatal */ }
-  audit.record({ userId: req.user.id, entity: 'issues', action: 'issue', after: { job_id: jobId, asset_id: assetId, lines: done.length, min_no: minNo } });
+  audit.record({ userId: req.user.id, entity: 'issues', action: 'issue', after: { job_id: jobId, asset_id: assetId, lines: done.length, min_no: minNo, received_by: receivedBy } });
   emitter.emit('dashboard_refresh', { reason: 'stock_issue' });
-  res.status(201).json({ ok: true, min_id: minId, min_no: minNo, issued: done, warnings, landed_on: landedOn });
+  emitter.emit('stock_updated', { min_id: minId, min_no: minNo, action: 'issue' });
+  res.status(201).json({ ok: true, min_id: minId, min_no: minNo, received_by: receivedBy, issued: done, warnings, landed_on: landedOn });
 }));
 
 // ---- Bulk save for the Receiving & Prices workspace ------------------------
@@ -4558,19 +5060,35 @@ router.post('/grn/bulk-receive', requireCap('stores.grn.receive'), atomic('grn_b
         directDelivery: r.direct_delivery || req.body.direct_delivery
       });
       const rowStoreId = storeLocations.resolveLegacyStoreId(rowPhysStoreId) || 1;
+      const bLink = resolveGrnLink({ mrnLineId: lineId, stockItemId: r.stock_item_id, storeItemId: r.store_item_id });
+      const bPrice = r.unit_price === undefined || r.unit_price === '' || r.unit_price === null ? null : toNum(r.unit_price);
 
       const info = run(
-        `INSERT INTO grn (grn_no, grn_date, mrn_id, mrn_line_id, description, received_part_no, qty, unit_price, supplier,
+        `INSERT INTO grn (grn_no, grn_date, mrn_id, mrn_line_id, store_item_id, stock_item_id, part_number, mapping_status, description, received_part_no, qty, unit_price, supplier,
                           invoice_no, invoice_date, delivery_date, purchase_source, purchase_source_norm, store_id, physical_store_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        r.grn_no || null, r.grn_date || null, line.mrn_id, lineId, line.description || null, receivedPart, qty,
-        r.unit_price === undefined || r.unit_price === '' || r.unit_price === null ? null : toNum(r.unit_price),
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        r.grn_no || null, r.grn_date || null, line.mrn_id, lineId, bLink.store_item_id, bLink.stock_item_id, bLink.part_number, bLink.mapping_status, line.description || null, receivedPart, qty,
+        bPrice,
         // The grid pre-fills the received date with today and only sends a field the user
         // actually changed, so an untouched date must not land as NULL — that is the date the
         // whole receiving history is read by.
         r.supplier || null, r.invoice_no || null, r.invoice_date || null,
         r.delivery_date || new Date().toISOString().slice(0, 10), src, purchaseSourceNorm(src),
         rowStoreId, rowPhysStoreId);
+      if (bLink.mapping_status === 'MAPPED' && bLink.stock_item_id && bLink.part_number && qty > 0) {
+        partLedger.postStockTransaction({
+          stockItemId: bLink.stock_item_id,
+          storeId: rowPhysStoreId,
+          txnType: 'GRN_IN',
+          qtyDelta: qty,
+          unitCost: bPrice,
+          refType: 'grn',
+          refId: info.lastInsertRowid,
+          refNo: r.grn_no || `GRN-${info.lastInsertRowid}`,
+          notes: [r.supplier ? `Supplier: ${r.supplier}` : null, r.invoice_no ? `Inv: ${r.invoice_no}` : null].filter(Boolean).join(' · ') || 'Bulk Goods Received (GRN)',
+          actor: req.user,
+        });
+      }
       run('UPDATE mrn_lines SET qty_received = COALESCE(qty_received,0) + ? WHERE id = ?', qty, lineId);
       if (Array.isArray(r.attachments) && r.attachments.length) {
         evidencePhotos.saveBatchGrnAttachments({
@@ -4769,8 +5287,8 @@ router.get('/issues', asyncHandler((req, res) => {
   }
   if (req.query.q && String(req.query.q).trim()) {
     const like = '%' + String(req.query.q).trim() + '%';
-    clauses.push('(a.code LIKE ? OR a.registration LIKE ? OR a.ec_code LIKE ? OR i.description LIKE ? OR i.issued_by LIKE ? OR i.category LIKE ? OR n.min_no LIKE ?)');
-    params.push(like, like, like, like, like, like, like);
+    clauses.push('(a.code LIKE ? OR a.registration LIKE ? OR a.ec_code LIKE ? OR i.description LIKE ? OR i.part_number LIKE ? OR i.issued_by LIKE ? OR i.received_by LIKE ? OR n.received_by LIKE ? OR i.category LIKE ? OR n.min_no LIKE ?)');
+    params.push(like, like, like, like, like, like, like, like, like, like);
   }
   { const own = ownWsCond(req.user, ISSUE_WS); if (own) clauses.push(own); }   // Step 2c
   const where = clauses.length ? 'WHERE ' + clauses.join(' AND ') : '';
@@ -4779,6 +5297,8 @@ router.get('/issues', asyncHandler((req, res) => {
             sub.name AS sub_category,
             COALESCE(n.status, 'issued') AS min_status,
             n.id AS min_note_id,
+            COALESCE(NULLIF(TRIM(i.received_by),''), NULLIF(TRIM(n.received_by),'')) AS recipient_name,
+            COALESCE(i.line_total, CASE WHEN i.unit_price IS NOT NULL THEN ROUND(i.qty * i.unit_price, 2) ELSE NULL END) AS computed_total,
             -- Stage 6: how much of it came back unused (return notes).
             ROUND(COALESCE((SELECT SUM(r.qty) FROM issue_returns r WHERE r.issue_id = i.id), 0), 2) AS returned
        FROM issues i
@@ -4869,8 +5389,28 @@ router.post('/issues/:id/return', requireCap('stores.issue_return'), atomic('iss
         `, origGit.store_item_id, Math.abs(qty), newBal, origGit.unit_price, i.asset_id || null, i.job_id || null, 'Return ' + rid, date, i.store_id || null, returnPhysStoreId);
       }
     }
+    if (i.stock_item_id && i.part_number && i.mapping_status !== 'NON_STOCK') {
+      partLedger.postStockTransaction({
+        stockItemId: i.stock_item_id,
+        storeId: returnPhysStoreId || partLedger.resolveStoreId(null, req.user),
+        txnType: 'RETURN_IN',
+        qtyDelta: Math.abs(qty),
+        unitCost: i.unit_price,
+        refType: 'issue_return',
+        refId: rid,
+        refNo: i.min_no ? `RET/${i.min_no}` : `RET-${rid}`,
+        jobId: i.job_id || null,
+        assetId: i.asset_id || null,
+        recipientName: i.received_by || null,
+        notes: clean(b.note) || `Returned from issue #${i.id}`,
+        actor: req.user,
+      });
+    }
     const rLineId = i.mrn_line_id || (i.grn_id ? get('SELECT mrn_line_id FROM grn WHERE id = ?', i.grn_id)?.mrn_line_id : null);
-    if (rLineId) supplyRoutes.onIssueReturned(rLineId, qty);
+    if (rLineId) {
+      supplyRoutes.onIssueReturned(rLineId, qty);
+      partLedger.syncReservationForMrnLine(rLineId, returnPhysStoreId);
+    }
     // The vehicle's month carried the issue's value; take the returned part off it.
     const value = qty * (Number(i.unit_price) || 0);
     const [yr, mo] = String(i.issue_date).slice(0, 7).split('-').map(Number);
@@ -4956,7 +5496,19 @@ router.post('/issues', requireCap('stores.issue'), issueCreateValidation, atomic
   }
 
   const grnId = toInt(b.grn_id) || null;
-  const mrnLineId = toInt(b.mrn_line_id) || (grnId ? get('SELECT mrn_line_id FROM grn WHERE id = ?', grnId)?.mrn_line_id : null);
+  const grnRec = grnId ? stock.receivedLine(grnId) : null;
+  const mrnLineId = toInt(b.mrn_line_id) || (grnRec ? grnRec.mrn_line_id : null);
+  const directMapping = enforceStrictIssueMapping({
+    lineIndex: 0,
+    grnRec,
+    stockItemId: b.stock_item_id,
+    storeItemId: b.store_item_id,
+    mappingStatus: b.mapping_status,
+    nonStockReason: b.non_stock_reason || b.note,
+    description: b.description,
+  });
+  const directReceivedBy = clean(b.received_by) || clean(b.issued_by) || (req.user ? (req.user.fullName || req.user.username) : null);
+  const directLineTotal = unitPrice == null ? null : Math.round(qty * unitPrice * 100) / 100;
 
   // Inherit or resolve chain_no
   let chainNo = b.chain_no ? String(b.chain_no).trim() : null;
@@ -4980,20 +5532,47 @@ router.post('/issues', requireCap('stores.issue'), issueCreateValidation, atomic
   });
 
   const issueId = tx(() => {
+    const effPhysStoreId = physStoreId || partLedger.resolveStoreId(null, req.user);
     const info = run(
-      `INSERT INTO issues (asset_id, project_id, project_id_source, job_id, service_id, store_item_id, description, qty, unit_price, issue_date, issued_by, category, category_id, grn_id, mrn_line_id, chain_no, physical_store_id, store_id)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      assetId || null, directIssSite.project_id, directIssSite.project_id_source, jobId, serviceId, toInt(b.store_item_id), b.description, qty,
-      unitPrice, issueDate, b.issued_by || null, cat.category, cat.category_id, grnId, mrnLineId, chainNo,
-      physStoreId, legStoreId
+      `INSERT INTO issues (
+         asset_id, project_id, project_id_source, job_id, service_id,
+         store_item_id, stock_item_id, part_number, mapping_status, non_stock_reason,
+         description, qty, unit_price, line_total, issue_date, issued_by, received_by,
+         category, category_id, grn_id, mrn_line_id, chain_no, physical_store_id, store_id
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      assetId || null, directIssSite.project_id, directIssSite.project_id_source, jobId, serviceId,
+      directMapping.store_item_id, directMapping.stock_item_id, directMapping.part_number, directMapping.mapping_status, directMapping.non_stock_reason,
+      b.description, qty, unitPrice, directLineTotal, issueDate, b.issued_by || null, directReceivedBy,
+      cat.category, cat.category_id, grnId, mrnLineId, chainNo, effPhysStoreId, legStoreId
     );
-    if (mrnLineId) supplyRoutes.onIssueCreated(mrnLineId, qty);
+    if (directMapping.mode === 'MAPPED') {
+      partLedger.postStockTransaction({
+        stockItemId: directMapping.stock_item_id,
+        storeId: effPhysStoreId,
+        txnType: 'ISSUE_OUT',
+        qtyDelta: -qty,
+        unitCost: unitPrice,
+        refType: 'issue',
+        refId: info.lastInsertRowid,
+        refNo: b.min_no || `ISS-${info.lastInsertRowid}`,
+        jobId,
+        assetId: assetId || null,
+        recipientName: directReceivedBy,
+        notes: clean(b.purpose) || clean(b.note) || null,
+        actor: req.user,
+        allowNegative: !!b.allow_negative_override,
+      });
+    }
+    if (mrnLineId) {
+      supplyRoutes.onIssueCreated(mrnLineId, qty);
+      partLedger.syncReservationForMrnLine(mrnLineId, effPhysStoreId);
+    }
     // Materialise the issue as a source_type='issue' job_part (mirrors migrate/09) so it
     // counts EXACTLY ONCE in the job's cost via computeJobCost's existing parts sum.
     if (jobId) run(
-      `INSERT INTO job_parts (job_id, source_type, source_id, description, qty, unit_price, is_external_repair)
-       VALUES (?, 'issue', ?, ?, ?, ?, 0)`,
-      jobId, info.lastInsertRowid, b.description, qty, unitPrice);
+      `INSERT INTO job_parts (job_id, source_type, source_id, mrn_line_id, description, qty, unit_price, is_external_repair)
+       VALUES (?, 'issue', ?, ?, ?, ?, ?, 0)`,
+      jobId, info.lastInsertRowid, mrnLineId, b.description, qty, unitPrice);
     // Roll the line cost into the vehicle's month bucket (parts component). Only for
     // asset-linked issues; general (assetless) issues are counted in KPIs but have no
     // vehicle to attribute to. Incremental upsert keeps total = Σ components, matching
@@ -5009,13 +5588,14 @@ router.post('/issues', requireCap('stores.issue'), issueCreateValidation, atomic
            updated_at = datetime('now')`,
         assetId, yr, mo, lineCost, lineCost);
     }
-    // Stores plan, Part 3: off the shelf now, and — once the store's rule has started — not past zero.
-    stockRule.check(stock.sync({ issues: [info.lastInsertRowid] }), {
-      actor: req.user,
-      allowNegativeOverride: !!b.allow_negative_override,
-      overrideReason: b.override_reason,
-    });
-    syncIssueToLedgers(info.lastInsertRowid);
+    if (directMapping.mode === 'MAPPED') {
+      stockRule.check(stock.sync({ issues: [info.lastInsertRowid] }), {
+        actor: req.user,
+        allowNegativeOverride: !!b.allow_negative_override,
+        overrideReason: b.override_reason,
+      });
+      syncIssueToLedgers(info.lastInsertRowid);
+    }
     return info.lastInsertRowid;
   });
   // Refresh the job's stored totals so job-based cost reports reflect the new issue
@@ -5309,6 +5889,7 @@ router.post('/min/:id/receive', guardMin, asyncHandler((req, res) => {
   tx(() => {
     run(`UPDATE min_notes SET status = 'issued', received_by = ?, received_sig = ?, received_at = ?, received_designation = ? WHERE id = ?`,
       recName, sig, now, desig, n.id);
+    run('UPDATE issues SET received_by = ? WHERE min_id = ? OR min_no = ?', recName, n.id, n.min_no);
     run(`INSERT INTO min_approvals (min_id, stage, role, approver_id, signed_name, signature, decision, reason)
          VALUES (?, 'receive', 'mechanic', ?, ?, ?, 'approved', ?)`,
       n.id, req.user ? req.user.id : null, recName, sig, req.body.reason || null);
@@ -5344,14 +5925,29 @@ router.post('/min/:id/sign', requireCap('stores.issue'), guardMin, asyncHandler(
   const id = toInt(req.params.id);
   const note = get('SELECT * FROM min_notes WHERE id = ?', id);
   if (!note) return res.status(404).json({ error: 'MIN note not found' });
+  if ((req.body.approved_by !== undefined || req.body.approved_sig !== undefined) && !hasCap(req.user, 'stores.min.approve') && !isAdmin(req.user)) {
+    return res.status(403).json({ error: 'Segregation of duties: MIN approval signature requires stores.min.approve capability' });
+  }
   const sets = [];
   const params = [];
   if (req.body.requested_by !== undefined) { sets.push('requested_by = ?'); params.push(clean(req.body.requested_by)); }
-  if (req.body.requested_sig !== undefined) { sets.push('requested_sig = ?', 'requested_at = datetime("now")'); params.push(clean(req.body.requested_sig)); }
+  if (req.body.requested_sig !== undefined) {
+    const chk = validateSigInput(req.body.requested_sig);
+    if (!chk.ok) return res.status(400).json({ error: chk.error });
+    sets.push('requested_sig = ?', "requested_at = datetime('now')"); params.push(chk.value);
+  }
   if (req.body.approved_by !== undefined) { sets.push('approved_by = ?'); params.push(clean(req.body.approved_by)); }
-  if (req.body.approved_sig !== undefined) { sets.push('approved_sig = ?', 'approved_at = datetime("now")'); params.push(clean(req.body.approved_sig)); }
+  if (req.body.approved_sig !== undefined) {
+    const chk = validateSigInput(req.body.approved_sig);
+    if (!chk.ok) return res.status(400).json({ error: chk.error });
+    sets.push('approved_sig = ?', "approved_at = datetime('now')"); params.push(chk.value);
+  }
   if (req.body.received_by !== undefined) { sets.push('received_by = ?'); params.push(clean(req.body.received_by)); }
-  if (req.body.received_sig !== undefined) { sets.push('received_sig = ?', 'received_at = datetime("now")'); params.push(clean(req.body.received_sig)); }
+  if (req.body.received_sig !== undefined) {
+    const chk = validateSigInput(req.body.received_sig);
+    if (!chk.ok) return res.status(400).json({ error: chk.error });
+    sets.push('received_sig = ?', "received_at = datetime('now')"); params.push(chk.value);
+  }
   if (sets.length) {
     run(`UPDATE min_notes SET ${sets.join(', ')} WHERE id = ?`, ...params, id);
   }
@@ -5619,6 +6215,24 @@ function locationAtPlace(key) {
   return p && Number(storeLocations.resolveLegacyStoreId(p.id)) === ws ? Number(p.id) : null;
 }
 
+function resolveStoreLocationFromText(str) {
+  const raw = clean(str);
+  if (!raw) return null;
+  const upperRaw = raw.toUpperCase().trim();
+  const norm = upperRaw.replace(/[^A-Z0-9/ -]/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!norm) return null;
+  const locs = all('SELECT id, code, name FROM store_locations WHERE COALESCE(active, 1) = 1');
+  for (const l of locs) {
+    const code = String(l.code || '').toUpperCase().trim();
+    const name = String(l.name || '').toUpperCase().trim();
+    const bracketed = `[${code}] ${name}`;
+    if (upperRaw === bracketed || norm === code || norm === name || norm === `${code} ${name}`) {
+      return Number(l.id);
+    }
+  }
+  return null;
+}
+
 function endsOf(b) {
   const out = {};
   for (const side of ['from', 'to']) {
@@ -5665,17 +6279,21 @@ router.post('/mtn', requireCap('stores.mtn.edit'), mtnCreateValidation, atomic('
   // Someone with no store at all (scope.reach's rule: no store context) writes notes as before -
   // between two outside places too - and the workshop rules decide what they then see.
   if (!mtnScope.isGlobal && (hasStoreContext(req.user) || fromLocId || toLocId)) {
-    // An end picked from the places list (Stage 2: w:<workshop>, loc:<id>) names its store location
-    // just as well as from_store_location_id does; without this a storekeeper using the picker was
-    // refused every transfer. A workshop with no location of its own names none.
-    const fromCheck = fromLocId || locationAtPlace(ends.from_place);
-    const toCheck = toLocId || locationAtPlace(ends.to_place);
-    const canFrom = fromCheck && mtnScope.canAccess(fromCheck, 'dispatch');
-    const canTo = toCheck && mtnScope.canAccess(toCheck, 'receive');
-    if (!canFrom && !canTo) {
-      return res.status(403).json({
-        error: 'Tenancy boundary violation: You must be assigned to either the origin or destination store location to transfer items.'
-      });
+    // An end picked from the places list (Stage 2: w:<workshop>, loc:<id>) or matching a physical
+    // store name/code names its store location just as well as from_store_location_id does.
+    // Pure non-store / paper transfers (neither end resolves to a physical store) do not cross a
+    // store tenancy boundary; when either end is a physical store, the user must be authorized to
+    // dispatch from the origin store or receive at the destination store.
+    const fromCheck = fromLocId || locationAtPlace(ends.from_place) || resolveStoreLocationFromText(ends.from_location);
+    const toCheck = toLocId || locationAtPlace(ends.to_place) || resolveStoreLocationFromText(ends.to_location);
+    if (fromCheck || toCheck) {
+      const canFrom = fromCheck && mtnScope.canAccess(fromCheck, 'dispatch');
+      const canTo = toCheck && mtnScope.canAccess(toCheck, 'receive');
+      if (!canFrom && !canTo) {
+        return res.status(403).json({
+          error: 'Tenancy boundary violation: You must be assigned to either the origin or destination store location to transfer items.'
+        });
+      }
     }
   }
 
@@ -5960,14 +6578,19 @@ router.post('/mtn/:id/dispatch', requireCap('stores.mtn.edit'), guardMtn, atomic
   if (!m) return res.status(404).json({ error: 'MTN not found' });
 
   const issueStoreScope = require('../lib/context').storeScopeFor(req.user);
-  const fromStoreId = m.from_store_location_id || m.from_store_id || m.workshop_id;
+  let fromStoreId = m.from_store_location_id || null;
+  if (!fromStoreId && (m.from_store_id || m.workshop_id)) {
+    const resolved = storeLocations.resolvePhysicalStore(m.from_store_id || m.workshop_id);
+    fromStoreId = resolved ? Number(resolved.id) : (m.from_store_id || m.workshop_id);
+  }
   const activeStoreId = (req.activeContext && req.activeContext.activeStoreId) || req.user.activeStoreId || (req.user.storeLocations && req.user.storeLocations[0] && req.user.storeLocations[0].id) || req.user.store_location_id;
 
-  if (!issueStoreScope.isGlobal) {
-    if (fromStoreId && activeStoreId && Number(fromStoreId) !== Number(activeStoreId)) {
+  if (!issueStoreScope.isGlobal && fromStoreId) {
+    const assignedOrigin = Array.isArray(issueStoreScope.storeIds) && issueStoreScope.storeIds.includes(Number(fromStoreId));
+    if (!assignedOrigin) {
       return res.status(403).json({ error: 'Only the origin store may dispatch this transfer.' });
     }
-    if (fromStoreId && !issueStoreScope.canAccess(fromStoreId, 'dispatch')) {
+    if (!issueStoreScope.canAccess(fromStoreId, 'dispatch')) {
       return res.status(403).json({ error: 'You do not have authorization to dispatch MTNs from this store location.' });
     }
   }
@@ -6026,14 +6649,19 @@ router.post('/mtn/:id/receive', requireCap('stores.mtn.edit'), guardMtn, atomic(
   if (!m) return res.status(404).json({ error: 'MTN not found' });
 
   const receiveStoreScope = require('../lib/context').storeScopeFor(req.user);
-  const toStoreId = m.to_store_location_id || m.to_store_id;
+  let toStoreId = m.to_store_location_id || null;
+  if (!toStoreId && m.to_store_id) {
+    const resolved = storeLocations.resolvePhysicalStore(m.to_store_id);
+    toStoreId = resolved ? Number(resolved.id) : m.to_store_id;
+  }
   const activeStoreId = (req.activeContext && req.activeContext.activeStoreId) || req.user.activeStoreId || (req.user.storeLocations && req.user.storeLocations[0] && req.user.storeLocations[0].id) || req.user.store_location_id;
 
-  if (!receiveStoreScope.isGlobal) {
-    if (toStoreId && activeStoreId && Number(toStoreId) !== Number(activeStoreId)) {
+  if (!receiveStoreScope.isGlobal && toStoreId) {
+    const assignedDest = Array.isArray(receiveStoreScope.storeIds) && receiveStoreScope.storeIds.includes(Number(toStoreId));
+    if (!assignedDest) {
       return res.status(403).json({ error: 'Only the destination store may receive or accept this transfer.' });
     }
-    if (toStoreId && !receiveStoreScope.canAccess(toStoreId, 'receive')) {
+    if (!receiveStoreScope.canAccess(toStoreId, 'receive')) {
       return res.status(403).json({ error: 'You do not have authorization to receive MTNs addressed to this destination store.' });
     }
   }
@@ -6077,14 +6705,19 @@ router.post('/mtn/:id/accept', requireCap('stores.mtn.edit'), guardMtn, atomic('
   if (!m) return res.status(404).json({ error: 'MTN not found' });
 
   const receiveStoreScope = require('../lib/context').storeScopeFor(req.user);
-  const toStoreId = m.to_store_location_id || m.to_store_id;
+  let toStoreId = m.to_store_location_id || null;
+  if (!toStoreId && m.to_store_id) {
+    const resolved = storeLocations.resolvePhysicalStore(m.to_store_id);
+    toStoreId = resolved ? Number(resolved.id) : m.to_store_id;
+  }
   const activeStoreId = (req.activeContext && req.activeContext.activeStoreId) || req.user.activeStoreId || (req.user.storeLocations && req.user.storeLocations[0] && req.user.storeLocations[0].id) || req.user.store_location_id;
 
-  if (!receiveStoreScope.isGlobal) {
-    if (toStoreId && activeStoreId && Number(toStoreId) !== Number(activeStoreId)) {
+  if (!receiveStoreScope.isGlobal && toStoreId) {
+    const assignedDest = Array.isArray(receiveStoreScope.storeIds) && receiveStoreScope.storeIds.includes(Number(toStoreId));
+    if (!assignedDest) {
       return res.status(403).json({ error: 'Only the destination store may receive or accept this transfer.' });
     }
-    if (toStoreId && !receiveStoreScope.canAccess(toStoreId, 'receive')) {
+    if (!receiveStoreScope.canAccess(toStoreId, 'receive')) {
       return res.status(403).json({ error: 'You do not have authorization to accept MTNs addressed to this destination store.' });
     }
   }
@@ -6128,16 +6761,35 @@ router.post('/mtn/:id/sign', requireCap('stores.mtn.edit'), guardMtn, asyncHandl
   const id = toInt(req.params.id);
   const m = get('SELECT * FROM mtn WHERE id = ?', id);
   if (!m) return res.status(404).json({ error: 'MTN not found' });
+  if ((req.body.approved_by !== undefined || req.body.approved_sig !== undefined) && !hasCap(req.user, 'stores.mtn.approve') && !isAdmin(req.user)) {
+    return res.status(403).json({ error: 'Segregation of duties: MTN approval signature requires stores.mtn.approve capability' });
+  }
   const sets = [];
   const params = [];
   if (req.body.prepared_by !== undefined) { sets.push('prepared_by = ?'); params.push(clean(req.body.prepared_by)); }
-  if (req.body.prepared_sig !== undefined) { sets.push('prepared_sig = ?', 'prepared_at = datetime("now")'); params.push(clean(req.body.prepared_sig)); }
+  if (req.body.prepared_sig !== undefined) {
+    const chk = validateSigInput(req.body.prepared_sig);
+    if (!chk.ok) return res.status(400).json({ error: chk.error });
+    sets.push('prepared_sig = ?', "prepared_at = datetime('now')"); params.push(chk.value);
+  }
   if (req.body.approved_by !== undefined) { sets.push('approved_by = ?'); params.push(clean(req.body.approved_by)); }
-  if (req.body.approved_sig !== undefined) { sets.push('approved_sig = ?', 'approved_at = datetime("now")'); params.push(clean(req.body.approved_sig)); }
+  if (req.body.approved_sig !== undefined) {
+    const chk = validateSigInput(req.body.approved_sig);
+    if (!chk.ok) return res.status(400).json({ error: chk.error });
+    sets.push('approved_sig = ?', "approved_at = datetime('now')"); params.push(chk.value);
+  }
   if (req.body.received_by !== undefined) { sets.push('received_by = ?'); params.push(clean(req.body.received_by)); }
-  if (req.body.received_sig !== undefined) { sets.push('received_sig = ?', 'received_at = datetime("now")'); params.push(clean(req.body.received_sig)); }
+  if (req.body.received_sig !== undefined) {
+    const chk = validateSigInput(req.body.received_sig);
+    if (!chk.ok) return res.status(400).json({ error: chk.error });
+    sets.push('received_sig = ?', "received_at = datetime('now')"); params.push(chk.value);
+  }
   if (req.body.accepted_by !== undefined) { sets.push('accepted_by = ?'); params.push(clean(req.body.accepted_by)); }
-  if (req.body.accepted_sig !== undefined) { sets.push('accepted_sig = ?', 'accepted_at = datetime("now")'); params.push(clean(req.body.accepted_sig)); }
+  if (req.body.accepted_sig !== undefined) {
+    const chk = validateSigInput(req.body.accepted_sig);
+    if (!chk.ok) return res.status(400).json({ error: chk.error });
+    sets.push('accepted_sig = ?', "accepted_at = datetime('now')"); params.push(chk.value);
+  }
   if (sets.length) {
     run(`UPDATE mtn SET ${sets.join(', ')} WHERE id = ?`, ...params, id);
   }

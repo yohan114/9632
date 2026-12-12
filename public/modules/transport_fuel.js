@@ -142,7 +142,7 @@
   async function loadVehicleComplianceWarning(bannerEl, { assetId = null, assetCode = '' } = {}) {
     if (!bannerEl) return;
     const key = assetId ? `id:${assetId}` : `code:${String(assetCode || '').trim().toUpperCase()}`;
-    if (!assetId && !String(assetCode || '').trim()) {
+    if ((!assetId && !String(assetCode || '').trim()) || (typeof canDo === 'function' && !canDo('vehicle_docs.view'))) {
       bannerEl.style.display = 'none';
       return;
     }

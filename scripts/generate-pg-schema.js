@@ -55,7 +55,7 @@ async function bootstrap(dir) {
     core.prepare("INSERT OR IGNORE INTO workshops(id, code, name, is_default) VALUES (1, 'CW', 'CW', 1)").run();
     core.prepare("INSERT OR IGNORE INTO workshops(id, code, name, is_default) VALUES (2, 'MTR', 'MTR', 0)").run();
     multidb.migrate({ repairForeignKeys: false });
-  } finally { multidb.getCoreDb().close(); base.close(); }
+  } finally { base.close(); multidb.getCoreDb().close(); }
 
   const hydraulic = require('../src/hydraulic/db');
   try {

@@ -632,6 +632,9 @@ function applyCoreMigrations(coreDb) {
     ['088_sync_rates_from_vps_canonical', (db) => require('../migrate/088_sync_rates_from_vps_canonical').runMigration(db)],
     ['089_running_charts_and_meters', (db) => require('../migrate/089_running_charts_and_meters').runMigration(db)],
     ['090_backfill_running_chart_crosslinks', (db) => require('../migrate/090_backfill_running_chart_crosslinks').runMigration(db)],
+    ['unique_part_numbers', (db) => require('./migrations/unique_part_numbers').apply(db)],
+    ['092_permission_remediations', (db) => require('../migrate/092_permission_remediations').runMigration(db)],
+    ['093_workshop_overhead_vehicles', (db) => require('../migrate/093_workshop_overhead_vehicles').runMigration(db)],
   ];
   applyTrackedMigrations(coreDb, 'core.db', 'Core', migrations);
 }
@@ -678,6 +681,7 @@ function applyWorkshopMigrations(wdb, fileName) {
     ['085_historical_site_attribution', (db) => ensureWorkshopProjectColumns(db)],
     ['089_running_charts_and_meters', (db) => require('../migrate/089_running_charts_and_meters').runMigration(db)],
     ['091_job_card_inspections', (db) => require('../migrate/091_job_card_inspections').runMigration(db)],
+    ['unique_part_numbers', (db) => require('./migrations/unique_part_numbers').apply(db)],
   ];
   applyTrackedMigrations(wdb, fileName, 'Workshop', migrations);
 }

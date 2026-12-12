@@ -1821,7 +1821,18 @@ router.get('/monthly-inputs', requireAuth, requireModule('reports'), asyncHandle
     general: { count: parts.general.count, total: parts.general.sums.total, priced: parts.general.priced },
     fuel: { count: parts.fuel.count, total: parts.fuel.sums.cost },
     salary: { count: parts.salaries.count, staff_total: parts.salaries.sums.total, mechanic_total: parts.salaries.mechanic_total },
-    other: { count: parts.other.count, total: parts.other.sums.total },
+    other: {
+      count: parts.other.count,
+      total: parts.other.sums.total,
+      manual_count: parts.other.manual_count || 0,
+      manual_total: parts.other.sums.manual_total || 0,
+      vehicle_fixed_count: (parts.other.vehicle_summary && parts.other.vehicle_summary.fixed_count) || 0,
+      vehicle_stays_count: (parts.other.vehicle_summary && parts.other.vehicle_summary.stays_count) || 0,
+      vehicle_fuel_total: parts.other.sums.vehicle_fuel || 0,
+      vehicle_hire_total: parts.other.sums.vehicle_hire || 0,
+      vehicle_total: parts.other.sums.vehicle_total || 0,
+      overlap_warnings: parts.other.overlap_warnings || [],
+    },
     total_cost: {
       our_labour: total.columns ? total.columns[3] : 0,
       materials: total.columns ? (total.columns[5] + total.columns[6] + total.columns[7]) : 0,
@@ -2143,6 +2154,233 @@ router.post('/repair-sections/sync-labour', requireCap('reports.repair_sections.
   mechanics.syncJobLabourForMonth(ym);
   audit.record({ userId: req.user && req.user.id, entity: 'job_labour', action: 'sync_month', after: { ym } });
   res.json({ ok: true, message: `Re-synchronized labour for ${ym}` });
+}));
+
+
+// ============================================================================
+// Workshop Overhead Vehicles — Fixed (LO-9810, FL-03, 28-4314) & Date-Range Stays
+// ============================================================================
+const wsVehOverheads = require('../lib/workshop_vehicle_overheads');
+
+router.get('/workshop-overhead-vehicles', requireAuth, requireModule('reports'), asyncHandler((req, res) => {
+  const year = toInt(req.query.year), month = toInt(req.query.month);
+  if (!validPeriod(year, month)) return res.status(400).json({ error: 'year and month are required' });
+  const workshops = require('../lib/workshops');
+  const defaultWsId = workshops.defaultId();
+  const ws = reportWs(req) || defaultWsId;
+  const calc = wsVehOverheads.calculateWorkshopVehicleOverheads(year, month, ws);
+
+  const wsList = all('SELECT id, code, name, is_default FROM workshops WHERE active = 1 ORDER BY is_default DESC, id');
+  const allFixed = all(`
+    SELECT f.*, w.name AS workshop_name, a.code, a.ec_code, a.registration, a.brand, a.type
+      FROM workshop_fixed_vehicles f
+      JOIN assets a ON a.id = f.asset_id
+      LEFT JOIN workshops w ON w.id = f.workshop_id
+     WHERE 1=1 ${ws ? ' AND f.workshop_id = ?' : ''}
+     ORDER BY f.active DESC, f.workshop_id, f.id
+  `, ...(ws ? [Number(ws)] : []));
+
+  res.json({
+    year,
+    month,
+    workshop_id: ws,
+    default_workshop_id: defaultWsId,
+    workshops: wsList,
+    editable: true,
+    ...calc,
+    all_fixed_config: allFixed,
+    vehicles_catalog: wsVehOverheads.listSelectableVehiclesWithRates(),
+  });
+}));
+
+router.get('/workshop-overhead-vehicles/preview-cost', requireAuth, requireModule('reports'), asyncHandler((req, res) => {
+  const asset_id = toInt(req.query.asset_id);
+  const date_from = String(req.query.date_from || '').slice(0, 10);
+  const date_to = String(req.query.date_to || '').slice(0, 10);
+  const hire_rate_mode = String(req.query.hire_rate_mode || 'DAILY_DRY');
+  const manual_fuel_rs = req.query.manual_fuel_rs !== undefined && req.query.manual_fuel_rs !== '' ? Number(req.query.manual_fuel_rs) : null;
+  const manual_hire_rs = req.query.manual_hire_rs !== undefined && req.query.manual_hire_rs !== '' ? Number(req.query.manual_hire_rs) : null;
+  const out = wsVehOverheads.previewStayCost({ asset_id, date_from, date_to, hire_rate_mode, manual_fuel_rs, manual_hire_rs });
+  if (!out.ok) return res.status(400).json(out);
+  res.json(out);
+}));
+
+
+router.post('/workshop-overhead-vehicles/preview-cost', requireAuth, requireModule('reports'), asyncHandler((req, res) => {
+  const b = req.body || {};
+  const asset_id = toInt(b.asset_id);
+  const ranges = Array.isArray(b.ranges) && b.ranges.length
+    ? b.ranges
+    : [{ date_from: b.date_from, date_to: b.date_to || b.date_from }];
+  const hire_rate_mode = String(b.hire_rate_mode || 'DAILY_DRY');
+  const manual_fuel_rs = b.manual_fuel_rs !== undefined && b.manual_fuel_rs !== '' && b.manual_fuel_rs !== null ? Number(b.manual_fuel_rs) : null;
+  const manual_hire_rs = b.manual_hire_rs !== undefined && b.manual_hire_rs !== '' && b.manual_hire_rs !== null ? Number(b.manual_hire_rs) : null;
+  const out = wsVehOverheads.previewMultiRangeCost({ asset_id, ranges, hire_rate_mode, manual_fuel_rs, manual_hire_rs });
+  if (!out.ok) return res.status(400).json(out);
+  res.json(out);
+}));
+
+router.post('/workshop-overhead-vehicles/fixed', requireAuth, canEditMonthlyInputs, asyncHandler((req, res) => {
+  const b = req.body || {};
+  const assetId = toInt(b.asset_id);
+  if (!assetId) return res.status(400).json({ error: 'asset_id is required' });
+  const workshops = require('../lib/workshops');
+  const ws = toInt(b.workshop_id) || reportWs(req) || workshops.defaultId();
+  const mode = wsVehOverheads.normalizeHireMode(b.hire_rate_mode, 'DRY');
+  const customHire = (b.custom_monthly_hire_rs === '' || b.custom_monthly_hire_rs == null) ? null : toNum(b.custom_monthly_hire_rs);
+  const effFrom = b.effective_from ? String(b.effective_from).slice(0, 10) : null;
+  const effTo = b.effective_to ? String(b.effective_to).slice(0, 10) : null;
+  const notes = b.notes ? String(b.notes).trim() : null;
+
+  run(`
+    INSERT INTO workshop_fixed_vehicles (workshop_id, asset_id, hire_rate_mode, custom_monthly_hire_rs, active, effective_from, effective_to, notes, updated_at)
+    VALUES (?, ?, ?, ?, 1, ?, ?, ?, datetime('now'))
+    ON CONFLICT(workshop_id, asset_id) DO UPDATE SET
+      hire_rate_mode = excluded.hire_rate_mode,
+      custom_monthly_hire_rs = excluded.custom_monthly_hire_rs,
+      active = 1,
+      effective_from = excluded.effective_from,
+      effective_to = excluded.effective_to,
+      notes = excluded.notes,
+      updated_at = datetime('now')
+  `, ws, assetId, mode, customHire, effFrom, effTo, notes);
+
+  audit.record({ userId: req.user && req.user.id, entity: 'workshop_fixed_vehicles', action: 'upsert', after: { workshop_id: ws, asset_id: assetId, hire_rate_mode: mode } });
+  res.json({ ok: true });
+}));
+
+router.put('/workshop-overhead-vehicles/fixed/:id', requireAuth, canEditMonthlyInputs, asyncHandler((req, res) => {
+  const id = toInt(req.params.id);
+  const existing = get('SELECT * FROM workshop_fixed_vehicles WHERE id = ?', id);
+  if (!existing) return res.status(404).json({ error: 'Fixed vehicle record not found' });
+  const b = req.body || {};
+  const mode = b.hire_rate_mode !== undefined ? wsVehOverheads.normalizeHireMode(b.hire_rate_mode, existing.hire_rate_mode) : existing.hire_rate_mode;
+  const customHire = b.custom_monthly_hire_rs === '' ? null : (b.custom_monthly_hire_rs !== undefined ? toNum(b.custom_monthly_hire_rs) : existing.custom_monthly_hire_rs);
+  const active = b.active !== undefined ? (b.active ? 1 : 0) : existing.active;
+  const effFrom = b.effective_from !== undefined ? (b.effective_from ? String(b.effective_from).slice(0, 10) : null) : existing.effective_from;
+  const effTo = b.effective_to !== undefined ? (b.effective_to ? String(b.effective_to).slice(0, 10) : null) : existing.effective_to;
+  const notes = b.notes !== undefined ? (b.notes ? String(b.notes).trim() : null) : existing.notes;
+
+  run(`
+    UPDATE workshop_fixed_vehicles
+       SET hire_rate_mode = ?, custom_monthly_hire_rs = ?, active = ?, effective_from = ?, effective_to = ?, notes = ?, updated_at = datetime('now')
+     WHERE id = ?
+  `, mode, customHire, active, effFrom, effTo, notes, id);
+
+  audit.record({ userId: req.user && req.user.id, entity: 'workshop_fixed_vehicles', entityId: id, action: 'update', after: { hire_rate_mode: mode, active, custom_monthly_hire_rs: customHire } });
+  res.json({ ok: true });
+}));
+
+router.delete('/workshop-overhead-vehicles/fixed/:id', requireAuth, canEditMonthlyInputs, asyncHandler((req, res) => {
+  const id = toInt(req.params.id);
+  const existing = get('SELECT * FROM workshop_fixed_vehicles WHERE id = ?', id);
+  if (!existing) return res.status(404).json({ error: 'Fixed vehicle record not found' });
+  run('DELETE FROM workshop_fixed_vehicles WHERE id = ?', id);
+  audit.record({ userId: req.user && req.user.id, entity: 'workshop_fixed_vehicles', entityId: id, action: 'delete', before: existing });
+  res.json({ ok: true });
+}));
+
+router.post('/workshop-overhead-vehicles/stays', requireAuth, canEditMonthlyInputs, asyncHandler((req, res) => {
+  const b = req.body || {};
+  const assetId = toInt(b.asset_id);
+  const rawRanges = Array.isArray(b.ranges) && b.ranges.length
+    ? b.ranges
+    : [{ date_from: b.date_from, date_to: b.date_to || b.date_from }];
+
+  const ranges = rawRanges.map((rg) => ({
+    date_from: String((rg && rg.date_from) || '').slice(0, 10),
+    date_to: String((rg && (rg.date_to || rg.date_from)) || '').slice(0, 10),
+  }));
+
+  if (!assetId || ranges.length === 0) {
+    return res.status(400).json({ error: 'Valid vehicle and at least one date range are required' });
+  }
+  for (const rg of ranges) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(rg.date_from) || !/^\d{4}-\d{2}-\d{2}$/.test(rg.date_to)) {
+      return res.status(400).json({ error: 'Each date_from and date_to must be YYYY-MM-DD' });
+    }
+    if (rg.date_to < rg.date_from) {
+      return res.status(400).json({ error: `date_to (${rg.date_to}) must be on or after date_from (${rg.date_from})` });
+    }
+  }
+
+  const workshops = require('../lib/workshops');
+  const ws = toInt(b.workshop_id) || reportWs(req) || workshops.defaultId();
+  for (const rg of ranges) {
+    const overlap = get(`
+      SELECT id, date_from, date_to FROM workshop_temp_vehicle_stays
+       WHERE workshop_id = ? AND asset_id = ? AND date_from <= ? AND date_to >= ?
+       LIMIT 1
+    `, ws, assetId, rg.date_to, rg.date_from);
+    if (overlap) {
+      return res.status(409).json({ error: `This vehicle already has a stay overlapping ${overlap.date_from} to ${overlap.date_to}` });
+    }
+  }
+
+  const mode = wsVehOverheads.normalizeHireMode(b.hire_rate_mode, 'DAILY_DRY');
+  const manualFuel = (b.manual_fuel_rs === '' || b.manual_fuel_rs == null) ? null : toNum(b.manual_fuel_rs);
+  const manualHire = (b.manual_hire_rs === '' || b.manual_hire_rs == null) ? null : toNum(b.manual_hire_rs);
+  const remarks = b.remarks ? String(b.remarks).trim() : null;
+
+  const ids = [];
+  tx(() => {
+    for (let i = 0; i < ranges.length; i++) {
+      const rg = ranges[i];
+      const mf = ranges.length === 1 ? manualFuel : (i === 0 ? manualFuel : null);
+      const mh = ranges.length === 1 ? manualHire : (i === 0 ? manualHire : null);
+      const info = run(`
+        INSERT INTO workshop_temp_vehicle_stays (workshop_id, asset_id, date_from, date_to, hire_rate_mode, manual_fuel_rs, manual_hire_rs, remarks, created_by)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `, ws, assetId, rg.date_from, rg.date_to, mode, mf, mh, remarks, req.user && req.user.id);
+      ids.push(info.lastInsertRowid);
+    }
+  });
+
+  audit.record({ userId: req.user && req.user.id, entity: 'workshop_temp_vehicle_stays', entityId: ids[0], action: 'create', after: { workshop_id: ws, asset_id: assetId, ranges, hire_rate_mode: mode } });
+  res.json({ ok: true, id: ids[0], ids, saved: ids.length });
+}));
+
+router.put('/workshop-overhead-vehicles/stays/:id', requireAuth, canEditMonthlyInputs, asyncHandler((req, res) => {
+  const id = toInt(req.params.id);
+  const existing = get('SELECT * FROM workshop_temp_vehicle_stays WHERE id = ?', id);
+  if (!existing) return res.status(404).json({ error: 'Vehicle stay not found' });
+  const b = req.body || {};
+  const assetId = b.asset_id !== undefined ? toInt(b.asset_id) : existing.asset_id;
+  const dateFrom = b.date_from !== undefined ? String(b.date_from).slice(0, 10) : existing.date_from;
+  const dateTo = b.date_to !== undefined ? String(b.date_to).slice(0, 10) : existing.date_to;
+  if (!assetId || dateTo < dateFrom) return res.status(400).json({ error: 'Invalid vehicle or date range' });
+
+  const overlap = get(`
+    SELECT id, date_from, date_to FROM workshop_temp_vehicle_stays
+     WHERE workshop_id = ? AND asset_id = ? AND id != ? AND date_from <= ? AND date_to >= ?
+     LIMIT 1
+  `, existing.workshop_id, assetId, id, dateTo, dateFrom);
+  if (overlap) {
+    return res.status(409).json({ error: `Overlaps existing stay ${overlap.date_from} to ${overlap.date_to}` });
+  }
+
+  const mode = b.hire_rate_mode !== undefined ? wsVehOverheads.normalizeHireMode(b.hire_rate_mode, existing.hire_rate_mode) : existing.hire_rate_mode;
+  const manualFuel = b.manual_fuel_rs === '' ? null : (b.manual_fuel_rs !== undefined ? toNum(b.manual_fuel_rs) : existing.manual_fuel_rs);
+  const manualHire = b.manual_hire_rs === '' ? null : (b.manual_hire_rs !== undefined ? toNum(b.manual_hire_rs) : existing.manual_hire_rs);
+  const remarks = b.remarks !== undefined ? (b.remarks ? String(b.remarks).trim() : null) : existing.remarks;
+
+  run(`
+    UPDATE workshop_temp_vehicle_stays
+       SET asset_id = ?, date_from = ?, date_to = ?, hire_rate_mode = ?, manual_fuel_rs = ?, manual_hire_rs = ?, remarks = ?, updated_at = datetime('now')
+     WHERE id = ?
+  `, assetId, dateFrom, dateTo, mode, manualFuel, manualHire, remarks, id);
+
+  audit.record({ userId: req.user && req.user.id, entity: 'workshop_temp_vehicle_stays', entityId: id, action: 'update', after: { asset_id: assetId, date_from: dateFrom, date_to: dateTo, hire_rate_mode: mode } });
+  res.json({ ok: true });
+}));
+
+router.delete('/workshop-overhead-vehicles/stays/:id', requireAuth, canEditMonthlyInputs, asyncHandler((req, res) => {
+  const id = toInt(req.params.id);
+  const existing = get('SELECT * FROM workshop_temp_vehicle_stays WHERE id = ?', id);
+  if (!existing) return res.status(404).json({ error: 'Vehicle stay not found' });
+  run('DELETE FROM workshop_temp_vehicle_stays WHERE id = ?', id);
+  audit.record({ userId: req.user && req.user.id, entity: 'workshop_temp_vehicle_stays', entityId: id, action: 'delete', before: existing });
+  res.json({ ok: true });
 }));
 
 module.exports = router;
