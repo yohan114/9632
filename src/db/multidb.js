@@ -556,6 +556,7 @@ function ensureWorkshopSchemaParity(wdb) {
   ensureColIfTableExists(wdb, 'general_item_txns', 'source_issue_id', 'INTEGER');
   ensureColIfTableExists(wdb, 'issues', 'source_table', 'TEXT');
   ensureColIfTableExists(wdb, 'issues', 'source_id', 'INTEGER');
+  ensureColIfTableExists(wdb, 'job_costs', 'snapshot_json', 'TEXT');
   ensureColIfTableExists(wdb, 'job_daily_work', 'service_id', 'INTEGER');
   ensureColIfTableExists(wdb, 'job_daily_work', 'work_type', 'TEXT');
   ensureColIfTableExists(wdb, 'job_requests', 'service_type', 'TEXT');
@@ -681,7 +682,8 @@ function applyWorkshopMigrations(wdb, fileName) {
   applyTrackedMigrations(wdb, fileName, 'Workshop', migrations);
 }
 
-function migrate() {
+// PostgreSQL schema generation can keep references that SQLite cannot enforce across files.
+function migrate({ repairForeignKeys = true } = {}) {
   if (!isMultiDbEnabled) return;
   const cDbForMigrate = getCoreDb();
   applyCoreMigrations(cDbForMigrate);
@@ -798,7 +800,7 @@ function migrate() {
           require('../migrate/056_job_request_driver_fields_and_daily_cost').runMigration(wdb);
           applyWorkshopMigrations(wdb, f);
 
-        repairDanglingCrossDbForeignKeys(wdb, f);
+        if (repairForeignKeys) repairDanglingCrossDbForeignKeys(wdb, f);
         wdb.close();
       } catch (err) {
         throw new Error(`[multidb] Failed opening/migrating ${f}: ${err.message}`, { cause: err });
@@ -834,7 +836,7 @@ function migrate() {
       console.warn('Failed to run migrations on coreDb:', err.message);
     }
 
-    repairDanglingCrossDbForeignKeys(coreDb, 'core.db');
+    if (repairForeignKeys) repairDanglingCrossDbForeignKeys(coreDb, 'core.db');
 
     try {
       coreDb.prepare("DELETE FROM role_capabilities WHERE role IN ('storekeeper', 'main_storekeeper') AND capability = 'stores.items.price'").run();

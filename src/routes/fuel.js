@@ -10,21 +10,24 @@
 const express = require('express');
 const router = express.Router();
 
-const { get, all, run, tx } = require('../db');
+const { clientName } = require('../db/adapter');
+const legacy = (load) => new Proxy({}, { get: (_target, key) => load()[key] });
+const { get, all, run, tx } = Object.fromEntries(['get', 'all', 'run', 'tx'].map((name) => [name, (...args) => require('../db')[name](...args)]));
+const fuelRepo = require('../db/repos/fuelRepo');
 const { requireAuth, requireCap, hasCap } = require('../lib/auth');
 const { asyncHandler } = require('../lib/http');
-const fuelIssue = require('../lib/fuel/issue');
-const fuelStock = require('../lib/fuel/stock');
-const v2Engine = require('../lib/fuel/v2_engine');
-const transportRequests = require('../lib/fuel/transport_requests');
-const tankTransfers = require('../lib/fuel/tank_transfers');
+const fuelIssue = legacy(() => require('../lib/fuel/issue'));
+const fuelStock = legacy(() => require('../lib/fuel/stock'));
+const v2Engine = legacy(() => require('../lib/fuel/v2_engine'));
+const transportRequests = legacy(() => require('../lib/fuel/transport_requests'));
+const tankTransfers = legacy(() => require('../lib/fuel/tank_transfers'));
 const chainPipeline = require('../lib/chain_pipeline');
 const { validate, z } = require('../middleware/validate');
 const transferCreateValidation = validate({ body: z.object({ sourceTankId: z.string().trim().min(1).optional(), fromTankId: z.string().trim().min(1).optional(), destTankId: z.string().trim().min(1).optional(), toTankId: z.string().trim().min(1).optional(), targetTankId: z.string().trim().min(1).optional(), requestedLitres: z.coerce.number().positive().optional(), litres: z.coerce.number().positive().optional(), requestedDate: z.string().date().optional() }).passthrough() });
-const fuelScope = require('../lib/fuel/scope');
-const ceypetcoSync = require('../lib/fuel/ceypetco_sync');
-const fuelReprice = require('../lib/fuel/reprice');
-const audit = require('../lib/audit');
+const fuelScope = clientName === 'sqlite' ? require('../lib/fuel/scope') : fuelRepo;
+const ceypetcoSync = legacy(() => require('../lib/fuel/ceypetco_sync'));
+const fuelReprice = legacy(() => require('../lib/fuel/reprice'));
+const audit = legacy(() => require('../lib/audit'));
 const emitter = require('../lib/emitter');
 const { attachVehicleLabels, resolveVehicleIdentity } = require('../lib/vehicle_label');
 
@@ -33,6 +36,16 @@ function currentMonthStr() {
   return new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 7);
 }
 
+router.get(
+  '/',
+  requireAuth,
+  fuelRepo.requireFuelAccess({ sections: 'fuel', level: 'view', caps: ['fuel.view', 'fuel.console.view', 'fuel.issue'] }),
+  fuelRepo.read(async (_req, res, repo) => {
+    const tanks = await repo.all('SELECT * FROM fuel_tanks ORDER BY code');
+    res.json({ tanks });
+  })
+);
+
 // ---------------------------------------------------------------------------
 // 1. Live Meter Guard & Vehicle Lookup
 // ---------------------------------------------------------------------------
@@ -40,13 +53,13 @@ function currentMonthStr() {
 router.get(
   '/meter-check',
   requireAuth,
-  fuelScope.requireFuelAccess({
+  fuelRepo.requireFuelAccess({
     sections: ['fuel', 'fuel_transport', 'fuel_readings'],
     level: 'view',
     caps: ['fuel.view', 'fuel.console.view', 'fuel.issue', 'fuel.transport.view', 'fuel.transport.request', 'fuel.readings.view', 'fuel.readings.record'],
   }),
-  asyncHandler(async (req, res) => {
-    const result = v2Engine.checkMeterReading(req.query);
+  fuelRepo.read(async (req, res, repo) => {
+    const result = (await repo.v2Engine.checkMeterReading(req.query));
     res.json(result);
   })
 );
@@ -58,11 +71,11 @@ router.get(
 router.get(
   '/issues',
   requireAuth,
-  fuelScope.requireFuelAccess({ sections: 'fuel', level: 'view', caps: ['fuel.view', 'fuel.console.view', 'fuel.issue'] }),
-  asyncHandler(async (req, res) => {
-    const scope = fuelScope.getFuelScope(req.user);
+  fuelRepo.requireFuelAccess({ sections: 'fuel', level: 'view', caps: ['fuel.view', 'fuel.console.view', 'fuel.issue'] }),
+  fuelRepo.read(async (req, res, repo) => {
+    const scope = (await repo.fuelScope.getFuelScope(req.user));
     const { limit, offset, assetCode, tankId, projectId, fromDate, toDate, showVoided, search, sourceType, fuelType } = req.query;
-    const result = fuelIssue.listIssues({
+    const result = (await repo.fuelIssue.listIssues({
       limit: limit ? Number(limit) : 50,
       offset: offset ? Number(offset) : 0,
       assetCode,
@@ -76,7 +89,7 @@ router.get(
       search,
       sourceType,
       fuelType,
-    });
+    }));
     res.json(result);
   })
 );
@@ -84,9 +97,9 @@ router.get(
 router.get(
   '/issues/:id',
   requireAuth,
-  fuelScope.requireFuelAccess({ sections: 'fuel', level: 'view', caps: ['fuel.view', 'fuel.console.view', 'fuel.issue'] }),
-  asyncHandler(async (req, res) => {
-    const rawIssue = get(`
+  fuelRepo.requireFuelAccess({ sections: 'fuel', level: 'view', caps: ['fuel.view', 'fuel.console.view', 'fuel.issue'] }),
+  fuelRepo.read(async (req, res, repo) => {
+    const rawIssue = (await repo.get(`
       SELECT fi.*, t.name AS tank_name, sp.name AS source_project_name,
              COALESCE(tp.name, p.name) AS target_project_name,
              a.code AS asset_master_code, a.ec_code AS asset_ec_code, a.registration AS asset_registration,
@@ -100,20 +113,20 @@ router.get(
         LEFT JOIN users u ON u.id = fi.issued_by
         LEFT JOIN users vu ON vu.id = fi.voided_by
        WHERE fi.id = ?
-    `, req.params.id);
+    `, req.params.id));
 
     if (!rawIssue) return res.status(404).json({ error: 'Fuel issue not found' });
-    fuelScope.assertIssueInScope(req.user, rawIssue, 'view this fuel issue');
+    (await repo.fuelScope.assertIssueInScope(req.user, rawIssue, 'view this fuel issue'));
     const issue = attachVehicleLabels(rawIssue);
 
-    const corrections = all(`
+    const corrections = (await repo.all(`
       SELECT c.*, COALESCE(req.full_name, req.username) AS requester_name, COALESCE(app.full_name, app.username) AS approver_name
         FROM fuel_corrections c
         LEFT JOIN users req ON req.id = c.requested_by
         LEFT JOIN users app ON app.id = c.approved_by
        WHERE c.fuel_issue_id = ?
        ORDER BY c.requested_at DESC
-    `, req.params.id);
+    `, req.params.id));
 
     res.json({ issue, corrections });
   })
@@ -122,47 +135,46 @@ router.get(
 router.post(
   '/issues',
   requireAuth,
-  fuelScope.requireFuelAccess({ sections: 'fuel', level: 'add', caps: ['fuel.issue'] }),
-  chainPipeline.idempotencyGuard('fuel_issue_create'),
-  asyncHandler(async (req, res) => {
+  fuelRepo.requireFuelAccess({ sections: 'fuel', level: 'add', caps: ['fuel.issue'] }),
+  fuelRepo.write('post:/issues', async (req, res, repo, notify) => {
     const actorId = req.user ? req.user.id : 1;
     const isAdmin = req.user && (req.user.roles || []).includes('admin');
-    const scope = fuelScope.getFuelScope(req.user);
+    const scope = (await repo.fuelScope.getFuelScope(req.user));
 
     const effReqId = req.body.fuelRequestId || req.body.requestId || null;
-    const linkedReq = effReqId ? get('SELECT * FROM fuel_requests WHERE id = ?', String(effReqId)) : null;
+    const linkedReq = effReqId ? (await repo.get('SELECT * FROM fuel_requests WHERE id = ?', String(effReqId))) : null;
     if (linkedReq && scope.scoped) {
-      fuelScope.assertRequestInScope(req.user, linkedReq, 'dispense fuel for this request');
+      (await repo.fuelScope.assertRequestInScope(req.user, linkedReq, 'dispense fuel for this request'));
     }
 
     const targetTankId = req.body.sourceTankId !== undefined
       ? req.body.sourceTankId
       : (linkedReq && linkedReq.source_mode === 'TANK' ? linkedReq.target_tank_id : (scope.scoped ? scope.tankId : null));
     if (scope.scoped) {
-      fuelScope.assertTankInScope(req.user, targetTankId, 'issue fuel from this tank');
+      (await repo.fuelScope.assertTankInScope(req.user, targetTankId, 'issue fuel from this tank'));
     }
 
     // Enforce Meter Guard unless explicitly faulty or overridden by user with reason
     const bodyFaulty = !!(req.body.meterFaulty || req.body.meter_faulty);
     if (!bodyFaulty && req.body.meterReading && !req.body.ignoreMeterWarning) {
-      const check = v2Engine.checkMeterReading({
+      const check = (await repo.v2Engine.checkMeterReading({
         assetCode: req.body.assetCode || req.body.vehicleRef,
         meterReading: req.body.meterReading,
         issueDate: req.body.issueDate,
-      });
+      }));
       if (!check.ok) {
         return res.status(400).json({ error: check.warning, meterGuardFailed: true, previous: check.previous });
       }
     }
 
-    const issue = fuelIssue.recordIssue({
+    const issue = (await repo.fuelIssue.recordIssue({
       ...req.body,
       sourceTankId: targetTankId,
       allowSiteTransfer: isAdmin || hasCap(req.user, 'fuel.transfer'),
-    }, actorId);
+    }, actorId));
 
     try {
-      audit.record({
+      (await repo.audit({
         userId: actorId,
         entity: 'fuel_issue',
         entityId: null,
@@ -176,14 +188,14 @@ router.post(
           fuelPriceCents: issue.fuel_price_cents,
           totalCostCents: issue.total_cost_cents,
         },
-      });
+      }));
     } catch (_) {}
 
     res.status(201).json(issue);
     try {
-      emitter.emit('fuel_issue_updated', { action: 'created', id: issue.id, tankId: targetTankId });
+      notify(() => emitter.emit('fuel_issue_updated', { action: 'created', id: issue.id, tankId: targetTankId }));
       if (issue.fuel_request_id) {
-        emitter.emit('fuel_request_updated', { action: 'fulfilled', id: issue.fuel_request_id, status: 'FULFILLED', targetTankId });
+        notify(() => emitter.emit('fuel_request_updated', { action: 'fulfilled', id: issue.fuel_request_id, status: 'FULFILLED', targetTankId }));
       }
     } catch (_) {}
   })
@@ -192,36 +204,36 @@ router.post(
 router.post(
   '/issues/:id/void',
   requireAuth,
-  fuelScope.requireFuelAccess({ sections: 'fuel', level: 'edit', caps: ['fuel.void'] }),
-  asyncHandler(async (req, res) => {
+  fuelRepo.requireFuelAccess({ sections: 'fuel', level: 'edit', caps: ['fuel.void'] }),
+  fuelRepo.write('post:/issues/:id/void', async (req, res, repo, notify) => {
     const { reason } = req.body;
     if (!reason || !String(reason).trim()) {
       return res.status(400).json({ error: 'A valid documented reason is required to void this issue' });
     }
 
-    const existing = get('SELECT * FROM fuel_issues WHERE id = ?', String(req.params.id));
+    const existing = (await repo.get('SELECT * FROM fuel_issues WHERE id = ?', String(req.params.id)));
     if (!existing) return res.status(404).json({ error: 'Fuel issue not found' });
-    fuelScope.assertIssueInScope(req.user, existing, 'void this fuel issue');
+    (await repo.fuelScope.assertIssueInScope(req.user, existing, 'void this fuel issue'));
 
     const actorId = req.user ? req.user.id : 1;
-    const result = fuelIssue.voidIssue(req.params.id, String(reason).trim(), actorId);
+    const result = (await repo.fuelIssue.voidIssue(req.params.id, String(reason).trim(), actorId));
 
     try {
-      audit.record({
+      (await repo.audit({
         userId: actorId,
         entity: 'fuel_issue',
         entityId: null,
         action: 'fuel.issue.voided',
         after: { issueId: req.params.id },
         reason: String(reason).trim(),
-      });
+      }));
     } catch (_) {}
 
     res.json(result);
     try {
-      emitter.emit('fuel_issue_updated', { action: 'voided', id: req.params.id });
+      notify(() => emitter.emit('fuel_issue_updated', { action: 'voided', id: req.params.id }));
       if (existing.fuel_request_id) {
-        emitter.emit('fuel_request_updated', { action: 'reopened', id: existing.fuel_request_id, status: 'APPROVED' });
+        notify(() => emitter.emit('fuel_request_updated', { action: 'reopened', id: existing.fuel_request_id, status: 'APPROVED' }));
       }
     } catch (_) {}
   })
@@ -234,22 +246,22 @@ router.post(
 router.get(
   '/corrections',
   requireAuth,
-  fuelScope.requireFuelAccess({
+  fuelRepo.requireFuelAccess({
     sections: 'fuel',
     level: 'view',
     caps: ['fuel.view', 'fuel.console.view', 'fuel.correction.request', 'fuel.approve_correction'],
   }),
-  asyncHandler(async (req, res) => {
-    const scope = fuelScope.getFuelScope(req.user);
+  fuelRepo.read(async (req, res, repo) => {
+    const scope = (await repo.fuelScope.getFuelScope(req.user));
     const { status, site, search } = req.query;
-    const result = v2Engine.listCorrections({
+    const result = (await repo.v2Engine.listCorrections({
       status,
       site: scope.scoped ? 'ALL' : site,
       search,
       allowedTankIds: scope.scoped ? scope.allowedTankIds : null,
       scopedProjectId: scope.scoped ? scope.projectId : null,
       requestedBy: scope.scoped && req.user ? req.user.id : null,
-    });
+    }));
     res.json(result);
   })
 );
@@ -257,26 +269,25 @@ router.get(
 router.post(
   '/corrections',
   requireAuth,
-  fuelScope.requireFuelAccess({ sections: 'fuel', level: 'add', caps: ['fuel.correction.request', 'fuel.issue', 'fuel.correct'] }),
-  chainPipeline.idempotencyGuard('fuel_correction_create'),
-  asyncHandler(async (req, res) => {
+  fuelRepo.requireFuelAccess({ sections: 'fuel', level: 'add', caps: ['fuel.correction.request', 'fuel.issue', 'fuel.correct'] }),
+  fuelRepo.write('post:/corrections', async (req, res, repo, notify) => {
     const actorId = req.user ? req.user.id : 1;
     const isAdmin = req.user && (req.user.roles || []).includes('admin');
     const issueId = req.body && req.body.fuelIssueId;
     if (issueId) {
-      const issue = get('SELECT * FROM fuel_issues WHERE id = ?', String(issueId));
+      const issue = (await repo.get('SELECT * FROM fuel_issues WHERE id = ?', String(issueId)));
       if (issue) {
-        fuelScope.assertIssueInScope(req.user, issue, 'request a change on this fuel issue');
+        (await repo.fuelScope.assertIssueInScope(req.user, issue, 'request a change on this fuel issue'));
       }
     }
 
-    const created = v2Engine.createCorrection({
+    const created = (await repo.v2Engine.createCorrection({
       ...req.body,
       autoApprove: isAdmin && !!req.body.autoApprove,
-    }, actorId);
+    }, actorId));
 
     try {
-      audit.record({
+      (await repo.audit({
         userId: actorId,
         entity: 'fuel_correction',
         entityId: null,
@@ -286,14 +297,14 @@ router.post(
           fuelIssueId: created.fuel_issue_id,
           type: created.correction_type,
         },
-      });
+      }));
     } catch (_) {}
 
     res.status(201).json(created);
     if (created && created.status === 'APPROVED') {
       try {
-        emitter.emit('fuel_issue_updated', { action: 'corrected', id: created.fuel_issue_id });
-        emitter.emit('fuel_request_updated', { action: 'corrected', id: created.fuel_issue_id });
+        notify(() => emitter.emit('fuel_issue_updated', { action: 'corrected', id: created.fuel_issue_id }));
+        notify(() => emitter.emit('fuel_request_updated', { action: 'corrected', id: created.fuel_issue_id }));
       } catch (_) {}
     }
   })
@@ -302,12 +313,11 @@ router.post(
 router.post(
   '/corrections/:id/review',
   requireAuth,
-  fuelScope.requireFuelAccess({ sections: 'fuel', level: 'edit', caps: ['fuel.approve_correction', 'fuel.correct'] }),
-  chainPipeline.idempotencyGuard('fuel_correction_review'),
-  asyncHandler(async (req, res) => {
+  fuelRepo.requireFuelAccess({ sections: 'fuel', level: 'edit', caps: ['fuel.approve_correction', 'fuel.correct'] }),
+  fuelRepo.write('post:/corrections/:id/review', async (req, res, repo, notify) => {
     const actorId = req.user ? req.user.id : 1;
     const isAdmin = req.user && (req.user.roles || []).includes('admin');
-    const corr = get('SELECT * FROM fuel_corrections WHERE id = ?', String(req.params.id));
+    const corr = (await repo.get('SELECT * FROM fuel_corrections WHERE id = ?', String(req.params.id)));
     if (!corr) return res.status(404).json({ error: 'Correction record not found' });
     if (!isAdmin && Number(corr.requested_by) === Number(actorId)) {
       return res.status(403).json({
@@ -315,13 +325,13 @@ router.post(
       });
     }
 
-    const updated = v2Engine.reviewCorrection(req.params.id, {
+    const updated = (await repo.v2Engine.reviewCorrection(req.params.id, {
       action: req.body.action,
       reviewNote: req.body.reviewNote || req.body.review_note,
-    }, actorId);
+    }, actorId));
 
     try {
-      audit.record({
+      (await repo.audit({
         userId: actorId,
         entity: 'fuel_correction',
         entityId: null,
@@ -330,14 +340,14 @@ router.post(
           correctionId: req.params.id,
           status: updated.status,
         },
-      });
+      }));
     } catch (_) {}
 
     res.json(updated);
     if (updated && updated.status === 'APPROVED') {
       try {
-        emitter.emit('fuel_issue_updated', { action: 'corrected', id: updated.fuel_issue_id });
-        emitter.emit('fuel_request_updated', { action: 'corrected', id: updated.fuel_issue_id });
+        notify(() => emitter.emit('fuel_issue_updated', { action: 'corrected', id: updated.fuel_issue_id }));
+        notify(() => emitter.emit('fuel_request_updated', { action: 'corrected', id: updated.fuel_issue_id }));
       } catch (_) {}
     }
   })
@@ -350,33 +360,33 @@ router.post(
 router.get(
   '/transport-bootstrap',
   requireAuth,
-  fuelScope.requireFuelAccess({
+  fuelRepo.requireFuelAccess({
     sections: ['fuel_transport', 'fuel'],
     level: 'view',
     caps: ['fuel.transport.view', 'fuel.transport.request', 'fuel.view', 'fuel.console.view'],
   }),
-  asyncHandler(async (req, res) => {
-    const scope = fuelScope.getFuelScope(req.user);
-    const rawTanks = all(`
+  fuelRepo.read(async (req, res, repo) => {
+    const scope = (await repo.fuelScope.getFuelScope(req.user));
+    const rawTanks = (await repo.all(`
       SELECT t.id, t.code, t.name, t.tank_type, t.fuel_type, t.capacity_litres, t.current_litres,
              t.project_id, p.name AS project_name, p.code AS project_code
         FROM fuel_tanks t
         LEFT JOIN projects p ON p.id = t.project_id
-       WHERE t.active = 1
+       WHERE t.active = TRUE
        ORDER BY t.name ASC
-    `);
-    const rawProjects = all('SELECT id, code, name, location FROM projects WHERE COALESCE(active, 1) = 1 ORDER BY name ASC');
+    `));
+    const rawProjects = (await repo.all('SELECT id, code, name, location FROM projects WHERE COALESCE(active, 1) = 1 ORDER BY name ASC'));
 
     const tanks = (scope.scoped
       ? rawTanks.filter((t) => scope.allowedTankIds && scope.allowedTankIds.includes(String(t.id)))
       : rawTanks
-    ).map((t) => fuelScope.maskTankForUser(t, scope));
+    ).map((t) => repo.fuelScope.maskTankForUser(t, scope));
 
     const projects = scope.scoped
       ? (scope.projectId != null ? rawProjects.filter((p) => Number(p.id) === Number(scope.projectId)) : [])
       : rawProjects;
 
-    const rawVehicles = all(`
+    const rawVehicles = (await repo.all(`
       SELECT a.id, COALESCE(a.code, a.ec_code) AS code, a.ec_code, a.registration, a.category, a.type,
              a.current_hours, a.current_project_id, COALESCE(p.name, 'Central') AS current_site
         FROM assets a
@@ -384,7 +394,7 @@ router.get(
        WHERE a.status != 'DISPOSED'
        ORDER BY a.code ASC
        LIMIT 3000
-    `);
+    `));
     const vehicles = rawVehicles.map((v) => {
       const id = resolveVehicleIdentity(v);
       return {
@@ -402,13 +412,13 @@ router.get(
 router.get(
   '/requests/pending-counts',
   requireAuth,
-  fuelScope.requireFuelAccess({
+  fuelRepo.requireFuelAccess({
     sections: ['fuel_transport', 'fuel'],
     level: 'view',
     caps: ['fuel.transport.view', 'fuel.transport.request', 'fuel.view', 'fuel.console.view', 'fuel.issue'],
   }),
-  asyncHandler(async (req, res) => {
-    const scope = fuelScope.getFuelScope(req.user);
+  fuelRepo.read(async (req, res, repo) => {
+    const scope = (await repo.fuelScope.getFuelScope(req.user));
     let condSql = '';
     const params = [];
     if (scope.scoped) {
@@ -427,14 +437,14 @@ router.get(
         return res.json({ pendingTransport: 0, pendingOverNorm: 0, approvedPump: 0 });
       }
     }
-    const row = get(`
+    const row = (await repo.get(`
       SELECT
-        SUM(CASE WHEN status = 'PENDING' THEN 1 ELSE 0 END) AS pendingTransport,
+        SUM(CASE WHEN status = 'PENDING' THEN 1 ELSE 0 END) AS "pendingTransport",
         SUM(CASE WHEN status = 'PENDING' AND COALESCE(exceeds_norm, 0) = 1 THEN 1 ELSE 0 END) AS pendingOverNorm,
         SUM(CASE WHEN status = 'APPROVED' THEN 1 ELSE 0 END) AS approvedPump
       FROM fuel_requests
       WHERE 1 = 1 ${condSql}
-    `, ...params) || {};
+    `, ...params)) || {};
     res.json({
       pendingTransport: Number(row.pendingTransport || 0),
       pendingOverNorm: Number(row.pendingOverNorm || 0),
@@ -446,25 +456,25 @@ router.get(
 router.get(
   '/recommend-calc',
   requireAuth,
-  fuelScope.requireFuelAccess({
+  fuelRepo.requireFuelAccess({
     sections: ['fuel_transport', 'fuel'],
     level: 'view',
     caps: ['fuel.transport.view', 'fuel.transport.request', 'fuel.view'],
   }),
-  asyncHandler(async (req, res) => {
+  fuelRepo.read(async (req, res, repo) => {
     const rawReqDate = req.query.requestDate || req.query.request_date;
     const calcIssueDate = req.query.issueDate
       || (rawReqDate && /^\d{4}-\d{2}-\d{2}$/.test(String(rawReqDate).trim())
         ? `${String(rawReqDate).trim()} 23:59:59`
         : rawReqDate);
-    const result = transportRequests.calculateRecommendedFuel({
+    const result = (await repo.transportRequests.calculateRecommendedFuel({
       assetCode: req.query.assetCode || req.query.vehicleCode,
       assetId: req.query.assetId,
       meterReading: req.query.meterReading,
       prevMeterReading: req.query.prevMeterReading,
       approxKm: req.query.approxKm,
       issueDate: calcIssueDate,
-    });
+    }));
     res.json(result);
   })
 );
@@ -472,15 +482,15 @@ router.get(
 router.get(
   '/requests',
   requireAuth,
-  fuelScope.requireFuelAccess({
+  fuelRepo.requireFuelAccess({
     sections: ['fuel_transport', 'fuel'],
     level: 'view',
     caps: ['fuel.transport.view', 'fuel.transport.request', 'fuel.view', 'fuel.console.view', 'fuel.issue'],
   }),
-  asyncHandler(async (req, res) => {
-    const scope = fuelScope.getFuelScope(req.user);
+  fuelRepo.read(async (req, res, repo) => {
+    const scope = (await repo.fuelScope.getFuelScope(req.user));
     const { status, projectId, tankId, assetCode, search, queueOnly, limit } = req.query;
-    const rows = transportRequests.listTransportRequests({
+    const rows = (await repo.transportRequests.listTransportRequests({
       status: status || 'ALL',
       projectId: scope.scoped ? null : projectId,
       tankId: scope.scoped ? null : tankId,
@@ -490,7 +500,7 @@ router.get(
       search,
       queueOnly: queueOnly === '1' || queueOnly === 'true',
       limit,
-    });
+    }));
     res.json({ requests: rows });
   })
 );
@@ -498,13 +508,13 @@ router.get(
 router.post(
   '/requests',
   requireAuth,
-  fuelScope.requireFuelAccess({
+  fuelRepo.requireFuelAccess({
     sections: ['fuel_transport', 'fuel'],
     level: 'add',
     caps: ['fuel.transport.request', 'fuel.request'],
   }),
-  asyncHandler(async (req, res) => {
-    const scope = fuelScope.getFuelScope(req.user);
+  fuelRepo.write('post:/requests', async (req, res, repo, notify) => {
+    const scope = (await repo.fuelScope.getFuelScope(req.user));
     const body = { ...(req.body || {}) };
     const sourceMode = String(body.sourceMode || body.source_mode || 'TANK').toUpperCase() === 'STATION'
       ? 'STATION'
@@ -518,20 +528,20 @@ router.post(
       }
       if (sourceMode === 'TANK') {
         const reqTankId = body.targetTankId || body.tankId || body.sourceTankId || scope.tankId;
-        fuelScope.assertTankInScope(req.user, reqTankId, 'raise a fuel request for this tank');
+        (await repo.fuelScope.assertTankInScope(req.user, reqTankId, 'raise a fuel request for this tank'));
         body.targetTankId = reqTankId;
       }
       if (body.projectId != null && body.projectId !== '') {
-        fuelScope.assertProjectInScope(req.user, body.projectId, 'raise a fuel request for this site');
+        (await repo.fuelScope.assertProjectInScope(req.user, body.projectId, 'raise a fuel request for this site'));
       } else if (scope.projectId != null) {
         body.projectId = scope.projectId;
       }
     }
 
-    const created = transportRequests.createTransportRequest(body, req.user);
+    const created = (await repo.transportRequests.createTransportRequest(body, req.user));
     res.status(201).json(created);
     try {
-      emitter.emit('fuel_request_updated', {
+      notify(() => emitter.emit('fuel_request_updated', {
         action: 'created',
         id: created.id,
         requestNo: created.request_no,
@@ -540,7 +550,7 @@ router.post(
         projectId: created.project_id,
         targetTankId: created.target_tank_id,
         requestedChannel: created.requested_channel,
-      });
+      }));
     } catch (_) {}
   })
 );
@@ -548,36 +558,36 @@ router.post(
 router.post(
   '/requests/:id/review',
   requireAuth,
-  fuelScope.requireFuelAccess({
+  fuelRepo.requireFuelAccess({
     sections: ['fuel_transport', 'fuel'],
     level: 'edit',
     caps: ['fuel.approve_request', 'fuel.approve_site_request', 'fuel.approve'],
   }),
-  asyncHandler(async (req, res) => {
+  fuelRepo.write('post:/requests/:id/review', async (req, res, repo, notify) => {
     const { action, sourceTankId, targetTankId, dispenseNow, litres, meterReading, pumpLocation, issueDate } = req.body;
-    const fr = get('SELECT * FROM fuel_requests WHERE id = ?', req.params.id);
+    const fr = (await repo.get('SELECT * FROM fuel_requests WHERE id = ?', req.params.id));
     if (!fr) return res.status(404).json({ error: 'Fuel request not found' });
 
-    const scope = fuelScope.getFuelScope(req.user);
+    const scope = (await repo.fuelScope.getFuelScope(req.user));
     if (scope.scoped) {
-      fuelScope.assertRequestInScope(req.user, fr, 'review this fuel request');
+      (await repo.fuelScope.assertRequestInScope(req.user, fr, 'review this fuel request'));
     }
 
     const actorId = req.user ? req.user.id : 1;
     const isAdmin = req.user && (req.user.roles || []).includes('admin');
     const isApprove = String(action || '').toUpperCase().startsWith('APPROV');
 
-    const updatedReq = transportRequests.reviewTransportRequest(fr.id, req.body, req.user);
+    const updatedReq = (await repo.transportRequests.reviewTransportRequest(fr.id, req.body, req.user));
     if (!isApprove) {
       res.json(updatedReq);
       try {
-        emitter.emit('fuel_request_updated', {
+        notify(() => emitter.emit('fuel_request_updated', {
           action: 'rejected',
           id: fr.id,
           status: updatedReq.status,
           projectId: updatedReq.project_id,
           targetTankId: updatedReq.target_tank_id,
-        });
+        }));
       } catch (_) {}
       return;
     }
@@ -593,9 +603,9 @@ router.post(
       }
       const effTankId = sourceTankId || targetTankId || (updatedReq.source_mode === 'TANK' ? updatedReq.target_tank_id : null);
       if (scope.scoped) {
-        fuelScope.assertTankInScope(req.user, effTankId, 'dispense fuel from this tank');
+        (await repo.fuelScope.assertTankInScope(req.user, effTankId, 'dispense fuel from this tank'));
       }
-      issued = fuelIssue.recordIssue({
+      issued = (await repo.fuelIssue.recordIssue({
         fuelRequestId: updatedReq.id,
         assetCode: updatedReq.asset_code,
         litres: qty,
@@ -611,20 +621,20 @@ router.post(
         pumpLocation: pumpLocation || null,
         issueDate: issueDate || null,
         allowSiteTransfer: isAdmin || hasCap(req.user, 'fuel.transfer'),
-      }, actorId);
+      }, actorId));
     }
 
-    const finalReq = transportRequests.getRequestById(fr.id);
+    const finalReq = (await repo.transportRequests.getRequestById(fr.id));
     res.json({ request: finalReq, issued });
     try {
-      emitter.emit('fuel_request_updated', {
+      notify(() => emitter.emit('fuel_request_updated', {
         action: issued ? 'fulfilled' : 'approved',
         id: fr.id,
         status: finalReq.status,
         projectId: finalReq.project_id,
         targetTankId: finalReq.target_tank_id,
-      });
-      if (issued) emitter.emit('fuel_issue_updated', { action: 'created', id: issued.id, tankId: issued.source_tank_id });
+      }));
+      if (issued) notify(() => emitter.emit('fuel_issue_updated', { action: 'created', id: issued.id, tankId: issued.source_tank_id }));
     } catch (_) {}
   })
 );
@@ -632,16 +642,16 @@ router.post(
 router.post(
   '/requests/:id/issue',
   requireAuth,
-  fuelScope.requireFuelAccess({ sections: 'fuel', level: 'add', caps: ['fuel.issue'] }),
-  asyncHandler(async (req, res) => {
+  fuelRepo.requireFuelAccess({ sections: 'fuel', level: 'add', caps: ['fuel.issue'] }),
+  fuelRepo.write('post:/requests/:id/issue', async (req, res, repo, notify) => {
     const actorId = req.user ? req.user.id : 1;
     const isAdmin = req.user && (req.user.roles || []).includes('admin');
-    const scope = fuelScope.getFuelScope(req.user);
-    const fr = get('SELECT * FROM fuel_requests WHERE id = ?', req.params.id);
+    const scope = (await repo.fuelScope.getFuelScope(req.user));
+    const fr = (await repo.get('SELECT * FROM fuel_requests WHERE id = ?', req.params.id));
     if (!fr) return res.status(404).json({ error: 'Fuel request not found' });
 
     if (scope.scoped) {
-      fuelScope.assertRequestInScope(req.user, fr, 'dispense fuel for this request');
+      (await repo.fuelScope.assertRequestInScope(req.user, fr, 'dispense fuel for this request'));
     }
 
     const body = req.body || {};
@@ -649,7 +659,7 @@ router.post(
       ? body.sourceTankId
       : (fr.source_mode === 'TANK' ? fr.target_tank_id : null);
     if (scope.scoped && (fr.source_mode === 'TANK' || scope.isPumpOnly || effTankId)) {
-      fuelScope.assertTankInScope(req.user, effTankId, 'dispense fuel from this tank');
+      (await repo.fuelScope.assertTankInScope(req.user, effTankId, 'dispense fuel from this tank'));
     }
 
     const qty = Number(body.litres != null ? body.litres : (!fr.is_full_tank ? (fr.approved_litres || fr.requested_litres) : 0));
@@ -675,17 +685,17 @@ router.post(
       : null;
 
     if (!effFaulty && meterVal && !body.ignoreMeterWarning) {
-      const check = v2Engine.checkMeterReading({
+      const check = (await repo.v2Engine.checkMeterReading({
         assetCode: fr.asset_code,
         meterReading: meterVal,
         issueDate: body.issueDate,
-      });
+      }));
       if (!check.ok) {
         return res.status(400).json({ error: check.warning, meterGuardFailed: true, previous: check.previous });
       }
     }
 
-    const issue = fuelIssue.recordIssue({
+    const issue = (await repo.fuelIssue.recordIssue({
       ...body,
       fuelRequestId: fr.id,
       assetCode: fr.asset_code,
@@ -700,25 +710,25 @@ router.post(
       driverName: body.driverName || fr.driver_name || null,
       stationName: body.stationName || fr.station_name || null,
       allowSiteTransfer: isAdmin || hasCap(req.user, 'fuel.transfer'),
-    }, actorId);
+    }, actorId));
 
     try {
-      audit.record({
+      (await repo.audit({
         userId: actorId,
         entity: 'fuel_issue',
         entityId: issue.id,
         action: 'fuel.request.fulfilled',
         after: { requestId: fr.id, requestNo: fr.request_no, issueNo: issue.issue_no, litres: issue.litres, crossCheckStatus: issue.cross_check_status },
-      });
+      }));
     } catch (_) {}
 
     res.status(201).json({
       issue,
-      request: transportRequests.getRequestById(fr.id),
+      request: (await repo.transportRequests.getRequestById(fr.id)),
     });
     try {
-      emitter.emit('fuel_request_updated', { action: 'fulfilled', id: fr.id, status: 'FULFILLED', targetTankId: effTankId, projectId: fr.project_id });
-      emitter.emit('fuel_issue_updated', { action: 'created', id: issue.id, tankId: effTankId });
+      notify(() => emitter.emit('fuel_request_updated', { action: 'fulfilled', id: fr.id, status: 'FULFILLED', targetTankId: effTankId, projectId: fr.project_id }));
+      notify(() => emitter.emit('fuel_issue_updated', { action: 'created', id: issue.id, tankId: effTankId }));
     } catch (_) {}
   })
 );
@@ -726,15 +736,15 @@ router.post(
 router.post(
   '/requests/:id/cancel',
   requireAuth,
-  fuelScope.requireFuelAccess({
+  fuelRepo.requireFuelAccess({
     sections: ['fuel_transport', 'fuel'],
     level: 'edit',
     caps: ['fuel.transport.request', 'fuel.request', 'fuel.approve_request', 'fuel.approve_site_request'],
   }),
-  asyncHandler(async (req, res) => {
-    const fr = get('SELECT * FROM fuel_requests WHERE id = ?', req.params.id);
+  fuelRepo.write('post:/requests/:id/cancel', async (req, res, repo, notify) => {
+    const fr = (await repo.get('SELECT * FROM fuel_requests WHERE id = ?', req.params.id));
     if (!fr) return res.status(404).json({ error: 'Fuel request not found' });
-    fuelScope.assertRequestInScope(req.user, fr, 'cancel this fuel request');
+    (await repo.fuelScope.assertRequestInScope(req.user, fr, 'cancel this fuel request'));
 
     if (fr.status === 'FULFILLED') {
       return res.status(409).json({ error: 'Cannot cancel a request that has already been fulfilled; void the linked issue instead.' });
@@ -743,18 +753,18 @@ router.post(
       return res.status(409).json({ error: `Cannot cancel request in status '${fr.status}'` });
     }
     const actorId = req.user ? req.user.id : 1;
-    run(`
+    (await repo.run(`
       UPDATE fuel_requests
          SET status = 'CANCELLED', rejection_reason = COALESCE(?, rejection_reason, 'Cancelled')
        WHERE id = ?
-    `, req.body && req.body.reason ? String(req.body.reason) : 'Cancelled', fr.id);
+    `, req.body && req.body.reason ? String(req.body.reason) : 'Cancelled', fr.id));
     try {
-      audit.record({ userId: actorId, entity: 'fuel_request', entityId: fr.id, action: 'fuel.request.cancelled', reason: (req.body && req.body.reason) || 'Cancelled' });
+      (await repo.audit({ userId: actorId, entity: 'fuel_request', entityId: fr.id, action: 'fuel.request.cancelled', reason: (req.body && req.body.reason) || 'Cancelled' }));
     } catch (_) {}
-    const cancelled = transportRequests.getRequestById(fr.id);
+    const cancelled = (await repo.transportRequests.getRequestById(fr.id));
     res.json(cancelled);
     try {
-      emitter.emit('fuel_request_updated', { action: 'cancelled', id: fr.id, status: 'CANCELLED', projectId: fr.project_id, targetTankId: fr.target_tank_id });
+      notify(() => emitter.emit('fuel_request_updated', { action: 'cancelled', id: fr.id, status: 'CANCELLED', projectId: fr.project_id, targetTankId: fr.target_tank_id }));
     } catch (_) {}
   })
 );
@@ -762,20 +772,20 @@ router.post(
 router.get(
   '/cross-check',
   requireAuth,
-  fuelScope.requireFuelAccess({
+  fuelRepo.requireFuelAccess({
     sections: ['fuel_transport', 'fuel_reports'],
     level: 'view',
     caps: ['fuel.transport.crosscheck', 'fuel.reports.view'],
   }),
-  asyncHandler(async (req, res) => {
-    const scope = fuelScope.getFuelScope(req.user);
-    const report = transportRequests.getCrossCheckReport({
+  fuelRepo.read(async (req, res, repo) => {
+    const scope = (await repo.fuelScope.getFuelScope(req.user));
+    const report = (await repo.transportRequests.getCrossCheckReport({
       ...req.query,
       projectId: scope.scoped ? null : req.query.projectId,
       tankId: scope.scoped ? null : req.query.tankId,
       allowedTankIds: scope.scoped ? scope.allowedTankIds : null,
       scopedProjectId: scope.scoped ? scope.projectId : null,
-    });
+    }));
     res.json(report);
   })
 );
@@ -783,21 +793,21 @@ router.get(
 router.get(
   '/cross-check.xlsx',
   requireAuth,
-  fuelScope.requireFuelAccess({
+  fuelRepo.requireFuelAccess({
     sections: ['fuel_transport', 'fuel_reports'],
     level: 'view',
     caps: ['fuel.transport.crosscheck', 'fuel.reports.view'],
   }),
-  asyncHandler(async (req, res) => {
-    const scope = fuelScope.getFuelScope(req.user);
-    const report = transportRequests.getCrossCheckReport({
+  fuelRepo.read(async (req, res, repo) => {
+    const scope = (await repo.fuelScope.getFuelScope(req.user));
+    const report = (await repo.transportRequests.getCrossCheckReport({
       ...req.query,
       projectId: scope.scoped ? null : req.query.projectId,
       tankId: scope.scoped ? null : req.query.tankId,
       allowedTankIds: scope.scoped ? scope.allowedTankIds : null,
       scopedProjectId: scope.scoped ? scope.projectId : null,
       limit: 1000,
-    });
+    }));
     const buf = await transportRequests.buildCrossCheckWorkbook(report);
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
     res.setHeader('Content-Disposition', 'attachment; filename="transport-fuel-crosscheck.xlsx"');
@@ -808,21 +818,21 @@ router.get(
 router.get(
   '/cross-check/print.html',
   requireAuth,
-  fuelScope.requireFuelAccess({
+  fuelRepo.requireFuelAccess({
     sections: ['fuel_transport', 'fuel_reports'],
     level: 'view',
     caps: ['fuel.transport.crosscheck', 'fuel.reports.view'],
   }),
-  asyncHandler(async (req, res) => {
-    const scope = fuelScope.getFuelScope(req.user);
-    const report = transportRequests.getCrossCheckReport({
+  fuelRepo.read(async (req, res, repo) => {
+    const scope = (await repo.fuelScope.getFuelScope(req.user));
+    const report = (await repo.transportRequests.getCrossCheckReport({
       ...req.query,
       projectId: scope.scoped ? null : req.query.projectId,
       tankId: scope.scoped ? null : req.query.tankId,
       allowedTankIds: scope.scoped ? scope.allowedTankIds : null,
       scopedProjectId: scope.scoped ? scope.projectId : null,
       limit: 1000,
-    });
+    }));
     const html = transportRequests.buildCrossCheckPrintHtml(report, req.query || {});
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     res.send(html);
@@ -836,13 +846,13 @@ router.get(
 router.get(
   '/site-console',
   requireAuth,
-  fuelScope.requireFuelAccess({
+  fuelRepo.requireFuelAccess({
     sections: ['fuel', 'fuel_tanks'],
     level: 'view',
     caps: ['fuel.console.view', 'fuel.issue', 'fuel.tanks.refill', 'fuel.view'],
   }),
-  asyncHandler(async (req, res) => {
-    const data = v2Engine.getSiteConsoleData(req.user, req.query);
+  fuelRepo.read(async (req, res, repo) => {
+    const data = (await repo.v2Engine.getSiteConsoleData(req.user, req.query));
     res.json(data);
   })
 );
@@ -850,23 +860,23 @@ router.get(
 router.post(
   '/site-console/issue',
   requireAuth,
-  fuelScope.requireFuelAccess({ sections: 'fuel', level: 'add', caps: ['fuel.issue'] }),
-  asyncHandler(async (req, res) => {
+  fuelRepo.requireFuelAccess({ sections: 'fuel', level: 'add', caps: ['fuel.issue'] }),
+  fuelRepo.write('post:/site-console/issue', async (req, res, repo, notify) => {
     const actorId = req.user ? req.user.id : 1;
     const isAdmin = req.user && (req.user.roles || []).includes('admin');
-    const scope = fuelScope.getFuelScope(req.user);
+    const scope = (await repo.fuelScope.getFuelScope(req.user));
 
     const effReqId = req.body.fuelRequestId || req.body.requestId || null;
-    const linkedReq = effReqId ? get('SELECT * FROM fuel_requests WHERE id = ?', String(effReqId)) : null;
+    const linkedReq = effReqId ? (await repo.get('SELECT * FROM fuel_requests WHERE id = ?', String(effReqId))) : null;
     if (linkedReq && scope.scoped) {
-      fuelScope.assertRequestInScope(req.user, linkedReq, 'dispense fuel for this request');
+      (await repo.fuelScope.assertRequestInScope(req.user, linkedReq, 'dispense fuel for this request'));
     }
 
     const targetTankId = req.body.sourceTankId !== undefined
       ? req.body.sourceTankId
       : (linkedReq && linkedReq.source_mode === 'TANK' ? linkedReq.target_tank_id : (scope.scoped ? scope.tankId : null));
     if (scope.scoped) {
-      fuelScope.assertTankInScope(req.user, targetTankId, 'issue fuel from this tank');
+      (await repo.fuelScope.assertTankInScope(req.user, targetTankId, 'issue fuel from this tank'));
     }
 
     // 14-day backdate guard for non-admin Site Pump Operators (ported from Fuel-System-V2)
@@ -878,16 +888,16 @@ router.post(
       }
     }
 
-    const issue = fuelIssue.recordIssue({
+    const issue = (await repo.fuelIssue.recordIssue({
       ...req.body,
       sourceTankId: targetTankId,
       allowSiteTransfer: isAdmin || hasCap(req.user, 'fuel.transfer'),
-    }, actorId);
+    }, actorId));
     res.status(201).json(issue);
     try {
-      emitter.emit('fuel_issue_updated', { action: 'created', id: issue.id, tankId: targetTankId });
+      notify(() => emitter.emit('fuel_issue_updated', { action: 'created', id: issue.id, tankId: targetTankId }));
       if (issue.fuel_request_id) {
-        emitter.emit('fuel_request_updated', { action: 'fulfilled', id: issue.fuel_request_id, status: 'FULFILLED', targetTankId });
+        notify(() => emitter.emit('fuel_request_updated', { action: 'fulfilled', id: issue.fuel_request_id, status: 'FULFILLED', targetTankId }));
       }
     } catch (_) {}
   })
@@ -896,18 +906,18 @@ router.post(
 router.post(
   '/site-console/refuel',
   requireAuth,
-  fuelScope.requireFuelAccess({
+  fuelRepo.requireFuelAccess({
     sections: ['fuel_tanks', 'fuel'],
     level: 'add',
     caps: ['fuel.tanks.refill'],
   }),
-  asyncHandler(async (req, res) => {
+  fuelRepo.write('post:/site-console/refuel', async (req, res, repo) => {
     const actorId = req.user ? req.user.id : 1;
-    const scope = fuelScope.getFuelScope(req.user);
+    const scope = (await repo.fuelScope.getFuelScope(req.user));
     const body = req.body || {};
     const tankId = body.tankId || (scope.scoped ? scope.tankId : null);
     if (scope.scoped) {
-      fuelScope.assertTankInScope(req.user, tankId, 'add received fuel delivery to this tank');
+      (await repo.fuelScope.assertTankInScope(req.user, tankId, 'add received fuel delivery to this tank'));
     }
 
     const litres = Number(body.litres != null ? body.litres : body.litresDelivered);
@@ -915,12 +925,12 @@ router.post(
     const delDate = body.deliveryDate || new Date().toISOString().slice(0, 10);
     const unitCents = body.pricePerLitreCents
       ? Math.round(Number(body.pricePerLitreCents))
-      : fuelIssue.getCurrentPrice(fuelType, delDate);
+      : (await repo.fuelIssue.getCurrentPrice(fuelType, delDate));
     const costCents = body.costCents != null
       ? Number(body.costCents)
       : Math.round((litres || 0) * unitCents);
 
-    const result = fuelStock.recordBulkDelivery({
+    const result = (await repo.fuelStock.recordBulkDelivery({
       tankId,
       litres,
       fuelType,
@@ -930,7 +940,7 @@ router.post(
       deliveryDate: delDate,
       note: body.note || `Refuel @ Rs ${(unitCents / 100).toFixed(2)}/L`,
       receivedBy: actorId,
-    });
+    }));
     if (scope.hideStock) {
       res.status(201).json({ ...result, new_balance: null, hide_stock: true });
     } else {
@@ -946,28 +956,28 @@ router.post(
 router.get(
   '/tank-transfers/bootstrap',
   requireAuth,
-  fuelScope.requireFuelAccess({
+  fuelRepo.requireFuelAccess({
     sections: ['fuel_transport', 'fuel', 'fuel_tanks'],
     level: 'view',
     caps: ['fuel.transport.view', 'fuel.transport.request', 'fuel.view', 'fuel.console.view', 'fuel.tanks.view', 'fuel.transfer'],
   }),
-  asyncHandler(async (req, res) => {
-    const scope = fuelScope.getFuelScope(req.user);
-    const rawTanks = all(`
+  fuelRepo.read(async (req, res, repo) => {
+    const scope = (await repo.fuelScope.getFuelScope(req.user));
+    const rawTanks = (await repo.all(`
       SELECT t.id, t.code, t.name, t.tank_type, t.fuel_type, t.capacity_litres, t.current_litres,
              t.project_id, p.name AS project_name, p.code AS project_code
         FROM fuel_tanks t
         LEFT JOIN projects p ON p.id = t.project_id
-       WHERE t.active = 1
+       WHERE t.active = TRUE
        ORDER BY t.name ASC
-    `);
-    const sourceTanks = rawTanks.map((t) => fuelScope.maskTankForUser(t, scope));
+    `));
+    const sourceTanks = rawTanks.map((t) => repo.fuelScope.maskTankForUser(t, scope));
     const destTanks = (scope.scoped
       ? rawTanks.filter((t) => scope.allowedTankIds && scope.allowedTankIds.includes(String(t.id)))
       : rawTanks
-    ).map((t) => fuelScope.maskTankForUser(t, scope));
+    ).map((t) => repo.fuelScope.maskTankForUser(t, scope));
 
-    const rawBowsers = all(`
+    const rawBowsers = (await repo.all(`
       SELECT a.id, COALESCE(a.code, a.ec_code) AS code, a.ec_code, a.registration, a.category, a.type,
              a.current_project_id, COALESCE(p.name, 'Central') AS current_site
         FROM assets a
@@ -983,7 +993,7 @@ router.get(
          )
        ORDER BY a.code ASC
        LIMIT 200
-    `);
+    `));
     const bowsers = rawBowsers.map((v) => {
       const id = resolveVehicleIdentity(v);
       return {
@@ -1001,16 +1011,16 @@ router.get(
 router.get(
   '/tank-transfers',
   requireAuth,
-  fuelScope.requireFuelAccess({
+  fuelRepo.requireFuelAccess({
     sections: ['fuel_transport', 'fuel', 'fuel_tanks'],
     level: 'view',
     caps: ['fuel.transport.view', 'fuel.transport.request', 'fuel.view', 'fuel.console.view', 'fuel.tanks.view', 'fuel.transfer'],
   }),
-  asyncHandler(async (req, res) => {
-    const scope = fuelScope.getFuelScope(req.user);
+  fuelRepo.read(async (req, res, repo) => {
+    const scope = (await repo.fuelScope.getFuelScope(req.user));
     const allowedTankIds = scope.scoped ? (scope.allowedTankIds || []) : null;
     const scopedProjectId = scope.scoped ? scope.projectId : null;
-    const transfers = tankTransfers.listTransfers({
+    const transfers = (await repo.tankTransfers.listTransfers({
       status: req.query.status || 'ALL',
       sourceTankId: req.query.sourceTankId || null,
       destTankId: req.query.destTankId || null,
@@ -1021,8 +1031,8 @@ router.get(
       search: req.query.search || null,
       limit: req.query.limit ? Number(req.query.limit) : 200,
       hideStock: scope.hideStock,
-    });
-    const summary = tankTransfers.getTransferSummary({ allowedTankIds, scopedProjectId });
+    }));
+    const summary = (await repo.tankTransfers.getTransferSummary({ allowedTankIds, scopedProjectId }));
     res.json({ transfers, summary, fuelScope: scope });
   })
 );
@@ -1031,22 +1041,21 @@ router.post(
   '/tank-transfers',
   requireAuth,
   transferCreateValidation,
-  fuelScope.requireFuelAccess({
+  fuelRepo.requireFuelAccess({
     sections: ['fuel_transport', 'fuel', 'fuel_tanks'],
     level: 'add',
     caps: ['fuel.transport.request', 'fuel.request', 'fuel.transfer', 'fuel.tanks.refill', 'fuel.issue'],
   }),
-  chainPipeline.idempotencyGuard('fuel_transfer_create'),
-  asyncHandler(async (req, res) => {
-    const created = tankTransfers.createTransferRequest(req.body || {}, req.user);
-    emitter.emit('fuel_tank_transfer_updated', {
+  fuelRepo.write('post:/tank-transfers', async (req, res, repo, notify) => {
+    const created = (await repo.tankTransfers.createTransferRequest(req.body || {}, req.user));
+    notify(() => emitter.emit('fuel_tank_transfer_updated', {
       action: 'created',
       transferId: created.id,
       transferNo: created.transfer_no,
       status: created.status,
       sourceTankId: created.source_tank_id,
       destTankId: created.dest_tank_id,
-    });
+    }));
     res.status(201).json(created);
   })
 );
@@ -1054,22 +1063,21 @@ router.post(
 router.post(
   '/tank-transfers/:id/review',
   requireAuth,
-  fuelScope.requireFuelAccess({
+  fuelRepo.requireFuelAccess({
     sections: ['fuel_transport', 'fuel', 'fuel_tanks'],
     level: 'edit',
     caps: ['fuel.approve_request', 'fuel.approve', 'fuel.tanks.manage', 'fuel.transfer'],
   }),
-  chainPipeline.idempotencyGuard('fuel_transfer_review'),
-  asyncHandler(async (req, res) => {
-    const updated = tankTransfers.reviewTransferRequest(req.params.id, req.body || {}, req.user);
-    emitter.emit('fuel_tank_transfer_updated', {
+  fuelRepo.write('post:/tank-transfers/:id/review', async (req, res, repo, notify) => {
+    const updated = (await repo.tankTransfers.reviewTransferRequest(req.params.id, req.body || {}, req.user));
+    notify(() => emitter.emit('fuel_tank_transfer_updated', {
       action: 'reviewed',
       transferId: updated.id,
       transferNo: updated.transfer_no,
       status: updated.status,
       sourceTankId: updated.source_tank_id,
       destTankId: updated.dest_tank_id,
-    });
+    }));
     res.json(updated);
   })
 );
@@ -1077,27 +1085,26 @@ router.post(
 router.post(
   '/tank-transfers/:id/dispatch',
   requireAuth,
-  fuelScope.requireFuelAccess({
+  fuelRepo.requireFuelAccess({
     sections: ['fuel', 'fuel_tanks', 'fuel_transport'],
     level: 'add',
     caps: ['fuel.issue', 'fuel.transfer', 'fuel.tanks.refill', 'fuel.tanks.manage'],
   }),
-  chainPipeline.idempotencyGuard('fuel_transfer_dispatch'),
-  asyncHandler(async (req, res) => {
-    const updated = tankTransfers.dispatchTransfer(req.params.id, req.body || {}, req.user);
-    emitter.emit('fuel_tank_transfer_updated', {
+  fuelRepo.write('post:/tank-transfers/:id/dispatch', async (req, res, repo, notify) => {
+    const updated = (await repo.tankTransfers.dispatchTransfer(req.params.id, req.body || {}, req.user));
+    notify(() => emitter.emit('fuel_tank_transfer_updated', {
       action: 'dispatched',
       transferId: updated.id,
       transferNo: updated.transfer_no,
       status: updated.status,
       sourceTankId: updated.source_tank_id,
       destTankId: updated.dest_tank_id,
-    });
-    emitter.emit('fuel_stock_updated', {
+    }));
+    notify(() => emitter.emit('fuel_stock_updated', {
       tankId: updated.source_tank_id,
       reason: 'tank_transfer_dispatch',
       transferNo: updated.transfer_no,
-    });
+    }));
     res.json(updated);
   })
 );
@@ -1105,27 +1112,26 @@ router.post(
 router.post(
   '/tank-transfers/:id/receive',
   requireAuth,
-  fuelScope.requireFuelAccess({
+  fuelRepo.requireFuelAccess({
     sections: ['fuel', 'fuel_tanks', 'fuel_transport'],
     level: 'add',
     caps: ['fuel.tanks.refill', 'fuel.issue', 'fuel.transfer', 'fuel.tanks.manage'],
   }),
-  chainPipeline.idempotencyGuard('fuel_transfer_receive'),
-  asyncHandler(async (req, res) => {
-    const updated = tankTransfers.receiveTransfer(req.params.id, req.body || {}, req.user);
-    emitter.emit('fuel_tank_transfer_updated', {
+  fuelRepo.write('post:/tank-transfers/:id/receive', async (req, res, repo, notify) => {
+    const updated = (await repo.tankTransfers.receiveTransfer(req.params.id, req.body || {}, req.user));
+    notify(() => emitter.emit('fuel_tank_transfer_updated', {
       action: 'received',
       transferId: updated.id,
       transferNo: updated.transfer_no,
       status: updated.status,
       sourceTankId: updated.source_tank_id,
       destTankId: updated.dest_tank_id,
-    });
-    emitter.emit('fuel_stock_updated', {
+    }));
+    notify(() => emitter.emit('fuel_stock_updated', {
       tankId: updated.dest_tank_id,
       reason: 'tank_transfer_receive',
       transferNo: updated.transfer_no,
-    });
+    }));
     res.json(updated);
   })
 );
@@ -1133,28 +1139,27 @@ router.post(
 router.post(
   '/tank-transfers/:id/cancel',
   requireAuth,
-  fuelScope.requireFuelAccess({
+  fuelRepo.requireFuelAccess({
     sections: ['fuel_transport', 'fuel', 'fuel_tanks'],
     level: 'add',
     caps: ['fuel.transport.request', 'fuel.request', 'fuel.approve_request', 'fuel.approve', 'fuel.transfer', 'fuel.void', 'fuel.issue', 'fuel.tanks.refill'],
   }),
-  chainPipeline.idempotencyGuard('fuel_transfer_cancel'),
-  asyncHandler(async (req, res) => {
-    const updated = tankTransfers.cancelTransfer(req.params.id, req.body || {}, req.user);
-    emitter.emit('fuel_tank_transfer_updated', {
+  fuelRepo.write('post:/tank-transfers/:id/cancel', async (req, res, repo, notify) => {
+    const updated = (await repo.tankTransfers.cancelTransfer(req.params.id, req.body || {}, req.user));
+    notify(() => emitter.emit('fuel_tank_transfer_updated', {
       action: 'cancelled',
       transferId: updated.id,
       transferNo: updated.transfer_no,
       status: updated.status,
       sourceTankId: updated.source_tank_id,
       destTankId: updated.dest_tank_id,
-    });
+    }));
     if (updated.restored_stock_litres) {
-      emitter.emit('fuel_stock_updated', {
+      notify(() => emitter.emit('fuel_stock_updated', {
         tankId: updated.source_tank_id,
         reason: 'tank_transfer_cancelled',
         transferNo: updated.transfer_no,
-      });
+      }));
     }
     res.json(updated);
   })
@@ -1163,9 +1168,9 @@ router.post(
 router.get(
   '/sites-overview',
   requireAuth,
-  fuelScope.requireFuelAccess({ sections: 'fuel_reports', level: 'view', caps: ['fuel.reports.view', 'fuel.all_sites'] }),
-  asyncHandler(async (req, res) => {
-    const data = v2Engine.getSitesOverview({ month: req.query.month });
+  fuelRepo.requireFuelAccess({ sections: 'fuel_reports', level: 'view', caps: ['fuel.reports.view', 'fuel.all_sites'] }),
+  fuelRepo.read(async (req, res, repo) => {
+    const data = (await repo.v2Engine.getSitesOverview({ month: req.query.month }));
     res.json(data);
   })
 );
@@ -1173,9 +1178,9 @@ router.get(
 router.get(
   '/sites-overview/:projectId',
   requireAuth,
-  fuelScope.requireFuelAccess({ sections: 'fuel_reports', level: 'view', caps: ['fuel.reports.view', 'fuel.all_sites'] }),
-  asyncHandler(async (req, res) => {
-    const data = v2Engine.getSiteMonthlySheet(req.params.projectId, req.query.month);
+  fuelRepo.requireFuelAccess({ sections: 'fuel_reports', level: 'view', caps: ['fuel.reports.view', 'fuel.all_sites'] }),
+  fuelRepo.read(async (req, res, repo) => {
+    const data = (await repo.v2Engine.getSiteMonthlySheet(req.params.projectId, req.query.month));
     res.json(data);
   })
 );
@@ -1183,12 +1188,12 @@ router.get(
 router.get(
   '/budgets',
   requireAuth,
-  fuelScope.requireFuelAccess({
+  fuelRepo.requireFuelAccess({
     sections: ['fuel_reports', 'fuel_prices', 'fuel_tanks'],
     level: 'view',
     caps: ['fuel.reports.view', 'fuel.prices.view', 'fuel.prices.manage', 'fuel.tanks.manage', 'fuel.tanks.view'],
   }),
-  asyncHandler(async (req, res) => {
+  fuelRepo.read(async (req, res, repo) => {
     const targetMonth = /^\d{4}-\d{2}$/.test(String(req.query.month || '')) ? String(req.query.month) : currentMonthStr();
     const [yr, mo] = targetMonth.split('-').map(Number);
 
@@ -1202,21 +1207,21 @@ router.get(
     const prevList = [prev1, prev2, prev3];
     const allWindow = [...prevList, targetMonth];
 
-    const warnRow = get("SELECT value FROM settings WHERE key = 'fuel.budget_warn_pct'");
+    const warnRow = (await repo.get("SELECT value FROM settings WHERE key = 'fuel.budget_warn_pct'"));
     const warnPct = warnRow && Number.isFinite(Number(warnRow.value)) ? Number(warnRow.value) : 85;
 
-    const usageRows = all(
+    const usageRows = (await repo.all(
       `SELECT COALESCE(fi.target_project_id, fi.project_id, t.project_id, 0) AS project_id,
-              substr(fi.issue_date, 1, 7) AS ym,
+              substr(CAST(fi.issue_date AS TEXT), 1, 7) AS ym,
               ROUND(SUM(fi.litres), 1) AS litres,
               ROUND(SUM(COALESCE(fi.total_cost_cents, fi.cost_cents, fi.total_price * 100, 0)) / 100.0, 2) AS cost_lkr
          FROM fuel_issues fi
          LEFT JOIN fuel_tanks t ON t.id = COALESCE(fi.source_tank_id, fi.bulk_tank_id)
-        WHERE fi.is_voided = 0
-          AND substr(fi.issue_date, 1, 7) IN (?, ?, ?, ?)
-        GROUP BY COALESCE(fi.target_project_id, fi.project_id, t.project_id, 0), substr(fi.issue_date, 1, 7)`,
+        WHERE fi.is_voided = FALSE
+          AND substr(CAST(fi.issue_date AS TEXT), 1, 7) IN (?, ?, ?, ?)
+        GROUP BY COALESCE(fi.target_project_id, fi.project_id, t.project_id, 0), substr(CAST(fi.issue_date AS TEXT), 1, 7)`,
       ...allWindow
-    );
+    ));
 
     const usageMap = new Map();
     const activeUsagePids = new Set();
@@ -1237,8 +1242,8 @@ router.get(
       }
     }
 
-    const projects = all('SELECT id, code, name, active FROM projects ORDER BY active DESC, name ASC');
-    const budgets = all('SELECT * FROM site_fuel_budgets WHERE year = ? AND month = ?', yr, mo);
+    const projects = (await repo.all('SELECT id, code, name, active FROM projects ORDER BY active DESC, name ASC'));
+    const budgets = (await repo.all('SELECT * FROM site_fuel_budgets WHERE year = ? AND month = ?', yr, mo));
     const budgetMap = new Map(budgets.map((b) => [Number(b.project_id), b]));
 
     const items = [];
@@ -1294,22 +1299,22 @@ router.get(
 router.post(
   '/budgets',
   requireAuth,
-  fuelScope.requireFuelAccess({
+  fuelRepo.requireFuelAccess({
     sections: ['fuel_prices', 'fuel_tanks'],
     level: 'edit',
     caps: ['fuel.prices.manage', 'fuel.tanks.manage'],
   }),
-  asyncHandler(async (req, res) => {
+  fuelRepo.write('post:/budgets', async (req, res, repo) => {
     const { projectId, year, month, budgetLitres, budgetAmountCents, note } = req.body;
     if (projectId == null || !year || !month) {
       return res.status(400).json({ error: 'projectId, year, and month are required' });
     }
     const actorId = req.user ? req.user.id : 1;
     const litres = budgetLitres != null ? Number(budgetLitres) : null;
-    const activeDieselCents = fuelIssue.getCurrentPrice('AUTO_DIESEL');
+    const activeDieselCents = (await repo.fuelIssue.getCurrentPrice('AUTO_DIESEL'));
     const cents = budgetAmountCents != null ? Number(budgetAmountCents) : (litres ? Math.round(litres * activeDieselCents) : null);
 
-    run(`
+    (await repo.run(`
       INSERT INTO site_fuel_budgets (project_id, year, month, budget_litres, budget_amount_cents, note, created_by, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'))
       ON CONFLICT(project_id, year, month) DO UPDATE SET
@@ -1317,7 +1322,7 @@ router.post(
         budget_amount_cents = excluded.budget_amount_cents,
         note = excluded.note,
         updated_at = datetime('now')
-    `, Number(projectId), Number(year), Number(month), litres, cents, note || null, actorId);
+    `, Number(projectId), Number(year), Number(month), litres, cents, note || null, actorId));
 
     res.json({ ok: true, projectId, year, month, budgetLitres: litres });
   })
@@ -1326,12 +1331,12 @@ router.post(
 router.post(
   '/budgets/bulk',
   requireAuth,
-  fuelScope.requireFuelAccess({
+  fuelRepo.requireFuelAccess({
     sections: ['fuel_prices', 'fuel_tanks'],
     level: 'edit',
     caps: ['fuel.prices.manage', 'fuel.tanks.manage'],
   }),
-  asyncHandler(async (req, res) => {
+  fuelRepo.write('post:/budgets/bulk', async (req, res, repo) => {
     const body = req.body || {};
     let yr = Number(body.year);
     let mo = Number(body.month);
@@ -1345,7 +1350,7 @@ router.post(
     }
 
     const actorId = req.user ? req.user.id : 1;
-    const activeDieselCents = fuelIssue.getCurrentPrice('AUTO_DIESEL');
+    const activeDieselCents = (await repo.fuelIssue.getCurrentPrice('AUTO_DIESEL'));
     let savedCount = 0;
 
     if (body.copyFromMonth) {
@@ -1353,15 +1358,15 @@ router.post(
         return res.status(400).json({ error: 'copyFromMonth must be YYYY-MM' });
       }
       const [srcYr, srcMo] = String(body.copyFromMonth).split('-').map(Number);
-      const srcRows = all(
+      const srcRows = (await repo.all(
         'SELECT * FROM site_fuel_budgets WHERE year = ? AND month = ? AND budget_litres IS NOT NULL AND budget_litres > 0',
         srcYr, srcMo
-      );
-      tx(() => {
+      ));
+      (await repo.tx(async () => {
         for (const r of srcRows) {
           const litres = Number(r.budget_litres);
           const cents = Math.round(litres * activeDieselCents);
-          run(`
+          (await repo.run(`
             INSERT INTO site_fuel_budgets (project_id, year, month, budget_litres, budget_amount_cents, note, created_by, updated_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'))
             ON CONFLICT(project_id, year, month) DO UPDATE SET
@@ -1369,10 +1374,10 @@ router.post(
               budget_amount_cents = excluded.budget_amount_cents,
               note = excluded.note,
               updated_at = datetime('now')
-          `, r.project_id, yr, mo, litres, cents, r.note || `Copied from ${body.copyFromMonth}`, actorId);
+          `, r.project_id, yr, mo, litres, cents, r.note || `Copied from ${body.copyFromMonth}`, actorId));
           savedCount += 1;
         }
-      });
+      }));
     } else {
       const items = Array.isArray(body.items) ? body.items : null;
       if (!items || !items.length) {
@@ -1381,13 +1386,13 @@ router.post(
       if (items.length > 200) {
         return res.status(400).json({ error: 'Cannot save more than 200 site budgets at once' });
       }
-      tx(() => {
+      (await repo.tx(async () => {
         for (const it of items) {
           const pid = Number(it && (it.projectId != null ? it.projectId : it.project_id));
           if (!pid) continue;
           const rawVal = it.budgetLitres !== undefined ? it.budgetLitres : it.budget_litres;
           if (rawVal === null || rawVal === '' || rawVal === undefined) {
-            run('DELETE FROM site_fuel_budgets WHERE project_id = ? AND year = ? AND month = ?', pid, yr, mo);
+            (await repo.run('DELETE FROM site_fuel_budgets WHERE project_id = ? AND year = ? AND month = ?', pid, yr, mo));
             continue;
           }
           const litres = Number(rawVal);
@@ -1397,7 +1402,7 @@ router.post(
             throw err;
           }
           const cents = Math.round(litres * activeDieselCents);
-          run(`
+          (await repo.run(`
             INSERT INTO site_fuel_budgets (project_id, year, month, budget_litres, budget_amount_cents, note, created_by, updated_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'))
             ON CONFLICT(project_id, year, month) DO UPDATE SET
@@ -1405,20 +1410,20 @@ router.post(
               budget_amount_cents = excluded.budget_amount_cents,
               note = excluded.note,
               updated_at = datetime('now')
-          `, pid, yr, mo, litres, cents, it.note || null, actorId);
+          `, pid, yr, mo, litres, cents, it.note || null, actorId));
           savedCount += 1;
         }
-      });
+      }));
     }
 
     try {
-      audit.record({
+      (await repo.audit({
         userId: actorId,
         entity: 'site_fuel_budget',
         entityId: null,
         action: 'bulk_save',
         after: { year: yr, month: mo, saved_count: savedCount, copyFromMonth: body.copyFromMonth || null },
-      });
+      }));
     } catch (_) {}
 
     res.json({ ok: true, year: yr, month: mo, saved_count: savedCount });
@@ -1432,14 +1437,14 @@ router.post(
 router.get(
   '/fleet-directory',
   requireAuth,
-  fuelScope.requireFuelAccess({
+  fuelRepo.requireFuelAccess({
     sections: ['fuel_reports', 'fuel_transport'],
     level: 'view',
     caps: ['fuel.reports.view', 'fuel.transport.view', 'fuel.all_sites'],
   }),
-  asyncHandler(async (req, res) => {
+  fuelRepo.read(async (req, res, repo) => {
     const { search = '', category = '', site = '' } = req.query;
-    const rows = all(`
+    const rows = (await repo.all(`
       SELECT a.id, COALESCE(a.code, a.ec_code) AS code, a.ec_code, a.registration, a.category, a.type, a.status,
              a.current_hours, COALESCE(p.name, 'Central') AS current_site,
              r.fuel_cons_econ, r.fuel_cons_typ, r.fuel_cons_heavy, r.fuel_cons_basis,
@@ -1460,12 +1465,12 @@ router.get(
                  MAX(issue_date) AS last_issue_date,
                  MAX(meter_reading) AS max_meter
             FROM fuel_issues
-           WHERE is_voided = 0 AND asset_id IS NOT NULL
+           WHERE is_voided = FALSE AND asset_id IS NOT NULL
            GROUP BY asset_id
         ) f ON f.asset_id = a.id
        WHERE a.status != 'DISPOSED'
        ORDER BY COALESCE(f.total_litres, 0) DESC, a.code ASC
-    `).map((v) => {
+    `)).map((v) => {
       const id = resolveVehicleIdentity(v);
       return {
         ...v,
@@ -1500,16 +1505,16 @@ router.get(
 router.get(
   ['/vehicle-profile', '/vehicle-profile/:code'],
   requireAuth,
-  fuelScope.requireFuelAccess({
+  fuelRepo.requireFuelAccess({
     sections: ['fuel_reports', 'fuel_transport'],
     level: 'view',
     caps: ['fuel.reports.view', 'fuel.transport.view', 'fuel.all_sites'],
   }),
-  asyncHandler(async (req, res) => {
+  fuelRepo.read(async (req, res, repo) => {
     const code = req.params.code || req.query.code || req.query.asset_id;
     if (!code) return res.status(400).json({ error: 'Vehicle code or asset_id is required' });
 
-    const profile = v2Engine.getVehicle360Profile(code);
+    const profile = await repo.v2Engine.getVehicle360Profile(code);
     if (!profile) return res.status(404).json({ error: `Vehicle not found: ${code}` });
 
     res.json(profile);
@@ -1523,10 +1528,10 @@ router.get(
 router.get(
   '/analytics/consumption',
   requireAuth,
-  fuelScope.requireFuelAccess({ sections: 'fuel_reports', level: 'view', caps: ['fuel.reports.view'] }),
-  asyncHandler(async (req, res) => {
+  fuelRepo.requireFuelAccess({ sections: 'fuel_reports', level: 'view', caps: ['fuel.reports.view'] }),
+  fuelRepo.read(async (req, res, repo) => {
     const { fromDate, toDate, projectId, month } = req.query;
-    const data = v2Engine.getConsumptionAnalytics({ fromDate, toDate, projectId, month });
+    const data = (await repo.v2Engine.getConsumptionAnalytics({ fromDate, toDate, projectId, month }));
     res.json(data);
   })
 );
@@ -1538,19 +1543,19 @@ router.get(
 router.get(
   '/service-planner',
   requireAuth,
-  fuelScope.requireFuelAccess({
+  fuelRepo.requireFuelAccess({
     sections: ['fuel_reports', 'service_plan', 'services'],
     level: 'view',
     caps: ['fuel.reports.view', 'services.view', 'service_plan.view'],
   }),
-  asyncHandler(async (req, res) => {
+  fuelRepo.read(async (req, res, repo) => {
     const { status, q, search, projectId, month } = req.query;
     const servicePlanEngine = require('../lib/service_plan_engine');
     const plan = servicePlanEngine.buildAdvancedServicePlan({
       month,
       includeOk: true,
       includeLongOverdue: true,
-      site: projectId ? (get('SELECT name FROM projects WHERE id = ?', projectId)?.name || '') : '',
+      site: projectId ? ((await repo.get('SELECT name FROM projects WHERE id = ?', projectId))?.name || '') : '',
       search: q || search || '',
     });
 
@@ -1626,33 +1631,34 @@ router.get(
   })
 );
 
-router.post('/service-planner/quick-log', requireAuth, requireCap('services.create', 'service_plan.manage'), asyncHandler(async (req, res) => {
+router.post('/service-planner/quick-log', requireAuth, requireCap('services.create', 'service_plan.manage'),
+  fuelRepo.write('post:/service-planner/quick-log', async (req, res, repo) => {
   const { assetCode, serviceDate, meterAtService, serviceType, jobNo, costLkr, note } = req.body;
   if (!assetCode || !serviceDate) {
     return res.status(400).json({ error: 'Vehicle code and service date are required' });
   }
-  const asset = v2Engine.resolveVehicle(assetCode);
+  const asset = (await repo.v2Engine.resolveVehicle(assetCode));
   if (!asset) return res.status(404).json({ error: `Vehicle not found: ${assetCode}` });
 
-  const meterType = v2Engine.inferMeterType(asset, null);
+  const meterType = repo.v2Engine.inferMeterType(asset, null);
   const interval = meterType === 'KM' ? 5000 : 500;
   const meterVal = meterAtService ? Number(meterAtService) : (asset.current_hours || 0);
   const nextDue = meterVal > 0 ? meterVal + interval : null;
   const actorId = req.user ? req.user.id : 1;
 
-  run(`
+  (await repo.run(`
     INSERT INTO service_jobs (
       vehicle_label, asset_id, service_date, service_type, meter_reading, next_service_meter,
       job_no, grand_total, repair_details, created_at
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
   `, asset.code || asset.ec_code, asset.id, serviceDate, serviceType || (meterType === 'KM' ? '5000KM Service' : '500HR Service'),
-     meterVal || null, nextDue, jobNo || null, costLkr ? Number(costLkr) : 0, note || null);
+     meterVal || null, nextDue, jobNo || null, costLkr ? Number(costLkr) : 0, note || null));
 
   if (meterVal > 0) {
-    run(`
+    (await repo.run(`
       UPDATE assets SET current_hours = CASE WHEN current_hours IS NULL OR current_hours < ? THEN ? ELSE current_hours END
        WHERE id = ?
-    `, meterVal, meterVal, asset.id);
+    `, meterVal, meterVal, asset.id));
   }
 
   res.status(201).json({ ok: true, code: asset.code || asset.ec_code, nextDue });
@@ -1665,9 +1671,9 @@ router.post('/service-planner/quick-log', requireAuth, requireCap('services.crea
 router.get(
   '/prices',
   requireAuth,
-  fuelScope.requireFuelAccess({ sections: 'fuel_prices', level: 'view', caps: ['fuel.prices.view', 'fuel.prices.manage'] }),
-  asyncHandler(async (req, res) => {
-    const rows = all(`
+  fuelRepo.requireFuelAccess({ sections: 'fuel_prices', level: 'view', caps: ['fuel.prices.view', 'fuel.prices.manage'] }),
+  fuelRepo.read(async (req, res, repo) => {
+    const rows = (await repo.all(`
       SELECT fp.*,
              COALESCE(
                u.full_name,
@@ -1681,25 +1687,25 @@ router.get(
         FROM fuel_prices fp
         LEFT JOIN users u ON u.id = fp.created_by
        ORDER BY fp.effective_date DESC, fp.id DESC, fp.fuel_type ASC
-    `);
-    const activePrices = fuelIssue.getActivePriceMap(req.query.date || null);
-    res.json({ prices: rows, activePrices, ceypetcoSync: ceypetcoSync.getSyncStatus() });
+    `));
+    const activePrices = (await repo.fuelIssue.getActivePriceMap(req.query.date || null));
+    res.json({ prices: rows, activePrices, ceypetcoSync: await repo.ceypetcoSync.getSyncStatus() });
   })
 );
 
 router.get(
   '/prices/lookup',
   requireAuth,
-  fuelScope.requireFuelAccess({
+  fuelRepo.requireFuelAccess({
     sections: ['fuel_prices', 'fuel', 'fuel_tanks'],
     level: 'view',
     caps: ['fuel.prices.view', 'fuel.prices.manage', 'fuel.issue', 'fuel.tanks.refill', 'fuel.view'],
   }),
-  asyncHandler(async (req, res) => {
+  fuelRepo.read(async (req, res, repo) => {
     const fuelType = req.query.fuelType || 'AUTO_DIESEL';
     const date = req.query.date || null;
-    const detail = fuelIssue.resolvePriceDetail(fuelType, date);
-    const activePrices = fuelIssue.getActivePriceMap(date);
+    const detail = (await repo.fuelIssue.resolvePriceDetail(fuelType, date));
+    const activePrices = (await repo.fuelIssue.getActivePriceMap(date));
     res.json({ ...detail, activePrices });
   })
 );
@@ -1707,8 +1713,8 @@ router.get(
 router.post(
   '/prices',
   requireAuth,
-  fuelScope.requireFuelAccess({ sections: 'fuel_prices', level: 'edit', caps: ['fuel.prices.manage'] }),
-  asyncHandler(async (req, res) => {
+  fuelRepo.requireFuelAccess({ sections: 'fuel_prices', level: 'edit', caps: ['fuel.prices.manage'] }),
+  fuelRepo.write('post:/prices', async (req, res, repo) => {
     const { fuelType, pricePerLitreCents, pricePerLitre, effectiveDate, notes, source } = req.body;
     const cents = pricePerLitreCents != null
       ? Math.round(Number(pricePerLitreCents))
@@ -1722,28 +1728,26 @@ router.post(
     const normDate = String(effectiveDate).trim().slice(0, 10);
     const actorId = req.user ? req.user.id : 1;
 
-    run(`
-      INSERT INTO fuel_prices (fuel_type, fuel_kind, price_per_litre_cents, price_per_litre, effective_date, notes, source, created_by, entered_by)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(fuel_type, effective_date) DO UPDATE SET
-        fuel_kind = excluded.fuel_kind,
-        price_per_litre_cents = excluded.price_per_litre_cents,
-        price_per_litre = excluded.price_per_litre,
-        notes = excluded.notes,
-        source = excluded.source,
-        created_by = excluded.created_by,
-        entered_by = excluded.entered_by
-    `, normType, normType, cents, cents / 100, normDate, notes || null, source || 'Manual Tariff Update', actorId, actorId);
+    const existing = await repo.get(`SELECT id FROM fuel_prices WHERE fuel_type = ? AND effective_date = ?
+      ORDER BY id DESC LIMIT 1`, normType, normDate);
+    const values = [normType, cents, cents / 100, notes || null, source || 'Manual Tariff Update', actorId, String(actorId)];
+    if (existing) {
+      await repo.run(`UPDATE fuel_prices SET fuel_kind = ?, price_per_litre_cents = ?, price_per_litre = ?,
+        notes = ?, source = ?, created_by = ?, entered_by = ? WHERE id = ?`, ...values, existing.id);
+    } else {
+      await repo.run(`INSERT INTO fuel_prices (fuel_kind, price_per_litre_cents, price_per_litre, notes, source,
+        created_by, entered_by, fuel_type, effective_date) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, ...values, normType, normDate);
+    }
 
     try {
-      audit.record({
+      (await repo.audit({
         userId: actorId,
         entity: 'fuel_price',
         entityId: null,
         action: 'fuel.price.updated',
         after: { fuelType: normType, cents, effectiveDate: normDate, notes: notes || null },
         reason: notes || `Updated ${normType} tariff effective ${normDate}`,
-      });
+      }));
     } catch (_) {}
 
     res.json({
@@ -1752,7 +1756,7 @@ router.post(
       pricePerLitreCents: cents,
       pricePerLitre: cents / 100,
       effectiveDate: normDate,
-      activePrices: fuelIssue.getActivePriceMap(),
+      activePrices: (await repo.fuelIssue.getActivePriceMap()),
     });
   })
 );
@@ -1760,23 +1764,23 @@ router.post(
 router.post(
   '/prices/sync',
   requireAuth,
-  fuelScope.requireFuelAccess({ sections: 'fuel_prices', level: 'edit', caps: ['fuel.prices.manage'] }),
-  asyncHandler(async (req, res) => {
+  fuelRepo.requireFuelAccess({ sections: 'fuel_prices', level: 'edit', caps: ['fuel.prices.manage'] }),
+  fuelRepo.write('post:/prices/sync', async (req, res, repo) => {
     try {
-      const result = await ceypetcoSync.syncCeypetcoPrices({
+      const result = await repo.ceypetcoSync.syncCeypetcoPrices({
         actorId: req.user ? req.user.id : null,
         trigger: 'manual',
       });
       res.json({
         success: true,
         ...result,
-        activePrices: fuelIssue.getActivePriceMap(),
-        ceypetcoSync: ceypetcoSync.getSyncStatus(),
+        activePrices: (await repo.fuelIssue.getActivePriceMap()),
+        ceypetcoSync: (await repo.ceypetcoSync.getSyncStatus()),
       });
     } catch (err) {
       res.status(502).json({
         error: (err && err.message) || 'Ceypetco sync failed',
-        ceypetcoSync: ceypetcoSync.getSyncStatus(),
+        ceypetcoSync: (await repo.ceypetcoSync.getSyncStatus()),
       });
     }
   })
@@ -1842,9 +1846,9 @@ router.post(
 router.get(
   '/stats',
   requireAuth,
-  fuelScope.requireFuelAccess({ sections: 'fuel', level: 'view', caps: ['fuel.view', 'fuel.console.view', 'fuel.reports.view'] }),
-  asyncHandler(async (req, res) => {
-    const scope = fuelScope.getFuelScope(req.user);
+  fuelRepo.requireFuelAccess({ sections: 'fuel', level: 'view', caps: ['fuel.view', 'fuel.console.view', 'fuel.reports.view'] }),
+  fuelRepo.read(async (req, res, repo) => {
+    const scope = (await repo.fuelScope.getFuelScope(req.user));
     const today = new Date().toISOString().slice(0, 10);
     const curMonthStart = today.slice(0, 7) + '-01';
 
@@ -1871,55 +1875,55 @@ router.get(
       }
     }
 
-    const todayStats = get(`
+    const todayStats = (await repo.get(`
       SELECT COUNT(*) AS issues_count, COALESCE(SUM(litres), 0) AS total_litres, COALESCE(SUM(COALESCE(total_cost_cents, cost_cents, 0)), 0) AS total_cost_cents
         FROM fuel_issues
-       WHERE is_voided = 0 AND issue_date >= ? ${issueScopeSql}
-    `, today, ...issueScopeParams);
+       WHERE is_voided = FALSE AND issue_date >= ? ${issueScopeSql}
+    `, today, ...issueScopeParams));
 
-    let monthStats = get(`
+    let monthStats = (await repo.get(`
       SELECT COUNT(*) AS issues_count, COALESCE(SUM(litres), 0) AS total_litres, COALESCE(SUM(COALESCE(total_cost_cents, cost_cents, 0)), 0) AS total_cost_cents
         FROM fuel_issues
-       WHERE is_voided = 0 AND issue_date >= ? ${issueScopeSql}
-    `, curMonthStart, ...issueScopeParams);
+       WHERE is_voided = FALSE AND issue_date >= ? ${issueScopeSql}
+    `, curMonthStart, ...issueScopeParams));
 
     if (!monthStats || !monthStats.issues_count) {
-      const latestYmRow = get(`
-        SELECT MAX(substr(issue_date, 1, 7)) AS ym
+      const latestYmRow = (await repo.get(`
+        SELECT MAX(substr(CAST(issue_date AS TEXT), 1, 7)) AS ym
           FROM fuel_issues
-         WHERE is_voided = 0 AND issue_date IS NOT NULL ${issueScopeSql}
-      `, ...issueScopeParams);
+         WHERE is_voided = FALSE AND issue_date IS NOT NULL ${issueScopeSql}
+      `, ...issueScopeParams));
       if (latestYmRow && latestYmRow.ym) {
-        monthStats = get(`
+        monthStats = (await repo.get(`
           SELECT COUNT(*) AS issues_count, COALESCE(SUM(litres), 0) AS total_litres, COALESCE(SUM(COALESCE(total_cost_cents, cost_cents, 0)), 0) AS total_cost_cents
             FROM fuel_issues
-           WHERE is_voided = 0 AND substr(issue_date, 1, 7) = ? ${issueScopeSql}
-        `, latestYmRow.ym, ...issueScopeParams);
+           WHERE is_voided = FALSE AND substr(CAST(issue_date AS TEXT), 1, 7) = ? ${issueScopeSql}
+        `, latestYmRow.ym, ...issueScopeParams));
       }
     }
 
-    const rawTankStats = get(`
+    const rawTankStats = (await repo.get(`
       SELECT COUNT(*) AS total_tanks, COALESCE(SUM(current_litres), 0) AS total_stock_litres, COALESCE(SUM(capacity_litres), 0) AS total_capacity_litres
         FROM fuel_tanks
-       WHERE active = 1 ${tankScopeSql}
-    `, ...tankScopeParams) || { total_tanks: 0, total_stock_litres: 0, total_capacity_litres: 0 };
+       WHERE active = TRUE ${tankScopeSql}
+    `, ...tankScopeParams)) || { total_tanks: 0, total_stock_litres: 0, total_capacity_litres: 0 };
 
     const tankStats = scope.hideStock
       ? { ...rawTankStats, total_stock_litres: null, hide_stock: true }
       : rawTankStats;
 
-    const pendingCorrections = (get("SELECT COUNT(*) AS n FROM fuel_corrections WHERE status = 'PENDING'") || {}).n || 0;
-    const pendingRequests = (get("SELECT COUNT(*) AS n FROM fuel_requests WHERE status = 'PENDING'") || {}).n || 0;
-    const activePrices = fuelIssue.getActivePriceMap();
+    const pendingCorrections = ((await repo.get("SELECT COUNT(*) AS n FROM fuel_corrections WHERE status = 'PENDING'")) || {}).n || 0;
+    const pendingRequests = ((await repo.get("SELECT COUNT(*) AS n FROM fuel_requests WHERE status = 'PENDING'")) || {}).n || 0;
+    const activePrices = (await repo.fuelIssue.getActivePriceMap());
 
     res.json({
       today: todayStats || { issues_count: 0, total_litres: 0, total_cost_cents: 0 },
       month: monthStats || { issues_count: 0, total_litres: 0, total_cost_cents: 0 },
       tanks: tankStats,
-      currentDieselCents: activePrices.AUTO_DIESEL ? activePrices.AUTO_DIESEL.pricePerLitreCents : fuelIssue.getCurrentPrice('AUTO_DIESEL'),
+      currentDieselCents: activePrices.AUTO_DIESEL ? activePrices.AUTO_DIESEL.pricePerLitreCents : (await repo.fuelIssue.getCurrentPrice('AUTO_DIESEL')),
       currentDieselEffectiveDate: activePrices.AUTO_DIESEL ? activePrices.AUTO_DIESEL.effectiveDate : null,
       activePrices,
-      ceypetcoSync: ceypetcoSync.getSyncStatus(),
+      ceypetcoSync: (await repo.ceypetcoSync.getSyncStatus()),
       pendingCorrections: scope.scoped ? 0 : pendingCorrections,
       pendingRequests: scope.scoped ? 0 : pendingRequests,
     });
@@ -1933,13 +1937,13 @@ router.get(
 router.get(
   '/reports',
   requireAuth,
-  fuelScope.requireFuelAccess({ sections: 'fuel_reports', level: 'view', caps: ['fuel.reports.view'] }),
-  asyncHandler(async (req, res) => {
+  fuelRepo.requireFuelAccess({ sections: 'fuel_reports', level: 'view', caps: ['fuel.reports.view'] }),
+  fuelRepo.read(async (req, res, repo) => {
     const month = req.query.month || currentMonthStr();
     const fromDate = month + '-01';
     const toDate = month + '-31 23:59:59';
 
-    const vehicleStats = all(`
+    const vehicleStats = (await repo.all(`
       SELECT fi.asset_id,
              COALESCE(a.code, fi.asset_code) AS asset_code,
              a.code AS asset_master_code,
@@ -1965,12 +1969,12 @@ router.get(
         FROM fuel_issues fi
         LEFT JOIN assets a ON a.id = fi.asset_id
         LEFT JOIN fleet_rental_rates r ON r.asset_id = fi.asset_id
-       WHERE fi.is_voided = 0 AND fi.issue_date BETWEEN ? AND ?
+       WHERE fi.is_voided = FALSE AND fi.issue_date BETWEEN ? AND ?
        GROUP BY fi.asset_id, COALESCE(a.code, fi.asset_code)
        ORDER BY total_litres DESC
-    `, fromDate, toDate).map(attachVehicleLabels);
+    `, fromDate, toDate)).map(attachVehicleLabels);
 
-    const siteStats = all(`
+    const siteStats = (await repo.all(`
       SELECT COALESCE(p.id, 0) AS project_id,
              COALESCE(p.name, 'Unallocated / Central Workshop') AS project_name,
              p.code AS project_code,
@@ -1981,10 +1985,10 @@ router.get(
         FROM fuel_issues fi
         LEFT JOIN fuel_tanks t ON t.id = COALESCE(fi.source_tank_id, fi.bulk_tank_id)
         LEFT JOIN projects p ON p.id = COALESCE(fi.target_project_id, fi.project_id, t.project_id)
-       WHERE fi.is_voided = 0 AND fi.issue_date BETWEEN ? AND ?
+       WHERE fi.is_voided = FALSE AND fi.issue_date BETWEEN ? AND ?
        GROUP BY COALESCE(p.id, 0), COALESCE(p.name, 'Unallocated / Central Workshop')
        ORDER BY total_litres DESC
-    `, fromDate, toDate);
+    `, fromDate, toDate));
 
     const totalLitres = vehicleStats.reduce((acc, r) => acc + (r.total_litres || 0), 0);
     const totalCost = vehicleStats.reduce((acc, r) => acc + (r.total_cost || 0), 0);
@@ -2006,18 +2010,18 @@ router.get(
 router.get(
   '/alerts',
   requireAuth,
-  fuelScope.requireFuelAccess({ sections: 'fuel_alerts', level: 'view', caps: ['fuel.alerts.view'] }),
-  asyncHandler(async (req, res) => {
+  fuelRepo.requireFuelAccess({ sections: 'fuel_alerts', level: 'view', caps: ['fuel.alerts.view'] }),
+  fuelRepo.read(async (req, res, repo) => {
     const alerts = [];
     const targetMonth = req.query.month || currentMonthStr();
 
     // Alert 1: Low Bulk Storage Tank Stock (< 15% capacity)
-    const lowTanks = all(`
+    const lowTanks = (await repo.all(`
       SELECT id, code, name, capacity_litres, current_litres,
              ROUND((current_litres * 100.0) / NULLIF(capacity_litres, 0), 1) AS stock_pct
         FROM fuel_tanks
-       WHERE active = 1 AND capacity_litres > 0 AND (current_litres * 1.0 / capacity_litres) < 0.15
-    `);
+       WHERE active = TRUE AND capacity_litres > 0 AND (current_litres * 1.0 / capacity_litres) < 0.15
+    `));
     for (const t of lowTanks) {
       alerts.push({
         category: 'TANK',
@@ -2029,17 +2033,17 @@ router.get(
     }
 
     // Alert 2: Tank Dip Discrepancies (> threshold variance, excluding reconciled & opening stock)
-    const dipThreshold = fuelStock.getDipVarianceThreshold();
-    const dipCols = all('PRAGMA table_info("fuel_tank_dips")').map((c) => c.name);
+    const dipThreshold = (await repo.fuelStock.getDipVarianceThreshold());
+    const dipCols = repo.client === 'postgres' ? ['reconciled', 'dip_type'] : (await repo.all('PRAGMA table_info("fuel_tank_dips")')).map((c) => c.name);
     const hasReconcileCols = dipCols.includes('reconciled') && dipCols.includes('dip_type');
-    const highVarDips = all(`
+    const highVarDips = (await repo.all(`
       SELECT td.*, t.code AS tank_code, t.name AS tank_name
         FROM fuel_tank_dips td
         JOIN fuel_tanks t ON t.id = td.tank_id
        WHERE ABS(td.variance_litres) > ?
          ${hasReconcileCols ? "AND COALESCE(td.reconciled, 0) = 0 AND COALESCE(td.dip_type, 'PHYSICAL_DIP') <> 'OPENING_STOCK'" : ''}
        ORDER BY td.dip_date DESC LIMIT 10
-    `, dipThreshold);
+    `, dipThreshold));
     for (const d of highVarDips) {
       alerts.push({
         category: 'INTEGRITY',
@@ -2052,13 +2056,13 @@ router.get(
     }
 
     // Alert 3: Pending Fuel Issue Corrections
-    const pendingCorr = all(`
+    const pendingCorr = (await repo.all(`
       SELECT c.*, COALESCE(u.full_name, u.username) AS requester_name
         FROM fuel_corrections c
         LEFT JOIN users u ON u.id = c.requested_by
        WHERE c.status = 'PENDING'
        ORDER BY c.requested_at DESC LIMIT 10
-    `);
+    `));
     for (const c of pendingCorr) {
       alerts.push({
         category: 'CORRECTION',
@@ -2070,14 +2074,14 @@ router.get(
     }
 
     // Alert 4: Vehicles drawing fuel with no meter movement in targetMonth
-    const noMeterVehicles = all(`
+    const noMeterVehicles = (await repo.all(`
       SELECT asset_code, COUNT(*) AS fills, ROUND(SUM(litres), 1) AS total_litres
         FROM fuel_issues
-       WHERE is_voided = 0 AND substr(issue_date, 1, 7) = ?
+       WHERE is_voided = FALSE AND substr(CAST(issue_date AS TEXT), 1, 7) = ?
        GROUP BY asset_code
       HAVING COUNT(*) >= 3 AND (MAX(COALESCE(meter_reading, 0)) - MIN(COALESCE(meter_reading, 0))) = 0
        ORDER BY total_litres DESC LIMIT 12
-    `, targetMonth);
+    `, targetMonth));
     for (const nm of noMeterVehicles) {
       alerts.push({
         category: 'METER',
@@ -2089,39 +2093,38 @@ router.get(
     }
 
     // Alert 5: Faulty Meter Repair Alerts (vehicles with faulty-meter fuel slips or open requests and no subsequent working meter issue)
-    const faultyIssues = all(`
+    const faultyIssues = (await repo.all(`
       SELECT UPPER(COALESCE(NULLIF(TRIM(fi.asset_code),''), fi.vehicle_ref)) AS asset_key,
              MAX(fi.asset_code) AS asset_code,
              MAX(fi.asset_id) AS asset_id,
              COUNT(*) AS faulty_fills,
              ROUND(SUM(fi.litres), 1) AS faulty_litres,
              MAX(fi.issue_date) AS last_fault_date,
-             MAX(fi.rowid) AS max_rowid,
              (SELECT fi2.meter_fault_reason
                 FROM fuel_issues fi2
-               WHERE fi2.is_voided = 0 AND COALESCE(fi2.meter_faulty, 0) = 1
+               WHERE fi2.is_voided = FALSE AND COALESCE(fi2.meter_faulty, 0) = 1
                  AND UPPER(COALESCE(NULLIF(TRIM(fi2.asset_code),''), fi2.vehicle_ref)) = UPPER(COALESCE(NULLIF(TRIM(fi.asset_code),''), fi.vehicle_ref))
-               ORDER BY fi2.issue_date DESC, fi2.rowid DESC LIMIT 1) AS latest_reason
+               ORDER BY fi2.issue_date DESC, fi2.${repo.client === 'postgres' ? 'created_at' : 'rowid'} DESC LIMIT 1) AS latest_reason
         FROM fuel_issues fi
-       WHERE fi.is_voided = 0
+       WHERE fi.is_voided = FALSE
          AND COALESCE(fi.meter_faulty, 0) = 1
          AND NOT EXISTS (
            SELECT 1 FROM fuel_issues ok
-            WHERE ok.is_voided = 0
+            WHERE ok.is_voided = FALSE
               AND COALESCE(ok.meter_faulty, 0) = 0
               AND ok.meter_reading > 0
               AND (
                 (fi.asset_id IS NOT NULL AND ok.asset_id = fi.asset_id)
                 OR UPPER(COALESCE(NULLIF(TRIM(ok.asset_code),''), ok.vehicle_ref)) = UPPER(COALESCE(NULLIF(TRIM(fi.asset_code),''), fi.vehicle_ref))
               )
-              AND (ok.issue_date > fi.issue_date OR (ok.issue_date = fi.issue_date AND ok.rowid > fi.rowid))
+              AND (ok.issue_date > fi.issue_date OR (ok.issue_date = fi.issue_date AND ok.${repo.client === 'postgres' ? 'created_at' : 'rowid'} > fi.${repo.client === 'postgres' ? 'created_at' : 'rowid'}))
          )
-       GROUP BY asset_key
+       GROUP BY asset_key, fi.asset_code, fi.vehicle_ref
        ORDER BY last_fault_date DESC
        LIMIT 30
-    `);
+    `));
 
-    const openFaultyReqs = all(`
+    const openFaultyReqs = (await repo.all(`
       SELECT UPPER(fr.asset_code) AS asset_key,
              fr.asset_code,
              fr.asset_id,
@@ -2132,17 +2135,17 @@ router.get(
          AND COALESCE(fr.meter_faulty, 0) = 1
          AND NOT EXISTS (
            SELECT 1 FROM fuel_issues ok
-            WHERE ok.is_voided = 0
+            WHERE ok.is_voided = FALSE
               AND COALESCE(ok.meter_faulty, 0) = 0
               AND ok.meter_reading > 0
               AND (
                 (fr.asset_id IS NOT NULL AND ok.asset_id = fr.asset_id)
                 OR UPPER(COALESCE(NULLIF(TRIM(ok.asset_code),''), ok.vehicle_ref)) = UPPER(fr.asset_code)
               )
-              AND (ok.issue_date > fr.requested_at OR COALESCE(ok.created_at,'') > fr.requested_at)
+              AND (ok.issue_date > fr.requested_at OR ok.created_at > fr.requested_at)
          )
        ORDER BY fr.requested_at DESC
-    `);
+    `));
 
     const faultyByAsset = new Map();
     for (const row of faultyIssues) {
@@ -2186,10 +2189,10 @@ router.get(
     // Alert 6: Site Fuel Budget Overrun / Near-Limit Alerts
     try {
       const [bYr, bMo] = String(targetMonth).split('-').map(Number);
-      const warnRow = get("SELECT value FROM settings WHERE key = 'fuel.budget_warn_pct'");
+      const warnRow = (await repo.get("SELECT value FROM settings WHERE key = 'fuel.budget_warn_pct'"));
       const warnPct = warnRow && Number.isFinite(Number(warnRow.value)) ? Number(warnRow.value) : 85;
       if (bYr && bMo) {
-        const budgetAlertRows = all(`
+        const budgetAlertRows = (await repo.all(`
           SELECT b.project_id, p.name AS project_name, p.code AS project_code, b.budget_litres,
                  ROUND(COALESCE(u.actual_litres, 0), 1) AS actual_litres
             FROM site_fuel_budgets b
@@ -2199,11 +2202,11 @@ router.get(
                      SUM(fi.litres) AS actual_litres
                 FROM fuel_issues fi
                 LEFT JOIN fuel_tanks t ON t.id = COALESCE(fi.source_tank_id, fi.bulk_tank_id)
-               WHERE fi.is_voided = 0 AND substr(fi.issue_date, 1, 7) = ?
+               WHERE fi.is_voided = FALSE AND substr(CAST(fi.issue_date AS TEXT), 1, 7) = ?
                GROUP BY COALESCE(fi.target_project_id, fi.project_id, t.project_id, 0)
             ) u ON u.pid = b.project_id
            WHERE b.year = ? AND b.month = ? AND b.budget_litres IS NOT NULL AND b.budget_litres > 0
-        `, targetMonth, bYr, bMo);
+        `, targetMonth, bYr, bMo));
 
         for (const r of budgetAlertRows) {
           const pct = Math.round(((r.actual_litres || 0) / r.budget_litres) * 1000) / 10;
@@ -2236,12 +2239,12 @@ router.get(
 
     // Alert 7: Statutory Document Compliance on Fueled Vehicles (Insurance / Revenue Licence Expired)
     try {
-      const fueledIds = all(`
+      const fueledIds = (await repo.all(`
         SELECT DISTINCT asset_id
           FROM fuel_issues
-         WHERE is_voided = 0 AND substr(issue_date, 1, 7) = ? AND asset_id IS NOT NULL
+         WHERE is_voided = FALSE AND substr(CAST(issue_date AS TEXT), 1, 7) = ? AND asset_id IS NOT NULL
          LIMIT 500
-      `, targetMonth).map((r) => r.asset_id);
+      `, targetMonth)).map((r) => r.asset_id);
       if (fueledIds.length) {
         const vdocs = require('../lib/vehicle_documents');
         const compMap = vdocs.getAssetComplianceMap({ assetIds: fueledIds });
@@ -2266,7 +2269,7 @@ router.get(
 
     // Alert 8: Bulk Tank-to-Tank Transfer Transit Variance (shortage / overage >= 25 L or >= 2%)
     try {
-      const varRows = all(`
+      const varRows = (await repo.all(`
         SELECT ft.id, ft.transfer_no, ft.dispatched_litres, ft.received_litres, ft.variance_litres,
                ft.bowser_code, ft.received_at,
                st.name AS source_tank_name, dt.name AS dest_tank_name
@@ -2274,7 +2277,7 @@ router.get(
           LEFT JOIN fuel_tanks st ON st.id = ft.source_tank_id
           LEFT JOIN fuel_tanks dt ON dt.id = ft.dest_tank_id
          WHERE ft.status = 'RECEIVED'
-           AND substr(COALESCE(ft.received_at, ft.updated_at), 1, 7) = ?
+           AND substr(CAST(COALESCE(ft.received_at, ft.updated_at) AS TEXT), 1, 7) = ?
            AND ft.dispatched_litres > 0
            AND (
              ABS(COALESCE(ft.variance_litres, 0)) >= 25
@@ -2282,7 +2285,7 @@ router.get(
            )
          ORDER BY ABS(COALESCE(ft.variance_litres, 0)) DESC
          LIMIT 50
-      `, targetMonth);
+      `, targetMonth));
       for (const vr of varRows) {
         const diff = Number(vr.variance_litres || 0);
         const absDiff = Math.abs(diff);
@@ -2301,7 +2304,7 @@ router.get(
 
     // Enrich vehicle alerts with dual E&C + Vehicle Reg labels
     try {
-      const assetRows = all('SELECT id, code, ec_code, registration FROM assets WHERE status != ?', 'DISPOSED');
+      const assetRows = (await repo.all('SELECT id, code, ec_code, registration FROM assets WHERE status != ?', 'DISPOSED'));
       const byId = new Map();
       const byKey = new Map();
       for (const a of assetRows) {

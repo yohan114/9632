@@ -9,9 +9,10 @@
  */
 
 const express = require('express');
-const connection = require('../db');
 const sql = require('../lib/sql');
 const jobs = require('../services/jobs');
+const { asyncHandler } = require('../../lib/http');
+const hydraulicRepo = require('../../db/repos/hydraulicRepo');
 const { validate, z } = require('../../middleware/validate');
 const createJobValidation = validate({ body: z.object({ CustomerID: z.coerce.number().int().positive(), MachineID: z.coerce.number().int().positive().optional(), Description: z.string().trim().min(1).max(2000), JobDate: z.string().optional() }).passthrough() });
 const router = express.Router();
@@ -23,23 +24,14 @@ const actor = (req) => (req.user && req.user.username) || null;
 
 // ------------------------------------------------------------ quotations
 
-router.get('/api/quotations', async (req, res) => {
+router.get('/api/quotations', asyncHandler(async (req, res) => {
   try {
-    const rows = await connection.query(`
-      SELECT q.*, c.Name AS CustomerName, m.Name AS MachineName,
-             ROUND(COALESCE(SUM(i.Qty * i.Rate), 0), 2) AS Total,
-             COUNT(i.QuoteItemID) AS Lines,
-             (SELECT JobNo FROM JobCards j WHERE j.QuoteID = q.QuoteID) AS JobNo
-      FROM Quotations q
-      LEFT JOIN Customers c ON c.CustomerID = q.CustomerID
-      LEFT JOIN Machines m ON m.MachineID = q.MachineID
-      LEFT JOIN QuotationItems i ON i.QuoteID = q.QuoteID
-      GROUP BY q.QuoteID ORDER BY q.QuoteDate DESC, q.QuoteID DESC`);
+    const rows = await hydraulicRepo.listQuotations();
     res.json(rows);
   } catch (err) {
     res.status(500).json({ error: 'Could not load quotations. Run "npm run migrate" first. ' + err.message });
   }
-});
+}));
 
 router.post('/api/quotations', async (req, res) => {
   try {
@@ -59,65 +51,26 @@ router.post('/api/quotations/:id/convert', async (req, res) => {
 
 // ------------------------------------------------------------- job cards
 
-router.get('/api/jobs', async (req, res) => {
+router.get('/api/jobs', asyncHandler(async (req, res) => {
   try {
-    const where = [];
-    if (req.query.status) where.push(`j.Status = ${sql.q(req.query.status)}`);
-    if (req.query.open === '1') where.push("j.Status NOT IN ('invoiced','cancelled')");
-
-    const rows = await connection.query(`
-      SELECT j.*, c.Name AS CustomerName, m.Name AS MachineName, i.InvoiceNo, w.Name AS WorkerName,
-             ROUND(COALESCE((SELECT SUM(Qty * Rate) FROM JobCardItems x WHERE x.JobID = j.JobID), 0), 2) AS Total,
-             ROUND(COALESCE((SELECT SUM(Amount) FROM JobLabour l WHERE l.JobID = j.JobID), 0), 2) AS LabourCost,
-             (SELECT COUNT(*) FROM JobCardItems x WHERE x.JobID = j.JobID) AS Lines
-      FROM JobCards j
-      LEFT JOIN Customers c ON c.CustomerID = j.CustomerID
-      LEFT JOIN Machines m ON m.MachineID = j.MachineID
-      LEFT JOIN Invoices i ON i.InvoiceID = j.InvoiceID
-      LEFT JOIN JobLabour jl ON jl.JobID = j.JobID
-      LEFT JOIN Workers w ON w.WorkerID = jl.WorkerID
-      ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
-      GROUP BY j.JobID
-      ORDER BY CASE j.Priority WHEN 'urgent' THEN 0 ELSE 1 END, j.ReceivedAt DESC, j.JobID DESC`);
+    const rows = await hydraulicRepo.listJobs({
+      status: req.query.status,
+      openOnly: req.query.open === '1',
+    });
     res.json(rows);
   } catch (err) {
     res.status(500).json({ error: 'Could not load job cards. Run "npm run migrate" first. ' + err.message });
   }
-});
+}));
 
-router.get('/api/jobs/:id', async (req, res) => {
+router.get('/api/jobs/:id', asyncHandler(async (req, res) => {
   try {
     const id = sql.n(req.params.id);
-    const head = await connection.query(`
-      SELECT j.*, c.Name AS CustomerName, m.Name AS MachineName, i.InvoiceNo, q.QuoteNo
-      FROM JobCards j
-      LEFT JOIN Customers c ON c.CustomerID = j.CustomerID
-      LEFT JOIN Machines m ON m.MachineID = j.MachineID
-      LEFT JOIN Invoices i ON i.InvoiceID = j.InvoiceID
-      LEFT JOIN Quotations q ON q.QuoteID = j.QuoteID
-      WHERE j.JobID = ${id}`);
-    if (!head.length) return res.status(404).json({ error: 'Job card not found' });
-
-    const items = await connection.query(`
-      SELECT i.*, inv.ProductName, ROUND(i.Qty * i.Rate, 2) AS Amount
-      FROM JobCardItems i LEFT JOIN Inventory inv ON inv.InventoryID = i.InventoryID
-      WHERE i.JobID = ${id} ORDER BY i.JobItemID`);
-    const labour = await connection.query(`
-      SELECT l.*, w.Name AS WorkerName, p.PaymentDate
-      FROM JobLabour l
-      LEFT JOIN Workers w ON w.WorkerID = l.WorkerID
-      LEFT JOIN LabourPayments p ON p.LabourPaymentID = l.LabourPaymentID
-      WHERE l.JobID = ${id} ORDER BY l.JobLabourID`);
-
-    const total = items.reduce((a, i) => a + (i.Amount || 0), 0);
-    const labourCost = labour.reduce((a, l) => a + (l.Amount || 0), 0);
-    res.json({
-      ...head[0], items, labour,
-      Total: Math.round(total * 100) / 100,
-      LabourCost: Math.round(labourCost * 100) / 100,
-    });
+    const job = await hydraulicRepo.getJob(id);
+    if (!job) return res.status(404).json({ error: 'Job card not found' });
+    res.json(job);
   } catch (err) { fail(res, err); }
-});
+}));
 
 router.post('/api/jobs', createJobValidation, async (req, res) => {
   try {

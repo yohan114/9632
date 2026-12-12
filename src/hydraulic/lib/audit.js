@@ -85,7 +85,7 @@ function auditMiddleware(connection, opts = {}) {
         const extra = res.locals.audit || {};
         const guess = entityFromPath(req.path);
         const user = userOf(req) || {};
-        stmt().run({
+        const entry = {
           At: new Date().toISOString().replace('T', ' ').slice(0, 19),
           Username: user.username || user.sub || null,
           Role: user.role || null,
@@ -98,7 +98,12 @@ function auditMiddleware(connection, opts = {}) {
           Before: toJson(extra.before),
           After: extra.after !== undefined ? toJson(extra.after) : requestBody,
           IP: req.ip || (req.socket && req.socket.remoteAddress) || null,
-        });
+        };
+        if (connection.client === 'postgres' || !connection._db) {
+          require('../../db/repos/hydraulicRepo').recordAudit(entry).catch(() => {});
+        } else {
+          stmt().run(entry);
+        }
       } catch (_) {
         // Never let auditing break a request.
       }

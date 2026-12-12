@@ -6,7 +6,8 @@
 // gated by the costing engine (every consumed line must be priced).
 // ===========================================================================
 
-const { get, all } = require('../db');
+const get = (...args) => require('../db').get(...args);
+const all = (...args) => require('../db').all(...args);
 
 const STATES = [
   'REQUESTED',
@@ -269,7 +270,10 @@ function successorFor(job) {
 }
 
 /** The day a card was partly closed (YYYY-MM-DD), or null. */
-const partialDay = (job) => (job && job.partial_closed_at ? String(job.partial_closed_at).slice(0, 10) : null);
+const partialDay = (job) => {
+  const value = job && job.partial_closed_at;
+  return value ? (value instanceof Date ? value.toISOString() : String(value)).slice(0, 10) : null;
+};
 
 function checkPartial(job, kind, { dates = [], ownReceipts = false } = {}) {
   const rule = PARTIAL_RULES[kind];
@@ -282,7 +286,10 @@ function checkPartial(job, kind, { dates = [], ownReceipts = false } = {}) {
   const day = partialDay(job);
   const given = (dates || []).filter(Boolean).map((d) => String(d).slice(0, 10));
   if (rule === 'until_date' && given.length && day && given.every((d) => d <= day)) return { ok: true };
-  const next = successorFor(job);
+  return partialRefusal(job, rule, given, day, successorFor(job));
+}
+
+function partialRefusal(job, rule, given, day, next) {
   const error = rule === 'until_date' && given.length && day
     ? `Job ${job.job_no} was partly closed on ${day}. Work after that date goes on the vehicle's new job${next ? ` (${next.job_no})` : ''}.`
     : `This job is partly closed. You can price items, receive what was already requested and add general items. `
@@ -340,7 +347,85 @@ function canReopen(who = []) {
   return capsFor(who).includes(REOPEN_CAP);
 }
 
+async function openJobForAsync(repo, assetId, opts = {}) {
+  if (!assetId) return null;
+  const exclude = opts.excludeJobId ? ' AND j.id <> ?' : '';
+  return repo.get(`SELECT j.id, j.job_no, j.status, j.type, j.description, j.requested_at, j.workshop_id,
+                         w.name AS workshop_name
+                    FROM job_cards j LEFT JOIN workshops w ON w.id = j.workshop_id
+                   WHERE j.asset_id = ? AND ${openSql('j')}${exclude} ORDER BY j.id LIMIT 1`,
+    assetId, ...(exclude ? [opts.excludeJobId] : []));
+}
+
+async function checkOneOpenJobAsync(repo, assetId, opts = {}) {
+  const blocking = await openJobForAsync(repo, assetId, opts);
+  if (!blocking) return { ok: true };
+  const multiple = blocking.workshop_name && (await repo.get('SELECT COUNT(*) n FROM workshops WHERE active = TRUE')).n > 1;
+  const where = multiple ? `, at ${blocking.workshop_name}` : '';
+  return { ok: false, blocking,
+    error: `This vehicle already has an open job card (${blocking.job_no} · ${blocking.status}${where}). Close it before opening another.` };
+}
+
+async function duplicateOpenJobsAsync(repo, { workshopId = null } = {}) {
+  const inWs = workshopIn('j.workshop_id', workshopId);
+  const age = repo.client === 'postgres'
+    ? "CAST(TRUNC(DATE_PART('epoch', NOW() - j.requested_at) / 86400) AS INTEGER)"
+    : "CAST(julianday('now') - julianday(j.requested_at) AS INTEGER)";
+  const rows = await repo.all(`SELECT j.asset_id, a.code AS asset_code, a.registration AS asset_reg, a.ec_code AS asset_ec,
+        COUNT(*) AS open_count
+      FROM job_cards j JOIN assets a ON a.id = j.asset_id
+      WHERE j.asset_id IS NOT NULL AND ${openSql('j')}
+      GROUP BY j.asset_id, a.code, a.registration, a.ec_code HAVING COUNT(*) > 1
+      ORDER BY open_count DESC, a.code`);
+  for (const r of rows) {
+    r.open_count = Number(r.open_count);
+    r.jobs = await repo.all(`SELECT j.id, j.job_no, j.status, j.type, j.description, j.requested_at,
+          j.total_cost, ${age} AS age_days
+        FROM job_cards j WHERE j.asset_id = ? AND ${openSql('j')} ${inWs.sql}
+        ORDER BY j.requested_at, j.id`, r.asset_id, ...inWs.params);
+  }
+  return workshopId != null ? rows.filter((r) => r.jobs.length) : rows;
+}
+
+async function capsForAsync(repo, who) {
+  if (who && Array.isArray(who.caps)) return who.caps;
+  const roles = Array.isArray(who) ? who : (who && who.roles) || [];
+  const capabilities = require('./capabilities');
+  if (roles.includes('admin')) return capabilities.CAP_KEYS.slice();
+  if (!roles.length) return [];
+  const marks = roles.map(() => '?').join(',');
+  const rows = await repo.all(`SELECT DISTINCT capability FROM role_capabilities WHERE granted = TRUE AND role IN (${marks})`, ...roles);
+  return rows.map((r) => r.capability).filter(capabilities.isCapability).sort();
+}
+
+async function checkAddAsync(repo, job, kind, opts = {}) {
+  if (!ADD_RULES[kind] || !job) return checkAdd(job, kind, opts);
+  if (job.status !== PARTIAL) {
+    if (job.status === 'CLOSED' && ADD_RULES[kind] === 'edit_closed') {
+      return checkAdd(job, kind, { ...opts, user: { caps: await capsForAsync(repo, opts.user) } });
+    }
+    return checkAdd(job, kind, opts);
+  }
+  if (job.partial_closed_at === undefined || job.asset_id === undefined) {
+    job = await repo.get('SELECT id, job_no, status, asset_id, partial_closed_at FROM job_cards WHERE id = ?', job.id) || job;
+  }
+  const rule = PARTIAL_RULES[kind];
+  if (rule === 'allow' || (rule === 'own_receipts' && opts.ownReceipts)) return { ok: true };
+  const day = partialDay(job);
+  const given = (opts.dates || []).filter(Boolean).map((d) => String(d).slice(0, 10));
+  if (rule === 'until_date' && given.length && day && given.every((d) => d <= day)) return { ok: true };
+  const next = await repo.get(`SELECT id, job_no, status FROM job_cards WHERE continues_job_id = ? AND ${OPEN_SQL} ORDER BY id DESC LIMIT 1`, job.id)
+    || await openJobForAsync(repo, job.asset_id, { excludeJobId: job.id });
+  return partialRefusal(job, rule, given, day, next);
+}
+
+async function partialCloseEnabledAsync(repo) {
+  const r = await repo.get('SELECT value FROM settings WHERE key = ?', PARTIAL_FLAG);
+  return !!r && r.value === '1';
+}
+
 module.exports = { workshopIn,
+  openJobForAsync, checkOneOpenJobAsync, duplicateOpenJobsAsync, checkAddAsync, partialCloseEnabledAsync, capsForAsync,
   STATES, TRANSITIONS, OPEN_STATUSES, OPEN_SQL, REOPEN_CAP, PARTIAL, REOPENABLE,
   FINAL_STATUSES, openSql, notFinalSql, isOpen, isFinal, isReopen, ADD_RULES, PARTIAL_RULES, checkAdd,
   successorFor, partialDay, PARTIAL_FLAG, partialCloseEnabled, reportClosedSql, reportPendingSql,

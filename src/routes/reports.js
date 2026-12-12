@@ -14,6 +14,7 @@ const mechanics = require('../lib/mechanics');
 const lubricants = require('../lib/lubricants');
 const scope = require('../lib/scope');
 const audit = require('../lib/audit');
+const reportsRepo = require('../db/repos/reportsRepo');
 
 const { requireModule, requireView } = require('../lib/permissions');
 
@@ -65,7 +66,10 @@ function unsignedFor(wsList) {
   return out.sort((a, b) => String(b.date).localeCompare(String(a.date)));
 }
 
-router.get('/dashboard', asyncHandler((req, res) => {
+router.get('/dashboard', asyncHandler(async (req, res) => {
+  if (reportsRepo.isPg()) {
+    return res.json(await reportsRepo.dashboard(req));
+  }
   // Stage 3: the job-card figures are your own workshop's (head office and store staff: all).
   const own = require('../lib/scope').filter(req.user, 'j.workshop_id');
   const andOwn = own.sql ? ` AND ${own.sql}` : '';
@@ -161,27 +165,36 @@ router.get('/dashboard', asyncHandler((req, res) => {
 }));
 
 // Consolidated project cost rollup across all projects
-router.get('/cost/by-project', requireModule('reports'), asyncHandler((req, res, next) => {
+router.get('/cost/by-project', requireModule('reports'), asyncHandler(async (req, res, next) => {
   if (req.query.format === 'xlsx') return next();
+  if (reportsRepo.isPg()) {
+    const ws = req.query && req.query.workshop_id ? Number(req.query.workshop_id) : null;
+    return res.json(await reportsRepo.costByProject(req.user, { ws }));
+  }
   res.json(costing.projectsCostSummary({ ws: reportWs(req) }));
 }));
 
 // ---- advisory intelligence (Phase 5 §1/§4) — read-only, flags only --------
-router.get('/service-due', requireModule('service_plan'), asyncHandler((_req, res) => res.json(intelligence.serviceDue())));
+router.get('/service-due', requireModule('service_plan'), asyncHandler(async (_req, res) => {
+  res.json(await intelligence.serviceDueAsync());
+}));
 
 // Step 2b: the anomalies and checks are each workshop's own (head office: all, or the one picked).
 // The service plan above stays the fleet's — the vehicles move between workshops.
-router.get('/anomalies', requireModule('attention'), asyncHandler((req, res) => {
+router.get('/anomalies', requireModule('attention'), asyncHandler(async (req, res) => {
   const isAdm = req.user && Array.isArray(req.user.roles) && req.user.roles.includes('admin');
   const permissions = require('../lib/permissions');
   const seesHyd = isAdm
     || permissions.meets(permissions.effectiveLevel(req.user, 'hydraulic'), 'view')
     || hasCap(req.user, 'hydraulic.view');
+  const ws = reportsRepo.isPg()
+    ? (req.query && req.query.workshop_id ? Number(req.query.workshop_id) : null)
+    : reportWs(req);
   res.json({
-    unusual_consumption: intelligence.unusualConsumption(undefined, { ws: reportWs(req) }),
-    duplicate_mrn: intelligence.duplicateMrn({ ws: reportWs(req) }),
-    grn_price_spikes: intelligence.grnPriceSpikes(undefined, { ws: reportWs(req) }),
-    hydraulic: (config.hydraulicEnabled && seesHyd) ? intelligence.hydraulicAttentionDetails() : null,
+    unusual_consumption: await intelligence.unusualConsumptionAsync(req.user, undefined, { ws }),
+    duplicate_mrn: await intelligence.duplicateMrnAsync(req.user, { ws }),
+    grn_price_spikes: await intelligence.grnPriceSpikesAsync(req.user, undefined, { ws }),
+    hydraulic: (config.hydraulicEnabled && seesHyd) ? await intelligence.hydraulicAttentionDetailsAsync() : null,
     thresholds: {
       consumption_factor: config.anomalyConsumptionFactor,
       price_spike_factor: config.anomalyPriceSpikeFactor,
@@ -190,7 +203,12 @@ router.get('/anomalies', requireModule('attention'), asyncHandler((req, res) => 
   });
 }));
 
-router.get('/integrity', requireModule('attention'), asyncHandler((req, res) => res.json(intelligence.integrityCheck({ ws: reportWs(req) }))));
+router.get('/integrity', requireModule('attention'), asyncHandler(async (req, res) => {
+  const ws = reportsRepo.isPg()
+    ? (req.query && req.query.workshop_id ? Number(req.query.workshop_id) : null)
+    : reportWs(req);
+  res.json(await intelligence.integrityCheckAsync(req.user, { ws }));
+}));
 
 // ---- cost reports ---------------------------------------------------------
 const COST_COLS = [
@@ -201,6 +219,14 @@ const COST_COLS = [
 ];
 
 router.get('/cost/by-asset', requireModule('reports'), asyncHandler(async (req, res) => {
+  if (reportsRepo.isPg()) {
+    const ws = req.query && req.query.workshop_id ? Number(req.query.workshop_id) : null;
+    const rows = await reportsRepo.costByAsset(req.user, { ws });
+    if (req.query.format === 'xlsx') {
+      return sendXlsx(res, `cost-by-asset${await reportsRepo.wsFile(ws)}.xlsx`, [{ name: 'By Asset', columns: [{ header: 'Asset', key: 'asset_code' }, ...COST_COLS, { header: 'Jobs', key: 'job_count' }], rows }]);
+    }
+    return res.json(rows);
+  }
   const ws = reportWs(req);
   const rows = all(
     `SELECT j.asset_id, a.code AS asset_code,
@@ -220,6 +246,14 @@ router.get('/cost/by-asset', requireModule('reports'), asyncHandler(async (req, 
 }));
 
 router.get('/cost/by-project', requireModule('reports'), asyncHandler(async (req, res) => {
+  if (reportsRepo.isPg()) {
+    const ws = req.query && req.query.workshop_id ? Number(req.query.workshop_id) : null;
+    const rows = await reportsRepo.costByProject(req.user, { ws });
+    if (req.query.format === 'xlsx') {
+      return sendXlsx(res, `cost-by-project${await reportsRepo.wsFile(ws)}.xlsx`, [{ name: 'By Project', columns: [{ header: 'Project', key: 'project' }, ...COST_COLS], rows }]);
+    }
+    return res.json(rows);
+  }
   const ws = reportWs(req);
   const rows = all(
     `SELECT j.project_id, COALESCE(p.name,'(unassigned)') project,
@@ -238,6 +272,14 @@ router.get('/cost/by-project', requireModule('reports'), asyncHandler(async (req
 }));
 
 router.get('/cost/by-site', requireModule('reports'), asyncHandler(async (req, res) => {
+  if (reportsRepo.isPg()) {
+    const ws = req.query && req.query.workshop_id ? Number(req.query.workshop_id) : null;
+    const rows = await reportsRepo.costBySite(req.user, { ws });
+    if (req.query.format === 'xlsx') {
+      return sendXlsx(res, `cost-by-site${await reportsRepo.wsFile(ws)}.xlsx`, [{ name: 'By Site', columns: [{ header: 'Site', key: 'site' }, ...COST_COLS, { header: 'Jobs', key: 'jobs' }], rows }]);
+    }
+    return res.json(rows);
+  }
   const ws = reportWs(req);
   const rows = all(
     `SELECT COALESCE(NULLIF(TRIM(site),''),'(no site)') site,
@@ -254,6 +296,14 @@ router.get('/cost/by-site', requireModule('reports'), asyncHandler(async (req, r
 }));
 
 router.get('/cost/by-source', requireModule('reports'), asyncHandler(async (req, res) => {
+  if (reportsRepo.isPg()) {
+    const ws = req.query && req.query.workshop_id ? Number(req.query.workshop_id) : null;
+    const rows = await reportsRepo.costBySource(req.user, { ws });
+    if (req.query.format === 'xlsx') {
+      return sendXlsx(res, `cost-by-source${await reportsRepo.wsFile(ws)}.xlsx`, [{ name: 'By Source', columns: [{ header: 'Purchase Source', key: 'purchase_source' }, { header: 'Total', key: 'total' }, { header: 'Lines', key: 'lines' }], rows }]);
+    }
+    return res.json(rows);
+  }
   const ws = reportWs(req);
   const rows = all(
     `SELECT CASE

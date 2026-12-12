@@ -1,7 +1,41 @@
 'use strict';
 
 if (process.env.DB_CLIENT === 'postgres' || process.env.DATABASE_URL) {
-  throw new Error('PostgreSQL runtime is not available through the legacy synchronous db API yet. Run npm run migrate and the cutover tool only; application runtime conversion is pending.');
+  const { migratePostgres } = require('./postgres_migrate');
+  const { runtimeDb } = require('./runtime');
+  let _migrationPromise = null;
+  const migrate = () => {
+    if (!_migrationPromise) {
+      _migrationPromise = migratePostgres(runtimeDb()).catch((err) => {
+        _migrationPromise = null;
+        throw err;
+      });
+    }
+    return _migrationPromise;
+  };
+  const syncUnavailable = (fn) => () => {
+    throw new Error(`Legacy synchronous db.${fn}() is unavailable in PostgreSQL mode; use an async repo under src/db/repos/.`);
+  };
+  const multidb = {
+    isMultiDb: () => false,
+    multidbMiddleware: (_req, _res, next) => next(),
+    init: () => {},
+    migrate: () => {},
+    activeDb: () => null,
+    getCoreDb: () => null,
+    listWorkshopDatabases: () => [],
+  };
+  module.exports = {
+    db: null,
+    rawDb: null,
+    migrate,
+    get: syncUnavailable('get'),
+    all: syncUnavailable('all'),
+    run: syncUnavailable('run'),
+    tx: syncUnavailable('tx'),
+    multidb,
+  };
+  return;
 }
 
 const fs = require('fs');
@@ -373,6 +407,7 @@ function migrate() {
   // Upgrade-safe additive column checks (CREATE TABLE IF NOT EXISTS won't add
   // columns to a table that already exists).
   ensureColumn('job_cards', 'flat_labour', 'REAL');
+  ensureColumn('job_costs', 'snapshot_json', 'TEXT');
   // Owner-entered "outside labor value" per daily-work entry — what this piece of work would cost
   // sent to an outside repairer. Rolls into the Job Cost Report's make-or-buy comparison.
   ensureColumn('job_daily_work', 'outside_labour', 'REAL');

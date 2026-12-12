@@ -410,6 +410,10 @@ function requireKpiAccess(req, res, next) {
 }
 
 router.get('/mechanics-kpi', requireKpiAccess, asyncHandler(async (req, res) => {
+  const operationsRepo = require('../db/repos/operationsRepo');
+  if (operationsRepo.isPg()) {
+    return res.json(await operationsRepo.mechanicsKpi(req));
+  }
   rateCache.clear();
   const own = scope.filter(req.user, 'j.workshop_id');
   const andOwn = own.sql ? ` AND ${own.sql}` : '';
@@ -1141,7 +1145,11 @@ router.get('/days', requireCap('dailywork.view'), asyncHandler((req, res) => {
 
 // All daily-work entries for ONE day, with job + vehicle context and labour cost.
 // Optional ?q= filters by vehicle / mechanic / description / job number.
-router.get('/', requireCap('dailywork.view'), asyncHandler((req, res) => {
+router.get('/', requireCap('dailywork.view'), asyncHandler(async (req, res) => {
+  const operationsRepo = require('../db/repos/operationsRepo');
+  if (operationsRepo.isPg()) {
+    return res.json(await operationsRepo.listDailyWork(req.user, req.query || {}));
+  }
   rateCache.clear();
   const date = String(req.query.date || '').slice(0, 10);
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {

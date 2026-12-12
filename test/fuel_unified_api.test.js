@@ -65,6 +65,7 @@ test.before(async () => {
 
 test.after(async () => {
   if (server) await new Promise((resolve) => server.close(resolve));
+  await require('../src/db/runtime').closeRuntimeDb();
   rawDb.close();
   rmSync(tmp, { recursive: true, force: true });
 });

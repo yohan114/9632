@@ -1,7 +1,7 @@
 'use strict';
 
 // Full audit trail: who changed what, when, and why.
-const { run } = require('../db');
+const run = (...args) => require('../db').run(...args);
 const emitter = require('./emitter');
 
 // notify=false keeps an entry out of the live 'data_changed' broadcast. Security events (a failed

@@ -26,10 +26,16 @@
  * ===========================================================================
  */
 
-const { get, all, run, tx } = require('../db');
-const audit = require('./audit');
+// Keep legacy synchronous chain helpers lazy so importing only the async idempotency
+// middleware does not initialize the legacy SQLite-only db module.
+const legacyDb = () => require('../db');
+const get = (...args) => legacyDb().get(...args);
+const all = (...args) => legacyDb().all(...args);
+const run = (...args) => legacyDb().run(...args);
+const tx = (...args) => legacyDb().tx(...args);
+const audit = { record: (...args) => require('./audit').record(...args) };
+const evidencePhotos = { getBatchPhotos: (...args) => require('./evidence_photos').getBatchPhotos(...args) };
 const emitter = require('./emitter');
-const evidencePhotos = require('./evidence_photos');
 
 /**
  * Generate the next sequential Chain Number for the specified year.
@@ -379,102 +385,9 @@ function listDiscrepancies(filter = {}) {
  * If request currently pending, returns 409 Conflict.
  */
 /** @param {string} [actionName] @returns {import('express').RequestHandler} */
-function idempotencyGuard(actionName = 'stores_op') {
-  return (req, res, next) => {
-    // Only guard state-mutating requests (POST, PUT, PATCH, DELETE)
-    if (['GET', 'HEAD', 'OPTIONS'].includes(req.method)) {
-      return next();
-    }
-
-    const key = String(
-      req.headers['idempotency-key'] ||
-      req.headers['x-idempotency-key'] ||
-      (req.body && req.body.idempotency_key) ||
-      ''
-    ).trim();
-
-    // If client provided no idempotency key, proceed normally
-    if (!key) {
-      return next();
-    }
-
-    const userId = req.user ? req.user.id : null;
-    // Keep only recent keys; expired entries must not permanently block a retried operation.
-    run("DELETE FROM idempotency_keys WHERE created_at < datetime('now', '-7 days')");
-    const existing = get('SELECT * FROM idempotency_keys WHERE key = ?', key);
-
-    if (existing) {
-      if (existing.status === 'completed' && existing.response_code) {
-        let body;
-        try {
-          body = JSON.parse(existing.response_body);
-        } catch {
-          body = existing.response_body;
-        }
-        res.setHeader('Idempotent-Replayed', 'true');
-        return res.status(existing.response_code).json(body);
-      }
-
-      // If in progress within last 60 seconds, prevent duplicate in-flight execution
-      const rawCreated = String(existing.created_at || '');
-      const createdUtc = rawCreated.includes('T') ? rawCreated : rawCreated.replace(' ', 'T') + 'Z';
-      const createdAt = new Date(createdUtc).getTime();
-      const elapsed = Math.abs(Date.now() - createdAt);
-      if ((existing.status === 'pending' || existing.status === 'in_flight') && elapsed < 60000) {
-        return res.status(409).json({
-          error: 'A request with this idempotency key is currently processing',
-          idempotency_key: key,
-        });
-      }
-    }
-
-    // Insert or replace pending idempotency record
-    try {
-      run(`
-        INSERT INTO idempotency_keys (key, user_id, action, status)
-        VALUES (?, ?, ?, 'pending')
-        ON CONFLICT(key) DO UPDATE SET
-          status = 'pending',
-          updated_at = CURRENT_TIMESTAMP
-      `, key, userId, actionName);
-    } catch (e) {
-      // In case of conflict race
-      const recheck = get('SELECT * FROM idempotency_keys WHERE key = ?', key);
-      if (recheck && recheck.status === 'completed') {
-        res.setHeader('Idempotent-Replayed', 'true');
-        return res.status(recheck.response_code).json(JSON.parse(recheck.response_body));
-      }
-    }
-
-    // Intercept response to store result
-    let capturedStatus = res.statusCode || 200;
-    const origStatus = res.status ? res.status.bind(res) : null;
-    res.status = (code) => {
-      capturedStatus = code;
-      res.statusCode = code;
-      return origStatus ? origStatus(code) : res;
-    };
-
-    const origJson = res.json.bind(res);
-    res.json = (body) => {
-      try {
-        const serialized = JSON.stringify(body);
-        run(`
-          UPDATE idempotency_keys
-             SET status = 'completed',
-                 response_code = ?,
-                 response_body = ?,
-                 updated_at = CURRENT_TIMESTAMP
-           WHERE key = ?
-        `, capturedStatus, serialized, key);
-      } catch (e) {
-        // Logging error should not break response
-      }
-      return origJson(body);
-    };
-
-    next();
-  };
+function idempotencyGuard(actionName = 'stores_op', options = {}) {
+  const idempotency = require('./idempotency');
+  return idempotency.middleware(actionName, idempotency.chainKey, options);
 }
 
 /**

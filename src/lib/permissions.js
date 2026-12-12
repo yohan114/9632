@@ -22,7 +22,9 @@
 //   DELETE -> 'full'
 // ===========================================================================
 
-const { get, all, run } = require('../db');
+const get = (...args) => require('../db').get(...args);
+const all = (...args) => require('../db').all(...args);
+const run = (...args) => require('../db').run(...args);
 
 const LEVELS = ['none', 'view', 'add', 'edit', 'full'];
 const rank = (lvl) => Math.max(0, LEVELS.indexOf(lvl));
@@ -376,6 +378,18 @@ function effectiveLevel(user, sectionKey) {
   if (!user) return 'none';
   const roles = user.roles || [];
   if (roles.includes('admin')) return 'full';
+  if (process.env.DB_CLIENT === 'postgres' || process.env.DATABASE_URL) {
+    if (user.permissions && Object.hasOwn(user.permissions, sectionKey)) {
+      return user.permissions[sectionKey];
+    }
+    let best = 'none';
+    for (const r of roles) {
+      const m = DEFAULT_MATRIX[r] || {};
+      const lvl = m[sectionKey] || 'none';
+      if (rank(lvl) > rank(best)) best = lvl;
+    }
+    return best;
+  }
 
   if (isAccessExpired(user)) {
     let hasPositiveElevation = false;

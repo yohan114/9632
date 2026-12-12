@@ -5,7 +5,7 @@ const config = require('../config');
 if (process.env.DB_CLIENT === 'postgres' || process.env.DATABASE_URL) {
   const { createAdapter } = require('./adapter');
   const { migratePostgres } = require('./postgres_migrate');
-  migratePostgres(createAdapter()).then((result) => console.log(`PostgreSQL schema applied (${result.statements} statements).`)).catch((error) => { console.error(error); process.exitCode = 1; });
+  migratePostgres(createAdapter()).then((result) => console.log(`PostgreSQL schema applied (${result.statements} statements; ${result.version}).`)).catch((error) => { console.error(error); process.exitCode = 1; });
 } else {
   if (process.argv.includes('--reset')) {
     for (const suffix of ['', '-shm', '-wal']) { try { fs.unlinkSync(config.dbPath + suffix); } catch {} }

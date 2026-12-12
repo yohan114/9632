@@ -12,7 +12,9 @@
 //      granted = 0 -> explicitly revoked from this user
 // ===========================================================================
 
-const { get, all, run } = require('../db');
+const get = (...args) => require('../db').get(...args);
+const all = (...args) => require('../db').all(...args);
+const run = (...args) => require('../db').run(...args);
 
 const C = (key, module, label, legacy = [], needs = null, section = null, actvt = '02', domain = 'Operations', dualAuth = false) => ({
   key, module, label, legacy: Array.isArray(legacy) ? legacy : [], needs, section: section || module, actvt, domain, dualAuth: !!dualAuth

@@ -13,8 +13,12 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const config = require('../config');
-const { get, all, run, tx } = require('../db');
 const jobstate = require('./jobstate');
+
+const get = (...args) => require('../db').get(...args);
+const all = (...args) => require('../db').all(...args);
+const run = (...args) => require('../db').run(...args);
+const tx = (...args) => require('../db').tx(...args);
 
 const INSPECTION_STAGES = Object.freeze([
   { key: 'BEFORE_WORK', label: 'Before Work Inspection', shortLabel: 'Before Work' },
@@ -221,16 +225,15 @@ function stageEligibility(job, existingAfterCount = 0) {
   };
 }
 
-function getInspectionUploadDir(jobCardId, stage, section) {
-  const dir = path.resolve(
-    config.uploadDir,
-    'inspections',
-    `job_${Number(jobCardId)}`,
-    String(stage).toLowerCase(),
-    String(section).toLowerCase()
-  );
-  fs.mkdirSync(dir, { recursive: true });
-  return dir;
+function photoFile(jobCardId, stage, section, ext, filename) {
+  const storedName = `${Date.now()}_${crypto.randomBytes(6).toString('hex')}.${ext}`;
+  const relPath = path.posix.join('inspections', `job_${jobCardId}`, stage.toLowerCase(), section.toLowerCase(), storedName);
+  return {
+    absPath: path.resolve(config.uploadDir, relPath),
+    relPath,
+    imageUrl: `/uploads/${relPath}`,
+    cleanFileName: String(filename || storedName).replace(/[^\w.\-\s()]/g, '_').slice(0, 140) || storedName,
+  };
 }
 
 function safeUnlinkRelative(relPath) {
@@ -246,6 +249,26 @@ function safeUnlinkRelative(relPath) {
   }
 }
 
+async function safeUnlinkRelativeAsync(relPath) {
+  if (!relPath) return;
+  const base = path.resolve(config.uploadDir);
+  const abs = path.resolve(base, relPath);
+  if (!abs.startsWith(base + path.sep)) return;
+  try {
+    await fs.promises.unlink(abs);
+  } catch (err) {
+    if (err.code !== 'ENOENT') console.warn(`[job_inspections] failed to remove file ${relPath}:`, err.message);
+  }
+}
+
+function inspectionTimestamp(value) {
+  return value instanceof Date ? value.toISOString().replace('T', ' ').slice(0, 19) : value;
+}
+
+function inspectionNumber(value) {
+  return value == null ? value : Number(value);
+}
+
 function formatPhotoRow(row) {
   if (!row) return null;
   const normalizedPath = String(row.file_path || '').replace(/\\/g, '/').replace(/^\/+/, '');
@@ -253,56 +276,48 @@ function formatPhotoRow(row) {
     ? row.image_url
     : `/uploads/${normalizedPath}`;
   return {
-    id: row.id,
-    inspection_id: row.inspection_id,
-    job_card_id: row.job_card_id,
+    id: inspectionNumber(row.id),
+    inspection_id: inspectionNumber(row.inspection_id),
+    job_card_id: inspectionNumber(row.job_card_id),
     stage: row.stage,
     section: row.section,
     file_path: normalizedPath,
     image_url: relativeUrl,
     file_name: row.file_name,
     mime_type: row.mime_type,
-    file_size: row.file_size,
+    file_size: inspectionNumber(row.file_size),
     caption: row.caption || '',
-    uploaded_by_id: row.uploaded_by_id,
+    uploaded_by_id: inspectionNumber(row.uploaded_by_id),
     uploaded_by_name: row.uploaded_by_full_name || row.uploaded_by_username || 'Workshop User',
-    created_at: row.created_at,
+    created_at: inspectionTimestamp(row.created_at),
   };
 }
 
+const SELECT_JOB = 'SELECT id, job_no, status, workshop_id FROM job_cards WHERE id = ?';
+const SELECT_NOTES = `SELECT i.*, u.full_name AS updated_by_full_name, u.username AS updated_by_username
+  FROM job_card_inspections i LEFT JOIN users u ON u.id = i.updated_by`;
+const SELECT_PHOTOS = `SELECT p.*, u.full_name AS uploaded_by_full_name, u.username AS uploaded_by_username
+  FROM job_card_inspection_photos p LEFT JOIN users u ON u.id = p.uploaded_by_id`;
+const JOB_NOTES = `${SELECT_NOTES} WHERE i.job_card_id = ? ORDER BY i.stage, i.section`;
+const JOB_PHOTOS = `${SELECT_PHOTOS} WHERE p.job_card_id = ? ORDER BY p.created_at ASC, p.id ASC`;
+const SECTION_NOTES = `${SELECT_NOTES} WHERE i.job_card_id = ? AND i.stage = ? AND i.section = ?`;
+
 function getJobInspectionData(jobId, opts = {}) {
   const id = Number(jobId);
-  const job = opts.job || get('SELECT id, job_no, status, workshop_id FROM job_cards WHERE id = ?', id);
+  const job = opts.job || get(SELECT_JOB, id);
   if (!job) return null;
+  return buildInspectionData(id, job, opts, all(JOB_NOTES, id), all(JOB_PHOTOS, id));
+}
 
-  const sectionNotes = all(
-    `SELECT i.*, u.full_name AS updated_by_full_name, u.username AS updated_by_username
-       FROM job_card_inspections i
-       LEFT JOIN users u ON u.id = i.updated_by
-      WHERE i.job_card_id = ?
-      ORDER BY i.stage, i.section`,
-    id
-  );
+async function getJobInspectionDataAsync(repo, jobId, opts = {}) {
+  const id = Number(jobId);
+  const job = opts.job || await repo.get(SELECT_JOB, id);
+  if (!job) return null;
+  return buildInspectionData(id, job, opts, await repo.all(JOB_NOTES, id), await repo.all(JOB_PHOTOS, id));
+}
 
-  const photos = all(
-    `SELECT p.*, u.full_name AS uploaded_by_full_name, u.username AS uploaded_by_username
-       FROM job_card_inspection_photos p
-       LEFT JOIN users u ON u.id = p.uploaded_by_id
-      WHERE p.job_card_id = ?
-      ORDER BY p.created_at ASC, p.id ASC`,
-    id
-  ).map(formatPhotoRow);
-
-  const notesMap = new Map();
-  for (const n of sectionNotes) {
-    notesMap.set(`${n.stage}:${n.section}`, {
-      id: n.id,
-      notes: n.notes || '',
-      updated_by: n.updated_by,
-      updated_by_name: n.updated_by_full_name || n.updated_by_username || null,
-      updated_at: n.updated_at,
-    });
-  }
+function buildInspectionData(id, job, opts, sectionNotes, photoRows) {
+  const notesMap = new Map(sectionNotes.map((n) => [`${n.stage}:${n.section}`, formatNotesRow(n)]));
 
   const photosByStageSection = new Map();
   let beforeCount = 0;
@@ -310,7 +325,8 @@ function getJobInspectionData(jobId, opts = {}) {
   const beforeSectionsDone = new Set();
   const afterSectionsDone = new Set();
 
-  for (const p of photos) {
+  for (const row of photoRows) {
+    const p = formatPhotoRow(row);
     const key = `${p.stage}:${p.section}`;
     const list = photosByStageSection.get(key) || [];
     list.push(p);
@@ -397,16 +413,9 @@ function getJobInspectionData(jobId, opts = {}) {
 }
 
 function ensureInspectionRow(jobCardId, stage, section, userId) {
-  let row = get(
-    'SELECT id FROM job_card_inspections WHERE job_card_id = ? AND stage = ? AND section = ?',
-    jobCardId, stage, section
-  );
+  let row = get(SELECT_SECTION, jobCardId, stage, section);
   if (!row) {
-    const info = run(
-      `INSERT INTO job_card_inspections (job_card_id, stage, section, notes, updated_by)
-       VALUES (?, ?, ?, NULL, ?)`,
-      jobCardId, stage, section, userId || null
-    );
+    const info = run(INSERT_SECTION, jobCardId, stage, section, null, userId || null);
     row = { id: info.lastInsertRowid };
   }
   return row.id;
@@ -417,6 +426,31 @@ function assertStageWritable(job, stage) {
   const st = elig[stage];
   if (!st || !st.unlocked || !st.can_edit) {
     throw httpError(409, (st && st.lock_reason) || 'This inspection stage is not currently open for editing.');
+  }
+}
+
+const COUNT_PHOTOS = 'SELECT COUNT(*) AS c FROM job_card_inspection_photos WHERE job_card_id = ? AND stage = ? AND section = ?';
+const SELECT_SECTION = 'SELECT id FROM job_card_inspections WHERE job_card_id = ? AND stage = ? AND section = ?';
+const INSERT_SECTION = 'INSERT INTO job_card_inspections (job_card_id, stage, section, notes, updated_by) VALUES (?, ?, ?, ?, ?)';
+const SELECT_JOB_PHOTO = 'SELECT * FROM job_card_inspection_photos WHERE id = ? AND job_card_id = ?';
+const SELECT_PHOTO = `${SELECT_PHOTOS} WHERE p.id = ?`;
+const INSERT_PHOTO = `INSERT INTO job_card_inspection_photos (
+  inspection_id, job_card_id, stage, section, file_path, image_url,
+  file_name, mime_type, file_size, caption, uploaded_by_id
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+const touchInspection = (now) => `UPDATE job_card_inspections SET updated_by = ?, updated_at = ${now} WHERE id = ?`;
+const replacePhoto = (now) => `UPDATE job_card_inspection_photos
+  SET file_path = ?, image_url = ?, file_name = ?, mime_type = ?, file_size = ?,
+      caption = ?, uploaded_by_id = ?, created_at = ${now}
+  WHERE id = ?`;
+const textOrNull = (value, max) => String(value ?? '').trim().slice(0, max) || null;
+
+function assertPhotoLimit(countRow) {
+  if ((countRow && countRow.c) >= MAX_PHOTOS_PER_SECTION) {
+    throw httpError(
+      409,
+      `Maximum ${MAX_PHOTOS_PER_SECTION} photos per section reached. Delete or retake an existing photo first.`
+    );
   }
 }
 
@@ -432,53 +466,27 @@ function saveInspectionPhoto({
   userId = null,
 }) {
   const jId = Number(jobCardId);
-  const job = get('SELECT id, job_no, status, workshop_id FROM job_cards WHERE id = ?', jId);
+  const job = get(SELECT_JOB, jId);
   if (!job) throw httpError(404, 'Job card not found');
 
   const normStage = normalizeStage(stage);
   const normSection = normalizeSection(section);
   assertStageWritable(job, normStage);
 
-  const countRow = get(
-    'SELECT COUNT(*) AS c FROM job_card_inspection_photos WHERE job_card_id = ? AND stage = ? AND section = ?',
-    jId, normStage, normSection
-  );
-  if ((countRow && countRow.c) >= MAX_PHOTOS_PER_SECTION) {
-    throw httpError(
-      409,
-      `Maximum ${MAX_PHOTOS_PER_SECTION} photos per section reached. Delete or retake an existing photo first.`
-    );
-  }
+  assertPhotoLimit(get(COUNT_PHOTOS, jId, normStage, normSection));
 
   const validated = resolveValidatedImage({ buffer, dataUrl, mimeType, filename });
-  const targetDir = getInspectionUploadDir(jId, normStage, normSection);
-  const storedName = `${Date.now()}_${crypto.randomBytes(6).toString('hex')}.${validated.ext}`;
-  const absPath = path.join(targetDir, storedName);
-  const relPath = path.posix.join(
-    'inspections',
-    `job_${jId}`,
-    normStage.toLowerCase(),
-    normSection.toLowerCase(),
-    storedName
-  );
-  const imageUrl = `/uploads/${relPath}`;
-
+  const { absPath, relPath, imageUrl, cleanFileName } = photoFile(jId, normStage, normSection, validated.ext, filename);
+  fs.mkdirSync(path.dirname(absPath), { recursive: true });
   fs.writeFileSync(absPath, validated.buffer);
-
-  const cleanFileName = String(filename || storedName).replace(/[^\w.\-\s()]/g, '_').slice(0, 140) || storedName;
-  const cleanCaption = caption != null && String(caption).trim()
-    ? String(caption).trim().slice(0, 400)
-    : null;
+  const cleanCaption = textOrNull(caption, 400);
 
   let photoId;
   try {
     photoId = tx(() => {
       const inspId = ensureInspectionRow(jId, normStage, normSection, userId);
       const info = run(
-        `INSERT INTO job_card_inspection_photos (
-           inspection_id, job_card_id, stage, section, file_path, image_url,
-           file_name, mime_type, file_size, caption, uploaded_by_id
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        INSERT_PHOTO,
         inspId,
         jId,
         normStage,
@@ -492,7 +500,7 @@ function saveInspectionPhoto({
         userId || null
       );
       run(
-        "UPDATE job_card_inspections SET updated_by = ?, updated_at = datetime('now') WHERE id = ?",
+        touchInspection("datetime('now')"),
         userId || null,
         inspId
       );
@@ -507,19 +515,12 @@ function saveInspectionPhoto({
 }
 
 function getInspectionPhotoById(photoId) {
-  const row = get(
-    `SELECT p.*, u.full_name AS uploaded_by_full_name, u.username AS uploaded_by_username
-       FROM job_card_inspection_photos p
-       LEFT JOIN users u ON u.id = p.uploaded_by_id
-      WHERE p.id = ?`,
-    Number(photoId)
-  );
-  return formatPhotoRow(row);
+  return formatPhotoRow(get(SELECT_PHOTO, Number(photoId)));
 }
 
 function saveSectionNotes({ jobCardId, stage, section, notes = '', userId = null }) {
   const jId = Number(jobCardId);
-  const job = get('SELECT id, job_no, status, workshop_id FROM job_cards WHERE id = ?', jId);
+  const job = get(SELECT_JOB, jId);
   if (!job) throw httpError(404, 'Job card not found');
 
   const normStage = normalizeStage(stage);
@@ -539,35 +540,29 @@ function saveSectionNotes({ jobCardId, stage, section, notes = '', userId = null
     userId || null
   );
 
-  const row = get(
-    `SELECT i.*, u.full_name AS updated_by_full_name, u.username AS updated_by_username
-       FROM job_card_inspections i
-       LEFT JOIN users u ON u.id = i.updated_by
-      WHERE i.job_card_id = ? AND i.stage = ? AND i.section = ?`,
-    jId,
-    normStage,
-    normSection
-  );
+  return formatNotesRow(get(SECTION_NOTES, jId, normStage, normSection));
+}
 
+function formatNotesRow(row) {
   return {
-    id: row.id,
-    job_card_id: row.job_card_id,
+    id: inspectionNumber(row.id),
+    job_card_id: inspectionNumber(row.job_card_id),
     stage: row.stage,
     section: row.section,
     notes: row.notes || '',
-    updated_by: row.updated_by,
+    updated_by: inspectionNumber(row.updated_by),
     updated_by_name: row.updated_by_full_name || row.updated_by_username || null,
-    updated_at: row.updated_at,
+    updated_at: inspectionTimestamp(row.updated_at),
   };
 }
 
 function updatePhotoCaption({ jobCardId, photoId, caption = '' }) {
   const jId = Number(jobCardId);
   const pId = Number(photoId);
-  const job = get('SELECT id, job_no, status, workshop_id FROM job_cards WHERE id = ?', jId);
+  const job = get(SELECT_JOB, jId);
   if (!job) throw httpError(404, 'Job card not found');
 
-  const photo = get('SELECT * FROM job_card_inspection_photos WHERE id = ? AND job_card_id = ?', pId, jId);
+  const photo = get(SELECT_JOB_PHOTO, pId, jId);
   if (!photo) throw httpError(404, 'Inspection photo not found');
 
   assertStageWritable(job, photo.stage);
@@ -580,10 +575,10 @@ function updatePhotoCaption({ jobCardId, photoId, caption = '' }) {
 function deleteInspectionPhoto({ jobCardId, photoId }) {
   const jId = Number(jobCardId);
   const pId = Number(photoId);
-  const job = get('SELECT id, job_no, status, workshop_id FROM job_cards WHERE id = ?', jId);
+  const job = get(SELECT_JOB, jId);
   if (!job) throw httpError(404, 'Job card not found');
 
-  const photo = get('SELECT * FROM job_card_inspection_photos WHERE id = ? AND job_card_id = ?', pId, jId);
+  const photo = get(SELECT_JOB_PHOTO, pId, jId);
   if (!photo) throw httpError(404, 'Inspection photo not found');
 
   assertStageWritable(job, photo.stage);
@@ -608,41 +603,24 @@ function retakeInspectionPhoto({
 }) {
   const jId = Number(jobCardId);
   const pId = Number(photoId);
-  const job = get('SELECT id, job_no, status, workshop_id FROM job_cards WHERE id = ?', jId);
+  const job = get(SELECT_JOB, jId);
   if (!job) throw httpError(404, 'Job card not found');
 
-  const existing = get('SELECT * FROM job_card_inspection_photos WHERE id = ? AND job_card_id = ?', pId, jId);
+  const existing = get(SELECT_JOB_PHOTO, pId, jId);
   if (!existing) throw httpError(404, 'Inspection photo not found');
 
   assertStageWritable(job, existing.stage);
 
   const validated = resolveValidatedImage({ buffer, dataUrl, mimeType, filename });
-  const targetDir = getInspectionUploadDir(jId, existing.stage, existing.section);
-  const storedName = `${Date.now()}_${crypto.randomBytes(6).toString('hex')}.${validated.ext}`;
-  const absPath = path.join(targetDir, storedName);
-  const relPath = path.posix.join(
-    'inspections',
-    `job_${jId}`,
-    existing.stage.toLowerCase(),
-    existing.section.toLowerCase(),
-    storedName
-  );
-  const imageUrl = `/uploads/${relPath}`;
-
+  const { absPath, relPath, imageUrl, cleanFileName } = photoFile(jId, existing.stage, existing.section, validated.ext, filename);
+  fs.mkdirSync(path.dirname(absPath), { recursive: true });
   fs.writeFileSync(absPath, validated.buffer);
-
-  const cleanFileName = String(filename || storedName).replace(/[^\w.\-\s()]/g, '_').slice(0, 140) || storedName;
-  const nextCaption = caption !== undefined
-    ? (String(caption || '').trim().slice(0, 400) || null)
-    : existing.caption;
+  const nextCaption = caption !== undefined ? textOrNull(caption || '', 400) : existing.caption;
 
   try {
     tx(() => {
       run(
-        `UPDATE job_card_inspection_photos
-            SET file_path = ?, image_url = ?, file_name = ?, mime_type = ?, file_size = ?,
-                caption = ?, uploaded_by_id = ?, created_at = datetime('now')
-          WHERE id = ?`,
+        replacePhoto("datetime('now')"),
         relPath,
         imageUrl,
         cleanFileName,
@@ -654,7 +632,7 @@ function retakeInspectionPhoto({
       );
       if (existing.inspection_id) {
         run(
-          "UPDATE job_card_inspections SET updated_by = ?, updated_at = datetime('now') WHERE id = ?",
+          touchInspection("datetime('now')"),
           userId || null,
           existing.inspection_id
         );
@@ -667,6 +645,134 @@ function retakeInspectionPhoto({
 
   safeUnlinkRelative(existing.file_path);
   return getInspectionPhotoById(pId);
+}
+
+async function lockJob(repo, jobId) {
+  // Serialize status checks and photo edits for the same card, including the section limit.
+  const job = await repo.get(repo.client === 'postgres' ? `${SELECT_JOB} FOR UPDATE` : SELECT_JOB, jobId);
+  if (!job) throw httpError(404, 'Job card not found');
+  return job;
+}
+
+async function findWritablePhoto(repo, jobId, photoId) {
+  const job = await lockJob(repo, jobId);
+  const photo = await repo.get(SELECT_JOB_PHOTO, photoId, jobId);
+  if (!photo) throw httpError(404, 'Inspection photo not found');
+  assertStageWritable(job, photo.stage);
+  return photo;
+}
+
+async function writePhotoFile(file, buffer) {
+  await fs.promises.mkdir(path.dirname(file.absPath), { recursive: true });
+  await fs.promises.writeFile(file.absPath, buffer);
+}
+
+async function saveInspectionPhotoAsync(repo, {
+  jobCardId, stage, section, buffer = null, dataUrl = null, filename = '', mimeType = '', caption = '', userId = null,
+}) {
+  const jId = Number(jobCardId);
+  let file;
+  try {
+    return await repo.tx(async (trx) => {
+      const job = await lockJob(trx, jId);
+      const normStage = normalizeStage(stage);
+      const normSection = normalizeSection(section);
+      assertStageWritable(job, normStage);
+      assertPhotoLimit(await trx.get(COUNT_PHOTOS, jId, normStage, normSection));
+
+      const validated = resolveValidatedImage({ buffer, dataUrl, mimeType, filename });
+      file = photoFile(jId, normStage, normSection, validated.ext, filename);
+      await writePhotoFile(file, validated.buffer);
+
+      const sectionRow = await trx.get(SELECT_SECTION, jId, normStage, normSection);
+      const inspId = sectionRow ? sectionRow.id
+        : (await trx.get(`${INSERT_SECTION} RETURNING id`, jId, normStage, normSection, null, userId || null)).id;
+      const { id: photoId } = await trx.get(`${INSERT_PHOTO} RETURNING id`, inspId, jId, normStage, normSection,
+        file.relPath, file.imageUrl, file.cleanFileName, validated.mimeType, validated.buffer.length,
+        textOrNull(caption, 400), userId || null);
+      await trx.run(touchInspection(trx.now()), userId || null, inspId);
+      return getInspectionPhotoByIdAsync(trx, photoId);
+    });
+  } catch (err) {
+    if (file) await safeUnlinkRelativeAsync(file.relPath);
+    throw err;
+  }
+}
+
+async function getInspectionPhotoByIdAsync(repo, photoId) {
+  return formatPhotoRow(await repo.get(SELECT_PHOTO, Number(photoId)));
+}
+
+async function saveSectionNotesAsync(repo, { jobCardId, stage, section, notes = '', userId = null }) {
+  const jId = Number(jobCardId);
+  return repo.tx(async (trx) => {
+    const job = await lockJob(trx, jId);
+    const normStage = normalizeStage(stage);
+    const normSection = normalizeSection(section);
+    assertStageWritable(job, normStage);
+
+    const cleanNotes = textOrNull(notes || '', 1000);
+    const row = await trx.get(SELECT_SECTION, jId, normStage, normSection);
+    if (row) {
+      await trx.run(`UPDATE job_card_inspections SET notes = ?, updated_by = ?, updated_at = ${trx.now()} WHERE id = ?`,
+        cleanNotes, userId || null, row.id);
+    } else {
+      await trx.run(INSERT_SECTION, jId, normStage, normSection, cleanNotes, userId || null);
+    }
+    return formatNotesRow(await trx.get(SECTION_NOTES, jId, normStage, normSection));
+  });
+}
+
+async function updatePhotoCaptionAsync(repo, { jobCardId, photoId, caption = '' }) {
+  const pId = Number(photoId);
+  return repo.tx(async (trx) => {
+    await findWritablePhoto(trx, Number(jobCardId), pId);
+    await trx.run('UPDATE job_card_inspection_photos SET caption = ? WHERE id = ?', textOrNull(caption || '', 400), pId);
+    return getInspectionPhotoByIdAsync(trx, pId);
+  });
+}
+
+async function deleteInspectionPhotoAsync(repo, { jobCardId, photoId }) {
+  const pId = Number(photoId);
+  const photo = await repo.tx(async (trx) => {
+    const existing = await findWritablePhoto(trx, Number(jobCardId), pId);
+    await trx.run('DELETE FROM job_card_inspection_photos WHERE id = ?', pId);
+    return existing;
+  });
+  await safeUnlinkRelativeAsync(photo.file_path);
+  return { ok: true, deleted_id: pId, stage: photo.stage, section: photo.section };
+}
+
+async function retakeInspectionPhotoAsync(repo, {
+  jobCardId, photoId, buffer = null, dataUrl = null, filename = '', mimeType = '', caption, userId = null,
+}) {
+  const jId = Number(jobCardId);
+  const pId = Number(photoId);
+  let file;
+  let oldPath;
+  let photo;
+  try {
+    photo = await repo.tx(async (trx) => {
+      const existing = await findWritablePhoto(trx, jId, pId);
+      oldPath = existing.file_path;
+      const validated = resolveValidatedImage({ buffer, dataUrl, mimeType, filename });
+      file = photoFile(jId, existing.stage, existing.section, validated.ext, filename);
+      await writePhotoFile(file, validated.buffer);
+
+      const nextCaption = caption === undefined ? existing.caption : textOrNull(caption || '', 400);
+      await trx.run(replacePhoto(trx.now()), file.relPath, file.imageUrl, file.cleanFileName,
+        validated.mimeType, validated.buffer.length, nextCaption, userId || null, pId);
+      if (existing.inspection_id) {
+        await trx.run(touchInspection(trx.now()), userId || null, existing.inspection_id);
+      }
+      return getInspectionPhotoByIdAsync(trx, pId);
+    });
+  } catch (err) {
+    if (file) await safeUnlinkRelativeAsync(file.relPath);
+    throw err;
+  }
+  await safeUnlinkRelativeAsync(oldPath);
+  return photo;
 }
 
 module.exports = {
@@ -684,4 +790,11 @@ module.exports = {
   updatePhotoCaption,
   deleteInspectionPhoto,
   retakeInspectionPhoto,
+  getJobInspectionDataAsync,
+  saveInspectionPhotoAsync,
+  getInspectionPhotoByIdAsync,
+  saveSectionNotesAsync,
+  updatePhotoCaptionAsync,
+  deleteInspectionPhotoAsync,
+  retakeInspectionPhotoAsync,
 };

@@ -77,6 +77,34 @@ login (enforced server-side).
 
 ---
 
+## PostgreSQL 16 Production Cutover & Rollback
+
+WorkshopOne defaults to SQLite / `MULTIDB` when `DATABASE_URL` is unset, and runs natively on **PostgreSQL 16** when `DB_CLIENT=postgres` and `DATABASE_URL` are configured (`src/server.js` automatically runs `migratePostgres()` with a `pg_advisory_xact_lock` on startup).
+
+Before running the data migration (`scripts/migrate-sqlite-to-pg.js`), check for and remediate any legacy orphaned `user_id` rows in SQLite (e.g., `audit_log` or `user_roles` pointing at removed user IDs) so PostgreSQL foreign-key constraints pass cleanly.
+
+```bash
+# Cutover to PostgreSQL 16
+sudo systemctl stop workshopone
+npm run backup
+docker compose -f deploy/docker-compose.postgres.yml up -d
+export DB_CLIENT=postgres
+export DATABASE_URL="postgresql://workshopone:<password>@127.0.0.1:5432/workshopone"
+npm run migrate
+node scripts/migrate-sqlite-to-pg.js
+# Add DB_CLIENT=postgres and DATABASE_URL to .env, then:
+sudo systemctl start workshopone
+
+# Rollback to SQLite
+sudo systemctl stop workshopone
+# Remove DB_CLIENT and DATABASE_URL from .env (defaults back to SQLite/MULTIDB)
+sudo systemctl start workshopone
+```
+
+See `docs/BACKUP_RESTORE.md` for full backup, restore, orphaned-FK remediation, and rollback details.
+
+---
+
 ## Architecture
 
 ```

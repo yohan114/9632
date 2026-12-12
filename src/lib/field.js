@@ -18,7 +18,10 @@
 // with no field jobs, nothing changes.
 // ===========================================================================
 
-const { get, all, run, tx } = require('../db');
+const get = (...args) => require('../db').get(...args);
+const all = (...args) => require('../db').all(...args);
+const run = (...args) => require('../db').run(...args);
+const tx = (...args) => require('../db').tx(...args);
 
 const fail = (status, msg) => { const e = new Error(msg); e.status = status; throw e; };
 const clean = (v, max = 200) => (v == null ? '' : String(v).trim().slice(0, max));
@@ -70,8 +73,12 @@ function saveSettings(actor, body = {}) {
 /** The field side of a card, with the figures worked out from it. */
 function view(job) {
   if (!job) return null;
-  const transport = job.field && job.field_km > 0 && job.field_km_rate != null ? r2(job.field_km * job.field_km_rate) : 0;
   const travel = get('SELECT ROUND(COALESCE(SUM(hours),0),2) h FROM job_daily_work WHERE job_id = ? AND travel = 1', job.id).h;
+  return viewWithTravel(job, travel);
+}
+
+function viewWithTravel(job, travel) {
+  const transport = job.field && job.field_km > 0 && job.field_km_rate != null ? r2(job.field_km * job.field_km_rate) : 0;
   const final = ['CLOSED', 'REJECTED'].includes(job.status);
   return {
     field: !!job.field, breakdown: !!job.breakdown,
@@ -284,7 +291,13 @@ function month(ym, ws = null) {
   return { month: ym, rows, sites: bySite };
 }
 
+function viewFromDailyWork(job, dailyWork) {
+  const travel = r2(dailyWork.reduce((sum, row) => sum + (row.travel ? Number(row.hours) || 0 : 0), 0));
+  return viewWithTravel(job, travel);
+}
+
 module.exports = {
+  viewFromDailyWork,
   KM_RATE, nowStamp, hoursBetween, settings, saveSettings, view, update, stamp, reportBreakdown, board, downCount, month,
   projectOfPlace,
 };

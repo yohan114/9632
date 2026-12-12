@@ -16,144 +16,221 @@
 // what you hold, only an admin touches the admin role, and there is always an active admin.
 
 const express = require('express');
-const { get, all, run, tx } = require('../db');
-const { requireCap } = require('../lib/auth');
+const { requireAuth, requireCap } = require('../lib/auth');
 const { asyncHandler, require_, toInt } = require('../lib/http');
 const permissions = require('../lib/permissions');
 const capabilities = require('../lib/capabilities');
-const rules = require('../lib/access_rules');
-const audit = require('../lib/audit');
-const storeLocs = require('../lib/store_locations');
+const access = require('../lib/access_async');
+const repo = require('../db/repos/authRepo');
+const { coreDb, bad, roleRow, getUserAccess } = access;
 const sod = require('../lib/sod');
-const securityAudit = require('../lib/security_audit');
+
+const toBool = (v) => v === true || v === 1 || v === '1' || v === 'true';
+const asNum = (v) => (v == null ? v : Number(v));
+const asTime = (v) => (v instanceof Date ? repo.toDbTime(v.getTime()) : v);
+const storeFlags = ['can_view', 'can_receive', 'can_issue', 'can_dispatch', 'can_count', 'can_request'];
+const storeOrder = `CASE sl.store_type
+  WHEN 'MAIN_STORE' THEN 1
+  WHEN 'MAIN_WORKSHOP_STORE' THEN 2
+  WHEN 'SITE_STORE' THEN 3
+  WHEN 'SITE_WORKSHOP_STORE' THEN 4
+  ELSE 5 END, sl.name ASC`;
+
+async function userStoreLocations(db, userId) {
+  try {
+    const rows = await db.all(`SELECT sla.*, sl.name AS store_name, sl.code AS store_code, sl.store_type,
+      sl.workshop_id, sl.project_id, sl.active AS store_active
+      FROM core.store_location_access sla JOIN core.store_locations sl ON sl.id = sla.store_location_id
+      WHERE sla.user_id = ? ORDER BY ${storeOrder}`, [userId]);
+    return rows.map((row) => {
+      const out = { ...row, created_at: asTime(row.created_at) };
+      for (const key of ['id', 'user_id', 'store_location_id', 'workshop_id', 'project_id', 'store_active', ...storeFlags]) {
+        if (Object.hasOwn(out, key)) out[key] = asNum(out[key]);
+      }
+      return out;
+    });
+  } catch (_) {
+    return [];
+  }
+}
+
+async function listStoreLocations(db) {
+  try {
+    const rows = await db.all(`SELECT id, code, name, store_type, workshop_id, project_id, active, is_default
+      FROM core.store_locations sl WHERE sl.active = TRUE ORDER BY ${storeOrder}`);
+    return rows.map((s) => ({ ...s, id: Number(s.id), workshop_id: asNum(s.workshop_id), project_id: asNum(s.project_id) }));
+  } catch (_) {
+    return [];
+  }
+}
+
+async function defaultWorkshopId(db) {
+  try {
+    const row = await db.get('SELECT id FROM core.workshops WHERE id = 1 OR is_default = TRUE ORDER BY (id = 1) DESC, id LIMIT 1');
+    return row ? Number(row.id) : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+async function safeProjects(db) {
+  try {
+    return (await db.all('SELECT id, code, name FROM core.projects WHERE active = TRUE ORDER BY name'))
+      .map((p) => ({ ...p, id: Number(p.id) }));
+  } catch (_) {
+    return [];
+  }
+}
+
+async function safeTanks(db) {
+  try {
+    return (await db.all('SELECT id, code, name, project_id FROM core.fuel_tanks WHERE active = TRUE ORDER BY name'))
+      .map((t) => ({ ...t, project_id: asNum(t.project_id) }));
+  } catch (_) {
+    return [];
+  }
+}
+
+async function safeAllRoles(db) {
+  return (await db.all('SELECT id, name, label, active FROM core.roles WHERE COALESCE(active, TRUE) = TRUE ORDER BY id'))
+    .map((r) => ({ id: Number(r.id), name: r.name, label: r.label, active: Number(toBool(r.active ?? true)) }));
+}
+
+// Cold backups and release posture still inspect SQLite-specific state.
+function sqliteSecurityAudit() {
+  if (coreDb().client !== 'sqlite') bad(501, 'Security posture operations are not yet available on PostgreSQL.');
+  return require('../lib/security_audit');
+}
 
 const router = express.Router();
 
-const bad = (status, msg) => { const e = new Error(msg); e.status = status; throw e; };
 const clean = (v, max) => (v == null ? '' : String(v).trim().slice(0, max));
 
-function roleRow(name) {
-  return get('SELECT id, name, label, description, is_system, active, require_mfa, created_at FROM roles WHERE name = ?', name);
-}
-
-function describeRoles() {
-  const holders = new Map(all(`SELECT r.name, COUNT(u.id) n FROM roles r
-      JOIN user_roles ur ON ur.role_id = r.id JOIN users u ON u.id = ur.user_id AND u.active = 1
-      GROUP BY r.name`).map((r) => [r.name, r.n]));
-  return all('SELECT name, label, description, is_system, active, require_mfa, created_at FROM roles ORDER BY active DESC, id')
-    .map((r) => {
-      const caps = capabilities.capsForRole(r.name);
-      const isAllNone = permissions.MODULE_KEYS.every((m) => permissions.levelForRoles([r.name], m) === 'none');
-      const isIncomplete = r.name !== 'admin' && (caps.length === 0 || isAllNone);
-      let reason = null;
-      if (isIncomplete) {
-        if (caps.length === 0 && isAllNone) reason = 'No section permissions or capabilities granted';
-        else if (caps.length === 0) reason = 'No capabilities granted';
-        else reason = 'All sections set to none';
-      }
-      return {
+async function describeRoles(db = coreDb()) {
+  const holders = new Map((await db.all(`SELECT r.name, COUNT(u.id) n FROM core.roles r
+      JOIN core.user_roles ur ON ur.role_id = r.id JOIN core.users u ON u.id = ur.user_id AND u.active = TRUE
+      GROUP BY r.name`)).map((r) => [r.name, Number(r.n)]));
+  const roles = await db.all('SELECT name, label, description, is_system, active, require_mfa, created_at FROM core.roles ORDER BY active DESC, id');
+  const grants = new Map();
+  for (const { role, capability } of await db.all('SELECT role, capability FROM core.role_capabilities WHERE granted = TRUE')) {
+    if (!capabilities.isCapability(capability)) continue;
+    if (!grants.has(role)) grants.set(role, []);
+    grants.get(role).push(capability);
+  }
+  const { grid } = await access.getMatrix(db);
+  return roles.map((r) => {
+    const caps = r.name === 'admin' ? capabilities.CAP_KEYS.slice() : (grants.get(r.name) || []).sort();
+    const isAllNone = Object.values(grid[r.name] || {}).every((level) => level === 'none');
+    const isIncomplete = r.name !== 'admin' && (caps.length === 0 || isAllNone);
+    let reason = null;
+    if (isIncomplete) {
+      if (caps.length === 0 && isAllNone) reason = 'No section permissions or capabilities granted';
+      else if (caps.length === 0) reason = 'No capabilities granted';
+      else reason = 'All sections set to none';
+    }
+    return {
       ...r,
-      is_system: !!r.is_system,
-      active: r.active !== 0,
-      require_mfa: !!r.require_mfa,
+      created_at: asTime(r.created_at),
+      is_system: toBool(r.is_system),
+      active: r.active == null || toBool(r.active),
+      require_mfa: Number(r.require_mfa) !== 0,
       locked: r.name === 'admin',
       users: holders.get(r.name) || 0,
-        caps,
-        incomplete: isIncomplete,
-        incomplete_reason: reason,
-      };
-    });
+      caps,
+      incomplete: isIncomplete,
+      incomplete_reason: reason,
+    };
+  });
 }
 
 // A role's permanent key, from its label: "Site Storekeeper — Matara" → site_storekeeper_matara.
 // Never one of the built-in names (it would silently inherit that role's seeded permissions), and
 // never an existing role's.
-function newRoleName(label) {
+async function newRoleName(db, label) {
   const base = (label.toLowerCase().normalize('NFKD').replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'role').slice(0, 40);
   let name = base;
-  for (let i = 2; capabilities.RESERVED_ROLE_NAMES.has(name) || roleRow(name); i++) name = `${base}_${i}`;
+  for (let i = 2; capabilities.RESERVED_ROLE_NAMES.has(name) || await roleRow(name, db); i++) name = `${base}_${i}`;
   return name;
 }
 
 // ---- clearance board ------------------------------------------------------------------------
 
-router.get('/matrix', requireCap('access.manage'), asyncHandler((_req, res) => res.json(permissions.getMatrix())));
+router.get('/matrix', requireCap('access.manage'), asyncHandler(async (_req, res) => res.json(await access.getMatrix())));
 
 // Set one cell (role × module → level). Admin row is locked (always full).
-router.post('/matrix', requireCap('access.manage'), asyncHandler((req, res) => {
+router.post('/matrix', requireCap('access.manage'), asyncHandler(async (req, res) => {
   require_(req.body, ['role', 'module', 'level']);
-  rules.assertCanSetLevel(req.user, req.body.module, req.body.level);
-  const before = permissions.levelForRoles([req.body.role], req.body.module);
-  const matrix = permissions.setPermission(req.body.role, req.body.module, req.body.level);
-  audit.record({ userId: req.user.id, entity: 'role_permission', action: 'update',
-    before: { role: req.body.role, module: req.body.module, level: before },
-    after: { role: req.body.role, module: req.body.module, level: req.body.level } });
-  res.json(matrix);
+  const { role, module, level } = req.body;
+  access.assertCanSetLevel(req.user, module, level);
+  const db = coreDb();
+  await db.withTransaction(async (tx) => {
+    if (!(await roleRow(role, tx))) bad(400, 'Unknown role');
+    const before = (await access.levelsForRoles([role], tx))[module] || 'none';
+    await access.setPermission(tx, role, module, level);
+    await access.recordAudit({ userId: req.user.id, entity: 'role_permission', action: 'update',
+      before: { role, module, level: before }, after: { role, module, level } }, tx);
+  });
+  res.json(await access.getMatrix(db));
 }));
 
 // ---- roles ----------------------------------------------------------------------------------
 
-router.get('/roles', requireCap('access.manage', 'users.manage'), asyncHandler((_req, res) => {
-  const admins = rules.activeAdminIds().length;
-  res.json({ roles: describeRoles(), active_admins: admins });
+router.get('/roles', requireCap('access.manage', 'users.manage'), asyncHandler(async (_req, res) => {
+  const db = coreDb();
+  res.json({ roles: await describeRoles(db), active_admins: (await access.activeAdminIds(db)).length });
 }));
 
-router.post('/roles', requireCap('access.manage'), asyncHandler((req, res) => {
+router.post('/roles', requireCap('access.manage'), asyncHandler(async (req, res) => {
   const label = clean(req.body.label, 60);
   const description = clean(req.body.description, 300) || null;
   if (!label) bad(400, 'A role needs a name.');
-  if (get('SELECT 1 x FROM roles WHERE LOWER(label) = LOWER(?)', label)) bad(409, `A role called "${label}" already exists.`);
+  const db = coreDb();
+  const name = await db.withTransaction(async (tx) => {
+    if (tx.client === 'postgres') await tx.run('LOCK TABLE core.roles IN SHARE ROW EXCLUSIVE MODE');
+    if (await tx.get('SELECT 1 x FROM core.roles WHERE LOWER(label) = LOWER(?)', [label])) bad(409, `A role called "${label}" already exists.`);
 
-  // Copying a role: its permissions and its clearance levels, all subject to "only what you hold".
-  const from = req.body.clone_from ? String(req.body.clone_from) : null;
-  let caps = [];
-  let levels = {};
-  if (from) {
-    if (from === 'admin') bad(400, 'The admin role cannot be copied. Create a role and choose its permissions instead.');
-    if (!roleRow(from)) bad(404, `No role "${from}" to copy.`);
-    caps = capabilities.capsForRole(from);
-    for (const m of permissions.MODULE_KEYS) levels[m] = permissions.levelForRoles([from], m);
-    rules.assertCanGrantCaps(req.user, caps);
-    for (const [m, lvl] of Object.entries(levels)) rules.assertCanSetLevel(req.user, m, lvl);
-  }
-
-    if ((!from || req.body.capabilities || req.body.caps) && caps && caps.length > 0) {
-    const sodResult = sod.assertNoSodConflicts(caps, req.body.override_reason || req.body.reason);
-    if (sodResult && sodResult.allowedWithException) {
-      audit.record({
-        userId: req.user.id,
-        entity: 'sod_governance_exception',
-        action: 'role_create_exception_approved',
-        after: { role: label, conflicts: sodResult.conflicts, reason: sodResult.reason }
-      });
+    // Copying a role: its permissions and clearance, all subject to "only what you hold".
+    const from = req.body.clone_from ? String(req.body.clone_from) : null;
+    let caps = [];
+    let levels = {};
+    if (from) {
+      if (from === 'admin') bad(400, 'The admin role cannot be copied. Create a role and choose its permissions instead.');
+      if (!(await roleRow(from, tx))) bad(404, `No role "${from}" to copy.`);
+      caps = await access.capsForRoles([from], tx);
+      levels = await access.levelsForRoles([from], tx);
+      access.assertCanGrantCaps(req.user, caps);
+      for (const [m, lvl] of Object.entries(levels)) access.assertCanSetLevel(req.user, m, lvl);
     }
-    const sensitive = sod.findSensitiveCapabilities(caps);
-    if (sensitive.length > 0) {
-      audit.record({
-        userId: req.user.id,
-        entity: 'role_security_alert',
-        action: 'sensitive_role_created',
-        after: { role: label, sensitive_caps: sensitive }
-      });
-    }
-  }
 
-  const name = newRoleName(label);
-  tx(() => {
-    run("INSERT INTO roles (name, label, description, is_system, active, created_at) VALUES (?, ?, ?, 0, 1, datetime('now'))", name, label, description);
+    if ((!from || req.body.capabilities || req.body.caps) && caps.length) {
+      const sodResult = sod.assertNoSodConflicts(caps, req.body.override_reason || req.body.reason);
+      if (sodResult?.allowedWithException) {
+        await access.recordAudit({ userId: req.user.id, entity: 'sod_governance_exception', action: 'role_create_exception_approved',
+          after: { role: label, conflicts: sodResult.conflicts, reason: sodResult.reason } }, tx);
+      }
+      const sensitive = sod.findSensitiveCapabilities(caps);
+      if (sensitive.length) {
+        await access.recordAudit({ userId: req.user.id, entity: 'role_security_alert', action: 'sensitive_role_created',
+          after: { role: label, sensitive_caps: sensitive } }, tx);
+      }
+    }
+
+    const name = await newRoleName(tx, label);
+    await tx.run('INSERT INTO core.roles (name, label, description, is_system, active, created_at) VALUES (?, ?, ?, FALSE, TRUE, CURRENT_TIMESTAMP)', [name, label, description]);
     // Every capability gets an explicit row, granted or not, so the role's state is on record.
-    for (const c of capabilities.CAP_KEYS) capabilities.setCapability(name, c, caps.includes(c));
-    for (const m of permissions.MODULE_KEYS) {
-      run('INSERT OR REPLACE INTO role_permissions (role, module, level) VALUES (?, ?, ?)', name, m, levels[m] || 'none');
-    }
+    const granted = new Set(caps);
+    for (const c of capabilities.CAP_KEYS) await access.setCapability(tx, name, c, granted.has(c));
+    for (const m of permissions.MODULE_KEYS) await access.setPermission(tx, name, m, levels[m] || 'none');
+    await access.recordAudit({ userId: req.user.id, entity: 'role', action: 'create',
+      after: { name, label, description, clone_from: from, caps } }, tx);
+    return name;
   });
-  audit.record({ userId: req.user.id, entity: 'role', action: 'create',
-    after: { name, label, description, clone_from: from, caps } });
-  res.status(201).json(describeRoles().find((r) => r.name === name));
+  res.status(201).json((await describeRoles(db)).find((r) => r.name === name));
 }));
 
-router.patch('/roles/:name', requireCap('access.manage'), asyncHandler((req, res) => {
-  const role = roleRow(req.params.name);
+router.patch('/roles/:name', requireCap('access.manage'), asyncHandler(async (req, res) => {
+  const db = coreDb();
+  const role = await roleRow(req.params.name, db);
   if (!role) bad(404, 'Role not found');
   // The admin role is fixed, with one exception: whether it requires two-factor sign-in.
   const keys = Object.keys(req.body || {});
@@ -164,14 +241,16 @@ router.patch('/roles/:name', requireCap('access.manage'), asyncHandler((req, res
     const on = !!req.body.require_mfa;
     // Asking for MORE proof at sign-in only tightens things, so whoever manages roles may switch it
     // on. Switching it OFF loosens every holder's sign-in, and is an admin's call.
-    if (!on && !rules.isAdmin(req.user)) bad(403, 'Only an admin can stop a role requiring two-factor sign-in.');
-    if (role.name === 'admin' && !rules.isAdmin(req.user)) bad(403, 'Only an admin can change this for the admin role.');
+    if (!on && !access.isAdmin(req.user)) bad(403, 'Only an admin can stop a role requiring two-factor sign-in.');
+    if (role.name === 'admin' && !access.isAdmin(req.user)) bad(403, 'Only an admin can change this for the admin role.');
     sets.push('require_mfa = ?'); params.push(on ? 1 : 0);
   }
   if (req.body.label !== undefined) {
     const label = clean(req.body.label, 60);
     if (!label) bad(400, 'A role needs a name.');
-    if (get('SELECT 1 x FROM roles WHERE LOWER(label) = LOWER(?) AND name <> ?', label, role.name)) bad(409, `A role called "${label}" already exists.`);
+    if (await db.get('SELECT 1 x FROM core.roles WHERE LOWER(label) = LOWER(?) AND name <> ?', [label, role.name])) {
+      bad(409, `A role called "${label}" already exists.`);
+    }
     sets.push('label = ?'); params.push(label);
   }
   if (req.body.description !== undefined) { sets.push('description = ?'); params.push(clean(req.body.description, 300) || null); }
@@ -180,22 +259,20 @@ router.patch('/roles/:name', requireCap('access.manage'), asyncHandler((req, res
     if (!active) {
       // Retiring a role that people still hold would silently strip their access. Move them to
       // another role first — the screen shows how many hold it.
-      const holders = get(`SELECT COUNT(*) n FROM user_roles ur JOIN users u ON u.id = ur.user_id
-                            WHERE ur.role_id = ? AND u.active = 1`, role.id).n;
+      const holders = Number((await db.get(`SELECT COUNT(*) n FROM core.user_roles ur JOIN core.users u ON u.id = ur.user_id
+        WHERE ur.role_id = ? AND u.active = TRUE`, [role.id]))?.n || 0);
       if (holders) bad(409, `${holders} active user(s) still hold this role. Give them another role first.`);
     } else {
       // Reinstating brings back every permission the role holds, so the same "only what you
       // hold" rule applies as when those permissions were first given.
-      rules.assertCanGrantCaps(req.user, capabilities.capsForRole(role.name));
+      access.assertCanGrantCaps(req.user, await access.capsForRoles([role.name], db));
     }
-    sets.push('active = ?'); params.push(active ? 1 : 0);
+    sets.push('active = (? = 1)'); params.push(active ? 1 : 0);
   }
-  if (sets.length) run(`UPDATE roles SET ${sets.join(', ')} WHERE id = ?`, ...params, role.id);
-  audit.record({ userId: req.user.id, entity: 'role', entityId: role.id, action: 'update', before: role, after: roleRow(role.name) });
-  res.json(describeRoles().find((r) => r.name === role.name));
+  if (sets.length) await db.run(`UPDATE core.roles SET ${sets.join(', ')} WHERE id = ?`, [...params, role.id]);
+  await access.recordAudit({ userId: req.user.id, entity: 'role', entityId: role.id, action: 'update', before: role, after: await roleRow(role.name, db) }, db);
+  res.json((await describeRoles(db)).find((r) => r.name === role.name));
 }));
-
-// ---- permissions ----------------------------------------------------------------------------
 
 // ---- permissions ----------------------------------------------------------------------------
 
@@ -212,13 +289,13 @@ const serializeCaps = () => capabilities.CAPABILITIES.map(({ key, module, label,
   key, module, label, needs, section: section || module, actvt: actvt || '02', domain: domain || 'Operations', dualAuth: !!dualAuth
 }));
 
-router.get('/capabilities', requireCap('access.manage', 'users.manage'), asyncHandler((_req, res) => {
+router.get('/capabilities', requireCap('access.manage', 'users.manage'), asyncHandler(async (_req, res) => {
   res.json({
     domains: DOMAINS,
     sections: FUNCTIONAL_SECTIONS,
     capabilities: serializeCaps(),
     modules: permissions.MODULES,
-    roles: describeRoles(),
+    roles: await describeRoles(),
   });
 }));
 
@@ -581,34 +658,37 @@ const FUNCTIONAL_SECTIONS = [
   }
 ];
 
-router.get('/section-matrix', requireCap('access.manage', 'users.manage'), asyncHandler((_req, res) => {
+router.get('/section-matrix', requireCap('access.manage', 'users.manage'), asyncHandler(async (_req, res) => {
+  const db = coreDb();
   res.json({
     domains: DOMAINS,
     sections: FUNCTIONAL_SECTIONS,
     capabilities: serializeCaps(),
     modules: permissions.MODULES,
-    roles: describeRoles(),
-    matrix: permissions.getMatrix(),
+    roles: await describeRoles(db),
+    matrix: await access.getMatrix(db),
   });
 }));
 
-router.post('/capabilities', requireCap('access.manage'), asyncHandler((req, res) => {
+router.post('/capabilities', requireCap('access.manage'), asyncHandler(async (req, res) => {
   require_(req.body, ['role', 'capability']);
-  const role = roleRow(req.body.role);
+  const db = coreDb();
+  const role = await roleRow(req.body.role, db);
   if (!role) bad(404, 'Role not found');
   const granted = !!req.body.granted;
-  if (granted) rules.assertCanGrantCaps(req.user, [req.body.capability]);
-  const before = capabilities.capsForRole(role.name).includes(req.body.capability);
-  capabilities.setCapability(role.name, req.body.capability, granted);
-  audit.record({ userId: req.user.id, entity: 'role_capability', entityId: role.id, action: granted ? 'grant' : 'revoke',
+  if (granted) access.assertCanGrantCaps(req.user, [req.body.capability]);
+  const before = (await access.capsForRoles([role.name], db)).includes(req.body.capability);
+  await access.setCapability(db, role.name, req.body.capability, granted);
+  await access.recordAudit({ userId: req.user.id, entity: 'role_capability', entityId: role.id, action: granted ? 'grant' : 'revoke',
     before: { role: role.name, capability: req.body.capability, granted: before },
-    after: { role: role.name, capability: req.body.capability, granted } });
-  res.json(describeRoles().find((r) => r.name === role.name));
+    after: { role: role.name, capability: req.body.capability, granted } }, db);
+  res.json((await describeRoles(db)).find((r) => r.name === role.name));
 }));
 
-router.post('/section-save', requireCap('access.manage'), asyncHandler((req, res) => {
+router.post('/section-save', requireCap('access.manage'), asyncHandler(async (req, res) => {
   require_(req.body, ['role']);
-  const role = roleRow(req.body.role);
+  const db = coreDb();
+  const role = await roleRow(req.body.role, db);
   if (!role) bad(404, 'Role not found');
   if (role.name === 'admin') bad(400, 'The admin role holds full access and cannot be changed.');
 
@@ -618,37 +698,39 @@ router.post('/section-save', requireCap('access.manage'), asyncHandler((req, res
 
   // Check permissions before writing
   for (const [m, lvl] of Object.entries(modUpdates)) {
-    rules.assertCanSetLevel(req.user, m, lvl);
+    access.assertCanSetLevel(req.user, m, lvl);
   }
   const toGrant = Object.entries(capUpdates).filter(([, v]) => !!v).map(([k]) => k);
   if (toGrant.length) {
-    rules.assertCanGrantCaps(req.user, toGrant);
+    access.assertCanGrantCaps(req.user, toGrant);
   }
 
-  tx(() => {
+  await db.withTransaction(async (tx) => {
+    const prevLevels = await access.levelsForRoles([roleName], tx);
+    const prevCaps = new Set(await access.capsForRoles([roleName], tx));
     // 1. Update module clearance levels
     for (const [m, lvl] of Object.entries(modUpdates)) {
-      const before = permissions.levelForRoles([roleName], m);
-      permissions.setPermission(roleName, m, lvl);
-      audit.record({ userId: req.user.id, entity: 'role_permission', action: 'update',
+      const before = prevLevels[m] || 'none';
+      await access.setPermission(tx, roleName, m, lvl);
+      await access.recordAudit({ userId: req.user.id, entity: 'role_permission', action: 'update',
         before: { role: roleName, module: m, level: before },
-        after: { role: roleName, module: m, level: lvl } });
+        after: { role: roleName, module: m, level: lvl } }, tx);
     }
 
     // 2. Update capabilities
     for (const [capKey, granted] of Object.entries(capUpdates)) {
-      const before = capabilities.capsForRole(roleName).includes(capKey);
-      capabilities.setCapability(roleName, capKey, !!granted);
-      audit.record({ userId: req.user.id, entity: 'role_capability', entityId: role.id,
+      const before = prevCaps.has(capKey);
+      await access.setCapability(tx, roleName, capKey, !!granted);
+      await access.recordAudit({ userId: req.user.id, entity: 'role_capability', entityId: role.id,
         action: granted ? 'grant' : 'revoke',
         before: { role: roleName, capability: capKey, granted: before },
-        after: { role: roleName, capability: capKey, granted: !!granted } });
+        after: { role: roleName, capability: capKey, granted: !!granted } }, tx);
     }
   });
 
   res.json({
-    role: describeRoles().find((r) => r.name === roleName),
-    matrix: permissions.getMatrix(),
+    role: (await describeRoles(db)).find((r) => r.name === roleName),
+    matrix: await access.getMatrix(db),
   });
 }));
 
@@ -656,83 +738,84 @@ router.post('/section-save', requireCap('access.manage'), asyncHandler((req, res
 // ---- Person-by-Person Access Control (WorkshopOne Plan Part B) --------------
 
 // 1. List all people with effective section permissions, role, site/tank bindings, store assignments, and override counts
-router.get('/people', requireCap('access.manage', 'users.manage'), asyncHandler((_req, res) => {
-  const users = all(`
+router.get('/people', requireCap('access.manage', 'users.manage'), asyncHandler(async (_req, res) => {
+  const db = coreDb();
+  const users = await db.all(`
     SELECT u.id, u.username, u.full_name, u.active, u.workshop_id AS home_workshop_id,
            u.approval_limit, u.access_until, u.created_at, u.mfa_enabled, w.name AS home_workshop_name,
            u.project_id, p.name AS project_name, p.code AS project_code,
            u.bulk_tank_id, t.name AS bulk_tank_name, t.code AS bulk_tank_code,
            COALESCE(u.hide_stock, 0) AS hide_stock, u.fuel_role
-      FROM users u
-      LEFT JOIN workshops w ON w.id = u.workshop_id
-      LEFT JOIN projects p ON p.id = u.project_id
-      LEFT JOIN fuel_tanks t ON t.id = u.bulk_tank_id
+      FROM core.users u
+      LEFT JOIN core.workshops w ON w.id = u.workshop_id
+      LEFT JOIN core.projects p ON p.id = u.project_id
+      LEFT JOIN core.fuel_tanks t ON t.id = u.bulk_tank_id
      ORDER BY u.active DESC, u.username
   `);
 
-  const allRoles = all('SELECT id, name, label, active FROM roles WHERE active = 1 ORDER BY id');
-  const allProjects = all('SELECT id, code, name FROM projects WHERE active = 1 ORDER BY name');
-  const allTanks = all('SELECT id, code, name, project_id FROM fuel_tanks WHERE active = 1 ORDER BY name');
+  const [allRoles, allProjects, allTanks, allStores] = await Promise.all([
+    safeAllRoles(db),
+    safeProjects(db),
+    safeTanks(db),
+    listStoreLocations(db),
+  ]);
 
-  const result = users.map((u) => {
-    const roles = all(`
-      SELECT r.id, r.name, r.label
-        FROM user_roles ur JOIN roles r ON r.id = ur.role_id
-       WHERE ur.user_id = ?
-       ORDER BY r.id
-    `, u.id);
+  const result = [];
+  for (const u of users) {
+    const uid = Number(u.id);
+    const roles = await access.rolesForPerson(uid, db);
+    const activeRoleNames = await repo.rolesForUser(uid);
+    const userObj = { ...u, id: uid, roles: activeRoleNames };
 
-    const roleNames = roles.map((r) => r.name);
-    const userObj = { ...u, roles: roleNames };
-
-    const permOverrides = all('SELECT section, level FROM user_permissions WHERE user_id = ?', u.id);
-    const capOverrides = all('SELECT capability, granted FROM user_capabilities WHERE user_id = ?', u.id);
+    const [permOverrides, capOverrides, uStores, effective] = await Promise.all([
+      db.all('SELECT section, level FROM core.user_permissions WHERE user_id = ?', [uid]),
+      db.all('SELECT capability, granted FROM core.user_capabilities WHERE user_id = ?', [uid]),
+      userStoreLocations(db, uid),
+      getUserAccess(userObj, { includeContext: false }),
+    ]);
     const overridesCount = permOverrides.length + capOverrides.length;
 
     let primaryStoreId = null;
     let primaryStoreName = null;
-    let uStores = [];
-    try {
-      uStores = storeLocs.getUserStoreLocations(u.id) || [];
-      if (uStores.length > 0) {
-        primaryStoreId = uStores[0].store_location_id;
-        primaryStoreName = uStores[0].store_name;
-      } else if (u.home_workshop_id) {
-        const matched = (storeLocs.listStoreLocations() || []).find((s) => s.workshop_id === u.home_workshop_id);
-        if (matched) { primaryStoreId = matched.id; primaryStoreName = matched.name; }
-      }
-    } catch (_) {}
+    const homeWsId = asNum(u.home_workshop_id);
+    if (uStores.length > 0) {
+      primaryStoreId = uStores[0].store_location_id;
+      primaryStoreName = uStores[0].store_name;
+    } else if (homeWsId) {
+      const matched = allStores.find((s) => s.workshop_id === homeWsId);
+      if (matched) { primaryStoreId = matched.id; primaryStoreName = matched.name; }
+    }
 
-    return {
-      id: u.id,
+    result.push({
+      id: uid,
       username: u.username,
       full_name: u.full_name,
-      active: !!u.active,
-      mfa_enabled: !!u.mfa_enabled,
-      created_at: u.created_at,
-      home_workshop_id: u.home_workshop_id,
+      active: toBool(u.active),
+      mfa_enabled: toBool(u.mfa_enabled),
+      created_at: asTime(u.created_at),
+      home_workshop_id: homeWsId,
       home_workshop_name: u.home_workshop_name,
       primary_store_id: primaryStoreId,
       primary_store_name: primaryStoreName,
-      project_id: u.project_id,
+      project_id: asNum(u.project_id),
       project_name: u.project_name,
       project_code: u.project_code,
       bulk_tank_id: u.bulk_tank_id,
       bulk_tank_name: u.bulk_tank_name,
       bulk_tank_code: u.bulk_tank_code,
-      hide_stock: !!u.hide_stock,
+      hide_stock: toBool(u.hide_stock),
       fuel_role: u.fuel_role,
       store_locations: uStores,
-      approval_limit: u.approval_limit,
+      approval_limit: asNum(u.approval_limit),
       access_until: u.access_until,
       roles,
       overrides_count: overridesCount,
       override_count: overridesCount,
-      permissions: permissions.effectiveUserPermissions(userObj),
+      permissions: effective.permissions,
       user_overrides: Object.fromEntries(permOverrides.map((po) => [po.section, po.level])),
-      caps: capabilities.effectiveCaps(userObj),
-    };
-  });
+      caps: effective.caps,
+    });
+  }
 
   res.json({
     people: result,
@@ -745,67 +828,67 @@ router.get('/people', requireCap('access.manage', 'users.manage'), asyncHandler(
 }));
 
 // 2. Detailed section view for a single user (Role base vs Personal override + Site/Tank scope)
-router.get('/people/:id', requireCap('access.manage', 'users.manage'), asyncHandler((req, res) => {
+router.get('/people/:id', requireCap('access.manage', 'users.manage'), asyncHandler(async (req, res) => {
+  const db = coreDb();
   const userId = toInt(req.params.id);
-  const u = get(`
+  const u = await db.get(`
     SELECT u.id, u.username, u.full_name, u.active, u.workshop_id AS home_workshop_id,
            u.approval_limit, u.access_until, u.created_at, u.mfa_enabled, w.name AS home_workshop_name,
            u.project_id, p.name AS project_name, p.code AS project_code,
            u.bulk_tank_id, t.name AS bulk_tank_name, t.code AS bulk_tank_code,
            COALESCE(u.hide_stock, 0) AS hide_stock, u.fuel_role
-      FROM users u
-      LEFT JOIN workshops w ON w.id = u.workshop_id
-      LEFT JOIN projects p ON p.id = u.project_id
-      LEFT JOIN fuel_tanks t ON t.id = u.bulk_tank_id
+      FROM core.users u
+      LEFT JOIN core.workshops w ON w.id = u.workshop_id
+      LEFT JOIN core.projects p ON p.id = u.project_id
+      LEFT JOIN core.fuel_tanks t ON t.id = u.bulk_tank_id
      WHERE u.id = ?
-  `, userId);
+  `, [userId]);
   if (!u) return res.status(404).json({ error: 'User not found' });
 
-  const allRoles = all('SELECT id, name, label, active FROM roles WHERE active = 1 ORDER BY id');
-  const allProjects = all('SELECT id, code, name FROM projects WHERE active = 1 ORDER BY name');
-  const allTanks = all('SELECT id, code, name, project_id FROM fuel_tanks WHERE active = 1 ORDER BY name');
+  const [allRoles, allProjects, allTanks, allStores, uStores, roles, activeRoleNames] = await Promise.all([
+    safeAllRoles(db),
+    safeProjects(db),
+    safeTanks(db),
+    listStoreLocations(db),
+    userStoreLocations(db, userId),
+    access.rolesForPerson(userId, db),
+    repo.rolesForUser(userId),
+  ]);
 
-  let uStores = [];
   let primaryStoreId = null;
   let primaryStoreName = null;
-  try {
-    uStores = storeLocs.getUserStoreLocations(userId) || [];
-    if (uStores.length > 0) {
-      primaryStoreId = uStores[0].store_location_id;
-      primaryStoreName = uStores[0].store_name;
-    } else if (u.home_workshop_id) {
-      const matched = (storeLocs.listStoreLocations() || []).find((s) => s.workshop_id === u.home_workshop_id);
-      if (matched) { primaryStoreId = matched.id; primaryStoreName = matched.name; }
-    }
-  } catch (_) {}
+  const homeWsId = asNum(u.home_workshop_id);
+  if (uStores.length > 0) {
+    primaryStoreId = uStores[0].store_location_id;
+    primaryStoreName = uStores[0].store_name;
+  } else if (homeWsId) {
+    const matched = allStores.find((s) => s.workshop_id === homeWsId);
+    if (matched) { primaryStoreId = matched.id; primaryStoreName = matched.name; }
+  }
 
-  const roles = all(`
-    SELECT r.id, r.name, r.label
-      FROM user_roles ur JOIN roles r ON r.id = ur.role_id
-     WHERE ur.user_id = ?
-     ORDER BY r.id
-  `, userId);
-  const roleNames = roles.map((r) => r.name);
-  const userObj = { ...u, roles: roleNames };
+  const userObj = { ...u, id: Number(u.id), roles: activeRoleNames };
+  const [userPermRows, userCapRows, roleLevels, roleCapsList, effective] = await Promise.all([
+    db.all('SELECT section, level FROM core.user_permissions WHERE user_id = ?', [userId]),
+    db.all('SELECT capability, granted FROM core.user_capabilities WHERE user_id = ?', [userId]),
+    access.levelsForRoles(activeRoleNames, db),
+    access.capsForRoles(activeRoleNames, db),
+    getUserAccess(userObj, { includeContext: false }),
+  ]);
 
-  const userPermRows = all('SELECT section, level FROM user_permissions WHERE user_id = ?', userId);
   const userPermMap = Object.fromEntries(userPermRows.map((r) => [r.section, r.level]));
-
-  const userCapRows = all('SELECT capability, granted FROM user_capabilities WHERE user_id = ?', userId);
-  const userCapMap = Object.fromEntries(userCapRows.map((r) => [r.capability, !!r.granted]));
-
-  const roleCaps = new Set(capabilities.capsForRoles(roleNames));
+  const userCapMap = Object.fromEntries(userCapRows.map((r) => [r.capability, toBool(r.granted)]));
+  const roleCaps = new Set(roleCapsList);
 
   const sections = permissions.SECTIONS.map((s) => {
-    const roleLevel = roleNames.includes('admin') ? 'full' : permissions.levelForRoles(roleNames, s.key);
+    const roleLevel = activeRoleNames.includes('admin') ? 'full' : (roleLevels[s.key] || 'none');
     const overrideLevel = userPermMap[s.key] !== undefined ? userPermMap[s.key] : null;
-    const effectiveLvl = permissions.effectiveLevel(userObj, s.key);
+    const effectiveLvl = effective.permissions[s.key] || 'none';
 
     // Include capabilities belonging to this section AND any of its sub-parts (e.g. fuel_tanks, fuel_transport, oil, filters, vehicle_docs, audit_logs)
     const partList = (s.parts || []).map((p) => {
-      const pRoleLevel = roleNames.includes('admin') ? 'full' : permissions.levelForRoles(roleNames, p.key);
+      const pRoleLevel = activeRoleNames.includes('admin') ? 'full' : (roleLevels[p.key] || 'none');
       const pOverride = userPermMap[p.key] !== undefined ? userPermMap[p.key] : null;
-      const pEffective = permissions.effectiveLevel(userObj, p.key);
+      const pEffective = effective.permissions[p.key] || 'none';
       return {
         key: p.key,
         label: p.label,
@@ -817,11 +900,11 @@ router.get('/people/:id', requireCap('access.manage', 'users.manage'), asyncHand
     });
     const sectionKeySet = new Set([s.key, ...partList.map((p) => p.key)]);
     const sectionCaps = capabilities.CAPABILITIES.filter((c) => sectionKeySet.has(c.section || c.module)).map((c) => {
-      const roleGranted = roleNames.includes('admin') || roleCaps.has(c.key);
+      const roleGranted = activeRoleNames.includes('admin') || roleCaps.has(c.key);
       const overrideGranted = userCapMap[c.key] !== undefined ? userCapMap[c.key] : null;
       let effectiveGranted = roleGranted;
       if (overrideGranted !== null) effectiveGranted = overrideGranted;
-      if (roleNames.includes('admin')) effectiveGranted = true;
+      if (activeRoleNames.includes('admin')) effectiveGranted = true;
 
       return {
         key: c.key,
@@ -857,26 +940,26 @@ router.get('/people/:id', requireCap('access.manage', 'users.manage'), asyncHand
 
   res.json({
     user: {
-      id: u.id,
+      id: Number(u.id),
       username: u.username,
       full_name: u.full_name,
-      active: !!u.active,
-      mfa_enabled: !!u.mfa_enabled,
-      created_at: u.created_at,
-      home_workshop_id: u.home_workshop_id,
+      active: toBool(u.active),
+      mfa_enabled: toBool(u.mfa_enabled),
+      created_at: asTime(u.created_at),
+      home_workshop_id: homeWsId,
       home_workshop_name: u.home_workshop_name,
       primary_store_id: primaryStoreId,
       primary_store_name: primaryStoreName,
       store_locations: uStores,
-      project_id: u.project_id,
+      project_id: asNum(u.project_id),
       project_name: u.project_name,
       project_code: u.project_code,
       bulk_tank_id: u.bulk_tank_id,
       bulk_tank_name: u.bulk_tank_name,
       bulk_tank_code: u.bulk_tank_code,
-      hide_stock: !!u.hide_stock,
+      hide_stock: toBool(u.hide_stock),
       fuel_role: u.fuel_role,
-      approval_limit: u.approval_limit,
+      approval_limit: asNum(u.approval_limit),
       access_until: u.access_until,
       roles,
     },
@@ -893,11 +976,11 @@ router.get('/people/:id', requireCap('access.manage', 'users.manage'), asyncHand
 
 // Does a /people/:id/save body change the person's access (as opposed to only their operational
 // scope)? The screen always sends approval_limit and access_until, so those count only if they differ.
-function touchesOwnAccess(b, userId) {
+async function touchesOwnAccess(db, b, userId) {
   const nonEmpty = (o) => o && typeof o === 'object' && Object.keys(o).length > 0;
   if (nonEmpty(b.sections) || nonEmpty(b.permissions) || nonEmpty(b.capabilities) || nonEmpty(b.caps)) return true;
   if (Array.isArray(b.roles)) return true;
-  const cur = get('SELECT approval_limit, access_until FROM users WHERE id = ?', userId) || {};
+  const cur = (await db.get('SELECT approval_limit, access_until FROM core.users WHERE id = ?', [userId])) || {};
   if (b.approval_limit !== undefined) {
     const v = b.approval_limit === '' || b.approval_limit === null ? null : Number(b.approval_limit);
     if (v !== (cur.approval_limit == null ? null : Number(cur.approval_limit))) return true;
@@ -910,20 +993,21 @@ function touchesOwnAccess(b, userId) {
 }
 
 // 3. Save personal overrides, roles, and site/tank bindings for a specific user
-router.post('/people/:id/save', requireCap('access.manage'), asyncHandler((req, res) => {
+router.post('/people/:id/save', requireCap('access.manage'), asyncHandler(async (req, res) => {
+  const db = coreDb();
   const userId = toInt(req.params.id);
-  const targetUser = get('SELECT id, username FROM users WHERE id = ?', userId);
+  const targetUser = await db.get('SELECT id, username FROM core.users WHERE id = ?', [userId]);
   if (!targetUser) return res.status(404).json({ error: 'User not found' });
 
   // Safety rule: nobody changes their own ACCESS — not even an admin (sections, capabilities,
   // roles, approval limit, access expiry). An admin may still set their own OPERATIONAL scope (site
   // or store, project, fuel tank, fuel role, hide-stock), which grants nothing.
-  const isSelf = req.user && req.user.id === userId;
-  const isAdminActor = rules.isAdmin(req.user);
-  if (isSelf && (!isAdminActor || touchesOwnAccess(req.body || {}, userId))) {
-    rules.assertNotSelf(req.user, userId);
+  const isSelf = req.user && Number(req.user.id) === userId;
+  const isAdminActor = access.isAdmin(req.user);
+  if (isSelf && (!isAdminActor || await touchesOwnAccess(db, req.body || {}, userId))) {
+    access.assertNotSelf(req.user, userId);
   }
-  rules.assertCanManageUser(req.user, userId);
+  await access.assertCanManageUser(req.user, userId, db);
 
   const b = req.body || {};
   const sectionUpdates = b.sections || b.permissions || {};
@@ -933,7 +1017,7 @@ router.post('/people/:id/save', requireCap('access.manage'), asyncHandler((req, 
   for (const [sectionKey, lvl] of Object.entries(sectionUpdates)) {
     if (lvl !== null && lvl !== undefined && lvl !== '') {
       if (!permissions.LEVELS.includes(lvl)) return res.status(400).json({ error: `Invalid level ${lvl}` });
-      rules.assertCanSetLevel(req.user, sectionKey, lvl);
+      access.assertCanSetLevel(req.user, sectionKey, lvl);
     }
   }
 
@@ -954,7 +1038,7 @@ router.post('/people/:id/save', requireCap('access.manage'), asyncHandler((req, 
     .filter(([, val]) => val === true)
     .map(([k]) => k);
   if (capsToGrant.length > 0) {
-    rules.assertCanGrantCaps(req.user, capsToGrant);
+    access.assertCanGrantCaps(req.user, capsToGrant);
   }
 
   // Optional Role updates (array of role names or IDs)
@@ -964,27 +1048,27 @@ router.post('/people/:id/save', requireCap('access.manage'), asyncHandler((req, 
     newRoleRows = [];
     for (const r of cleanRoles) {
       const row = (typeof r === 'number' || /^\d+$/.test(String(r)))
-        ? get('SELECT id, name FROM roles WHERE id = ? AND COALESCE(active, 1) = 1', Number(r))
-        : get('SELECT id, name FROM roles WHERE name = ? AND COALESCE(active, 1) = 1', String(r));
+        ? await db.get('SELECT id, name FROM core.roles WHERE id = ? AND COALESCE(active, TRUE) = TRUE', [Number(r)])
+        : await db.get('SELECT id, name FROM core.roles WHERE name = ? AND COALESCE(active, TRUE) = TRUE', [String(r)]);
       if (!row) return res.status(400).json({ error: `Role not found or inactive: ${r}` });
-      newRoleRows.push(row);
+      newRoleRows.push({ id: Number(row.id), name: row.name });
     }
 
     if (newRoleRows.some((r) => r.name === 'admin') && !isAdminActor) {
       return res.status(403).json({ error: 'Only an Administrator can grant the admin role.' });
     }
-    rules.assertCanAssignRoles(req.user, newRoleRows.map((r) => r.name));
+    await access.assertCanAssignRoles(req.user, newRoleRows.map((r) => r.name), db);
   }
 
   // Check Segregation of Duties (SoD) conflict rules unless target user has admin role
-  const currentRoles = all('SELECT r.name FROM user_roles ur JOIN roles r ON r.id = ur.role_id WHERE ur.user_id = ?', userId).map((r) => r.name);
+  const currentRoles = (await access.rolesForPerson(userId, db)).map((r) => r.name);
   const targetRoles = newRoleRows ? newRoleRows.map((r) => r.name) : currentRoles;
   if (!targetRoles.includes('admin')) {
-    const baseCaps = capabilities.capsForRoles(targetRoles);
+    const baseCaps = await access.capsForRoles(targetRoles, db);
     const prospectiveCaps = new Set(baseCaps);
-    const existingOverrides = all('SELECT capability, granted FROM user_capabilities WHERE user_id = ?', userId);
+    const existingOverrides = await db.all('SELECT capability, granted FROM core.user_capabilities WHERE user_id = ?', [userId]);
     for (const eo of existingOverrides) {
-      if (eo.granted) prospectiveCaps.add(eo.capability);
+      if (toBool(eo.granted)) prospectiveCaps.add(eo.capability);
       else prospectiveCaps.delete(eo.capability);
     }
     for (const [k, val] of Object.entries(normalizedCapUpdates)) {
@@ -999,47 +1083,48 @@ router.post('/people/:id/save', requireCap('access.manage'), asyncHandler((req, 
     }
     const sodResult = sod.assertNoSodConflicts(Array.from(prospectiveCaps), b.override_reason || b.reason);
     if (sodResult && sodResult.allowedWithException) {
-      audit.record({
+      await access.recordAudit({
         userId: req.user.id,
         entity: 'sod_governance_exception',
         entityId: userId,
         action: 'user_override_exception_approved',
-        after: { username: targetUser.username, conflicts: sodResult.conflicts, reason: sodResult.reason }
-      });
+        after: { username: targetUser.username, conflicts: sodResult.conflicts, reason: sodResult.reason },
+      }, db);
     }
   }
 
-  tx(() => {
+  await db.withTransaction(async (tx) => {
     // 0. Save role assignments if provided
     if (newRoleRows) {
       // Prevent removing the last admin
       if (currentRoles.includes('admin') && !newRoleRows.some((r) => r.name === 'admin')) {
-        const activeAdmins = rules.activeAdminIds();
+        if (tx.client === 'postgres') await tx.get("SELECT id FROM core.roles WHERE name = 'admin' FOR UPDATE");
+        const activeAdmins = await access.activeAdminIds(tx);
         if (activeAdmins.length <= 1 && activeAdmins.includes(userId)) {
           bad(400, 'Cannot remove the admin role from the last active administrator.');
         }
       }
-      run('DELETE FROM user_roles WHERE user_id = ?', userId);
+      await tx.run('DELETE FROM core.user_roles WHERE user_id = ?', [userId]);
       for (const r of newRoleRows) {
-        run('INSERT OR IGNORE INTO user_roles (user_id, role_id) VALUES (?, ?)', userId, r.id);
+        await tx.run('INSERT INTO core.user_roles (user_id, role_id) VALUES (?, ?) ON CONFLICT (user_id, role_id) DO NOTHING', [userId, r.id]);
       }
     }
 
     // 1. Save section overrides
     for (const [sectionKey, lvl] of Object.entries(sectionUpdates)) {
       if (lvl === null || lvl === '' || lvl === undefined) {
-        permissions.removeUserPermission(userId, sectionKey);
+        await access.removeUserPermission(tx, userId, sectionKey);
       } else {
-        permissions.setUserPermission(userId, sectionKey, lvl, req.user.id);
+        await access.setUserPermission(tx, userId, sectionKey, lvl, req.user.id);
       }
     }
 
     // 2. Save capability overrides
     for (const [capKey, grantVal] of Object.entries(normalizedCapUpdates)) {
       if (grantVal === null) {
-        capabilities.removeUserCapability(userId, capKey);
+        await access.removeUserCapability(tx, userId, capKey);
       } else {
-        capabilities.setUserCapability(userId, capKey, grantVal, req.user.id);
+        await access.setUserCapability(tx, userId, capKey, grantVal, req.user.id);
       }
     }
 
@@ -1074,46 +1159,53 @@ router.post('/people/:id/save', requireCap('access.manage'), asyncHandler((req, 
     }
     if (b.home_workshop_id !== undefined || b.workshop_id !== undefined) {
       const val = b.home_workshop_id !== undefined ? b.home_workshop_id : b.workshop_id;
-      const wsId = val ? toInt(val) : 1;
+      const wsId = val ? toInt(val) : await defaultWorkshopId(tx);
       sets.push('workshop_id = ?'); params.push(wsId);
     }
     if (b.store_location_id !== undefined || b.primary_store_id !== undefined) {
       const storeId = b.store_location_id !== undefined ? b.store_location_id : b.primary_store_id;
       if (storeId) {
         const sid = toInt(storeId);
+        let stRow = null;
         try {
-          const existingStores = storeLocs.getUserStoreLocations(userId) || [];
+          stRow = await tx.get('SELECT id, workshop_id FROM core.store_locations WHERE id = ?', [sid]);
+          const existingStores = await userStoreLocations(tx, userId);
           const alreadyAssigned = existingStores.some((s) => Number(s.store_location_id) === sid);
-          if (!alreadyAssigned) {
-            storeLocs.setUserStoreLocationAccess(userId, sid, { can_view: 1, can_receive: 1, can_issue: 1, can_count: 1, can_request: 1, can_dispatch: 1 }, req.user);
+          if (!alreadyAssigned && stRow) {
+            await tx.run(`INSERT INTO core.store_location_access
+              (user_id, store_location_id, can_view, can_receive, can_issue, can_count, can_request, can_dispatch)
+              VALUES (?, ?, (? = 1), (? = 1), (? = 1), (? = 1), (? = 1), (? = 1))
+              ON CONFLICT (user_id, store_location_id) DO NOTHING`, [userId, sid, 1, 1, 1, 1, 1, 1]);
+            await access.recordAudit({ userId: req.user.id, entity: 'store_location_access', entityId: sid,
+              action: 'grant_access', after: { userId, storeLocationId: sid } }, tx);
           }
         } catch (_) {}
         if (b.home_workshop_id === undefined && b.workshop_id === undefined) {
-          const st = storeLocs.getStoreLocationById(sid);
-          const wsId = st && st.workshop_id ? st.workshop_id : 1;
+          const wsId = stRow && stRow.workshop_id ? Number(stRow.workshop_id) : await defaultWorkshopId(tx);
           sets.push('workshop_id = ?'); params.push(wsId);
         }
       }
     }
     if (sets.length > 0) {
-      run(`UPDATE users SET ${sets.join(', ')} WHERE id = ?`, ...params, userId);
+      await tx.run(`UPDATE core.users SET ${sets.join(', ')} WHERE id = ?`, [...params, userId]);
     }
   });
 
-  audit.record({
+  await access.recordAudit({
     userId: req.user.id,
     entity: 'user_permission',
     entityId: userId,
     action: 'save_overrides',
     reason: b.reason || null,
     after: { sections: sectionUpdates, capabilities: capUpdates, roles: newRoleRows ? newRoleRows.map((r) => r.name) : undefined },
-  });
+  }, db);
 
   res.json({ ok: true, message: `Access saved for ${targetUser.username}` });
 }));
 
 // 3b. Bulk Save across All Persons (for All-Persons Access Matrix Grid)
-router.post('/people/bulk-save', requireCap('access.manage'), asyncHandler((req, res) => {
+router.post('/people/bulk-save', requireCap('access.manage'), asyncHandler(async (req, res) => {
+  const db = coreDb();
   const { userIds = [], sections = {}, addRole, removeRole, projectId, bulkTankId, hideStock, presetDomain, presetLevel } = req.body || {};
   const ids = Array.isArray(userIds) ? userIds.map((id) => toInt(id)).filter(Boolean) : [];
   if (!ids.length) return res.status(400).json({ error: 'At least one user must be selected' });
@@ -1123,52 +1215,52 @@ router.post('/people/bulk-save', requireCap('access.manage'), asyncHandler((req,
       if (!permissions.LEVELS.includes(lvl)) {
         return res.status(400).json({ error: `Invalid level ${lvl}` });
       }
-      rules.assertCanSetLevel(req.user, secKey, lvl);
+      access.assertCanSetLevel(req.user, secKey, lvl);
     }
   }
   if (presetDomain && presetLevel && presetLevel !== 'inherit') {
     if (!permissions.LEVELS.includes(presetLevel)) return res.status(400).json({ error: `Invalid level ${presetLevel}` });
     const domainSections = permissions.SECTIONS.filter((s) => presetDomain === 'ALL' || s.group === presetDomain);
-    for (const ds of domainSections) rules.assertCanSetLevel(req.user, ds.key, presetLevel);
+    for (const ds of domainSections) access.assertCanSetLevel(req.user, ds.key, presetLevel);
   }
   if (addRole) {
-    rules.assertCanAssignRoles(req.user, [String(addRole)]);
+    await access.assertCanAssignRoles(req.user, [String(addRole)], db);
   }
   for (const uid of ids) {
-    rules.assertNotSelf(req.user, uid);
-    rules.assertCanManageUser(req.user, uid);
+    access.assertNotSelf(req.user, uid);
+    await access.assertCanManageUser(req.user, uid, db);
   }
 
   let updated = 0;
-  tx(() => {
+  await db.withTransaction(async (tx) => {
     for (const uid of ids) {
-      const target = get('SELECT id, username FROM users WHERE id = ?', uid);
+      const target = await tx.get('SELECT id, username FROM core.users WHERE id = ?', [uid]);
       if (!target) continue;
 
       if (addRole) {
-        const r = get('SELECT id, name FROM roles WHERE name = ?', String(addRole));
-        if (r && (r.name !== 'admin' || rules.isAdmin(req.user))) {
-          run('INSERT OR IGNORE INTO user_roles (user_id, role_id) VALUES (?, ?)', uid, r.id);
+        const r = await tx.get('SELECT id, name FROM core.roles WHERE name = ?', [String(addRole)]);
+        if (r && (r.name !== 'admin' || access.isAdmin(req.user))) {
+          await tx.run('INSERT INTO core.user_roles (user_id, role_id) VALUES (?, ?) ON CONFLICT (user_id, role_id) DO NOTHING', [uid, Number(r.id)]);
         }
       }
       if (removeRole && removeRole !== 'admin') {
-        const r = get('SELECT id FROM roles WHERE name = ?', String(removeRole));
-        if (r) run('DELETE FROM user_roles WHERE user_id = ? AND role_id = ?', uid, r.id);
+        const r = await tx.get('SELECT id FROM core.roles WHERE name = ?', [String(removeRole)]);
+        if (r) await tx.run('DELETE FROM core.user_roles WHERE user_id = ? AND role_id = ?', [uid, Number(r.id)]);
       }
 
       for (const [secKey, lvl] of Object.entries(sections)) {
         if (lvl === null || lvl === '' || lvl === 'inherit') {
-          permissions.removeUserPermission(uid, secKey);
+          await access.removeUserPermission(tx, uid, secKey);
         } else {
-          permissions.setUserPermission(uid, secKey, lvl, req.user.id);
+          await access.setUserPermission(tx, uid, secKey, lvl, req.user.id);
         }
       }
 
       if (presetDomain && presetLevel) {
         const domainSections = permissions.SECTIONS.filter((s) => presetDomain === 'ALL' || s.group === presetDomain);
         for (const ds of domainSections) {
-          if (presetLevel === 'inherit') permissions.removeUserPermission(uid, ds.key);
-          else permissions.setUserPermission(uid, ds.key, presetLevel, req.user.id);
+          if (presetLevel === 'inherit') await access.removeUserPermission(tx, uid, ds.key);
+          else await access.setUserPermission(tx, uid, ds.key, presetLevel, req.user.id);
         }
       }
 
@@ -1187,126 +1279,133 @@ router.post('/people/bulk-save', requireCap('access.manage'), asyncHandler((req,
         params.push(hideStock ? 1 : 0);
       }
       if (sets.length) {
-        run(`UPDATE users SET ${sets.join(', ')} WHERE id = ?`, ...params, uid);
+        await tx.run(`UPDATE core.users SET ${sets.join(', ')} WHERE id = ?`, [...params, uid]);
       }
       updated++;
     }
   });
 
-  audit.record({
+  await access.recordAudit({
     userId: req.user.id,
     entity: 'user_permission',
     action: 'bulk_save',
     after: { count: updated, userIds: ids, sections, addRole, removeRole, projectId, bulkTankId },
-  });
+  }, db);
 
   res.json({ ok: true, updated });
 }));
 
 // 4. Reset all personal overrides for user back to role template
-router.post('/people/:id/reset', requireCap('access.manage'), asyncHandler((req, res) => {
+router.post('/people/:id/reset', requireCap('access.manage'), asyncHandler(async (req, res) => {
+  const db = coreDb();
   const userId = toInt(req.params.id);
-  const targetUser = get('SELECT id, username FROM users WHERE id = ?', userId);
+  const targetUser = await db.get('SELECT id, username FROM core.users WHERE id = ?', [userId]);
   if (!targetUser) return res.status(404).json({ error: 'User not found' });
 
-  rules.assertNotSelf(req.user, userId);
-  rules.assertCanManageUser(req.user, userId);
+  access.assertNotSelf(req.user, userId);
+  await access.assertCanManageUser(req.user, userId, db);
 
-  tx(() => {
-    permissions.clearUserPermissions(userId);
-    capabilities.clearUserCapabilities(userId);
+  await db.withTransaction(async (tx) => {
+    await access.clearUserOverrides(tx, userId);
   });
 
-  audit.record({
+  await access.recordAudit({
     userId: req.user.id,
     entity: 'user_permission',
     entityId: userId,
     action: 'reset_to_role',
     reason: (req.body && req.body.reason) || null,
-  });
+  }, db);
 
   res.json({ ok: true, message: `Reset access overrides for ${targetUser.username} to role template.` });
 }));
 
 // 5. Copy personal overrides from one person to another
-router.post('/people/:id/copy-from', requireCap('access.manage'), asyncHandler((req, res) => {
+router.post('/people/:id/copy-from', requireCap('access.manage'), asyncHandler(async (req, res) => {
+  const db = coreDb();
   const targetId = toInt(req.params.id);
   const sourceId = toInt(req.body && req.body.source_user_id);
   if (!sourceId) return res.status(400).json({ error: 'source_user_id is required' });
   if (targetId === sourceId) return res.status(400).json({ error: 'Cannot copy from same person' });
 
-  const targetUser = get('SELECT id, username FROM users WHERE id = ?', targetId);
-  const sourceUser = get('SELECT id, username FROM users WHERE id = ?', sourceId);
+  const targetUser = await db.get('SELECT id, username FROM core.users WHERE id = ?', [targetId]);
+  const sourceUser = await db.get('SELECT id, username FROM core.users WHERE id = ?', [sourceId]);
   if (!targetUser) return res.status(404).json({ error: 'Target user not found' });
   if (!sourceUser) return res.status(404).json({ error: 'Source user not found' });
 
-  rules.assertNotSelf(req.user, targetId);
-  rules.assertCanManageUser(req.user, targetId);
+  access.assertNotSelf(req.user, targetId);
+  await access.assertCanManageUser(req.user, targetId, db);
 
-  const sourcePerms = all('SELECT section, level FROM user_permissions WHERE user_id = ?', sourceId);
-  const sourceCaps = all('SELECT capability, granted FROM user_capabilities WHERE user_id = ?', sourceId);
+  const sourcePerms = await db.all('SELECT section, level FROM core.user_permissions WHERE user_id = ?', [sourceId]);
+  const sourceCaps = await db.all('SELECT capability, granted FROM core.user_capabilities WHERE user_id = ?', [sourceId]);
 
   for (const sp of sourcePerms) {
-    rules.assertCanSetLevel(req.user, sp.section, sp.level);
+    access.assertCanSetLevel(req.user, sp.section, sp.level);
   }
-  const grantedCaps = sourceCaps.filter((sc) => !!sc.granted).map((sc) => sc.capability);
+  const grantedCaps = sourceCaps.filter((sc) => toBool(sc.granted)).map((sc) => sc.capability);
   if (grantedCaps.length > 0) {
-    rules.assertCanGrantCaps(req.user, grantedCaps);
+    access.assertCanGrantCaps(req.user, grantedCaps);
   }
 
-  tx(() => {
-    permissions.clearUserPermissions(targetId);
-    capabilities.clearUserCapabilities(targetId);
+  await db.withTransaction(async (tx) => {
+    await access.clearUserOverrides(tx, targetId);
     for (const sp of sourcePerms) {
-      permissions.setUserPermission(targetId, sp.section, sp.level, req.user.id);
+      await access.setUserPermission(tx, targetId, sp.section, sp.level, req.user.id);
     }
     for (const sc of sourceCaps) {
-      capabilities.setUserCapability(targetId, sc.capability, !!sc.granted, req.user.id);
+      await access.setUserCapability(tx, targetId, sc.capability, toBool(sc.granted), req.user.id);
     }
   });
 
-  audit.record({
+  await access.recordAudit({
     userId: req.user.id,
     entity: 'user_permission',
     entityId: targetId,
     action: 'copy_from',
     reason: (req.body && req.body.reason) || null,
     after: { copied_from_user_id: sourceId, source_username: sourceUser.username },
-  });
+  }, db);
 
   res.json({ ok: true, message: `Copied overrides from ${sourceUser.username} to ${targetUser.username}.` });
 }));
 
 // 6. Section audit view: who can access a chosen section
-router.get('/sections/:section', requireCap('access.manage'), asyncHandler((req, res) => {
+router.get('/sections/:section', requireCap('access.manage'), asyncHandler(async (req, res) => {
+  const db = coreDb();
   const sectionKey = req.params.section;
   const sectionDef = permissions.SECTIONS.find((s) => s.key === sectionKey);
   if (!sectionDef) return res.status(404).json({ error: 'Unknown section' });
 
-  const users = all(`
+  const users = await db.all(`
     SELECT u.id, u.username, u.full_name, u.active, u.approval_limit, u.access_until,
            w.name AS home_workshop_name
-      FROM users u
-      LEFT JOIN workshops w ON w.id = u.workshop_id
-     WHERE u.active = 1
+      FROM core.users u
+      LEFT JOIN core.workshops w ON w.id = u.workshop_id
+     WHERE u.active = TRUE
      ORDER BY u.username
   `);
 
-  const people = users.map((u) => {
-    const roles = all('SELECT r.name, r.label FROM user_roles ur JOIN roles r ON r.id = ur.role_id WHERE ur.user_id = ?', u.id);
-    const roleNames = roles.map((r) => r.name);
-    const userObj = { ...u, roles: roleNames };
+  const sectionCaps = capabilities.CAPABILITIES.filter((c) => (c.section || c.module) === sectionKey);
+  const people = [];
+  for (const u of users) {
+    const uid = Number(u.id);
+    const roles = (await db.all('SELECT r.name, r.label FROM core.user_roles ur JOIN core.roles r ON r.id = ur.role_id WHERE ur.user_id = ?', [uid]));
+    const activeRoleNames = await repo.rolesForUser(uid);
+    const userObj = { ...u, id: uid, roles: activeRoleNames };
 
-    const roleLevel = roleNames.includes('admin') ? 'full' : permissions.levelForRoles(roleNames, sectionKey);
-    const overrideRow = get('SELECT level FROM user_permissions WHERE user_id = ? AND section = ?', u.id, sectionKey);
-    const effectiveLvl = permissions.effectiveLevel(userObj, sectionKey);
+    const [roleLevels, overrideRow, effective] = await Promise.all([
+      access.levelsForRoles(activeRoleNames, db),
+      db.get('SELECT level FROM core.user_permissions WHERE user_id = ? AND section = ?', [uid, sectionKey]),
+      getUserAccess(userObj, { includeContext: false }),
+    ]);
 
-    const sectionCaps = capabilities.CAPABILITIES.filter((c) => (c.section || c.module) === sectionKey);
-    const userEffectiveCaps = new Set(capabilities.effectiveCaps(userObj));
+    const roleLevel = activeRoleNames.includes('admin') ? 'full' : (roleLevels[sectionKey] || 'none');
+    const effectiveLvl = effective.permissions[sectionKey] || 'none';
+    const userEffectiveCaps = new Set(effective.caps);
     const grantedSectionCaps = sectionCaps.filter((c) => userEffectiveCaps.has(c.key)).map((c) => c.key);
 
-    return {
-      id: u.id,
+    people.push({
+      id: uid,
       username: u.username,
       full_name: u.full_name,
       roles,
@@ -1316,14 +1415,15 @@ router.get('/sections/:section', requireCap('access.manage'), asyncHandler((req,
       effective_level: effectiveLvl,
       is_override: !!overrideRow,
       granted_caps: grantedSectionCaps,
-    };
-  });
+    });
+  }
 
   res.json({ section: sectionDef, people });
 }));
 
 // 7. Compare two people or a person vs a role template
-router.get('/compare', requireCap('access.manage'), asyncHandler((req, res) => {
+router.get('/compare', requireCap('access.manage'), asyncHandler(async (req, res) => {
+  const db = coreDb();
   const a = req.query.user1 || req.query.a;
   const b = req.query.user2 || req.query.b;
   const user1Id = toInt(a);
@@ -1332,12 +1432,13 @@ router.get('/compare', requireCap('access.manage'), asyncHandler((req, res) => {
   const roleName = req.query.role ? String(req.query.role) : (isRoleB ? b.slice(5) : null);
 
   if (!user1Id) return res.status(400).json({ error: 'user1 (or a) is required' });
-  const u1 = get('SELECT id, username, full_name, approval_limit, access_until FROM users WHERE id = ?', user1Id);
+  const u1 = await db.get('SELECT id, username, full_name, approval_limit, access_until FROM core.users WHERE id = ?', [user1Id]);
   if (!u1) return res.status(404).json({ error: 'user1 not found' });
-  const u1Roles = all('SELECT r.name, r.label FROM user_roles ur JOIN roles r ON r.id = ur.role_id WHERE ur.user_id = ?', user1Id);
-  const u1Obj = { ...u1, roles: u1Roles.map((r) => r.name) };
-  const u1Perms = permissions.effectiveUserPermissions(u1Obj);
-  const u1Caps = new Set(capabilities.effectiveCaps(u1Obj));
+  const u1Roles = await db.all('SELECT r.name, r.label FROM core.user_roles ur JOIN core.roles r ON r.id = ur.role_id WHERE ur.user_id = ?', [user1Id]);
+  const u1ActiveRoles = await repo.rolesForUser(user1Id);
+  const u1Access = await getUserAccess({ ...u1, id: Number(u1.id), roles: u1ActiveRoles }, { includeContext: false });
+  const u1Perms = u1Access.permissions;
+  const u1Caps = new Set(u1Access.caps);
 
   let target = null;
   let targetPerms = {};
@@ -1345,22 +1446,21 @@ router.get('/compare', requireCap('access.manage'), asyncHandler((req, res) => {
   let targetType = '';
 
   if (user2Id) {
-    const u2 = get('SELECT id, username, full_name, approval_limit, access_until FROM users WHERE id = ?', user2Id);
+    const u2 = await db.get('SELECT id, username, full_name, approval_limit, access_until FROM core.users WHERE id = ?', [user2Id]);
     if (!u2) return res.status(404).json({ error: 'user2 not found' });
-    const u2Roles = all('SELECT r.name, r.label FROM user_roles ur JOIN roles r ON r.id = ur.role_id WHERE ur.user_id = ?', user2Id);
-    const u2Obj = { ...u2, roles: u2Roles.map((r) => r.name) };
-    target = { id: u2.id, username: u2.username, full_name: u2.full_name, roles: u2Roles };
-    targetPerms = permissions.effectiveUserPermissions(u2Obj);
-    targetCaps = new Set(capabilities.effectiveCaps(u2Obj));
+    const u2Roles = await db.all('SELECT r.name, r.label FROM core.user_roles ur JOIN core.roles r ON r.id = ur.role_id WHERE ur.user_id = ?', [user2Id]);
+    const u2ActiveRoles = await repo.rolesForUser(user2Id);
+    const u2Access = await getUserAccess({ ...u2, id: Number(u2.id), roles: u2ActiveRoles }, { includeContext: false });
+    target = { id: Number(u2.id), username: u2.username, full_name: u2.full_name, roles: u2Roles };
+    targetPerms = u2Access.permissions;
+    targetCaps = new Set(u2Access.caps);
     targetType = 'user';
   } else if (roleName) {
-    const r = roleRow(roleName);
+    const r = await roleRow(roleName, db);
     if (!r) return res.status(404).json({ error: 'Role not found' });
     target = { name: r.name, label: r.label };
-    for (const m of permissions.MODULE_KEYS) {
-      targetPerms[m] = roleName === 'admin' ? 'full' : permissions.levelForRoles([roleName], m);
-    }
-    targetCaps = new Set(capabilities.capsForRole(roleName));
+    targetPerms = await access.levelsForRoles([roleName], db);
+    targetCaps = new Set(await access.capsForRoles([roleName], db));
     targetType = 'role';
   } else {
     return res.status(400).json({ error: 'Either user2 or role is required for comparison' });
@@ -1398,7 +1498,7 @@ router.get('/compare', requireCap('access.manage'), asyncHandler((req, res) => {
   }
 
   res.json({
-    user1: { id: u1.id, username: u1.username, full_name: u1.full_name, roles: u1Roles },
+    user1: { id: Number(u1.id), username: u1.username, full_name: u1.full_name, roles: u1Roles },
     target: { type: targetType, ...target },
     sections: sectionDiffs,
     capabilities: capDiffs,
@@ -1406,47 +1506,55 @@ router.get('/compare', requireCap('access.manage'), asyncHandler((req, res) => {
 }));
 
 // 8. Access control change history from audit log
-router.get('/history', requireCap('access.manage'), asyncHandler((req, res) => {
+router.get('/history', requireCap('access.manage'), asyncHandler(async (req, res) => {
+  const db = coreDb();
   const limit = Math.min(Math.max(toInt(req.query.limit) || 100, 1), 500);
-  const rows = all(`
+  const rows = await db.all(`
     SELECT a.id, a.user_id, u.username AS actor_username, a.entity, a.entity_id,
            a.action, a.before_json, a.after_json, a.reason, a.created_at
-      FROM audit_log a
-      LEFT JOIN users u ON u.id = a.user_id
+      FROM core.audit_log a
+      LEFT JOIN core.users u ON u.id = a.user_id
      WHERE a.entity IN ('user_permission', 'user_capability', 'role_permission', 'role_capability', 'role')
      ORDER BY a.id DESC
      LIMIT ?
-  `, limit);
+  `, [limit]);
 
-  res.json({ history: rows });
+  res.json({ history: rows.map(repo.normalizeRow) });
 }));
 
 // 9. Compliance Access Matrix Report (People × 22 Sections)
 router.get(['/review-report', '/report'], requireCap('access.manage'), asyncHandler(async (req, res) => {
-  const users = all(`
+  const db = coreDb();
+  const users = await db.all(`
     SELECT u.id, u.username, u.full_name, u.active, u.approval_limit, u.access_until,
            u.workshop_id, w.name AS home_workshop_name
-      FROM users u
-      LEFT JOIN workshops w ON w.id = u.workshop_id
-     ${req.query.all ? '' : 'WHERE u.active = 1'}
+      FROM core.users u
+      LEFT JOIN core.workshops w ON w.id = u.workshop_id
+     ${req.query.all ? '' : 'WHERE u.active = TRUE'}
      ORDER BY u.username
   `);
 
-  const matrix = users.map((u) => {
-    const roles = all('SELECT r.name, r.label FROM user_roles ur JOIN roles r ON r.id = ur.role_id WHERE ur.user_id = ?', u.id);
+  const matrix = [];
+  for (const u of users) {
+    const uid = Number(u.id);
+    const roles = await db.all('SELECT r.name, r.label FROM core.user_roles ur JOIN core.roles r ON r.id = ur.role_id WHERE ur.user_id = ?', [uid]);
     const roleNames = roles.map((r) => r.name);
-    const userObj = { ...u, roles: roleNames };
-    const perms = permissions.effectiveUserPermissions(userObj);
-    const caps = capabilities.effectiveCaps(userObj);
-    const overrides = get(`
-      SELECT (SELECT COUNT(*) FROM user_permissions WHERE user_id = ?) +
-             (SELECT COUNT(*) FROM user_capabilities WHERE user_id = ?) AS cnt
-    `, u.id, u.id).cnt || 0;
+    const activeRoleNames = await repo.rolesForUser(uid);
+    const userObj = { ...u, id: uid, roles: activeRoleNames };
 
-    let storeLocations = [];
-    try {
-      storeLocations = storeLocs.getUserStoreLocations(u.id);
-    } catch (_) {}
+    const [effective, overrideRow, storeLocations, sessionRow] = await Promise.all([
+      getUserAccess(userObj, { includeContext: false }),
+      db.get(`
+        SELECT (SELECT COUNT(*) FROM core.user_permissions WHERE user_id = ?) +
+               (SELECT COUNT(*) FROM core.user_capabilities WHERE user_id = ?) AS cnt
+      `, [uid, uid]),
+      userStoreLocations(db, uid),
+      db.get(`SELECT MAX(COALESCE(last_seen_at, CAST(created_at AS TEXT))) AS last_seen FROM core.sessions WHERE user_id = ?`, [uid]),
+    ]);
+
+    const perms = effective.permissions;
+    const caps = effective.caps;
+    const overrides = Number(overrideRow?.cnt || 0);
 
     let isElevationExpired = false;
     if (u.access_until) {
@@ -1454,21 +1562,19 @@ router.get(['/review-report', '/report'], requireCap('access.manage'), asyncHand
       isElevationExpired = !isNaN(until.getTime()) && until < new Date();
     }
 
-    const sessionRow = get('SELECT MAX(COALESCE(last_seen_at, created_at)) AS last_seen FROM sessions WHERE user_id = ?', u.id);
-    const lastSeen = sessionRow ? sessionRow.last_seen : null;
-
-    const sodConflicts = !roleNames.includes('admin') ? sod.findSodConflicts(caps) : [];
+    const lastSeen = sessionRow ? asTime(sessionRow.last_seen) : null;
+    const sodConflicts = !activeRoleNames.includes('admin') ? sod.findSodConflicts(caps) : [];
     const sensitiveCaps = sod.findSensitiveCapabilities(caps);
 
-    return {
-      id: u.id,
+    matrix.push({
+      id: uid,
       username: u.username,
       full_name: u.full_name,
-      active: u.active === 1,
+      active: toBool(u.active),
       roles: roleNames.join(', '),
       role_list: roles,
       workshop: u.home_workshop_name || '',
-      approval_limit: u.approval_limit,
+      approval_limit: asNum(u.approval_limit),
       access_until: u.access_until,
       is_elevation_expired: isElevationExpired,
       has_overrides: overrides > 0,
@@ -1481,8 +1587,8 @@ router.get(['/review-report', '/report'], requireCap('access.manage'), asyncHand
       sensitive_capabilities: sensitiveCaps,
       last_seen: lastSeen,
       levels: perms,
-    };
-  });
+    });
+  }
 
   if (req.query.format === 'xlsx' || req.query.format === 'excel') {
     const { sendXlsx } = require('../lib/export');
@@ -1546,71 +1652,67 @@ router.get(['/review-report', '/report'], requireCap('access.manage'), asyncHand
 }));
 
 // ---- approval limits (src/lib/approval_limits.js) ------------------------------------------
-// The Approval Limits screen (Access Control) reads and saves through these two. They were lost
-// when this file was rewritten for per-person access; the screen still calls them.
+// The Approval Limits screen (Access Control) reads and saves through these two.
 
-router.get('/approval-limits', requireCap('access.manage'), asyncHandler((_req, res) => {
-  res.json(require('../lib/approval_limits').listForScreen());
+router.get('/approval-limits', requireCap('access.manage'), asyncHandler(async (_req, res) => {
+  res.json(await access.approvalScreen());
 }));
 
-router.put('/approval-limits', requireCap('access.manage'), asyncHandler((req, res) => {
+router.put('/approval-limits', requireCap('access.manage'), asyncHandler(async (req, res) => {
   require_(req.body, ['role', 'kind']);
-  const limits = require('../lib/approval_limits');
-  const saved = limits.setLimit(req.user, req.body.role, req.body.kind, req.body.max_amount);
-  res.json({ saved, ...limits.listForScreen() });
+  const db = coreDb();
+  const saved = await access.setApprovalLimit(db, req.user, req.body.role, req.body.kind, req.body.max_amount);
+  res.json({ saved, ...await access.approvalScreen(db) });
 }));
 
 // ---- stand-in approvals delegation (Step 3b, Decision D9) -------------------
-const standIn = require('../lib/stand_in');
-standIn.initTable();
+if (coreDb().client === 'sqlite') {
+  try { require('../lib/stand_in').initTable(); } catch (_) {}
+}
 
 // List delegations (admin sees all, user sees delegations they give or hold)
-router.get('/stand-ins', asyncHandler((req, res) => {
-  const rows = standIn.listDelegations(req.user, { limit: req.query.limit });
+router.get('/stand-ins', requireAuth, asyncHandler(async (req, res) => {
+  const rows = await access.listDelegations(req.user, req.query.limit);
   res.json({ delegations: rows });
 }));
 
 // Active delegations right now for the logged-in user (as stand-in or granter)
-router.get('/stand-ins/active', asyncHandler((req, res) => {
-  const asStandIn = standIn.getActiveDelegationsFor(req.user.id);
-  const asGranter = standIn.getActiveDelegationsBy(req.user.id);
+router.get('/stand-ins/active', requireAuth, asyncHandler(async (req, res) => {
+  const [asStandIn, asGranter] = await Promise.all([
+    access.activeDelegations(req.user.id, true),
+    access.activeDelegations(req.user.id, false),
+  ]);
   res.json({
     as_stand_in: asStandIn,
     as_granter: asGranter,
-    active_now: asStandIn.length > 0 || asGranter.length > 0
+    active_now: asStandIn.length > 0 || asGranter.length > 0,
   });
 }));
 
 // Create a new delegation (user for themselves, or admin for anyone)
-router.post('/stand-ins', asyncHandler((req, res) => {
+router.post('/stand-ins', requireAuth, asyncHandler(async (req, res) => {
   require_(req.body, ['granter_id', 'stand_in_id', 'start_date', 'end_date', 'reason']);
-  try {
-    const created = standIn.createDelegation(req.user, req.body);
-    res.status(201).json(created);
-  } catch (err) {
-    res.status(err.status || 400).json({ error: err.message });
-  }
+  const db = coreDb();
+  const created = await db.withTransaction((tx) => access.createDelegation(tx, req.user, req.body));
+  res.status(201).json(created);
 }));
 
 // Revoke an active delegation early (granter, stand-in, or admin)
-router.post('/stand-ins/:id/revoke', asyncHandler((req, res) => {
-  try {
-    const updated = standIn.revokeDelegation(req.user, req.params.id, req.body.reason);
-    res.json(updated);
-  } catch (err) {
-    res.status(err.status || 400).json({ error: err.message });
-  }
+router.post('/stand-ins/:id/revoke', requireAuth, asyncHandler(async (req, res) => {
+  const db = coreDb();
+  const updated = await db.withTransaction((tx) => access.revokeDelegation(tx, req.user, req.params.id, req.body && req.body.reason));
+  res.json(updated);
 }));
 
 // ---- security & release hardening posture (Stage D) -----------------------------------------
 router.get('/security-posture', requireCap('access.manage', 'users.manage'), asyncHandler((req, res) => {
-  res.json(securityAudit.getSecurityPosture(req.user));
+  res.json(sqliteSecurityAudit().getSecurityPosture(req.user));
 }));
 
 router.post('/security-posture/mfa-policy', requireCap('access.manage'), asyncHandler((req, res) => {
   const rolesList = Array.isArray(req.body && req.body.roles) ? req.body.roles : [];
   try {
-    const out = securityAudit.setRolesMfaPolicy(req.user, rolesList, !!(req.body && req.body.require_mfa), {
+    const out = sqliteSecurityAudit().setRolesMfaPolicy(req.user, rolesList, !!(req.body && req.body.require_mfa), {
       confirmSelfUnenrolled: !!(req.body && req.body.confirm_self_unenrolled),
     });
     res.json(out);
@@ -1625,11 +1727,11 @@ router.post('/security-posture/mfa-policy', requireCap('access.manage'), asyncHa
 router.post('/security-posture/deactivate-users', requireCap('users.manage'), asyncHandler((req, res) => {
   const userIds = Array.isArray(req.body && req.body.user_ids) ? req.body.user_ids : [];
   const reason = req.body && req.body.reason;
-  res.json(securityAudit.bulkDeactivateUsers(req.user, userIds, reason));
+  res.json(sqliteSecurityAudit().bulkDeactivateUsers(req.user, userIds, reason));
 }));
 
 router.post('/security-posture/backup-verify', requireCap('access.manage'), asyncHandler(async (req, res) => {
-  res.json(await securityAudit.runVerifiedColdBackup(req.user));
+  res.json(await sqliteSecurityAudit().runVerifiedColdBackup(req.user));
 }));
 
 module.exports = router;

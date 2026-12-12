@@ -232,6 +232,31 @@ function warrantyRadar(daysAhead = 60, opts = {}) {
   return { expiring, idle_in_store };
 }
 
+const reportsRepo = require('../db/repos/reportsRepo');
+
+const serviceDueAsync = () => (reportsRepo.isPg() ? reportsRepo.serviceDue() : Promise.resolve(serviceDue()));
+const unusualConsumptionAsync = (user, factor, opts) => (
+  reportsRepo.isPg() ? reportsRepo.unusualConsumption(user, factor, opts) : Promise.resolve(unusualConsumption(factor, opts))
+);
+const duplicateMrnAsync = (user, opts) => (
+  reportsRepo.isPg() ? reportsRepo.duplicateMrn(user, opts) : Promise.resolve(duplicateMrn(opts))
+);
+const grnPriceSpikesAsync = (user, factor, opts) => (
+  reportsRepo.isPg() ? reportsRepo.grnPriceSpikes(user, factor, opts) : Promise.resolve(grnPriceSpikes(factor, opts))
+);
+const integrityCheckAsync = (user, opts) => (
+  reportsRepo.isPg() ? reportsRepo.integrityCheck(user, opts) : Promise.resolve(integrityCheck(opts))
+);
+const hydraulicAttentionDetailsAsync = () => (
+  reportsRepo.isPg() ? reportsRepo.hydraulicAttentionDetails() : Promise.resolve(hydraulicAttentionDetails())
+);
+const needsAttentionSummaryAsync = (user, opts) => (
+  reportsRepo.isPg() ? reportsRepo.needsAttentionSummary(user, opts) : Promise.resolve(needsAttentionSummary(opts))
+);
+const warrantyRadarAsync = (user, daysAhead, opts) => (
+  reportsRepo.isPg() ? reportsRepo.warrantyRadar(user, daysAhead, opts) : Promise.resolve(warrantyRadar(daysAhead, opts))
+);
+
 module.exports = {
   serviceDue,
   unusualConsumption,
@@ -241,4 +266,12 @@ module.exports = {
   hydraulicAttentionDetails,
   needsAttentionSummary,
   warrantyRadar,
+  serviceDueAsync,
+  unusualConsumptionAsync,
+  duplicateMrnAsync,
+  grnPriceSpikesAsync,
+  integrityCheckAsync,
+  hydraulicAttentionDetailsAsync,
+  needsAttentionSummaryAsync,
+  warrantyRadarAsync,
 };

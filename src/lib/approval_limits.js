@@ -19,7 +19,9 @@
 // A partial close is not a full close and is not checked; closing it fully later is.
 // ===========================================================================
 
-const { get, all, run } = require('../db');
+const get = (...args) => require('../db').get(...args);
+const all = (...args) => require('../db').all(...args);
+const run = (...args) => require('../db').run(...args);
 
 const KINDS = {
   mrn_approve: {
@@ -264,7 +266,46 @@ function setLimit(actor, role, kind, amount) {
   return { role: r.name, kind, max_amount: value };
 }
 
+async function checkAsync(repo, user, kind, value) {
+  const { caps } = kindDef(kind);
+  const enabled = repo.client === 'postgres' ? 'TRUE' : '1';
+  const capSlots = caps.map(() => '?').join(',');
+  const qualifyingRoles = `FROM roles ro JOIN role_capabilities rc ON rc.role = ro.name
+    LEFT JOIN approval_limits al ON al.role = ro.name AND al.kind = ?
+    WHERE COALESCE(ro.active, ${enabled}) = ${enabled} AND rc.granted = ${enabled}
+      AND rc.capability IN (${capSlots})`;
+  const v = round2(value);
+  const roles = user?.roles || [];
+  if (isAdminRoles(roles)) return { ok: true, kind, value: v, limit: null, who_can: [] };
+  const applicable = roles.length ? await repo.all(`SELECT DISTINCT ro.name, al.max_amount ${qualifyingRoles}
+    AND ro.name IN (${roles.map(() => '?').join(',')})`, kind, ...caps, ...roles) : [];
+  if (user?.id && !user.skipDelegations) {
+    const day = new Date().toISOString().slice(0, 10);
+    const delegated = await repo.all(`SELECT DISTINCT ro.name, al.max_amount ${qualifyingRoles}
+      AND EXISTS (SELECT 1 FROM stand_in_delegations d
+        JOIN users gu ON gu.id = d.granter_id AND gu.active = ${enabled}
+        JOIN users su ON su.id = d.stand_in_id AND su.active = ${enabled}
+        JOIN user_roles ur ON ur.user_id = gu.id
+        WHERE ur.role_id = ro.id AND d.stand_in_id = ? AND d.active = ${enabled}
+        AND d.revoked_at IS NULL AND d.start_date <= ? AND d.end_date >= ?)`, kind, ...caps, user.id, day, day);
+    applicable.push(...delegated);
+  }
+  const limit = !applicable.length || applicable.some((r) => r.name === 'admin' || r.max_amount == null)
+    ? null : Math.max(...applicable.map((r) => r.max_amount));
+  const ok = limit == null || v <= limit + 0.005;
+  const approvers = ok ? [] : await repo.all(`SELECT DISTINCT ro.name, COALESCE(NULLIF(ro.label, ''), ro.name) AS label ${qualifyingRoles}
+    AND ro.name <> 'admin' AND (al.max_amount IS NULL OR al.max_amount + 0.005 >= ?)
+    AND EXISTS (SELECT 1 FROM user_roles ur JOIN users u ON u.id = ur.user_id AND u.active = ${enabled}
+      WHERE ur.role_id = ro.id) ORDER BY label`, kind, ...caps, v);
+  return { ok, kind, value: v, limit, who_can: ok ? [] : approvers.map((r) => r.label).concat('Admin') };
+}
+
+async function jobValueAsync(repo, jobId) {
+  return (await require('./costing').reconciledCostAsync(repo, jobId)).total_cost;
+}
+
 module.exports = {
+  checkAsync, jobValueAsync,
   KINDS, KIND_KEYS, limitFor, whoCan, check, refusal, refusalText, mrnValue, jobValue,
   listForScreen, setLimit, rs,
 };

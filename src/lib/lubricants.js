@@ -20,7 +20,9 @@
 // would quietly merge two real oils: "HD-68 Hy/Oil Caltex" and "HD 68 Oil (Valvoline)" are
 // different brands of the same grade and the workshop buys both.
 
-const { get, all, run } = require('../db');
+const get = (...args) => require('../db').get(...args);
+const all = (...args) => require('../db').all(...args);
+const run = (...args) => require('../db').run(...args);
 const config = require('../config');
 
 /**
@@ -281,7 +283,32 @@ function oilForecast(opts = {}) {
   return { window_days: windowDays, low_stock_days: lowStockDays, products: out };
 }
 
+async function isLubricantAsync(repo, text, on) {
+  const norm = normLube(text);
+  if (!norm || norm.includes('COTTON')) return false;
+  const day = on ? String(on).slice(0, 10) : null;
+  const latest = 'SELECT resolved, product_id FROM lubricant_aliases WHERE raw_norm = ?';
+  const order = ' ORDER BY effective_from DESC LIMIT 1';
+  const hit = await repo.get(latest + (day ? ' AND effective_from <= ?' : '') + order, norm, ...(day ? [day] : []));
+  if (hit) return !!(hit.resolved && hit.product_id);
+  const fallbacks = [
+    norm.includes('BREAKOIL') && norm.replace('BREAKOIL', 'BRAKEOIL'),
+    norm.includes('COOLANT') && 'COOLANT',
+    norm.includes('RUBBERGREASE') && 'RUBBERGREASE',
+    (norm.includes('WD40') || norm.includes('WD040')) && 'WD40',
+    norm.includes('CVGREASE') && 'CVGREASE',
+    norm.includes('PETROLENGINEOIL') && 'PETROLENGINEOIL',
+  ];
+  for (const fallback of fallbacks) {
+    if (!fallback) continue;
+    const row = await repo.get(latest + order, fallback);
+    if (row) return !!(row.resolved && row.product_id);
+  }
+  return false;
+}
+
 module.exports = {
+  isLubricantAsync,
   displayName,
   splitAliasAt,
   normLube,

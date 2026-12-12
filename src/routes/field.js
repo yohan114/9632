@@ -27,6 +27,7 @@ const scope = require('../lib/scope');
 const field = require('../lib/field');
 const emitter = require('../lib/emitter');
 const audit = require('../lib/audit');
+const operationsRepo = require('../db/repos/operationsRepo');
 
 const router = express.Router();
 
@@ -39,18 +40,33 @@ router.use((req, res, next) => {
 });
 router.param('id', scope.jobParam);
 
-router.get('/board', asyncHandler((req, res) => res.json(field.board(req.user))));
+router.get('/', asyncHandler(async (req, res) => {
+  if (operationsRepo.isPg()) return res.json(await operationsRepo.fieldBoard(req.user));
+  res.json(field.board(req.user));
+}));
 
-router.get('/month', asyncHandler((req, res) => {
-  const ym = String(req.query.month || field.nowStamp().slice(0, 7)).slice(0, 7);
+router.get('/board', asyncHandler(async (req, res) => {
+  if (operationsRepo.isPg()) return res.json(await operationsRepo.fieldBoard(req.user));
+  res.json(field.board(req.user));
+}));
+
+router.get('/month', asyncHandler(async (req, res) => {
+  const ym = String(req.query.month || (operationsRepo.isPg() ? operationsRepo.todayIso() : field.nowStamp()).slice(0, 7)).slice(0, 7);
   if (!/^\d{4}-\d{2}$/.test(ym)) return res.status(400).json({ error: 'A valid ?month=YYYY-MM is required' });
+  if (operationsRepo.isPg()) return res.json(await operationsRepo.fieldMonth(req.user, ym));
   res.json(field.month(ym, scope.reportWorkshop(req.user, req.query.workshop_id).ws));
 }));
 
 // The projects and sites a field job can be at (the Stage 2 places list, without the workshops).
-router.get('/places', asyncHandler((_req, res) => res.json(require('../lib/places').list().filter((p) => p.kind !== 'workshop'))));
+router.get('/places', asyncHandler(async (_req, res) => {
+  if (operationsRepo.isPg()) return res.json(await operationsRepo.fieldPlaces());
+  res.json(require('../lib/places').list().filter((p) => p.kind !== 'workshop'));
+}));
 
-router.get('/settings', asyncHandler((_req, res) => res.json(field.settings())));
+router.get('/settings', asyncHandler(async (_req, res) => {
+  if (operationsRepo.isPg()) return res.json(await operationsRepo.fieldSettings());
+  res.json(field.settings());
+}));
 router.put('/settings', requireCap('jobs.settings'), asyncHandler((req, res) => {
   const out = field.saveSettings(req.user, req.body || {});
   audit.record({ userId: req.user && req.user.id, entity: 'field_settings', action: 'update', after: out });
@@ -65,8 +81,10 @@ router.post('/breakdown', requireCap('jobs.breakdown'), asyncHandler((req, res) 
   res.status(201).json({ job, field: field.view(job) });
 }));
 
-router.get('/jobs/:id', asyncHandler((req, res) => {
-  const job = get('SELECT * FROM job_cards WHERE id = ?', toInt(req.params.id));
+router.get('/jobs/:id', asyncHandler(async (req, res) => {
+  const job = operationsRepo.isPg()
+    ? await operationsRepo.fieldJob(req.user, toInt(req.params.id))
+    : get('SELECT * FROM job_cards WHERE id = ?', toInt(req.params.id));
   if (!job) return res.status(404).json({ error: 'Job not found' });
   res.json(field.view(job));
 }));
