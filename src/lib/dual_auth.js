@@ -18,6 +18,7 @@ const multidb = require('../db/multidb');
 
 function initDualAuthTables(dbInstance) {
   const d = dbInstance || require('../db').db;
+  if (!d) return;
   const hasUsers = Boolean(d.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='users'").get());
   const hasWorkshops = Boolean(d.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workshops'").get());
   const refUsersCascade = hasUsers ? ' REFERENCES users(id) ON DELETE CASCADE' : '';

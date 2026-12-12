@@ -17,7 +17,9 @@
 const express = require('express');
 const { hasCap, listSessions, destroySession, revokeSessions, COOKIE } = require('../lib/auth');
 const permissions = require('../lib/permissions');
-const { all, run } = require('../db');
+const { asyncHandler } = require('../lib/http');
+const authRepo = require('../db/repos/authRepo');
+const hydraulicRepo = require('../db/repos/hydraulicRepo');
 const emitter = require('../lib/emitter');
 const { PERM_TO_W1_CAP } = require('./lib/endpointAuthorization');
 
@@ -117,11 +119,13 @@ bridgeAuthRouter.get('/api/auth/status', (req, res) => {
   });
 });
 
-bridgeAuthRouter.get('/api/auth/sessions', (req, res) => {
+bridgeAuthRouter.get('/api/auth/sessions', asyncHandler(async (req, res) => {
   const w1User = req.w1User;
   if (!w1User || !w1User.id) return res.json([]);
   const token = req.cookies && req.cookies[COOKIE];
-  const rows = listSessions(w1User.id, token);
+  const rows = hydraulicRepo.isPg()
+    ? await authRepo.listSessions(w1User.id, token)
+    : listSessions(w1User.id, token);
   res.json(rows.map((s) => ({
     sessionId: String(s.id),
     ipAddress: s.ip || 'Unknown',
@@ -130,45 +134,48 @@ bridgeAuthRouter.get('/api/auth/sessions', (req, res) => {
     lastSeenAt: s.last_active_at,
     isCurrent: !!s.current,
   })));
-});
+}));
 
-bridgeAuthRouter.post('/api/auth/sessions/revoke-others', (req, res) => {
+bridgeAuthRouter.post('/api/auth/sessions/revoke-others', asyncHandler(async (req, res) => {
   const w1User = req.w1User;
   if (!w1User || !w1User.id) return res.status(401).json({ error: 'Unauthorized' });
   const token = req.cookies && req.cookies[COOKIE];
-  const count = revokeSessions(w1User.id, { exceptToken: token });
+  const count = hydraulicRepo.isPg()
+    ? await authRepo.revokeSessions(w1User.id, { exceptToken: token })
+    : revokeSessions(w1User.id, { exceptToken: token });
   res.json({ success: true, revokedCount: count });
-});
+}));
 
-bridgeAuthRouter.post('/api/auth/sessions/:sessionId/revoke', (req, res) => {
+bridgeAuthRouter.post('/api/auth/sessions/:sessionId/revoke', asyncHandler(async (req, res) => {
   const w1User = req.w1User;
   if (!w1User || !w1User.id) return res.status(401).json({ error: 'Unauthorized' });
   const sid = parseInt(req.params.sessionId, 10);
   if (!Number.isFinite(sid) || sid <= 0) return res.status(400).json({ error: 'Invalid session ID' });
-  const info = run('DELETE FROM sessions WHERE id = ? AND user_id = ?', sid, w1User.id);
-  if (info.changes) emitter.emit('sessions_changed', { userId: w1User.id });
-  res.json({ success: true, revoked: info.changes > 0 });
-});
+  let changes = 0;
+  if (hydraulicRepo.isPg()) {
+    const info = await require('../db/runtime').coreDb().run('DELETE FROM core.sessions WHERE id = ? AND user_id = ?', [sid, w1User.id]);
+    changes = info.changes || 0;
+  } else {
+    changes = require('../db').run('DELETE FROM sessions WHERE id = ? AND user_id = ?', sid, w1User.id).changes;
+  }
+  if (changes) emitter.emit('sessions_changed', { userId: w1User.id });
+  res.json({ success: true, revoked: changes > 0 });
+}));
 
-bridgeAuthRouter.post('/api/auth/logout', (req, res) => {
+bridgeAuthRouter.post('/api/auth/logout', asyncHandler(async (req, res) => {
   const token = req.cookies && req.cookies[COOKIE];
-  if (token) destroySession(token);
+  if (token) {
+    if (hydraulicRepo.isPg()) await authRepo.destroySession(token);
+    else destroySession(token);
+  }
   res.clearCookie(COOKIE);
   res.json({ success: true, message: 'Signed out of WorkshopOne' });
-});
+}));
 
 // Unified Users view: read-only roster of WorkshopOne staff with Hydraulic access.
 // Account creation, password resets, and role assignments live strictly in WorkshopOne Access Control.
-bridgeAuthRouter.get('/api/users', (req, res) => {
-  const rows = all(`
-    SELECT u.id, u.username, u.full_name, u.active, u.created_at,
-           GROUP_CONCAT(r.name, ',') AS role_names
-      FROM users u
-      LEFT JOIN user_roles ur ON ur.user_id = u.id
-      LEFT JOIN roles r ON r.id = ur.role_id AND COALESCE(r.active, 1) = 1
-     GROUP BY u.id
-     ORDER BY u.username
-  `);
+bridgeAuthRouter.get('/api/users', asyncHandler(async (req, res) => {
+  const rows = await hydraulicRepo.listCoreUsersWithRoles();
   const mapped = rows.map((u) => {
     const roles = u.role_names ? String(u.role_names).split(',').filter(Boolean) : [];
     const synthUser = { id: u.id, username: u.username, roles };
@@ -181,14 +188,14 @@ bridgeAuthRouter.get('/api/users', (req, res) => {
       Role: hydRole,
       WorkshopOneRoles: roles,
       HasHydraulicAccess: hasAccess,
-      IsActive: u.active === 1,
+      IsActive: u.active === 1 || u.active === true,
       AuthVersion: 1,
       CreatedAt: u.created_at,
       ManagedBy: 'WorkshopOne Access Control',
     };
   }).filter((u) => u.HasHydraulicAccess);
   res.json(mapped);
-});
+}));
 
 bridgeAuthRouter.all('/api/users*', (_req, res) => {
   res.status(403).json({

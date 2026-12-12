@@ -214,6 +214,31 @@ function resolveRequestContext(req) {
  */
 function activeContextMiddleware(req, res, next) {
   if (req.user) {
+    if (process.env.DB_CLIENT === 'postgres' || process.env.DATABASE_URL) {
+      const isMainStore = isMainStoreUser(req.user);
+      const rawWs = req.headers && (req.headers['x-workshop-id'] || (req.query && req.query.workshop_id));
+      const activeWorkshopId = (rawWs && Number(rawWs)) ? Number(rawWs) : (req.user.workshop_id || null);
+      const rawStore = req.headers && (req.headers['x-store-location-id'] || (req.query && req.query.store_location_id));
+      const activeStoreId = (rawStore && Number(rawStore)) ? Number(rawStore) : (req.user.store_location_id || 1);
+      const ctx = {
+        isMainStoreUser: isMainStore,
+        isAllSitesMode: isMainStore,
+        activeStoreId,
+        activeStoreCode: null,
+        activeStoreName: null,
+        activeStoreType: isMainStore ? 'MAIN_STORE' : 'SITE_STORE',
+        activeWorkshopId,
+        activeProjectId: req.user.project_id || null,
+        storeLocation: null,
+      };
+      req.activeContext = ctx;
+      req.user.activeContext = ctx;
+      req.user.activeStoreId = ctx.activeStoreId;
+      req.user.activeWorkshopId = ctx.activeWorkshopId;
+      req.user.activeProjectId = ctx.activeProjectId;
+      req.user.isAllSitesMode = ctx.isAllSitesMode;
+      return next();
+    }
     try {
       const ctx = resolveRequestContext(req);
       req.user.activeContext = ctx;

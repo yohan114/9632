@@ -21,13 +21,19 @@ const vehicleDocuments = require('./lib/vehicle_documents');
 const ceypetcoSync = require('./lib/fuel/ceypetco_sync');
 const hydraulic = config.hydraulicEnabled ? require('./hydraulic') : null;
 
+const isPostgresRuntime = Boolean(process.env.DB_CLIENT === 'postgres' || process.env.DATABASE_URL);
+
 // Apply schema on boot (idempotent).
-migrate();
-try {
-  require('./lib/store_locations').seedStoreLocations();
-} catch (e) {
-  console.warn('Store locations seed warning:', e.message);
-}
+const bootReady = isPostgresRuntime
+  ? Promise.resolve().then(() => migrate())
+  : Promise.resolve((() => {
+      migrate();
+      try {
+        require('./lib/store_locations').seedStoreLocations();
+      } catch (e) {
+        console.warn('Store locations seed warning:', e.message);
+      }
+    })());
 
 const app = express();
 // WHO IS ALLOWED TO TELL US THE VISITOR'S ADDRESS.
@@ -368,6 +374,7 @@ const jobsGate = (req, res, next) => {
   return requireModule('jobs')(req, res, next);
 };
 app.use('/api/jobs', jobsGate, require('./routes/jobcards'));
+app.use('/api/jobcards', jobsGate, require('./routes/jobcards'));
 const jobRequestsGate = (req, res, next) => {
   if (req.user && hasCap(req.user, 'jobrequests.create_fabrication')) {
     return next();
@@ -674,24 +681,21 @@ function lanUrls(port) {
 }
 
 if (require.main === module) {
-  // Why did it stop? Starts, stops and crashes go to logs/workshopone-crash.log; a crash exits with
-  // code 1 instead of carrying on half-broken (src/lib/lifecycle.js).
   const lifecycle = require('./lib/lifecycle').install({
     file: config.crashLog,
     onStop: () => {
       try { ceypetcoSync.stopScheduler(); } catch (_) {}
       try { if (hydraulic) hydraulic.shutdown(); } catch (_) {}
       try { httpServer.close(); } catch (_) {}
-      try { require('./db').db.pragma('wal_checkpoint(TRUNCATE)'); } catch (_) {}
-      require('./db').db.close();
+      if (isPostgresRuntime) {
+        try { require('./db/runtime').closeRuntimeDb(); } catch (_) {}
+      } else {
+        try { require('./db').db.pragma('wal_checkpoint(TRUNCATE)'); } catch (_) {}
+        try { require('./db').db.close(); } catch (_) {}
+      }
     },
   });
 
-  // A PORT SOMETHING ELSE ALREADY HOLDS is the startup failure an office PC actually hits, and as
-  // an uncaught exception it reads as a stack trace about a socket. On the office PC another
-  // server has port 3000, so the app died on startup the moment start_server.bat was
-  // double-clicked — and with no server there, the symptom reported was "nobody can sign in".
-  // Name the port and say where to change it; the crash log gets the same line.
   httpServer.on('error', (err) => {
     if (err && err.code === 'EADDRINUSE') {
       console.error(lifecycle.write(`CRASHED — port ${config.port} is already in use, so the server could not start`));
@@ -700,62 +704,72 @@ if (require.main === module) {
       console.error(`  ** To see what is holding it:  netstat -ano | findstr :${config.port}  **`);
       process.exit(1);
     }
-    throw err; // anything else is a real fault: let it crash and be logged in full
+    throw err;
   });
-  startScheduler();
-  // Freeze the day's Pending Parts and Maintenance Summery, hourly, so the record keeps itself.
-  dailyReports.startScheduler();
-  // Periodic statutory compliance checks, reminder logs, and future version promotion.
-  vehicleDocuments.startScheduler();
-  // Automatic daily/periodic Ceypetco fuel price sync.
-  ceypetcoSync.startScheduler();
-  // Initialize Hydraulic Hose Shop migrations & automated labour bill scheduler.
-  if (hydraulic) {
-    hydraulic.init().catch((err) => {
-      console.error('[hydraulic] Initialization error:', err.message);
+
+  bootReady.then(() => {
+    if (!isPostgresRuntime) {
+      startScheduler();
+      dailyReports.startScheduler();
+      vehicleDocuments.startScheduler();
+      ceypetcoSync.startScheduler();
+    }
+    if (hydraulic) {
+      hydraulic.init().catch((err) => {
+        console.error('[hydraulic] Initialization error:', err.message);
+      });
+    }
+    if (!isPostgresRuntime) {
+      try {
+        const rec = require('./lib/aliases').reconcilePendingAliases();
+        if (rec && rec.linked > 0) {
+          console.log(`[aliases] Reconciled ${rec.linked} pending asset alias(es) against existing fleet assets`);
+        }
+      } catch (_) {}
+    }
+    const pruneExpiredSessions = () => {
+      if (isPostgresRuntime) {
+        require('./db/runtime').coreDb()
+          .run('DELETE FROM core.sessions WHERE expires_at < CURRENT_TIMESTAMP')
+          .catch(() => {});
+        return;
+      }
+      try {
+        const { run } = require('./db');
+        run("DELETE FROM sessions WHERE expires_at < datetime('now')");
+      } catch (_) {}
+    };
+    pruneExpiredSessions();
+    setInterval(pruneExpiredSessions, 60 * 60 * 1000).unref();
+    httpServer.listen(config.port, config.host, async () => {
+      console.log(`WorkshopOne listening on ${config.host}:${config.port}`);
+      console.log('Real-time (socket.io) enabled');
+      try {
+        let users = 0;
+        if (isPostgresRuntime) {
+          const row = await require('./db/runtime').coreDb().get('SELECT COUNT(*)::int AS c FROM core.users');
+          users = Number(row?.c || 0);
+          console.log(`Database: PostgreSQL (${users} user account${users === 1 ? '' : 's'})`);
+        } else {
+          const { get } = require('./db');
+          users = get('SELECT COUNT(*) c FROM users').c;
+          console.log(`Database: ${config.dbPath} (${users} user account${users === 1 ? '' : 's'})`);
+        }
+        if (users === 0) {
+          console.warn('  ** NO USER ACCOUNTS — nobody can sign in. **');
+        }
+      } catch (_) {}
+      console.log('Reachable on this network at:');
+      for (const u of lanUrls(config.port)) console.log('  ' + u);
     });
-  }
-  try {
-    const rec = require('./lib/aliases').reconcilePendingAliases();
-    if (rec && rec.linked > 0) {
-      console.log(`[aliases] Reconciled ${rec.linked} pending asset alias(es) against existing fleet assets`);
-    }
-  } catch (_) {}
-  const pruneExpiredSessions = () => {
-    try {
-      const { run } = require('./db');
-      run("DELETE FROM sessions WHERE expires_at < datetime('now')");
-    } catch (_) {}
-  };
-  pruneExpiredSessions();
-  setInterval(pruneExpiredSessions, 60 * 60 * 1000).unref();
-  httpServer.listen(config.port, config.host, () => {
-    console.log(`WorkshopOne listening on ${config.host}:${config.port}`);
-    console.log('Real-time (socket.io) enabled');
-
-    // WHICH DATABASE, AND DOES ANYONE LIVE IN IT.
-    //
-    // DB_PATH is resolved against the app directory, so a relative value in .env — which is what
-    // .env.example ships — points beside the code rather than at wherever the real database was
-    // put. SQLite then creates the file, migrate() fills in the schema, and the app starts
-    // perfectly on an empty database. The only symptom is that every correct password is
-    // rejected, because there are no accounts to match: it reads as "I forgot the password",
-    // which sends you looking in entirely the wrong place. It cost an hour on the VPS cut-over.
-    const { get } = require('./db');
-    const users = get('SELECT COUNT(*) c FROM users').c;
-    console.log(`Database: ${config.dbPath} (${users} user account${users === 1 ? '' : 's'})`);
-    if (users === 0) {
-      console.warn('  ** NO USER ACCOUNTS — nobody can sign in. **');
-      console.warn('  ** Almost always the wrong DB_PATH: this is a new, empty database. **');
-      console.warn('  ** Check .env against where the real file actually is. **');
-    }
-
-    console.log('Reachable on this network at:');
-    for (const u of lanUrls(config.port)) console.log('  ' + u);
+  }).catch((err) => {
+    console.error('[boot] Database migration failed:', err);
+    process.exit(1);
   });
 }
 
 module.exports = app;
+module.exports.ready = bootReady;
 module.exports.httpServer = httpServer;
 module.exports.io = io;
 module.exports.hydraulic = hydraulic;

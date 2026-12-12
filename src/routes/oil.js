@@ -24,6 +24,9 @@ const router = express.Router();
 // "HD 68 Oil (Valvoline)" and "HD-68 Hy/Oil Caltex" are two real oils, so a bare "HD-68 Oil"
 // on a receipt is an open question, not a match.
 
+router.get('/',
+  oilRepo.read(async (_req, res, repo) => res.json(await repo.catalogue())));
+
 router.get('/lubricants',
   oilRepo.read(async (_req, res, repo) => res.json((await repo.catalogue()))));
 

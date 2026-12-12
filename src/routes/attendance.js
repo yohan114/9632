@@ -31,6 +31,7 @@ const attendance = require('../lib/attendance');
 const costing = require('../lib/costing');
 const mechanics = require('../lib/mechanics');
 const jobstate = require('../lib/jobstate');
+const operationsRepo = require('../db/repos/operationsRepo');
 
 const router = express.Router();
 
@@ -58,7 +59,19 @@ function wsFor(req) {
 }
 
 // ---- settings ------------------------------------------------------------------------------------
-router.get('/settings', asyncHandler((_req, res) => res.json(attendance.settings())));
+router.get('/', asyncHandler(async (req, res) => {
+  const date = String((req.query && req.query.date) || operationsRepo.todayIso()).slice(0, 10);
+  if (operationsRepo.isPg()) {
+    return res.json(await operationsRepo.attendanceDay(req.user, date));
+  }
+  if (!attendance.isDate(date)) return fail(res, 400, 'A valid ?date=YYYY-MM-DD is required');
+  res.json(dayFor(req, date, { queue: true }));
+}));
+
+router.get('/settings', asyncHandler(async (_req, res) => {
+  if (operationsRepo.isPg()) return res.json(await operationsRepo.attendanceSettings());
+  res.json(attendance.settings());
+}));
 
 router.put('/settings', requireCap('attendance.settings'), asyncHandler((req, res) => {
   const before = attendance.settings();
@@ -84,9 +97,10 @@ function dayFor(req, date, opts) {
   return d;
 }
 
-router.get('/day', asyncHandler((req, res) => {
-  const date = String(req.query.date || attendance.today()).slice(0, 10);
+router.get('/day', asyncHandler(async (req, res) => {
+  const date = String(req.query.date || (operationsRepo.isPg() ? operationsRepo.todayIso() : attendance.today())).slice(0, 10);
   if (!attendance.isDate(date)) return fail(res, 400, 'A valid ?date=YYYY-MM-DD is required');
+  if (operationsRepo.isPg()) return res.json(await operationsRepo.attendanceDay(req.user, date));
   res.json(dayFor(req, date, { queue: true }));
 }));
 
@@ -171,8 +185,9 @@ router.post('/day/unlock', requireCap('attendance.unlock'), asyncHandler((req, r
 }));
 
 // ---- a month, and hours left ---------------------------------------------------------------------
-router.get('/month', asyncHandler((req, res) => {
-  const ym = String(req.query.month || attendance.today().slice(0, 7)).slice(0, 7);
+router.get('/month', asyncHandler(async (req, res) => {
+  const ym = String(req.query.month || (operationsRepo.isPg() ? operationsRepo.todayIso() : attendance.today()).slice(0, 7)).slice(0, 7);
+  if (operationsRepo.isPg()) return res.json(await operationsRepo.attendanceMonth(req.user, ym));
   res.json(attendance.month(ym, { ws: wsFor(req) }));
 }));
 

@@ -572,6 +572,12 @@ function generalWorkshopJobId(user) {
   return workshops.generalCardId(workshops.homeOf(user), { create: true, description: 'General workshop stores issues (not vehicle-specific)' });
 }
 
+router.get('/', asyncHandler(async (req, res) => {
+  const repo = await storesRepo.forUser(req.user);
+  const items = await repo.all('SELECT * FROM store_items ORDER BY name LIMIT 500');
+  res.json({ items, count: items.length });
+}));
+
 router.get('/numbers', asyncHandler((_req, res) => res.json({
   next_mrn: nextMrnNo(),
   next_mtn: nextMtnNo(),

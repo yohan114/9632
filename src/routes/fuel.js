@@ -36,6 +36,16 @@ function currentMonthStr() {
   return new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 7);
 }
 
+router.get(
+  '/',
+  requireAuth,
+  fuelRepo.requireFuelAccess({ sections: 'fuel', level: 'view', caps: ['fuel.view', 'fuel.console.view', 'fuel.issue'] }),
+  fuelRepo.read(async (_req, res, repo) => {
+    const tanks = await repo.all('SELECT * FROM fuel_tanks ORDER BY code');
+    res.json({ tanks });
+  })
+);
+
 // ---------------------------------------------------------------------------
 // 1. Live Meter Guard & Vehicle Lookup
 // ---------------------------------------------------------------------------

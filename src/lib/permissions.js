@@ -378,8 +378,17 @@ function effectiveLevel(user, sectionKey) {
   if (!user) return 'none';
   const roles = user.roles || [];
   if (roles.includes('admin')) return 'full';
-  if ((process.env.DB_CLIENT === 'postgres' || process.env.DATABASE_URL) && user.permissions && Object.hasOwn(user.permissions, sectionKey)) {
-    return user.permissions[sectionKey];
+  if (process.env.DB_CLIENT === 'postgres' || process.env.DATABASE_URL) {
+    if (user.permissions && Object.hasOwn(user.permissions, sectionKey)) {
+      return user.permissions[sectionKey];
+    }
+    let best = 'none';
+    for (const r of roles) {
+      const m = DEFAULT_MATRIX[r] || {};
+      const lvl = m[sectionKey] || 'none';
+      if (rank(lvl) > rank(best)) best = lvl;
+    }
+    return best;
   }
 
   if (isAccessExpired(user)) {

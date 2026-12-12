@@ -24,6 +24,8 @@ const permissions = require('../lib/permissions');
 const { hasCap } = require('../lib/auth');
 const { allowSameOriginFraming } = require('../lib/security');
 const emitter = require('../lib/emitter');
+const { asyncHandler } = require('../lib/http');
+const hydraulicRepo = require('../db/repos/hydraulicRepo');
 
 const router = express.Router();
 
@@ -47,19 +49,19 @@ router.use((req, res, next) => {
 router.use(attachBridgedUser);
 
 // 3. Health check scoped under /api/hydraulic/health
-router.get('/api/health', (_req, res) => {
+router.get('/api/health', asyncHandler(async (_req, res) => {
   try {
-    const row = connection._db.prepare('SELECT 1 AS ok').get();
+    const ok = await hydraulicRepo.healthCheck();
     res.json({
-      ok: Boolean(row && row.ok === 1),
-      status: row && row.ok === 1 ? 'ok' : 'degraded',
+      ok,
+      status: ok ? 'ok' : 'degraded',
       subsystem: 'hydraulic',
-      database: row && row.ok === 1 ? 'connected' : 'degraded',
+      database: ok ? 'connected' : 'degraded',
     });
   } catch (err) {
     res.status(503).json({ ok: false, status: 'error', subsystem: 'hydraulic', error: err.message });
   }
-});
+}));
 
 // 4. Unified auth/status, sessions, logout, and read-only users roster.
 //    `/api/auth/status` stays readable by any signed-in WorkshopOne user so the UI
@@ -155,6 +157,11 @@ let _initialized = false;
 
 async function init(opts = {}) {
   if (_initialized) return;
+  if (hydraulicRepo.isPg()) {
+    // PostgreSQL hydraulic schema is managed by src/db/postgres_migrate.js
+    _initialized = true;
+    return;
+  }
   const { baseline, migrations } = await migrateToLatest(connection, {
     backup: opts.backup !== false,
     log: opts.log || ((m) => console.log('  [hydraulic]', m)),

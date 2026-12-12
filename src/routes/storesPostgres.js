@@ -15,6 +15,12 @@ const {
 
 router.use(requireAuth);
 
+router.get('/', asyncHandler(async (req, res) => {
+  const repo = await storesRepo.forUser(req.user);
+  const items = await repo.all('SELECT * FROM store_items ORDER BY name LIMIT ?', limitOf(req));
+  res.json({ items, count: items.length });
+}));
+
 const read = (work) => asyncHandler(async (req, res) => {
   const repo = await storesRepo.forUser(req.user);
   res.json(await work(repo, req, await storeScope(repo, req.user)));

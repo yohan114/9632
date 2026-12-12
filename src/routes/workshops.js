@@ -20,11 +20,15 @@ const { asyncHandler, require_, toInt } = require('../lib/http');
 const workshops = require('../lib/workshops');
 const stores = require('../lib/stores');
 const audit = require('../lib/audit');
+const operationsRepo = require('../db/repos/operationsRepo');
 
 const router = express.Router();
 router.use(requireAuth);
 
-router.get('/', asyncHandler((req, res) => {
+router.get('/', asyncHandler(async (req, res) => {
+  if (operationsRepo.isPg()) {
+    return res.json(await operationsRepo.listWorkshops(req.user));
+  }
   const scope = require('../lib/scope');
   res.json({ workshops: workshops.list(), multi: workshops.isMulti(), default_id: workshops.defaultId(),
     mine: workshops.homeOf(req.user),
