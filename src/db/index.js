@@ -837,6 +837,7 @@ function migrate() {
   supplyRoutesAndPipeline();
   chainNumberAndShortDelivery();
   closureRulesAndUniversalTrace();
+  require('./migrations/unique_part_numbers').apply(db);
 
   // Seed the RBAC matrix once (safe to require here — db exports are already set).
   // Sections split off a shared switch start at that switch's level (access plan, Part 1) — before
@@ -1553,6 +1554,41 @@ function migrate() {
     }
   } catch (err) {
     console.warn('Migration 091 Job Card Inspections skipped:', err.message);
+  }
+
+  // Migration 092: Permission Audit & MTN Tenancy Remediations (one-time gated backfill)
+  try {
+    const needs092 = !db.prepare("SELECT 1 FROM settings WHERE key = 'migration_092_perm_remediation_done'").get();
+    if (needs092) {
+      const r092 = require('../migrate/092_permission_remediations').runMigration(db);
+      db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('migration_092_perm_remediation_done', '1')").run();
+      if (r092 && !r092.skipped) {
+        const total = (r092.dispatchFixed || 0) + (r092.bandulaCentralAdded || 0) + (r092.toolsRestored || 0)
+          + (r092.mainStoreUpgraded || 0) + (r092.roleCapsBackfilled || 0) + (r092.userServiceCapsSynced || 0);
+        if (total > 0) {
+          console.log('=== Migration 092 Permission Remediations Completed:', JSON.stringify(r092), '===');
+        }
+      }
+    }
+  } catch (err) {
+    console.warn('Migration 092 Permission Remediations skipped:', err.message);
+  }
+
+  // Migration 093: Workshop Overhead Vehicles — Fixed (LO-9810, FL-03, 28-4314) & Date-Range Rotating
+  try {
+    const hasFixed = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workshop_fixed_vehicles'").get();
+    const hasStays = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workshop_temp_vehicle_stays'").get();
+    const needs093 = !db.prepare("SELECT 1 FROM settings WHERE key = 'migration_093_done'").get()
+      || !hasFixed || !hasStays;
+    if (needs093) {
+      const r093 = require('../migrate/093_workshop_overhead_vehicles').runMigration(db);
+      db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('migration_093_done', '1')").run();
+      if (r093 && r093.seeded) {
+        console.log('=== Migration 093 Completed (Workshop Overhead Vehicles):', JSON.stringify(r093), '===');
+      }
+    }
+  } catch (err) {
+    console.warn('Migration 093 Workshop Overhead Vehicles skipped:', err.message);
   }
 
   return db;

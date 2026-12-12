@@ -1338,6 +1338,14 @@ router.post('/people/:id/copy-from', requireCap('access.manage'), asyncHandler(a
 
   const sourcePerms = await db.all('SELECT section, level FROM core.user_permissions WHERE user_id = ?', [sourceId]);
   const sourceCaps = await db.all('SELECT capability, granted FROM core.user_capabilities WHERE user_id = ?', [sourceId]);
+  const includeStores = !(req.body && req.body.include_stores === false);
+  const sourceStores = includeStores
+    ? await db.all(
+        `SELECT store_location_id, can_view, can_receive, can_issue, can_dispatch, can_count, can_request
+           FROM core.store_location_access WHERE user_id = ?`,
+        [sourceId]
+      )
+    : [];
 
   for (const sp of sourcePerms) {
     access.assertCanSetLevel(req.user, sp.section, sp.level);
@@ -1355,6 +1363,26 @@ router.post('/people/:id/copy-from', requireCap('access.manage'), asyncHandler(a
     for (const sc of sourceCaps) {
       await access.setUserCapability(tx, targetId, sc.capability, toBool(sc.granted), req.user.id);
     }
+    if (includeStores && sourceStores.length > 0) {
+      await tx.run('DELETE FROM core.store_location_access WHERE user_id = ?', [targetId]);
+      for (const st of sourceStores) {
+        await tx.run(
+          `INSERT INTO core.store_location_access
+             (user_id, store_location_id, can_view, can_receive, can_issue, can_dispatch, can_count, can_request)
+           VALUES (?, ?, (? = 1), (? = 1), (? = 1), (? = 1), (? = 1), (? = 1))`,
+          [
+            targetId,
+            st.store_location_id,
+            toBool(st.can_view) ? 1 : 0,
+            toBool(st.can_receive) ? 1 : 0,
+            toBool(st.can_issue) ? 1 : 0,
+            toBool(st.can_dispatch) ? 1 : 0,
+            toBool(st.can_count) ? 1 : 0,
+            toBool(st.can_request) ? 1 : 0,
+          ]
+        );
+      }
+    }
   });
 
   await access.recordAudit({
@@ -1363,7 +1391,11 @@ router.post('/people/:id/copy-from', requireCap('access.manage'), asyncHandler(a
     entityId: targetId,
     action: 'copy_from',
     reason: (req.body && req.body.reason) || null,
-    after: { copied_from_user_id: sourceId, source_username: sourceUser.username },
+    after: {
+      copied_from_user_id: sourceId,
+      source_username: sourceUser.username,
+      copied_store_locations: sourceStores.length,
+    },
   }, db);
 
   res.json({ ok: true, message: `Copied overrides from ${sourceUser.username} to ${targetUser.username}.` });

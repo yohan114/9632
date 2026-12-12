@@ -243,11 +243,39 @@ function approve(actor, sessionId) {
   return tx(() => {
     let posted = 0;
     for (const l of all('SELECT * FROM count_lines WHERE session_id = ? AND counted_qty IS NOT NULL', s.id)) {
+      const sk = l.stock_item_id
+        ? get('SELECT id, part_number, baseline_at FROM stock_items WHERE id = ?', l.stock_item_id)
+        : get('SELECT id, part_number, baseline_at FROM stock_items WHERE section = ? AND item_key = ? LIMIT 1', l.section, l.item_key);
       const delta = n2(l.counted_qty - l.book_at_count);
+      if (sk && sk.part_number) {
+        const partLedger = require('./part_number_ledger');
+        const physStore = require('./store_locations').resolvePhysicalStore(s.store_id);
+        const targetStoreId = physStore ? physStore.id : partLedger.defaultStoreId();
+        const curBal = partLedger.getBalance(sk.id, targetStoreId).on_hand_qty;
+        const ledgerDelta = n2(l.counted_qty - curBal);
+        const isFirstBaseline = !sk.baseline_at;
+        if (isFirstBaseline || Math.abs(ledgerDelta) > 0.0001) {
+          partLedger.postStockTransaction({
+            stockItemId: sk.id,
+            storeId: targetStoreId,
+            txnType: isFirstBaseline ? 'OPENING_BALANCE' : 'ADJUSTMENT',
+            qtyDelta: ledgerDelta,
+            unitCost: l.unit_price || null,
+            refType: 'count_session',
+            refId: s.id,
+            refNo: s.count_no,
+            notes: [s.count_no, l.note].filter(Boolean).join(' · '),
+            actor,
+            allowNegative: true,
+            markBaselineDate: isFirstBaseline ? (l.counted_on || s.count_date) : null,
+          });
+        }
+      }
       if (!delta) continue;
-      const id = run(`INSERT INTO store_counts (store_id, section, item_key, item_name, count_date, book_qty, counted_qty, delta, note, counted_by, session_id)
-                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      s.store_id, l.section, l.item_key, l.item_name, l.counted_on || s.count_date, l.book_at_count, l.counted_qty, delta,
+      const id = run(`INSERT INTO store_counts (store_id, section, item_key, item_name, stock_item_id, part_number, count_date, book_qty, counted_qty, delta, note, counted_by, session_id)
+                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      s.store_id, l.section, l.item_key, l.item_name, sk ? sk.id : null, sk ? sk.part_number : null,
+      l.counted_on || s.count_date, l.book_at_count, l.counted_qty, delta,
       [s.count_no, l.note].filter(Boolean).join(' · ').slice(0, 200), l.counted_by, s.id).lastInsertRowid;
       stock.recordCount(get('SELECT * FROM store_counts WHERE id = ?', id));
       posted++;

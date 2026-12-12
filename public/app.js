@@ -648,7 +648,10 @@ const qsa = (s, r = document) => [...r.querySelectorAll(s)];
 // it shows changes. audit.record broadcasts a generic 'data_changed' {entity,action,...}
 // for every mutation, so no view needs to wire its own listeners.
 const LIVE_ENTITY_ROUTES = {
-  store_item: ['generalstock', 'stores', 'stockissues', 'stockcockpit', 'stocktake'], issue: ['stockissues', 'stores', 'stockcockpit', 'stocktake'],
+  store_item: ['generalstock', 'stores', 'stockissues', 'stockcockpit', 'stocktake'],
+  stock_item: ['generalstock', 'stores', 'stockissues', 'stockcockpit', 'stocktake'],
+  opening_baseline: ['stores', 'stockcockpit', 'stocktake'],
+  issue: ['stockissues', 'stores', 'stockcockpit', 'stocktake'],
   count_session: ['stores'], store_count: ['stores'], store_reorder: ['stores'],
   item_category: ['stores', 'generalstock', 'stockissues', 'stocktake'],
   mrn: ['stores', 'matreq', 'purchasing', 'stockcockpit', 'stocktake'], mrn_lines: ['purchasing', 'stockcockpit', 'stocktake'], grn: ['stores', 'purchasing', 'stockcockpit', 'stocktake'], mtn: ['stores'], stock_count: ['oil', 'stocktake', 'stores'],
@@ -1184,10 +1187,10 @@ const NAV_MODULE = {
   'transport-fuel': 'fuel_transport', fuel: 'fuel', 'fuel-tanks': 'fuel_tanks', 'fuel-readings': 'fuel_readings', runningcharts: 'running_charts', 'running-charts': 'running_charts', 'fuel-prices': 'fuel_prices', 'fuel-reports': 'fuel_reports', 'fuel-alerts': 'fuel_alerts',
   'hydraulic-dashboard': 'hydraulic', 'hydraulic-invoices': 'hydraulic_billing', 'hydraulic-jobs': 'hydraulic_jobs', 'hydraulic-inventory': 'hydraulic_inventory', 'hydraulic-profit': 'hydraulic_jobs', 'hydraulic-labour-bills': 'hydraulic_labour_bills', 'hydraulic-procurement': 'hydraulic_procurement', 'hydraulic-ledger': 'hydraulic_ledger',
   'vehicle-costing': 'costing', 'hire-billing': 'hire', 'fleet-profitability': 'finance',
-  assets: 'assets', vehicledocuments: 'vehicle_docs', jobs: 'jobs', jobrequests: 'jobrequests', field: 'field', operations: 'operations', dailywork: 'dailywork', 'mechanics-kpi': 'dailywork', services: 'filters', lubecapacities: 'lubricants',
+  assets: 'assets', vehicledocuments: 'vehicle_docs', jobs: 'jobs', jobrequests: 'jobrequests', field: 'field', operations: 'operations', dailywork: 'dailywork', 'mechanics-kpi': 'dailywork', services: 'services', lubecapacities: 'lubricants',
   labour: 'labour', stores: 'stores', tools: 'tools', stocktake: 'stores', stockcockpit: 'stores', generalstock: 'stores', oil: 'oil', batteries: 'batteries', filters: 'filters', filterstock: 'filters',
   projects: 'projects', aliases: 'aliases', attention: 'attention', progress: 'daily_progress',
-  teardown: 'cost_teardown', reports: 'reports', tyrebattery: 'reports',
+  teardown: 'cost_teardown', reports: 'reports', tyrebattery: 'tb_reports',
   // The request screen belongs to whoever may raise one. The ledger above stays on 'reports',
   // because reading what was issued is a different question from being allowed to issue it.
   tbrequests: 'tb_request',
@@ -1535,7 +1538,7 @@ function initActiveContext() {
 async function openStoreLocationSwitcherModal() {
   modal('Active Store & Site Location Context', '<div class="muted" style="padding:20px">Loading store locations…</div>', async (mBody, close) => {
     try {
-      const stores = await api('/store-locations?active_only=true');
+      const stores = canDo('stores.locations.view') ? await api('/store-locations?active_only=true') : [];
       const activeName = (ME && ME.storeName) || (ME && ME.primaryStore && ME.primaryStore.store_name) || 'Central Main Stores';
       const myStores = (ME && ME.storeLocations) || [];
       const isAdminUser = isAdmin() || (ME && ME.isMainStore);
@@ -2610,7 +2613,7 @@ async function dashMain(c) {
   const [d, mc, wm, vdocSum] = await Promise.all([
     api('/reports/dashboard'), canView('reports') ? api('/reports/monthly') : null,
     api('/dashboard/workflow-monitor').catch(() => null),
-    api('/vehicle-documents/compliance-summary').catch(() => null),
+    canDo('vehicle_docs.view') ? api('/vehicle-documents/compliance-summary').catch(() => null) : null,
   ]);
   if (seq !== _renderSeq || !c.isConnected) return;
   const na = d.needs_attention || {};
@@ -8814,11 +8817,18 @@ routes.stores = async (c, parts = []) => {
 
   const isOn = (t) => (owner ? t === owner : t === tab);
   const primaryBar = `<div class="toolbar" style="margin-bottom:4px">${PRIMARY
-    .map(([t, l]) => `<button class="sm ${isOn(t) ? 'primary' : ''}" data-nav="#/stores?tab=${t}">${l}</button>`).join('')}</div>`;
+    .map(([t, l]) => `<button class="sm ${isOn(t) ? 'primary' : ''}" data-nav="#/stores?tab=${t}">${l}</button>`).join('')}<div class="spacer"></div><span id="wo-unmapped-pill"></span></div>`;
   const subBar = owner ? `<div class="toolbar" style="margin:0 0 10px 0">${GROUPS[owner].subs
     .map(([s, l]) => `<button class="sm ${s === tab ? 'primary' : ''}" data-nav="#/stores?tab=${owner}&sub=${s}">${l}</button>`).join('')}</div>` : '';
 
   c.innerHTML = pageHeader('Stores') + primaryBar + subBar + '<div id="storebody" class="muted">Loading…</div>';
+  api('/stores/mrn/unmapped-queue?limit=1').then((uq) => {
+    const slot = qs('#wo-unmapped-pill', c);
+    if (!slot || !uq || !uq.counts || !uq.counts.total_actionable) return;
+    slot.innerHTML = `<button class="sm" id="wo-unmapped-btn" style="border-color:#d97706;color:#b45309;font-weight:700" title="Pending Mapping &amp; Awaiting-Issue Unmapped MRN Lines">⚠ Unmapped MRNs (${uq.counts.total_actionable})</button>`;
+    const btn = qs('#wo-unmapped-btn', slot);
+    if (btn && window.PartNumberUI) btn.onclick = () => PartNumberUI.openUnmappedMrnQueueModal(() => render());
+  }).catch(() => {});
   const body = qs('#storebody', c);
   if (tab === 'cockpit') {
     return storesCockpit(body, sp);
@@ -9069,7 +9079,7 @@ routes.stores = async (c, parts = []) => {
     body.innerHTML = `
       <div class="toolbar">
         ${canDo('stores.stock_issue') ? '<button class="primary" id="nis">+ New Issue</button>' : ''}
-        <input id="iq" type="search" placeholder="Search vehicle / item / issued by…" value="${esc(cur.q)}" style="max-width:260px">
+        <input id="iq" type="search" placeholder="Search part no. / vehicle / item / recipient / MIN…" value="${esc(cur.q)}" style="max-width:300px">
         <div class="spacer"></div><span class="muted" id="icount"></span>
       </div>
       <div class="pill-row" style="margin:0 0 10px;flex-wrap:wrap;gap:6px">
@@ -9118,7 +9128,7 @@ routes.stores = async (c, parts = []) => {
       const list = await api('/stores/issues?limit=500' + (q ? '&q=' + encodeURIComponent(q) : '') + (cur.step ? '&step=' + cur.step : ''));
       qs('#icount', body).textContent = `${list.length}${list.length === 500 ? '+' : ''} issue${list.length === 1 ? '' : 's'}`;
       qs('#itable', body).innerHTML = list.length ? tableWrap(
-        [{ label: 'MIN No' }, { label: 'Date' }, { label: 'Vehicle / Job' }, { label: 'Item description', cls: 'desc-col' }, { label: 'Qty & Price' }, { label: 'Progress' }, { label: 'Status' }, { label: 'Document' }, { label: 'Actions', num: true }],
+        [{ label: 'MIN No' }, { label: 'Date' }, { label: 'Part No.' }, { label: 'Vehicle / Job' }, { label: 'Item description', cls: 'desc-col' }, { label: 'Recipient' }, { label: 'Qty / Price / Total' }, { label: 'Progress' }, { label: 'Status' }, { label: 'Document' }, { label: 'Actions', num: true }],
         list.map((i) => {
           const minSt = i.min_status || 'issued';
           const minBadge = {
@@ -9143,15 +9153,19 @@ routes.stores = async (c, parts = []) => {
             minBtns += `<button class="sm" data-admin-issue-job="${i.id}" title="System Admin: reassign this store issue to another job card">⇄ Job</button> `;
           }
           minBtns += `<button class="sm" data-min-detail="${i.min_id || i.id}">Details</button>`;
+          const pnHtml = window.PartNumberUI ? PartNumberUI.pnBadge(i.part_number, i.mapping_status, i.stock_item_id) : esc(i.part_number || '—');
+          const lineTot = i.computed_total != null ? i.computed_total : (i.line_total != null ? i.line_total : (i.unit_price != null ? Number(i.qty || 0) * Number(i.unit_price) : null));
 
           return `<tr>
           <td><button class="sm" data-min-detail="${i.min_id || i.id}" title="View Note & Signoff Details" style="font-weight:bold;cursor:pointer;background:none;border:none;color:var(--primary);padding:0;text-decoration:underline">${esc(i.min_no || ('MIN-' + String(i.id).padStart(4, '0')))}</button></td>
-          <td>${esc((i.issue_date || '').slice(0, 10))}</td>
+          <td style="white-space:nowrap">${esc((i.issue_date || '').slice(0, 10))}</td>
+          <td style="white-space:nowrap">${pnHtml}</td>
           <td>${esc(i.asset_code || '—')}${i.job_no ? `<br><a href="#/jobs/${i.job_id}" style="font-size:11px">${esc(i.job_no)}</a>` : ''}</td>
           <td class="desc-col"><b>${esc(i.description)}</b>
-            <div class="muted" style="font-size:11px">${esc(i.category || '')}${i.sub_category ? ` › ${esc(i.sub_category)}` : ''} · by ${esc(i.issued_by || '')}</div></td>
-          <td><b>${num(i.qty)}</b>${i.returned > 0 ? ` <span class="badge blue" title="Brought back unused">${num(i.returned)} ret.</span>` : ''}
-            <div style="font-size:11px">${i.unit_price == null ? '—' : money(i.unit_price)}</div></td>
+            <div class="muted" style="font-size:11px">${esc(i.category || '')}${i.sub_category ? ` › ${esc(i.sub_category)}` : ''} · issued by ${esc(i.issued_by || '—')}</div></td>
+          <td><b>${esc(i.recipient_name || i.received_by || '—')}</b></td>
+          <td style="white-space:nowrap"><b>${num(i.qty)}</b>${i.returned > 0 ? ` <span class="badge blue" title="Brought back unused">${num(i.returned)} ret.</span>` : ''}
+            <div class="muted" style="font-size:11px">${i.unit_price == null ? '—' : money(i.unit_price) + ' ea'}${lineTot != null ? ` · <b>${money(lineTot)}</b>` : ''}</div></td>
           <td>
             ${docRoadBar(rd)}
             <span class="muted" style="font-size:11px">${esc(rd.label)}</span>
@@ -9164,6 +9178,7 @@ routes.stores = async (c, parts = []) => {
           <td class="num" style="white-space:nowrap">${minBtns}</td></tr>`;
         }), { scroll: true })
         : '<div class="card"><p class="muted">No Material Issue Notes match this view.</p></div>';
+      if (window.PartNumberUI) PartNumberUI.wireBinCardLinks(qs('#itable', body));
 
       qsa('[data-ret]', qs('#itable', body)).forEach((b) => { b.onclick = () => modal(`Return to store · ${b.dataset.desc}`, `
         ${field('Quantity brought back', 'qty', { type: 'number', value: b.dataset.left })}
@@ -10841,9 +10856,15 @@ async function storesLines(body, sp) {
     qsa('[data-iss]', body).forEach((b) => {
       b.onclick = () => {
         const r = byId.get(b.dataset.iss);
-        newIssueModal(load, { grn_id: r.shelf.grn_id, grn_no: r.shelf.grn_no, mrn_no: r.mrn_no, description: r.description, section: r.shelf.section,
+        newIssueModal(load, {
+          grn_id: r.shelf.grn_id, grn_no: r.shelf.grn_no, mrn_no: r.mrn_no, mrn_line_id: r.id,
+          stock_item_id: r.shelf.stock_item_id || r.stock_item_id || null,
+          part_number: r.shelf.part_number || r.part_number || null,
+          mapping_status: r.shelf.mapping_status || r.mapping_status || 'PENDING_MAPPING',
+          description: r.description, section: r.shelf.section,
           unit: r.shelf.unit, unit_price: r.shelf.unit_price, remaining: r.shelf.remaining, job_id: r.job_id, job_no: r.job_no,
-          asset_id: r.asset_id, asset_code: r.asset_reg || r.asset_code });
+          asset_id: r.asset_id, asset_code: r.asset_reg || r.asset_code,
+        });
       };
     });
   };
@@ -12578,7 +12599,9 @@ async function storesCockpit(body, sp) {
 
   // Fetch physical store locations and fallback workshops
   let storeLocations = [];
-  try { storeLocations = await api('/store-locations?active_only=true'); } catch {}
+  if (canDo('stores.locations.view')) {
+    try { storeLocations = await api('/store-locations?active_only=true'); } catch {}
+  }
   let workshops = [];
   try {
     const wsRes = await api('/workshops');
@@ -13076,7 +13099,9 @@ async function storesRebalanceView(body, sp) {
 
   // Fetch physical store locations and fallback workshops
   let storeLocations = [];
-  try { storeLocations = await api('/store-locations?active_only=true'); } catch {}
+  if (canDo('stores.locations.view')) {
+    try { storeLocations = await api('/store-locations?active_only=true'); } catch {}
+  }
   let workshops = [];
   try {
     const wsRes = await api('/workshops');
@@ -13728,8 +13753,19 @@ async function mrnDetail(body, id) {
 
     const photoCount = (l.photos && l.photos.length) || 0;
     const photoBtn = `<button class="sm" data-line-photo="${l.id}" data-desc="${esc(l.description || '')}" title="Photographic evidence (worn part / nameplate)">📷 ${photoCount > 0 ? photoCount : '+ Photo'}</button> `;
+    const linePn = l.live_part_number || l.part_number || null;
+    const lineMapSt = linePn ? 'MAPPED' : (l.mapping_status || 'LEGACY_UNMAPPED');
+    const pnCell = window.PartNumberUI ? PartNumberUI.pnBadge(linePn, lineMapSt, l.stock_item_id) : esc(linePn || '—');
+    const canMapLine = (canDo('stores.items.edit') || canDo('stores.issue') || canDo('stores.stock_issue') || canMrnEdit) && !l.is_cancelled && m.status !== 'closed';
+    const mapBtn = canMapLine && lineMapSt !== 'MAPPED'
+      ? `<button class="sm" data-map-mrnline="${l.id}" style="border-color:#d97706;color:#b45309" title="Map to Stock Part Number, Quick-Create SKU, or mark Direct / Non-Stock">🔗 Map Part No.</button> `
+      : '';
+    const availDisp = l.stock_item_id != null
+      ? `<span style="color:${Number(l.stock_available || 0) > 0 ? '#047857' : '#b45309'};font-weight:600">${num(l.stock_available || 0)}</span>`
+      : (l.available_qty_at_request != null ? num(l.available_qty_at_request) : '<span class="muted">—</span>');
 
     return `<tr>
+      <td style="white-space:nowrap">${pnCell}</td>
       <td>${esc(l.description || '')}${l.added_after_approval
         ? ` <span class="badge red" title="${esc('Added after this request was approved, by ' + (l.added_by || 'an admin') + (l.added_at ? ' on ' + l.added_at : '') + (l.added_reason ? ' — ' + l.added_reason : ''))}">added after approval</span>` : ''}
         ${l.is_cancelled ? `<br><small class="muted" style="color:var(--red, #dc2626)">✕ Cancelled: ${esc(l.cancellation_reason || 'Line cancelled')}</small>` : ''}
@@ -13738,6 +13774,7 @@ async function mrnDetail(body, id) {
         ${l.priority_note ? `<div style="font-size:11px;color:var(--amber);margin-top:2px"><b>Urgency Note:</b> ${esc(l.priority_note)}</div>` : ''}</td>
       <td>${esc(l.category || '')}</td>
       <td style="white-space:nowrap">${routeHtml}</td>
+      <td class="num">${availDisp}</td>
       <td class="num">${num(l.qty)} ${esc(l.unit || '')}</td>
       <td class="num">${appr != null ? num(appr) : '<span class="muted">—</span>'}</td>
       <td class="num">${num(l.qty_sent)}</td>
@@ -13746,6 +13783,7 @@ async function mrnDetail(body, id) {
       <td class="num">${remaining > 0 ? `<span class="badge amber">${num(remaining)}</span>` : '<span class="badge green">0</span>'}</td>
       <td>${stageBadge}</td>
       ${lineCol ? `<td class="num" style="white-space:nowrap">${
+        mapBtn +
         photoBtn +
         (l.is_cancelled ? '<span class="muted">Cancelled</span>' : (
           (remaining > 0 ? (canRx ? `<button class="sm primary" data-rx="${l.id}" data-desc="${esc(l.description || '')}" data-rem="${remaining}">Receive</button> ` : '') : '✓ ') +
@@ -13838,7 +13876,7 @@ async function mrnDetail(body, id) {
       ${astatus === 'approved' ? `<p class="muted" style="font-size:12px;margin:0 0 6px">Approved — the request is now the authority to spend, so it can no longer be changed.${
       // Telling an admin it cannot be changed, next to a button that changes it, would be a lie.
       adminAmend ? ' As an admin you may still add a forgotten item: the approval stands, and the item is marked as added after it.' : ''}</p>` : ''}
-      ${tableWrap([{ label: 'Item description' }, { label: 'Category' }, { label: 'Route' }, { label: 'Req', num: true }, { label: 'Appr', num: true }, { label: 'Sent', num: true }, { label: 'Recv', num: true }, { label: 'Issued', num: true }, { label: 'Remaining', num: true }, { label: 'Stage' }].concat(lineCol ? [{ label: '', num: true }] : []), lineRows, { scroll: true })}
+      ${tableWrap([{ label: 'Part No.' }, { label: 'Item description' }, { label: 'Category' }, { label: 'Route' }, { label: 'Avail.', num: true }, { label: 'Req', num: true }, { label: 'Appr', num: true }, { label: 'Sent', num: true }, { label: 'Recv', num: true }, { label: 'Issued', num: true }, { label: 'Remaining', num: true }, { label: 'Stage' }].concat(lineCol ? [{ label: '', num: true }] : []), lineRows, { scroll: true })}
     </div>
     <div class="card">
       <h3>Received records — GRN <span class="muted">(${d.grns.length})</span></h3>
@@ -13868,11 +13906,16 @@ async function mrnDetail(body, id) {
     qsa('[data-issue-grn]').forEach((btn) => btn.onclick = () => {
       const g = d.grns.find((x) => String(x.id) === btn.dataset.issueGrn);
       if (!g) return;
+      const parentLine = d.lines.find((l) => String(l.id) === String(g.mrn_line_id)) || {};
       newIssueModal(() => mrnDetail(body, id), {
         job_id: m.job_id,
         asset_id: m.asset_id,
         vehicle: idLabel(m),
         grn_id: g.id,
+        mrn_line_id: g.mrn_line_id || parentLine.id || null,
+        stock_item_id: g.stock_item_id || parentLine.stock_item_id || null,
+        part_number: g.part_number || parentLine.live_part_number || parentLine.part_number || null,
+        mapping_status: g.mapping_status || parentLine.mapping_status || 'PENDING_MAPPING',
         mrn_no: m.mrn_no,
         grn_no: g.grn_no,
         description: g.description,
@@ -13880,6 +13923,21 @@ async function mrnDetail(body, id) {
         unit_price: g.unit_price,
         section: sectionOf(g.description),
       });
+    });
+  }
+  if (window.PartNumberUI) {
+    PartNumberUI.wireBinCardLinks(body);
+    qsa('[data-map-mrnline]', body).forEach((b) => {
+      b.onclick = () => {
+        const ln = d.lines.find((x) => String(x.id) === b.dataset.mapMrnline);
+        if (!ln) return;
+        PartNumberUI.openMapToStockModal({
+          mrnLineId: ln.id,
+          description: ln.description,
+          unit: ln.unit,
+          onMapped: () => mrnDetail(body, id),
+        });
+      };
     });
   }
   const reload = () => mrnDetail(body, id);
@@ -14982,20 +15040,28 @@ function wireMrnTarget(root, idp, opts) {
   return () => ({ type: state.type, job_id: state.job_id, asset_id: hidden.value, asset: input ? input.value.trim() : '' });
 }
 
-// ---- one requested item: catalogue search, or a brand-new item -------------
+// ---- one requested item: searchable Stock Master selector with live Available Stock & PENDING_MAPPING fallback ---
 let _mrnLineSeq = 0;
 function mrnLineHtml(defSrc, defRoute) {
   const lid = 'mrnl' + (++_mrnLineSeq);
   const fld = (...args) => `<div class="fld">${field(...args)}</div>`;
   const routeVal = defRoute || (defSrc === 'local_purchase' ? 'local_purchase' : (defSrc === 'head_office' ? 'head_office' : 'main_store'));
   return `<div class="mrnline" data-lid="${lid}">
-    <div class="mrnline-h"><span class="mrnline-n"></span><button type="button" class="sm danger mrnline-x" title="Remove this item">✕</button></div>
+    <div class="mrnline-h">
+      <span class="mrnline-n"></span>
+      <span id="${lid}_pnbadge" style="margin-left:8px"><span class="badge amber">⏳ Pending Mapping</span></span>
+      <div class="spacer"></div>
+      <button type="button" class="sm danger mrnline-x" title="Remove this item">✕</button>
+    </div>
     <div style="position:relative">
-      <label>Item</label>
-      <input type="text" name="ldesc" id="${lid}_q" autocomplete="off" placeholder="Search the item catalogue, or type a new item…">
+      <label>Stock Item (Search by Part Number, Item Name, Category, or OEM code)</label>
+      <input type="text" name="ldesc" id="${lid}_q" autocomplete="off" placeholder="e.g. FLT-0012, C-1121, 15W40, Brake Pad… or type if Part No. unknown">
       <input type="hidden" name="litem">
-      <div id="${lid}_menu" style="position:absolute;z-index:60;left:0;right:0;top:100%;background:var(--surface);border:1px solid var(--border);border-radius:8px;box-shadow:var(--shadow);max-height:220px;overflow:auto;display:none"></div>
-      <div class="muted" id="${lid}_hint" style="font-size:11px;margin-top:2px">Pick one from the catalogue, or just type a new item.</div>
+      <input type="hidden" name="lstockid">
+      <input type="hidden" name="lpartno">
+      <input type="hidden" name="lmapstatus" value="PENDING_MAPPING">
+      <div id="${lid}_menu" style="position:absolute;z-index:60;left:0;right:0;top:100%;background:var(--surface);border:1px solid var(--border);border-radius:8px;box-shadow:var(--shadow);max-height:250px;overflow:auto;display:none"></div>
+      <div class="muted" id="${lid}_hint" style="font-size:11.5px;margin-top:3px">Pick from Stock Master to link its unique Part Number &amp; live Available Stock, or type freely to flag for storekeeper mapping.</div>
     </div>
     <div class="fgrid" style="margin-top:6px">
       ${fld('Qty', 'lqty', { type: 'number', value: 1 })}
@@ -15003,30 +15069,71 @@ function mrnLineHtml(defSrc, defRoute) {
       ${fld('Supply Route', 'lroute', { type: 'select', options: SUPPLY_ROUTE_OPTS, value: routeVal })}
       <div class="fld">${categoryPickerHtml({ label: 'Category', name: 'lcat' })}</div>
     </div>
-    <label style="display:flex;gap:8px;align-items:center;flex-direction:row;font-weight:400;margin-top:6px"><input type="checkbox" name="lnew" style="width:auto"> Add this as a new catalogue item</label>
+    <div style="display:flex;gap:14px;align-items:center;flex-wrap:wrap;margin-top:6px">
+      <label style="display:flex;gap:6px;align-items:center;flex-direction:row;font-weight:400;margin:0"><input type="checkbox" name="lnew" style="width:auto"> Add to catalogue if new</label>
+      <label style="display:flex;gap:6px;align-items:center;flex-direction:row;font-weight:400;margin:0"><input type="checkbox" name="lnonstock" style="width:auto"> Direct Purchase / Non-Stock</label>
+      <input type="text" name="lnonreason" placeholder="Reason for Non-Stock…" style="display:none;max-width:260px;padding:4px 8px;font-size:12px">
+    </div>
   </div>`;
 }
 function wireMrnLine(row) {
   const lid = row.dataset.lid;
   const input = qs('#' + lid + '_q', row), menu = qs('#' + lid + '_menu', row), hint = qs('#' + lid + '_hint', row);
-  const hItem = qs('input[name=litem]', row), unit = qs('input[name=lunit]', row), isNew = qs('input[name=lnew]', row);
+  const pnBadgeEl = qs('#' + lid + '_pnbadge', row);
+  const hItem = qs('input[name=litem]', row), hStockId = qs('input[name=lstockid]', row), hPartNo = qs('input[name=lpartno]', row), hMapSt = qs('input[name=lmapstatus]', row);
+  const unit = qs('input[name=lunit]', row), isNew = qs('input[name=lnew]', row);
+  const isNonStock = qs('input[name=lnonstock]', row), nonReason = qs('input[name=lnonreason]', row);
   wireCategoryPickers(row);
+
+  const syncBadge = () => {
+    if (isNonStock && isNonStock.checked) {
+      hMapSt.value = 'NON_STOCK';
+      hStockId.value = '';
+      hPartNo.value = '';
+      if (nonReason) nonReason.style.display = '';
+      pnBadgeEl.innerHTML = '<span class="badge blue">Non-Stock (Direct Purchase)</span>';
+      return;
+    }
+    if (nonReason) nonReason.style.display = 'none';
+    if (hStockId.value && hPartNo.value) {
+      hMapSt.value = 'MAPPED';
+      pnBadgeEl.innerHTML = `<span class="stamp" style="background:#ecfdf5;color:#065f46;border:1px solid #a7f3d0;font-family:monospace;font-weight:700">✓ ${esc(hPartNo.value)}</span>`;
+    } else {
+      hMapSt.value = 'PENDING_MAPPING';
+      pnBadgeEl.innerHTML = '<span class="badge amber">⏳ Pending Mapping</span>';
+    }
+  };
+  if (isNonStock) isNonStock.onchange = syncBadge;
+
   let deb;
   const close = () => { menu.style.display = 'none'; };
   input.oninput = () => {
-    hItem.value = ''; // typing invalidates a prior pick
-    hint.textContent = 'New item — tick the box below to add it to the catalogue.';
+    hItem.value = '';
+    hStockId.value = '';
+    hPartNo.value = '';
+    if (!isNonStock || !isNonStock.checked) {
+      hint.innerHTML = '<span style="color:#b45309">⏳ Part number not selected — will be flagged <b>PENDING_MAPPING</b> for the storekeeper before issue.</span>';
+    }
+    syncBadge();
     clearTimeout(deb);
     deb = setTimeout(async () => {
       const q = input.value.trim();
       if (q.length < 2) return close();
       let rows = [];
-      try { rows = await api('/stores/items/search?q=' + encodeURIComponent(q) + '&limit=12'); } catch (e) { return; }
+      try { rows = await api('/stores/items/search?q=' + encodeURIComponent(q) + '&limit=15'); } catch (e) { return; }
       menu.innerHTML = rows.length
-        ? rows.map((r) => `<div class="mrnpick" data-id="${r.id || ''}" data-lube="${r.is_lubricant ? 1 : ''}" data-name="${esc(r.name)}" data-unit="${esc(r.unit || 'nos')}" data-cat="${r.category_id || ''}" style="padding:7px 10px;cursor:pointer;border-bottom:1px solid var(--border)">
-            <b>${esc(r.name)}</b>${r.item_no ? ` <span class="stamp">${esc(r.item_no)}</span>` : ''}${r.is_lubricant ? ' <span class="badge blue">oil book</span>' : ''}
-            <div class="muted" style="font-size:11px">${esc(catPath(r) || '')}${r.part_numbers ? ' · ' + esc(String(r.part_numbers).slice(0, 40)) : ''}${r.req_count ? ' · requested ' + num(r.req_count) + '×' : ''}</div></div>`).join('')
-        : '<div class="muted" style="padding:8px 10px">No catalogue match — it will be requested as typed.</div>';
+        ? rows.map((r) => {
+            const avail = Number(r.available_qty || 0);
+            const availBadge = `<span class="badge ${avail > 0 ? 'green' : 'amber'}" style="font-size:10.5px">Avail: ${num(avail)} ${esc(r.unit || 'nos')}</span>`;
+            const pnTag = r.part_number
+              ? `<span class="stamp" style="background:#ecfdf5;color:#065f46;border:1px solid #a7f3d0;font-family:monospace;font-weight:700">${esc(r.part_number)}</span>`
+              : `<span class="badge amber" style="font-size:10px">No Part No.</span>`;
+            return `<div class="mrnpick" data-id="${r.store_item_id || ''}" data-skid="${r.stock_item_id || ''}" data-pn="${esc(r.part_number || '')}" data-avail="${avail}" data-onhand="${Number(r.on_hand_qty || 0)}" data-res="${Number(r.reserved_qty || 0)}" data-lube="${r.is_lubricant ? 1 : ''}" data-name="${esc(r.name)}" data-unit="${esc(r.unit || 'nos')}" data-cat="${r.category_id || ''}" style="padding:7px 10px;cursor:pointer;border-bottom:1px solid var(--border)">
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">${pnTag} <b>${esc(r.name)}</b> <span style="margin-left:auto">${availBadge}</span></div>
+              <div class="muted" style="font-size:11px;margin-top:2px">${esc(catPath(r) || r.category || r.section || '')}${r.oem_part_numbers ? ' · OEM: ' + esc(String(r.oem_part_numbers).slice(0, 48)) : ''} · On-Hand ${num(r.on_hand_qty || 0)} · Res ${num(r.reserved_qty || 0)}</div>
+            </div>`;
+          }).join('')
+        : '<div class="muted" style="padding:8px 10px">No Stock Master match — submit as <b>PENDING_MAPPING</b> so the storekeeper maps or creates a Part Number before issue.</div>';
       menu.style.display = 'block';
       qsa('.mrnpick', menu).forEach((it) => {
         it.onmousedown = (e) => {
@@ -15034,18 +15141,20 @@ function wireMrnLine(row) {
           clearTimeout(deb);
           input.value = it.dataset.name;
           hItem.value = it.dataset.id;
+          hStockId.value = it.dataset.skid;
+          hPartNo.value = it.dataset.pn;
+          if (isNonStock) isNonStock.checked = false;
           if (it.dataset.unit) unit.value = it.dataset.unit;
           if (it.dataset.cat) setCategoryPicker(row, it.dataset.cat);
-          // A lubricant's identity is its catalogue NAME — written exactly, it resolves to that
-          // product everywhere without anyone having to teach the system another spelling.
-          hint.textContent = it.dataset.lube
-            ? 'From the oil book — recorded against this exact lubricant, so it counts as oil stock.'
-            : 'Catalogue item — name, unit and category come from the catalogue.';
+          hint.innerHTML = it.dataset.pn
+            ? `<span style="color:#047857">✓ Linked to <b>${esc(it.dataset.pn)}</b> · Live Available Stock: <b>${num(it.dataset.avail)} ${esc(it.dataset.unit || 'nos')}</b> (On-Hand ${num(it.dataset.onhand)}, Reserved ${num(it.dataset.res)})</span>`
+            : `<span style="color:#b45309">⏳ Linked to stock item, but Part Number is unassigned — flagged <b>PENDING_MAPPING</b> until Part Number is assigned in Stock Master.</span>`;
           isNew.checked = false;
+          syncBadge();
           close();
         };
       });
-    }, 220);
+    }, 200);
   };
   input.onblur = () => setTimeout(close, 150);
 }
@@ -15117,7 +15226,7 @@ async function newMrnModal(opts = {}) {
     qs('#s', body).onclick = async () => {
       const d = formData(body);
       const val = (n) => qsa('[name=' + n + ']', body).map((e) => (e.type === 'checkbox' ? e.checked : e.value));
-      const descs = val('ldesc'), items = val('litem'), units = val('lunit');
+      const descs = val('ldesc'), items = val('litem'), stockIds = val('lstockid'), mapStatuses = val('lmapstatus'), nonReasons = val('lnonreason'), units = val('lunit');
       const qtys = val('lqty'), routes = val('lroute'), cats = val('lcat'), news = val('lnew');
       const t = getTarget();
       if (t.type === 'vehicle' && !t.asset_id && !t.asset) return toast('Pick the vehicle / machine this request is for', 'err');
@@ -15133,7 +15242,11 @@ async function newMrnModal(opts = {}) {
           const r = routes[i] || 'main_store';
           return {
             description: desc, unit: units[i] || 'nos', qty: qtys[i],
-            store_item_id: items[i] || undefined, create_item: news[i] || undefined,
+            store_item_id: items[i] || undefined,
+            stock_item_id: stockIds[i] || undefined,
+            mapping_status: mapStatuses[i] || undefined,
+            non_stock_reason: nonReasons[i] || undefined,
+            create_item: news[i] || undefined,
             supply_route: r,
             purchase_source: r === 'head_office' ? 'head_office' : (r === 'local_purchase' ? 'local_purchase' : undefined),
             category_id: cats[i] || undefined,
@@ -15223,6 +15336,11 @@ function newIssueModal(onDone, prefill) {
     const code = prefill.mrn_no ? 'MRN ' + prefill.mrn_no : (prefill.grn_no ? 'GRN ' + prefill.grn_no : 'GRN #' + prefill.grn_id);
     lines.push({
       grn_id: prefill.grn_id,
+      mrn_line_id: prefill.mrn_line_id || null,
+      stock_item_id: prefill.stock_item_id || null,
+      part_number: prefill.part_number || null,
+      mapping_status: prefill.part_number ? 'MAPPED' : (prefill.mapping_status || 'PENDING_MAPPING'),
+      non_stock_reason: prefill.non_stock_reason || '',
       id: 'grn' + prefill.grn_id,
       code,
       name: prefill.description,
@@ -15254,25 +15372,41 @@ function newIssueModal(onDone, prefill) {
       <div id="ni-recv" class="ni-recv"></div>
     </div>
 
-    <div class="istep" style="margin-top:14px"><span class="istep-n">3</span> Or pick from the catalogue — which section?</div>
+    <div class="istep" style="margin-top:14px"><span class="istep-n">3</span> Or pick from Stock Master — search by Part Number, Name, or OEM code</div>
     <div class="pill-row" id="ni-secs">
       ${ISSUE_SECTIONS.map((s) => `<button type="button" class="sm${s.key === '' ? ' primary' : ''}" data-sec="${s.key}">${esc(s.label)}</button>`).join('')}
     </div>
 
-    <input type="search" id="ni-q" autocomplete="off" placeholder="Item code, name, part number, or an MRN number — e.g. C-1121, grease, 141636…">
+    <input type="search" id="ni-q" autocomplete="off" placeholder="Part Number, OEM code, item name, or MRN — e.g. FLT-0001, C-1121, 15W40…">
     <div id="ni-res" class="ni-res"></div>
 
-    <div class="istep" style="margin-top:14px"><span class="istep-n">4</span> Issue these items</div>
+    <div class="istep" style="margin-top:14px"><span class="istep-n">4</span> Issue these items <span class="muted" style="font-weight:400;font-size:12px">(every stock line must be linked to a unique Part Number or marked Direct / Non-Stock)</span></div>
+    <div id="ni-gate-banner" style="display:none;margin-bottom:8px;padding:8px 12px;border-radius:8px;background:rgba(245,158,11,0.12);border:1px solid #d97706;color:#92400e;font-size:12.5px"></div>
     <div id="ni-lines"></div>
 
     <div class="row" style="margin-top:10px">
-      <div class="fld">${field('Issue date', 'issue_date', { type: 'date', value: today })}</div>
-      <div class="fld">${field('Issued by', 'issued_by')}</div>
+      <div class="fld">${field('Issue date *', 'issue_date', { type: 'date', value: today })}</div>
+      <div class="fld">
+        <label>Recipient Name (Item Getting Person) *</label>
+        <input type="text" name="received_by" id="ni-recipient" list="ni-mech-list" value="${esc((prefill && prefill.received_by) || '')}" placeholder="Name of mechanic / fitter receiving item" autocomplete="off">
+        <datalist id="ni-mech-list"></datalist>
+      </div>
+      <div class="fld">${field('Issued by (Storekeeper)', 'issued_by', { value: (ME && (ME.fullName || ME.username)) || '' })}</div>
     </div>
-    <div style="margin-top:12px;text-align:right"><button class="primary" id="s">Record issue</button></div>`,
+    <div style="margin-top:12px;display:flex;align-items:center;gap:8px;justify-content:flex-end">
+      <span id="ni-grand-total" style="margin-right:auto;font-size:13.5px;font-weight:700"></span>
+      <button class="primary" id="s">Record Issue</button>
+    </div>`,
     (body, close) => {
       const getJob = wireJobPicker(body, 'nis-job', prefill);
       wireAssetPicker(body);
+      // Populate mechanic autocomplete for Recipient Name (item getting person)
+      api('/mechanics').then((mechs) => {
+        const dl = qs('#ni-mech-list', body);
+        if (dl && Array.isArray(mechs)) {
+          dl.innerHTML = mechs.map((m) => `<option value="${esc(m.name || m.full_name || '')}">`).join('');
+        }
+      }).catch(() => {});
       if (prefill && prefill.asset_id) {
         const hVeh = qs('#ni-veh input[type=hidden]', body);
         const inVeh = qs('#ni-veh .apick-input', body);
@@ -15280,6 +15414,7 @@ function newIssueModal(onDone, prefill) {
         if (inVeh) inVeh.value = prefill.vehicle || prefill.asset_code || '';
       }
       const res = qs('#ni-res', body), lineBox = qs('#ni-lines', body), q = qs('#ni-q', body);
+      const gateBanner = qs('#ni-gate-banner', body), grandEl = qs('#ni-grand-total', body), saveBtn = qs('#s', body);
 
       // -- step 1 toggle
       const setMode = (m) => {
@@ -15293,49 +15428,201 @@ function newIssueModal(onDone, prefill) {
       qs('#ni-mveh', body).onclick = () => setMode('vehicle');
       if (mode === 'vehicle') setMode('vehicle');
 
-      // -- step 4 line list
+      // -- step 4 line list with Strict Part Number Gate & Live Totals
       const drawLines = () => {
         if (!lines.length) {
           lineBox.innerHTML = '<div class="muted" style="padding:10px 2px">No items yet — search above and click one to add it.</div>';
+          gateBanner.style.display = 'none';
+          grandEl.textContent = '';
+          saveBtn.disabled = false;
           return;
         }
+        let grandTotal = 0;
+        let hasPriced = false;
+        let unmappedCount = 0;
+        let shortBlockedCount = 0;
+
         lineBox.innerHTML = `<table class="ni-tab"><thead><tr>
-            <th>Code</th><th>Item</th><th>Section</th><th class="r">Available</th>
-            <th class="r">Qty</th><th class="r">Unit price</th><th>Note</th><th></th></tr></thead><tbody>
+            <th>Part No.</th><th>Item &amp; Status</th><th class="r">Available</th>
+            <th class="r">Qty</th><th class="r">Unit price</th><th class="r">Total</th><th>Note</th><th></th></tr></thead><tbody>
           ${lines.map((l, i) => {
-          const short = l.qty > l.balance;
-          return `<tr>
-              <td><b>${esc(l.code)}</b></td>
-              <td>${esc(l.name)}${l.part_no && l.part_no !== l.name ? ` <span class="muted">· ${esc(l.part_no)}</span>` : ''}${l.grn_id ? ' <span class="badge blue" style="font-size:10px">from store</span>' : ''}</td>
-              <td>${esc(SECTION_LABEL[l.section] || l.section)}</td>
-              <td class="r${short ? ' warn' : ''}">${num(l.balance)}${l.unit ? ' ' + esc(l.unit) : ''}</td>
-              <td class="r"><input type="number" step="0.01" min="0" class="ni-qty" data-i="${i}" value="${l.qty}" style="width:78px;text-align:right"></td>
-              <td class="r"><input type="number" step="0.01" min="0" class="ni-price" data-i="${i}" value="${l.unit_price == null ? '' : l.unit_price}" style="width:96px;text-align:right"></td>
-              <td><input type="text" class="ni-note" data-i="${i}" value="${esc(l.note || '')}" placeholder="optional" style="width:130px"></td>
+          const isNonStock = l.mapping_status === 'NON_STOCK';
+          const isMapped = !!(l.stock_item_id && l.part_number) && !isNonStock;
+          const needsMapping = !isMapped && !isNonStock;
+          if (needsMapping) unmappedCount++;
+          const effectiveAvail = l.grn_id ? Number(l.balance || 0) : Number(l.on_hand_qty != null ? l.on_hand_qty : (l.balance || 0));
+          const strictShort = isMapped && l.effective_baseline_at && Number(l.qty || 0) > effectiveAvail + 0.0001;
+          if (strictShort) shortBlockedCount++;
+          const softShort = isMapped && !strictShort && Number(l.qty || 0) > effectiveAvail + 0.0001;
+          const lTot = l.unit_price != null && l.unit_price !== '' ? Math.round(Number(l.qty || 0) * Number(l.unit_price) * 100) / 100 : null;
+          if (lTot != null) { grandTotal += lTot; hasPriced = true; }
+
+          const pnCell = isMapped
+            ? `<span class="stamp" style="background:#ecfdf5;color:#065f46;border:1px solid #a7f3d0;font-family:monospace;font-weight:700">${esc(l.part_number)}</span>`
+            : (isNonStock
+              ? `<span class="badge blue">NON-STOCK</span>`
+              : `<span class="badge amber">⏳ Unmapped</span>`);
+
+          return `<tr style="${needsMapping ? 'background:rgba(245,158,11,0.08)' : (strictShort ? 'background:rgba(220,38,38,0.08)' : '')}">
+              <td style="white-space:nowrap">${pnCell}</td>
+              <td><b>${esc(l.name)}</b>${l.grn_id ? ` <span class="badge blue" style="font-size:10px">${esc(l.code || 'from receipt')}</span>` : ''}
+                ${isNonStock ? `<div class="muted" style="font-size:11px">Direct/Non-Stock: ${esc(l.non_stock_reason || '')} <a href="#" class="ni-unmark-non" data-i="${i}">change</a></div>` : ''}
+                ${needsMapping ? `<div style="margin-top:4px;display:flex;gap:4px;flex-wrap:wrap">
+                  <button type="button" class="sm primary ni-map-line" data-i="${i}">🔗 Map Part No.</button>
+                  <button type="button" class="sm ni-qc-line" data-i="${i}">➕ Quick-Create Stock Item</button>
+                  <button type="button" class="sm ni-non-line" data-i="${i}">🧾 Direct / Non-Stock</button>
+                </div>` : ''}
+              </td>
+              <td class="r${strictShort || softShort ? ' warn' : ''}">${isNonStock ? '<span class="muted">N/A</span>' : `${num(effectiveAvail)}${l.unit ? ' ' + esc(l.unit) : ''}`}</td>
+              <td class="r"><input type="number" step="0.01" min="0" class="ni-qty" data-i="${i}" value="${l.qty}" style="width:74px;text-align:right"></td>
+              <td class="r"><input type="number" step="0.01" min="0" class="ni-price" data-i="${i}" value="${l.unit_price == null ? '' : l.unit_price}" style="width:88px;text-align:right"></td>
+              <td class="r" style="font-weight:600;white-space:nowrap">${lTot != null ? money(lTot) : '—'}</td>
+              <td><input type="text" class="ni-note" data-i="${i}" value="${esc(l.note || '')}" placeholder="optional" style="width:115px"></td>
               <td><button type="button" class="sm danger ni-del" data-i="${i}">✕</button></td>
-            </tr>${short ? `<tr class="ni-warn"><td colspan="8">⚠ ${esc(l.code)} — issuing ${num(l.qty)} but only ${num(l.balance)} ${l.grn_id ? 'left on that receipt' : 'on record'}. It will be recorded anyway.</td></tr>` : ''}`;
+            </tr>${strictShort ? `<tr class="ni-warn"><td colspan="8" style="color:var(--danger,#dc2626);font-weight:600">⛔ ${esc(l.part_number)} — Physical On-Hand is ${num(effectiveAvail)} ${esc(l.unit || 'nos')}. Cannot issue ${num(l.qty)} (negative stock blocked).</td></tr>` : (softShort ? `<tr class="ni-warn"><td colspan="8">⚠ ${esc(l.part_number || l.code)} — issuing ${num(l.qty)} with ${num(effectiveAvail)} currently on record (not baselined yet).</td></tr>` : '')}`;
         }).join('')}
         </tbody></table>`;
+
+        grandEl.textContent = hasPriced ? `Grand Total: ${money(grandTotal)}` : '';
+
+        if (unmappedCount > 0 || shortBlockedCount > 0) {
+          const msgs = [];
+          if (unmappedCount > 0) msgs.push(`<b>${unmappedCount} line${unmappedCount === 1 ? '' : 's'}</b> must be mapped to a unique Stock Part Number (or marked Direct / Non-Stock) before issuing.`);
+          if (shortBlockedCount > 0) msgs.push(`<b>${shortBlockedCount} line${shortBlockedCount === 1 ? '' : 's'}</b> exceed live On-Hand stock.`);
+          gateBanner.innerHTML = '⛔ ' + msgs.join(' ');
+          gateBanner.style.display = 'block';
+          saveBtn.disabled = true;
+        } else {
+          gateBanner.style.display = 'none';
+          saveBtn.disabled = false;
+        }
+
         qsa('.ni-qty', lineBox).forEach((el) => { el.onchange = () => { lines[+el.dataset.i].qty = Number(el.value) || 0; drawLines(); }; });
-        qsa('.ni-price', lineBox).forEach((el) => { el.onchange = () => { lines[+el.dataset.i].unit_price = el.value === '' ? null : Number(el.value); }; });
+        qsa('.ni-price', lineBox).forEach((el) => { el.onchange = () => { lines[+el.dataset.i].unit_price = el.value === '' ? null : Number(el.value); drawLines(); }; });
         qsa('.ni-note', lineBox).forEach((el) => { el.onchange = () => { lines[+el.dataset.i].note = el.value; }; });
         qsa('.ni-del', lineBox).forEach((el) => { el.onclick = () => { lines.splice(+el.dataset.i, 1); drawLines(); }; });
+
+        qsa('.ni-map-line', lineBox).forEach((el) => {
+          el.onclick = () => {
+            const idx = +el.dataset.i;
+            const l = lines[idx];
+            if (!window.PartNumberUI) return;
+            PartNumberUI.openMapToStockModal({
+              mrnLineId: l.mrn_line_id || null,
+              description: l.name,
+              unit: l.unit,
+              unitPrice: l.unit_price,
+              onMapped: (res) => {
+                if (res.mode === 'NON_STOCK') {
+                  l.mapping_status = 'NON_STOCK';
+                  l.non_stock_reason = res.non_stock_reason;
+                  l.stock_item_id = null;
+                  l.part_number = null;
+                } else if (res.stock_item) {
+                  l.mapping_status = 'MAPPED';
+                  l.stock_item_id = res.stock_item.stock_item_id || res.stock_item.id;
+                  l.part_number = res.stock_item.part_number;
+                  l.on_hand_qty = res.stock_item.on_hand_qty;
+                  l.effective_baseline_at = res.stock_item.baseline_at;
+                  if (l.unit_price == null && res.stock_item.unit_price) l.unit_price = res.stock_item.unit_price;
+                }
+                drawLines();
+              },
+            });
+          };
+        });
+        qsa('.ni-qc-line', lineBox).forEach((el) => {
+          el.onclick = () => {
+            const idx = +el.dataset.i;
+            const l = lines[idx];
+            if (!window.PartNumberUI) return;
+            PartNumberUI.openQuickCreateStockModal({
+              name: l.name,
+              unit: l.unit,
+              unit_price: l.unit_price,
+            }, async (created) => {
+              if (l.mrn_line_id) {
+                try {
+                  await api(`/stores/mrn/line/${l.mrn_line_id}/map-stock`, {
+                    method: 'POST',
+                    body: { stock_item_id: created.stock_item_id || created.id },
+                  });
+                } catch (_) {}
+              }
+              l.mapping_status = 'MAPPED';
+              l.stock_item_id = created.stock_item_id || created.id;
+              l.part_number = created.part_number;
+              l.on_hand_qty = created.on_hand_qty;
+              l.effective_baseline_at = created.baseline_at;
+              drawLines();
+            });
+          };
+        });
+        qsa('.ni-non-line', lineBox).forEach((el) => {
+          el.onclick = async () => {
+            const idx = +el.dataset.i;
+            const l = lines[idx];
+            const reason = prompt(`Reason for issuing "${l.name}" as Direct Purchase / Non-Stock (no inventory deduction):`);
+            if (!reason || !reason.trim()) return;
+            if (l.mrn_line_id) {
+              try {
+                await api(`/stores/mrn/line/${l.mrn_line_id}/map-stock`, {
+                  method: 'POST',
+                  body: { mapping_status: 'NON_STOCK', non_stock_reason: reason.trim() },
+                });
+              } catch (e) { toast(e.message, 'err'); return; }
+            }
+            l.mapping_status = 'NON_STOCK';
+            l.non_stock_reason = reason.trim();
+            l.stock_item_id = null;
+            l.part_number = null;
+            drawLines();
+          };
+        });
+        qsa('.ni-unmark-non', lineBox).forEach((el) => {
+          el.onclick = (e) => {
+            e.preventDefault();
+            const l = lines[+el.dataset.i];
+            l.mapping_status = 'PENDING_MAPPING';
+            l.non_stock_reason = '';
+            drawLines();
+          };
+        });
       };
       drawLines();
 
       const addLine = (it) => {
-        const dup = lines.find((l) => (it.grn_id ? l.grn_id === it.grn_id : (!l.grn_id && l.id === it.id)));
-        if (dup) { dup.qty = Math.round((dup.qty + 1) * 100) / 100; toast(dup.code + ' — qty is now ' + num(dup.qty)); }
-        else lines.push({ ...it, qty: 1, note: '' });
+        const dup = lines.find((l) => (it.grn_id ? l.grn_id === it.grn_id : (!l.grn_id && (l.stock_item_id || l.id) === (it.stock_item_id || it.id))));
+        if (dup) { dup.qty = Math.round((dup.qty + 1) * 100) / 100; toast((dup.part_number || dup.code) + ' — qty is now ' + num(dup.qty)); }
+        else {
+          lines.push({
+            ...it,
+            stock_item_id: it.stock_item_id || (it.grn_id ? null : it.id),
+            part_number: it.part_number || null,
+            mapping_status: it.part_number ? 'MAPPED' : (it.mapping_status || 'PENDING_MAPPING'),
+            qty: 1,
+            note: '',
+          });
+        }
         drawLines();
       };
 
-      // A received line, shaped like a catalogue line so the basket treats both the same.
-      // `balance` is what is LEFT on that receipt, not the section balance — the storekeeper
-      // is handing over this specific delivery, not drawing from general stock.
       const fromReceipt = (r) => ({
-        grn_id: r.grn_id, id: 'grn' + r.grn_id, code: 'MRN ' + r.mrn_no, name: r.description,
-        section: r.section, unit: r.unit, unit_price: r.unit_price, balance: r.remaining, part_no: null,
+        grn_id: r.grn_id,
+        mrn_line_id: r.mrn_line_id || null,
+        stock_item_id: r.stock_item_id || null,
+        part_number: r.part_number || null,
+        mapping_status: r.part_number ? 'MAPPED' : (r.mapping_status || 'PENDING_MAPPING'),
+        non_stock_reason: r.non_stock_reason || '',
+        id: 'grn' + r.grn_id,
+        code: 'MRN ' + r.mrn_no,
+        name: r.description,
+        section: r.section,
+        unit: r.unit,
+        unit_price: r.unit_price,
+        balance: r.remaining,
+        on_hand_qty: r.stock_on_hand != null ? r.stock_on_hand : r.remaining,
+        part_no: r.part_number || r.received_part_no || null,
       });
 
       // -- step 2: what is already in store for this vehicle
@@ -15374,6 +15661,7 @@ function newIssueModal(onDone, prefill) {
         }
         recvBox.innerHTML = rows.map((r, i) => `<div class="ni-hit${r.remaining <= 0 ? ' done' : ''}" data-i="${i}">
             <span class="ni-mrn">${esc(r.mrn_no || '')}</span>
+            ${r.part_number ? `<span class="stamp" style="background:#ecfdf5;color:#065f46;border:1px solid #a7f3d0;font-family:monospace;font-size:11px;font-weight:700">${esc(r.part_number)}</span> ` : '<span class="badge amber" style="font-size:10px">Unmapped</span> '}
             ${esc(r.description)}
             <span class="muted"> · ${esc(String(r.received_date || '').slice(0, 10))}${r.source ? ' · ' + esc(r.source) : ''}</span>
             <span class="ni-bal${r.remaining > 0 ? ' ok' : ''}">${r.remaining <= 0 ? 'all issued' : num(r.remaining) + ' of ' + num(r.qty) + ' left'}${r.unit_price != null ? ' · ' + money(r.unit_price) : ''}</span>
@@ -15419,9 +15707,10 @@ function newIssueModal(onDone, prefill) {
             <span class="ni-bal ok">${num(r.remaining)} of ${num(r.qty)} left${r.unit_price != null ? ' · ' + money(r.unit_price) : ''}</span>
           </div>`).join('');
         const itemHtml = items.map((r, i) => `<div class="ni-hit" data-i="${i}">
-            <b>${esc(r.code)}</b> ${esc(r.name)}${r.part_no && r.part_no !== r.name ? ` <span class="muted">· ${esc(r.part_no)}</span>` : ''}
+            ${r.part_number ? `<span class="stamp" style="background:#ecfdf5;color:#065f46;border:1px solid #a7f3d0;font-family:monospace;font-weight:700">${esc(r.part_number)}</span>` : '<span class="badge amber" style="font-size:10px">No Part No.</span>'}
+            <b>${esc(r.name)}</b>${r.oem_part_numbers ? ` <span class="muted">· OEM: ${esc(String(r.oem_part_numbers).slice(0, 35))}</span>` : ''}
             <span class="muted"> · ${esc(SECTION_LABEL[r.section] || r.section)}</span>
-            <span class="ni-bal${r.balance > 0 ? ' ok' : ''}">${num(r.balance)}${r.unit ? ' ' + esc(r.unit) : ''}</span>
+            <span class="ni-bal${Number(r.available_qty || 0) > 0 ? ' ok' : ''}">Avail: ${num(r.available_qty != null ? r.available_qty : r.balance)}${r.unit ? ' ' + esc(r.unit) : ''}</span>
           </div>`).join('');
         res.innerHTML = (recv.length ? `<div class="ni-grp">On MRN ${esc(term)} — in store</div>${recvHtml}` : '')
           + (items.length ? `${recv.length ? '<div class="ni-grp">Catalogue</div>' : ''}${itemHtml}` : '');
@@ -15440,7 +15729,12 @@ function newIssueModal(onDone, prefill) {
       // -- submit
       qs('#s', body).onclick = async () => {
         const d = formData(body);
-        const payload = { issue_date: d.issue_date, issued_by: d.issued_by };
+        const receivedBy = String(d.received_by || '').trim();
+        if (!receivedBy) {
+          qs('#ni-recipient', body)?.focus();
+          return toast('Enter Recipient Name (item getting person)', 'err');
+        }
+        const payload = { issue_date: d.issue_date, issued_by: d.issued_by, received_by: receivedBy };
         let where = '';
         if (mode === 'job') {
           const j = getJob();
@@ -15452,9 +15746,18 @@ function newIssueModal(onDone, prefill) {
         }
         const use = lines.filter((l) => l.qty > 0);
         if (!use.length) return toast('Add at least one item to issue', 'err');
-        payload.lines = use.map((l) => (l.grn_id
-          ? { grn_id: l.grn_id, qty: l.qty, unit_price: l.unit_price, note: l.note }
-          : { stock_item_id: l.id, qty: l.qty, unit_price: l.unit_price, note: l.note }));
+        payload.lines = use.map((l) => ({
+          grn_id: l.grn_id || undefined,
+          mrn_line_id: l.mrn_line_id || undefined,
+          stock_item_id: l.mapping_status === 'NON_STOCK' ? undefined : (l.stock_item_id || (!l.grn_id ? l.id : undefined)),
+          mapping_status: l.mapping_status || undefined,
+          non_stock_reason: l.non_stock_reason || undefined,
+          description: l.name,
+          unit: l.unit,
+          qty: l.qty,
+          unit_price: l.unit_price,
+          note: l.note,
+        }));
 
         const btn = qs('#s', body);
         btn.disabled = true;
@@ -19693,6 +19996,707 @@ const MRI_SEEDED = new Set(['daily_outside', 'service_outside']);
 let REP_WS = '';
 const repWsQ = () => (REP_WS ? '&workshop_id=' + encodeURIComponent(REP_WS) : '');
 
+
+// ---- Workshop Overhead Vehicles (Fixed: LO-9810, FL-03, 28-4314 + Rotating Date-Range Stays)
+async function openWorkshopOverheadVehicles(year, month, onSaved) {
+  const HIRE_MODES = [
+    ['DRY', 'Auto DRY (KM / Hr — Recommended)'],
+    ['WET', 'Auto WET (KM / Hr)'],
+    ['DAILY_DRY', 'Daily Rate (DRY)'],
+    ['DAILY_WET', 'Daily Rate (WET)'],
+    ['KM_DRY', 'Per-KM Rate (DRY)'],
+    ['HOURLY_DRY', 'Hourly Rate (DRY)'],
+    ['FIXED_MONTHLY', 'Fixed Monthly Override'],
+    ['MANUAL', 'Manual Hire Override'],
+  ];
+  const STAY_MODES = [
+    ['DAILY_DRY', 'Daily Rate (DRY — Recommended)'],
+    ['DAILY_WET', 'Daily Rate (WET)'],
+    ['KM_DRY', 'Per-KM Rate (DRY, 3000km min prorated)'],
+    ['HOURLY_DRY', 'Hourly Rate (DRY, 120hr min prorated)'],
+    ['DRY', 'Auto DRY'],
+    ['WET', 'Auto WET'],
+    ['MANUAL', 'Manual Hire Amount'],
+  ];
+  const ym = `${year}-${String(month).padStart(2, '0')}`;
+  const lastDay = new Date(year, month, 0).getDate();
+  const defFrom = `${ym}-01`;
+  const pad2 = (n) => String(n).padStart(2, '0');
+  const dayStr = (d) => `${ym}-${pad2(d)}`;
+
+  const assetLabel = (a) => {
+    const reg = (a.registration || '').trim();
+    const code = (a.code || a.ec_code || '').trim();
+    const main = reg && code && reg.toUpperCase() !== code.toUpperCase() ? `${reg} (${code})` : (reg || code || `#${a.id}`);
+    const desc = [a.brand, a.type].filter(Boolean).join(' ').trim();
+    return desc ? `${main} — ${desc}` : main;
+  };
+  const rateTag = (a) => {
+    const bits = [];
+    if (Number(a.dy_dry_rs) > 0) bits.push(`Day Rs ${Number(a.dy_dry_rs).toLocaleString()}`);
+    if (Number(a.km_dry_rs) > 0) bits.push(`KM Rs ${Number(a.km_dry_rs).toLocaleString()}`);
+    if (Number(a.hr_dry_rs) > 0) bits.push(`Hr Rs ${Number(a.hr_dry_rs).toLocaleString()}`);
+    return bits.length ? bits.join(' · ') : 'No rate card';
+  };
+  const groupDaysToRanges = (daysSet) => {
+    const sorted = Array.from(daysSet).map(Number).filter((d) => d >= 1 && d <= lastDay).sort((a, b) => a - b);
+    const out = [];
+    for (const d of sorted) {
+      if (!out.length || d !== out[out.length - 1].end + 1) out.push({ start: d, end: d });
+      else out[out.length - 1].end = d;
+    }
+    return out.map((g) => ({
+      date_from: dayStr(g.start),
+      date_to: dayStr(g.end),
+      label: g.start === g.end ? `${MONTH_NAMES[month].slice(0, 3)} ${g.start} (1d)` : `${MONTH_NAMES[month].slice(0, 3)} ${g.start}–${g.end} (${g.end - g.start + 1}d)`,
+    }));
+  };
+
+  const bg = modal(`Workshop Overhead Vehicles — ${MONTH_NAMES[month]} ${year}`, `
+    <div id="wov-wrap" class="muted">Loading workshop vehicle costs…</div>
+  `, async (body) => {
+    // Widen modal dialog using `body` (avoid referencing `bg` before modal() returns)
+    const dlg = (body && body.closest && body.closest('.modal')) || (body && body.parentElement);
+    if (dlg) {
+      dlg.style.maxWidth = '1140px';
+      dlg.style.width = '95vw';
+    }
+    const wrap = qs('#wov-wrap', body);
+    const canModify = canEdit('reports') || canDo('reports.monthly_cost.edit') || (typeof ME !== 'undefined' && ME && ['admin', 'manager'].includes(ME.role));
+    let changed = false;
+
+    let activeWsId = REP_WS ? Number(REP_WS) : null;
+    let pickMode = 'range'; // 'range' | 'calendar'
+    let selectedAsset = null;
+    let selectedDays = new Set([1]);
+    let lastClickedDay = null;
+    let editingStayId = null;
+    let lastPreview = null;
+    let pendingQueue = [];
+    let lastSavedMsg = '';
+
+    const load = async () => {
+      let d;
+      const wsParam = activeWsId ? `&workshop_id=${encodeURIComponent(activeWsId)}` : repWsQ();
+      try { d = await api(`/reports/workshop-overhead-vehicles?year=${year}&month=${month}${wsParam}`); }
+      catch (e) { wrap.innerHTML = `<div class="badge red">${esc(e.message)}</div>`; return; }
+
+      const wsList = Array.isArray(d.workshops) ? d.workshops : [];
+      if (!activeWsId) {
+        activeWsId = Number(d.workshop_id || d.default_workshop_id || (wsList[0] && wsList[0].id) || 1);
+      }
+      const isEditable = d.editable !== false;
+      const wsSelectHtml = wsList.length > 1 ? `
+        <div style="display:flex;align-items:center;gap:8px;margin-bottom:10px;padding:6px 10px;background:var(--surface-2,#f8fafc);border:1px solid var(--border,#e2e8f0);border-radius:6px;font-size:12px">
+          <label style="font-weight:600;margin:0">Workshop:</label>
+          <select id="wov-ws-sel" style="max-width:280px;font-size:12px">${wsList.map((w) => `<option value="${w.id}"${Number(w.id) === Number(activeWsId) ? ' selected' : ''}>${esc(w.name)}</option>`).join('')}</select>
+          <span class="muted" style="font-size:11px">All Fixed &amp; Temp vehicles below belong to this workshop.</span>
+        </div>` : '';
+
+      const catalog = Array.isArray(d.vehicles_catalog) ? d.vehicles_catalog : [];
+      const fixedIds = new Set((d.fixed || []).map((v) => Number(v.asset_id)));
+      const catalogById = new Map(catalog.map((a) => [Number(a.id), a]));
+
+      const datalistOpts = catalog.map((a) => `<option value="${esc(assetLabel(a))}"></option>`).join('');
+      const resolveFixedAssetId = (txt) => {
+        const key = String(txt || '').trim().toUpperCase();
+        if (!key) return null;
+        const exact = catalog.find((a) => assetLabel(a).toUpperCase() === key
+          || String(a.registration || '').trim().toUpperCase() === key
+          || String(a.code || '').trim().toUpperCase() === key);
+        if (exact) return exact.id;
+        const part = catalog.find((a) => assetLabel(a).toUpperCase().includes(key));
+        return part ? part.id : null;
+      };
+
+      const warnHtml = (d.sheet8_overlap_warnings && d.sheet8_overlap_warnings.length)
+        ? `<div style="background:#fef7e0;border:1px solid #f9ab00;color:#8a5300;padding:8px 10px;border-radius:6px;margin-bottom:10px;font-size:12px">
+             <b>⚠ Sheet 8 Overlap Warning:</b> ${d.sheet8_overlap_warnings.map((w) => esc(w.vehicle)).join(', ')} also appear in manual <b>Sheet 8 (Fuel &amp; Rental Cost)</b> for ${MONTH_NAMES[month]} ${year}. Remove them from Sheet 8 if you want to avoid double-counting in Overheads.
+           </div>` : '';
+
+      const s = d.summary || {};
+      const kpiHtml = `
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:8px;margin-bottom:12px">
+          <div class="card" style="padding:8px 10px;margin:0"><div class="muted" style="font-size:11px">Vehicles Included</div><div style="font-weight:700;font-size:15px">${s.fixed_count || 0} Fixed + ${s.stays_count || 0} Temp</div></div>
+          <div class="card" style="padding:8px 10px;margin:0"><div class="muted" style="font-size:11px">Total Fuel Cost</div><div style="font-weight:700;font-size:15px;color:#1e40af">${money(s.fuel_total || 0)}</div></div>
+          <div class="card" style="padding:8px 10px;margin:0"><div class="muted" style="font-size:11px">Total Hire Cost</div><div style="font-weight:700;font-size:15px;color:#0f766e">${money(s.hire_total || 0)}</div></div>
+          <div class="card" style="padding:8px 10px;margin:0;border-left:3px solid #2563eb"><div class="muted" style="font-size:11px">Added to Other Cost (Overheads)</div><div style="font-weight:700;font-size:15px">${money(s.grand_total || 0)}</div></div>
+        </div>`;
+
+      const fixedRows = (d.fixed || []).map((v) => `
+        <tr>
+          <td><b>${esc(v.reg_no)}</b>${v.code && v.code !== v.reg_no ? ` <span class="muted">(${esc(v.code)})</span>` : ''}<div class="muted" style="font-size:11px">${esc([v.brand, v.type].filter(Boolean).join(' '))}</div></td>
+          <td>${canModify && isEditable ? `<select class="wov-fmode" data-id="${v.id}" style="font-size:11px;max-width:170px">${HIRE_MODES.map(([k, lbl]) => `<option value="${k}"${v.hire_rate_mode === k ? ' selected' : ''}>${esc(lbl)}</option>`).join('')}</select>` : esc(v.hire_rate_mode)}</td>
+          <td class="num">${v.litres} L<div class="muted" style="font-size:11px">${v.fuel_issue_count} issue(s)</div></td>
+          <td class="num">${money(v.fuel_cost_rs)}</td>
+          <td style="font-size:11px">${v.min_applied ? '<span class="badge amber" style="margin-right:4px">MIN</span>' : ''}${esc(v.hire_basis_detail)}</td>
+          <td class="num">${money(v.hire_cost_rs)}</td>
+          <td class="num"><b>${money(v.total_cost_rs)}</b></td>
+          <td>${canModify && isEditable ? `<button class="sm wov-fdel" data-id="${v.id}" title="Remove fixed vehicle">✕</button>` : ''}</td>
+        </tr>`).join('') || `<tr><td colspan="8" class="muted">No fixed workshop vehicles configured.</td></tr>`;
+
+      const addFixedHtml = (canModify && isEditable) ? `
+        <datalist id="wov-assets-dl">${datalistOpts}</datalist>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:end;margin-top:8px;padding:8px;background:var(--surface-2,#f8fafc);border-radius:6px">
+          <div style="flex:1;min-width:200px"><label style="font-size:11px">Add Fixed Workshop Vehicle</label><input id="wov-f-asset" list="wov-assets-dl" placeholder="Type reg no or code (e.g. LO-9810)…"></div>
+          <div><label style="font-size:11px">Hire Mode</label><select id="wov-f-mode" style="font-size:12px">${HIRE_MODES.map(([k, lbl]) => `<option value="${k}">${esc(lbl)}</option>`).join('')}</select></div>
+          <div style="width:130px"><label style="font-size:11px">Custom Monthly (opt.)</label><input id="wov-f-custom" type="number" step="0.01" placeholder="Rs"></div>
+          <button class="sm primary" id="wov-f-add">+ Add Fixed</button>
+        </div>` : '';
+
+      const stayRows = (d.stays || []).map((v) => `
+        <tr${editingStayId === v.id ? ' style="background:#eff6ff"' : ''}>
+          <td><b>${esc(v.reg_no)}</b><div class="muted" style="font-size:11px">${esc([v.brand, v.type].filter(Boolean).join(' '))}</div></td>
+          <td style="white-space:nowrap">${esc(v.date_from)} → ${esc(v.date_to)}<div class="muted" style="font-size:11px">${v.days} day(s) in ${MONTH_NAMES[month]}</div></td>
+          <td class="num">${v.litres} L${v.fuel_source === 'MANUAL' ? ' <span class="badge amber">manual</span>' : ''}</td>
+          <td class="num">${money(v.fuel_cost_rs)}</td>
+          <td style="font-size:11px">${v.min_applied ? '<span class="badge amber" style="margin-right:4px">MIN</span>' : ''}${esc(v.hire_basis_detail)}${v.remarks ? `<div class="muted">${esc(v.remarks)}</div>` : ''}</td>
+          <td class="num">${money(v.hire_cost_rs)}</td>
+          <td class="num"><b>${money(v.total_cost_rs)}</b></td>
+          <td style="white-space:nowrap">${canModify && isEditable ? `<button class="sm wov-sedit" data-id="${v.id}" title="Edit stay">✎</button> <button class="sm wov-sdel" data-id="${v.id}" title="Remove date-range stay">✕</button>` : ''}</td>
+        </tr>`).join('') || `<tr><td colspan="8" class="muted">No additional temp / rotating vehicles added for ${MONTH_NAMES[month]} ${year}.</td></tr>`;
+
+      const firstDow = (new Date(year, month - 1, 1).getDay() + 6) % 7;
+      const calCells = [];
+      for (let i = 0; i < firstDow; i++) calCells.push('<div></div>');
+      for (let day = 1; day <= lastDay; day++) {
+        const on = selectedDays.has(day);
+        calCells.push(`<button type="button" class="wov-cal-day" data-day="${day}" style="padding:5px 0;border:1px solid ${on ? '#2563eb' : '#cbd5e1'};background:${on ? '#2563eb' : '#fff'};color:${on ? '#fff' : '#1e293b'};border-radius:4px;font-size:12px;font-weight:${on ? '700' : '500'};cursor:pointer">${day}</button>`);
+      }
+
+      const addStayHtml = (canModify && isEditable) ? `
+        <div id="wov-stay-form" style="margin-top:10px;padding:12px;background:var(--surface-2,#f8fafc);border:1px solid ${editingStayId ? '#2563eb' : 'var(--border,#e2e8f0)'};border-radius:8px">
+          <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px;margin-bottom:8px">
+            <div style="font-weight:700;font-size:13px">${editingStayId ? '✎ Edit Temp Vehicle Stay' : '+ Select Temp Vehicle &amp; Day Range'}</div>
+            <div style="display:flex;gap:4px">
+              <button type="button" class="sm ${pickMode === 'range' ? 'primary' : ''}" id="wov-mode-range">📅 Date Range (From → To)</button>
+              <button type="button" class="sm ${pickMode === 'calendar' ? 'primary' : ''}" id="wov-mode-cal"${editingStayId ? ' disabled title="Use Date Range when editing a single stay"' : ''}>🗓 Pick Specific Days</button>
+              ${editingStayId ? '<button type="button" class="sm" id="wov-cancel-edit">Cancel Edit</button>' : ''}
+            </div>
+          </div>
+
+          <div style="margin-bottom:10px;position:relative">
+            <label style="font-size:11px;font-weight:600;display:block;margin-bottom:3px">1. Select Vehicle Manually *</label>
+            <div id="wov-veh-chip" style="display:${selectedAsset ? 'flex' : 'none'};align-items:center;justify-content:space-between;padding:6px 10px;background:#eff6ff;border:1px solid #93c5fd;border-radius:6px;font-size:12px">
+              <div><b id="wov-veh-chip-lbl">${selectedAsset ? esc(assetLabel(selectedAsset)) : ''}</b> <span class="muted" id="wov-veh-chip-rate" style="margin-left:6px">${selectedAsset ? esc(rateTag(selectedAsset)) : ''}</span></div>
+              <button type="button" class="sm" id="wov-veh-clear">Change ✕</button>
+            </div>
+            <div id="wov-veh-search-box" style="display:${selectedAsset ? 'none' : 'block'}">
+              <input id="wov-s-search" type="text" autocomplete="off" placeholder="Click or type reg no, code, brand, or type (e.g. 57-3062, Double Cab, Lorry)…" style="width:100%">
+              <div id="wov-s-dd" style="display:none;position:absolute;left:0;right:0;top:100%;z-index:50;max-height:220px;overflow-y:auto;background:#fff;border:1px solid #cbd5e1;border-radius:6px;box-shadow:0 6px 18px rgba(0,0,0,.12);margin-top:2px"></div>
+            </div>
+          </div>
+
+          <div style="margin-bottom:10px">
+            <label style="font-size:11px;font-weight:600;display:block;margin-bottom:4px">2. Select Day Range *</label>
+            <div id="wov-panel-range" style="display:${pickMode === 'range' ? 'block' : 'none'}">
+              <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:end">
+                <div><label style="font-size:11px">From Date</label><input id="wov-s-from" type="date" value="${defFrom}"></div>
+                <div><label style="font-size:11px">To Date</label><input id="wov-s-to" type="date" value="${defFrom}"></div>
+                <div style="display:flex;gap:4px;flex-wrap:wrap">
+                  <button type="button" class="sm wov-preset" data-days="1">1 Day</button>
+                  <button type="button" class="sm wov-preset" data-days="3">3 Days</button>
+                  <button type="button" class="sm wov-preset" data-days="5">5 Days</button>
+                  <button type="button" class="sm wov-preset" data-days="7">7 Days</button>
+                  <button type="button" class="sm wov-preset" data-days="full">Full Month</button>
+                </div>
+              </div>
+            </div>
+            <div id="wov-panel-cal" style="display:${pickMode === 'calendar' ? 'block' : 'none'}">
+              <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:6px;font-size:11px">
+                <span class="muted">Click days to toggle · <b>Shift+Click</b> to select a span</span>
+                <div class="spacer"></div>
+                <button type="button" class="sm" id="wov-cal-weekdays">Weekdays</button>
+                <button type="button" class="sm" id="wov-cal-full">Full Month</button>
+                <button type="button" class="sm" id="wov-cal-clear">Clear</button>
+              </div>
+              <div style="display:grid;grid-template-columns:repeat(7,1fr);gap:4px;max-width:360px;text-align:center">
+                <div class="muted" style="font-size:10px;font-weight:600">Mo</div><div class="muted" style="font-size:10px;font-weight:600">Tu</div><div class="muted" style="font-size:10px;font-weight:600">We</div><div class="muted" style="font-size:10px;font-weight:600">Th</div><div class="muted" style="font-size:10px;font-weight:600">Fr</div><div class="muted" style="font-size:10px;font-weight:600">Sa</div><div class="muted" style="font-size:10px;font-weight:600">Su</div>
+                ${calCells.join('')}
+              </div>
+              <div id="wov-cal-summary" style="font-size:11px;margin-top:6px;color:#1e40af;font-weight:600"></div>
+            </div>
+          </div>
+
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px;align-items:end">
+            <div><label style="font-size:11px">Hire Basis</label><select id="wov-s-mode" style="font-size:12px">${STAY_MODES.map(([k, lbl]) => `<option value="${k}">${esc(lbl)}</option>`).join('')}</select></div>
+            <div><label style="font-size:11px">Manual Fuel Rs (opt.)</label><input id="wov-s-mfuel" type="number" step="0.01" placeholder="Auto live"></div>
+            <div><label style="font-size:11px">Manual Hire Rs (opt.)</label><input id="wov-s-mhire" type="number" step="0.01" placeholder="Auto rate"></div>
+            <div style="grid-column:span 2"><label style="font-size:11px">Remarks</label><input id="wov-s-rem" type="text" placeholder="e.g. Relief vehicle for field breakdown"></div>
+          </div>
+          <div id="wov-s-prev" class="muted" style="font-size:12px;margin-top:10px;padding:10px 12px;background:#fff;border:1px solid #cbd5e1;border-radius:6px;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px">
+            <span>Select a vehicle and day range above to preview live Fuel + Hire cost and save…</span>
+          </div>
+          <div id="wov-batch-wrap" style="margin-top:10px"></div>
+        </div>` : `<div class="muted" style="font-size:12px;margin-top:6px">Choose a specific workshop at the top of the Reports page to edit workshop vehicles.</div>`;
+
+      const savedBannerHtml = lastSavedMsg
+        ? `<div style="background:#e6f4ea;border:1px solid #34a853;color:#137333;padding:8px 12px;border-radius:6px;margin-bottom:10px;font-size:12px;font-weight:600">✔ ${esc(lastSavedMsg)}</div>` : '';
+
+      wrap.innerHTML = `
+        ${wsSelectHtml}${savedBannerHtml}${warnHtml}${kpiHtml}
+        <h4 style="margin:6px 0">1. Fixed Workshop Vehicles (Full Month — Auto Fuel + Hire)</h4>
+        <div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:12px">
+          <thead><tr><th>Vehicle</th><th>Hire Mode</th><th class="num">Fuel Qty</th><th class="num">Fuel Cost</th><th>Hire Calculation</th><th class="num">Hire Cost</th><th class="num">Total</th><th></th></tr></thead>
+          <tbody>${fixedRows}</tbody>
+        </table></div>
+        ${addFixedHtml}
+        <h4 style="margin:14px 0 6px">2. Additional Temp / Rotating Vehicles (Manual Select &amp; Custom Day Range)</h4>
+        <div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:12px">
+          <thead><tr><th>Vehicle</th><th>Date Range</th><th class="num">Fuel Qty</th><th class="num">Fuel Cost</th><th>Hire Calculation / Remarks</th><th class="num">Hire Cost</th><th class="num">Total</th><th></th></tr></thead>
+          <tbody>${stayRows}</tbody>
+        </table></div>
+        ${addStayHtml}
+        <div class="toolbar" style="margin-top:12px">
+          <span class="muted" style="font-size:11px">All saved vehicle Fuel &amp; Hire costs roll automatically into <b>Sheet 10: Other Cost (Overheads)</b> and <b>Total Cost / P&amp;L</b>.</span>
+          <div class="spacer"></div>
+          <button class="primary sm" id="wov-close">✔ Done &amp; Refresh Report</button>
+        </div>
+      `;
+
+      if (qs('#wov-ws-sel', wrap)) {
+        qs('#wov-ws-sel', wrap).onchange = () => {
+          activeWsId = Number(qs('#wov-ws-sel', wrap).value);
+          editingStayId = null;
+          selectedAsset = null;
+          load();
+        };
+      }
+
+      qsa('.wov-fmode', wrap).forEach((sel) => {
+        sel.onchange = async () => {
+          try {
+            await api(`/reports/workshop-overhead-vehicles/fixed/${sel.dataset.id}`, { method: 'PUT', body: { hire_rate_mode: sel.value } });
+            changed = true; toast('Updated hire mode'); load();
+          } catch (e) { toast(e.message, 'err'); }
+        };
+      });
+      qsa('.wov-fdel', wrap).forEach((btn) => {
+        btn.onclick = async () => {
+          if (!confirm('Remove this fixed vehicle from workshop overheads?')) return;
+          try {
+            await api(`/reports/workshop-overhead-vehicles/fixed/${btn.dataset.id}`, { method: 'DELETE' });
+            changed = true; toast('Removed'); load();
+          } catch (e) { toast(e.message, 'err'); }
+        };
+      });
+      if (qs('#wov-f-add', wrap)) {
+        qs('#wov-f-add', wrap).onclick = async () => {
+          const aid = resolveFixedAssetId(qs('#wov-f-asset', wrap).value);
+          if (!aid) return toast('Select a valid vehicle from the list', 'err');
+          try {
+            await api(`/reports/workshop-overhead-vehicles/fixed?workshop_id=${encodeURIComponent(activeWsId)}`, {
+              method: 'POST',
+              body: {
+                workshop_id: activeWsId,
+                asset_id: aid,
+                hire_rate_mode: qs('#wov-f-mode', wrap).value,
+                custom_monthly_hire_rs: qs('#wov-f-custom', wrap).value || null,
+              },
+            });
+            changed = true; toast('Fixed vehicle added'); load();
+          } catch (e) { toast(e.message, 'err'); }
+        };
+      }
+
+      const getActiveRanges = () => {
+        if (pickMode === 'calendar') {
+          return groupDaysToRanges(selectedDays).map((g) => ({ date_from: g.date_from, date_to: g.date_to }));
+        }
+        const df = qs('#wov-s-from', wrap) ? qs('#wov-s-from', wrap).value : '';
+        const dt = qs('#wov-s-to', wrap) ? (qs('#wov-s-to', wrap).value || df) : df;
+        if (!df || !dt || dt < df) return [];
+        return [{ date_from: df, date_to: dt }];
+      };
+
+      const paintCalSummary = () => {
+        const el = qs('#wov-cal-summary', wrap);
+        if (!el) return;
+        const groups = groupDaysToRanges(selectedDays);
+        if (!groups.length) { el.textContent = 'No days selected — click any day above.'; return; }
+        el.textContent = `${selectedDays.size} day(s) selected: ${groups.map((g) => g.label).join(', ')}`;
+      };
+      paintCalSummary();
+
+      const saveCurrentStay = async () => {
+        if (!selectedAsset) return toast('Please select a vehicle first', 'err');
+        const ranges = getActiveRanges();
+        if (!ranges.length) return toast('Please select at least one valid day / date range', 'err');
+        const payload = {
+          asset_id: selectedAsset.id,
+          hire_rate_mode: qs('#wov-s-mode', wrap).value,
+          manual_fuel_rs: qs('#wov-s-mfuel', wrap).value === '' ? null : qs('#wov-s-mfuel', wrap).value,
+          manual_hire_rs: qs('#wov-s-mhire', wrap).value === '' ? null : qs('#wov-s-mhire', wrap).value,
+          remarks: qs('#wov-s-rem', wrap).value.trim() || null,
+        };
+        const regLbl = selectedAsset.registration || selectedAsset.code || '#' + selectedAsset.id;
+        const totLbl = lastPreview ? money(lastPreview.total_cost_rs) : '';
+        try {
+          if (editingStayId) {
+            await api(`/reports/workshop-overhead-vehicles/stays/${editingStayId}`, {
+              method: 'PUT',
+              body: { ...payload, date_from: ranges[0].date_from, date_to: ranges[0].date_to },
+            });
+            lastSavedMsg = `Updated ${regLbl}${totLbl ? ' (' + totLbl + ')' : ''} in Sheet 10 (Other Cost).`;
+            toast('Temp vehicle stay updated');
+            editingStayId = null;
+          } else {
+            const res = await api(`/reports/workshop-overhead-vehicles/stays?workshop_id=${encodeURIComponent(activeWsId)}`, {
+              method: 'POST',
+              body: { ...payload, workshop_id: activeWsId, ranges },
+            });
+            lastSavedMsg = `Saved ${regLbl}${totLbl ? ' (' + totLbl + ')' : ''} to Sheet 10 (Other Cost). You can select another vehicle below to add more.`;
+            toast(res.saved > 1 ? `Saved ${res.saved} date-range stays` : 'Temp vehicle cost added to report');
+          }
+          changed = true;
+          selectedAsset = null;
+          lastPreview = null;
+          selectedDays = new Set([1]);
+          load();
+        } catch (e) { toast(e.message, 'err'); }
+      };
+
+      const renderBatchQueue = () => {
+        const bw = qs('#wov-batch-wrap', wrap);
+        if (!bw) return;
+        if (!pendingQueue.length) { bw.innerHTML = ''; return; }
+        const sumFuel = pendingQueue.reduce((a, b) => a + (b.preview ? b.preview.fuel_cost_rs : 0), 0);
+        const sumHire = pendingQueue.reduce((a, b) => a + (b.preview ? b.preview.hire_cost_rs : 0), 0);
+        const sumTot = pendingQueue.reduce((a, b) => a + (b.preview ? b.preview.total_cost_rs : 0), 0);
+        bw.innerHTML = `
+          <div style="padding:10px 12px;background:#fffbeb;border:1px solid #f59e0b;border-radius:8px">
+            <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:6px">
+              <div style="font-weight:700;font-size:12px;color:#92400e">📋 Batch Queue — ${pendingQueue.length} Vehicle(s) Ready to Save Together</div>
+              <div style="display:flex;gap:6px">
+                <button type="button" class="sm" id="wov-batch-clear">Clear Queue</button>
+                <button type="button" class="sm" id="wov-batch-save" style="background:#16a34a;color:#fff;border-color:#16a34a;font-weight:700">💾 Save All (${pendingQueue.length}) Vehicles to Report (${money(sumTot)})</button>
+              </div>
+            </div>
+            <div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:12px;background:#fff">
+              <thead><tr><th>#</th><th>Vehicle</th><th>Day Range(s)</th><th>Hire Mode</th><th class="num">Fuel</th><th class="num">Hire</th><th class="num">Total</th><th></th></tr></thead>
+              <tbody>
+                ${pendingQueue.map((item, idx) => `
+                  <tr>
+                    <td>${idx + 1}</td>
+                    <td><b>${esc(item.asset.registration || item.asset.code || '#' + item.asset.id)}</b></td>
+                    <td style="font-size:11px">${item.ranges.map((r) => `${esc(r.date_from)}${r.date_to !== r.date_from ? ' → ' + esc(r.date_to) : ''}`).join(', ')} (${item.preview ? item.preview.days : 0}d)</td>
+                    <td style="font-size:11px">${esc(item.hire_rate_mode)}</td>
+                    <td class="num">${money(item.preview ? item.preview.fuel_cost_rs : 0)}</td>
+                    <td class="num">${money(item.preview ? item.preview.hire_cost_rs : 0)}</td>
+                    <td class="num"><b>${money(item.preview ? item.preview.total_cost_rs : 0)}</b></td>
+                    <td><button type="button" class="sm wov-qdel" data-idx="${idx}" title="Remove from queue">✕</button></td>
+                  </tr>`).join('')}
+                <tr style="background:#f8fafc;font-weight:700">
+                  <td colspan="4" style="text-align:right">Batch Total (${pendingQueue.length} vehicles)</td>
+                  <td class="num">${money(sumFuel)}</td>
+                  <td class="num">${money(sumHire)}</td>
+                  <td class="num">${money(sumTot)}</td>
+                  <td></td>
+                </tr>
+              </tbody>
+            </table></div>
+          </div>`;
+        qsa('.wov-qdel', bw).forEach((b) => {
+          b.onclick = () => { pendingQueue.splice(Number(b.dataset.idx), 1); renderBatchQueue(); };
+        });
+        qs('#wov-batch-clear', bw).onclick = () => { pendingQueue = []; renderBatchQueue(); };
+        qs('#wov-batch-save', bw).onclick = async () => {
+          const remaining = [];
+          let okCount = 0;
+          let savedSum = 0;
+          for (const item of pendingQueue) {
+            try {
+              await api(`/reports/workshop-overhead-vehicles/stays?workshop_id=${encodeURIComponent(activeWsId)}`, {
+                method: 'POST',
+                body: {
+                  workshop_id: activeWsId,
+                  asset_id: item.asset.id,
+                  ranges: item.ranges,
+                  hire_rate_mode: item.hire_rate_mode,
+                  manual_fuel_rs: item.manual_fuel_rs,
+                  manual_hire_rs: item.manual_hire_rs,
+                  remarks: item.remarks,
+                },
+              });
+              okCount++;
+              savedSum += item.preview ? item.preview.total_cost_rs : 0;
+            } catch (e) {
+              toast(`${item.asset.registration || item.asset.code}: ${e.message}`, 'err');
+              remaining.push(item);
+            }
+          }
+          pendingQueue = remaining;
+          if (okCount > 0) {
+            changed = true;
+            lastSavedMsg = `Saved ${okCount} temp vehicle(s) (${money(savedSum)}) to Sheet 10 (Other Cost)!`;
+            toast(`Saved ${okCount} vehicle(s) to report`);
+            load();
+          } else {
+            renderBatchQueue();
+          }
+        };
+      };
+      renderBatchQueue();
+
+      const runPreview = async () => {
+        const prevEl = qs('#wov-s-prev', wrap);
+        if (!prevEl) return;
+        const ranges = getActiveRanges();
+        if (!selectedAsset || !ranges.length) {
+          lastPreview = null;
+          prevEl.innerHTML = '<span>Select a vehicle and day range above to preview live Fuel + Hire cost and save…</span>';
+          return;
+        }
+        prevEl.innerHTML = '<span>Calculating live Fuel + Hire cost…</span>';
+        try {
+          const p = await api('/reports/workshop-overhead-vehicles/preview-cost', {
+            method: 'POST',
+            body: {
+              asset_id: selectedAsset.id,
+              ranges,
+              hire_rate_mode: qs('#wov-s-mode', wrap).value,
+              manual_fuel_rs: qs('#wov-s-mfuel', wrap).value === '' ? null : qs('#wov-s-mfuel', wrap).value,
+              manual_hire_rs: qs('#wov-s-mhire', wrap).value === '' ? null : qs('#wov-s-mhire', wrap).value,
+            },
+          });
+          lastPreview = p;
+          prevEl.innerHTML = `
+            <div style="color:#111;flex:1;min-width:260px">
+              <b>Preview (${esc(p.reg_no)} · ${p.days}d${p.range_count > 1 ? ` across ${p.range_count} ranges` : ''}):</b>
+              Fuel <b>${money(p.fuel_cost_rs)}</b> (${p.litres}L, ${p.fuel_issue_count} issues) +
+              Hire <b>${money(p.hire_cost_rs)}</b> (${p.min_applied ? '<span class="badge amber">MIN</span> ' : ''}${esc(p.hire_basis_detail)}) =
+              <b style="color:#1e40af;font-size:13px">${money(p.total_cost_rs)}</b>
+            </div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
+              ${editingStayId ? '' : '<button type="button" class="sm" id="wov-prev-queue" title="Queue this vehicle so you can add 2, 3, or more vehicles and save all together">+ Add to Batch List</button>'}
+              <button type="button" class="sm" id="wov-prev-save" style="background:#16a34a;color:#fff;border-color:#16a34a;font-weight:700">${editingStayId ? '💾 Update Stay Cost' : '✔ Add This Cost to Report'}</button>
+            </div>`;
+          if (qs('#wov-prev-save', prevEl)) qs('#wov-prev-save', prevEl).onclick = saveCurrentStay;
+          if (qs('#wov-prev-queue', prevEl)) {
+            qs('#wov-prev-queue', prevEl).onclick = () => {
+              if (!selectedAsset || !lastPreview) return;
+              const curRanges = getActiveRanges();
+              if (!curRanges.length) return toast('Pick at least one valid day range', 'err');
+              pendingQueue.push({
+                asset: selectedAsset,
+                ranges: curRanges,
+                hire_rate_mode: qs('#wov-s-mode', wrap).value,
+                manual_fuel_rs: qs('#wov-s-mfuel', wrap).value === '' ? null : qs('#wov-s-mfuel', wrap).value,
+                manual_hire_rs: qs('#wov-s-mhire', wrap).value === '' ? null : qs('#wov-s-mhire', wrap).value,
+                remarks: qs('#wov-s-rem', wrap).value.trim() || null,
+                preview: lastPreview,
+              });
+              toast(`Added ${selectedAsset.registration || selectedAsset.code} to batch (${pendingQueue.length} queued)`);
+              // Reset picker so user can immediately choose vehicle #2, #3, etc.
+              selectedAsset = null;
+              lastPreview = null;
+              qs('#wov-veh-chip', wrap).style.display = 'none';
+              qs('#wov-veh-search-box', wrap).style.display = 'block';
+              if (qs('#wov-s-search', wrap)) { qs('#wov-s-search', wrap).value = ''; qs('#wov-s-search', wrap).focus(); }
+              if (qs('#wov-s-mfuel', wrap)) qs('#wov-s-mfuel', wrap).value = '';
+              if (qs('#wov-s-mhire', wrap)) qs('#wov-s-mhire', wrap).value = '';
+              if (qs('#wov-s-rem', wrap)) qs('#wov-s-rem', wrap).value = '';
+              renderBatchQueue();
+              runPreview();
+            };
+          }
+        } catch (e) {
+          lastPreview = null;
+          prevEl.innerHTML = `<span style="color:#b91c1c">${esc(e.message)}</span>`;
+        }
+      };
+
+      const sInp = qs('#wov-s-search', wrap);
+      const sDd = qs('#wov-s-dd', wrap);
+      const renderDropdown = (q) => {
+        if (!sDd) return;
+        const term = String(q || '').trim().toUpperCase();
+        const matches = catalog.filter((a) => !term || assetLabel(a).toUpperCase().includes(term)).slice(0, 40);
+        if (!matches.length) {
+          sDd.innerHTML = '<div class="muted" style="padding:8px 10px;font-size:12px">No matching vehicles found.</div>';
+        } else {
+          sDd.innerHTML = matches.map((a) => `
+            <div class="wov-dd-item" data-id="${a.id}" style="padding:6px 10px;cursor:pointer;border-bottom:1px solid #f1f5f9;display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:12px">
+              <div><b>${esc(a.registration || a.code || '#' + a.id)}</b>${a.code && a.registration && a.code !== a.registration ? ` <span class="muted">(${esc(a.code)})</span>` : ''} <span class="muted">${esc([a.brand, a.type].filter(Boolean).join(' '))}</span>${fixedIds.has(Number(a.id)) ? ' <span class="badge amber">Fixed</span>' : ''}</div>
+              <div class="muted" style="font-size:11px;white-space:nowrap">${esc(rateTag(a))}</div>
+            </div>`).join('');
+          qsa('.wov-dd-item', sDd).forEach((item) => {
+            item.onmouseenter = () => { item.style.background = '#eff6ff'; };
+            item.onmouseleave = () => { item.style.background = ''; };
+            item.onclick = () => {
+              selectedAsset = catalogById.get(Number(item.dataset.id)) || null;
+              sDd.style.display = 'none';
+              if (selectedAsset) {
+                qs('#wov-veh-chip-lbl', wrap).textContent = assetLabel(selectedAsset);
+                qs('#wov-veh-chip-rate', wrap).textContent = rateTag(selectedAsset);
+                qs('#wov-veh-chip', wrap).style.display = 'flex';
+                qs('#wov-veh-search-box', wrap).style.display = 'none';
+                runPreview();
+              }
+            };
+          });
+        }
+        sDd.style.display = 'block';
+      };
+      if (sInp && sDd) {
+        sInp.onfocus = () => renderDropdown(sInp.value);
+        sInp.oninput = () => renderDropdown(sInp.value);
+        body.addEventListener('click', (ev) => {
+          if (!ev.target.closest('#wov-veh-search-box')) sDd.style.display = 'none';
+        });
+      }
+      if (qs('#wov-veh-clear', wrap)) {
+        qs('#wov-veh-clear', wrap).onclick = () => {
+          selectedAsset = null;
+          qs('#wov-veh-chip', wrap).style.display = 'none';
+          qs('#wov-veh-search-box', wrap).style.display = 'block';
+          if (sInp) { sInp.value = ''; sInp.focus(); renderDropdown(''); }
+          runPreview();
+        };
+      }
+
+      if (qs('#wov-mode-range', wrap)) {
+        qs('#wov-mode-range', wrap).onclick = () => {
+          pickMode = 'range';
+          qs('#wov-mode-range', wrap).classList.add('primary');
+          qs('#wov-mode-cal', wrap).classList.remove('primary');
+          qs('#wov-panel-range', wrap).style.display = 'block';
+          qs('#wov-panel-cal', wrap).style.display = 'none';
+          runPreview();
+        };
+      }
+      if (qs('#wov-mode-cal', wrap)) {
+        qs('#wov-mode-cal', wrap).onclick = () => {
+          if (editingStayId) return;
+          pickMode = 'calendar';
+          qs('#wov-mode-cal', wrap).classList.add('primary');
+          qs('#wov-mode-range', wrap).classList.remove('primary');
+          qs('#wov-panel-cal', wrap).style.display = 'block';
+          qs('#wov-panel-range', wrap).style.display = 'none';
+          paintCalSummary();
+          runPreview();
+        };
+      }
+
+      qsa('.wov-preset', wrap).forEach((btn) => {
+        btn.onclick = () => {
+          const fromEl = qs('#wov-s-from', wrap), toEl = qs('#wov-s-to', wrap);
+          if (!fromEl || !toEl) return;
+          if (btn.dataset.days === 'full') {
+            fromEl.value = dayStr(1);
+            toEl.value = dayStr(lastDay);
+          } else {
+            const n = Number(btn.dataset.days) || 1;
+            const base = fromEl.value ? new Date(fromEl.value + 'T00:00:00Z') : new Date(`${ym}-01T00:00:00Z`);
+            const end = new Date(base.getTime() + (n - 1) * 86400000);
+            const endStr = end.toISOString().slice(0, 10);
+            fromEl.value = base.toISOString().slice(0, 10);
+            toEl.value = endStr > dayStr(lastDay) ? dayStr(lastDay) : endStr;
+          }
+          runPreview();
+        };
+      });
+
+      const paintCalButtons = () => {
+        qsa('.wov-cal-day', wrap).forEach((b) => {
+          const on = selectedDays.has(Number(b.dataset.day));
+          b.style.borderColor = on ? '#2563eb' : '#cbd5e1';
+          b.style.background = on ? '#2563eb' : '#fff';
+          b.style.color = on ? '#fff' : '#1e293b';
+          b.style.fontWeight = on ? '700' : '500';
+        });
+        paintCalSummary();
+      };
+      qsa('.wov-cal-day', wrap).forEach((b) => {
+        b.onclick = (ev) => {
+          const day = Number(b.dataset.day);
+          if (ev.shiftKey && lastClickedDay != null) {
+            const lo = Math.min(lastClickedDay, day), hi = Math.max(lastClickedDay, day);
+            for (let k = lo; k <= hi; k++) selectedDays.add(k);
+          } else {
+            if (selectedDays.has(day)) selectedDays.delete(day);
+            else selectedDays.add(day);
+          }
+          lastClickedDay = day;
+          paintCalButtons();
+          runPreview();
+        };
+      });
+      if (qs('#wov-cal-clear', wrap)) qs('#wov-cal-clear', wrap).onclick = () => { selectedDays.clear(); lastClickedDay = null; paintCalButtons(); runPreview(); };
+      if (qs('#wov-cal-full', wrap)) qs('#wov-cal-full', wrap).onclick = () => { for (let k = 1; k <= lastDay; k++) selectedDays.add(k); paintCalButtons(); runPreview(); };
+      if (qs('#wov-cal-weekdays', wrap)) qs('#wov-cal-weekdays', wrap).onclick = () => {
+        selectedDays.clear();
+        for (let k = 1; k <= lastDay; k++) {
+          const dow = new Date(year, month - 1, k).getDay();
+          if (dow !== 0 && dow !== 6) selectedDays.add(k);
+        }
+        paintCalButtons(); runPreview();
+      };
+
+      ['#wov-s-from', '#wov-s-to', '#wov-s-mode', '#wov-s-mfuel', '#wov-s-mhire'].forEach((id) => {
+        const el = qs(id, wrap);
+        if (el) el.onchange = runPreview;
+      });
+      if (qs('#wov-s-from', wrap) && qs('#wov-s-to', wrap)) {
+        qs('#wov-s-from', wrap).addEventListener('change', () => {
+          if (qs('#wov-s-to', wrap).value < qs('#wov-s-from', wrap).value) {
+            qs('#wov-s-to', wrap).value = qs('#wov-s-from', wrap).value;
+          }
+          runPreview();
+        });
+      }
+
+      qsa('.wov-sedit', wrap).forEach((btn) => {
+        btn.onclick = () => {
+          const st = (d.stays || []).find((x) => Number(x.id) === Number(btn.dataset.id));
+          if (!st) return;
+          editingStayId = st.id;
+          pickMode = 'range';
+          selectedAsset = catalogById.get(Number(st.asset_id)) || { id: st.asset_id, registration: st.reg_no, code: st.code, brand: st.brand, type: st.type };
+          load().then(() => {
+            if (qs('#wov-s-from', wrap)) qs('#wov-s-from', wrap).value = st.date_from;
+            if (qs('#wov-s-to', wrap)) qs('#wov-s-to', wrap).value = st.date_to;
+            if (qs('#wov-s-mode', wrap)) qs('#wov-s-mode', wrap).value = st.hire_rate_mode || 'DAILY_DRY';
+            if (qs('#wov-s-mfuel', wrap)) qs('#wov-s-mfuel', wrap).value = st.manual_fuel_rs != null ? st.manual_fuel_rs : '';
+            if (qs('#wov-s-mhire', wrap)) qs('#wov-s-mhire', wrap).value = st.manual_hire_rs != null ? st.manual_hire_rs : '';
+            if (qs('#wov-s-rem', wrap)) qs('#wov-s-rem', wrap).value = st.remarks || '';
+            runPreview();
+          });
+        };
+      });
+      if (qs('#wov-cancel-edit', wrap)) {
+        qs('#wov-cancel-edit', wrap).onclick = () => {
+          editingStayId = null;
+          selectedAsset = null;
+          load();
+        };
+      }
+
+      if (qs('#wov-s-add', wrap)) {
+        qs('#wov-s-add', wrap).onclick = saveCurrentStay;
+      }
+
+      qsa('.wov-sdel', wrap).forEach((btn) => {
+        btn.onclick = async () => {
+          if (!confirm('Remove this temp vehicle stay?')) return;
+          try {
+            await api(`/reports/workshop-overhead-vehicles/stays/${btn.dataset.id}`, { method: 'DELETE' });
+            if (editingStayId === Number(btn.dataset.id)) editingStayId = null;
+            changed = true; toast('Removed stay'); load();
+          } catch (e) { toast(e.message, 'err'); }
+        };
+      });
+
+      qs('#wov-close', wrap).onclick = () => {
+        bg.remove();
+        if (changed && onSaved) onSaved();
+      };
+      if (selectedAsset) runPreview();
+    };
+    load();
+  });
+}
+
 async function openMonthlyInputs(year, month, onSaved) {
   let data;
   try { data = await api(`/reports/monthly-inputs?year=${year}&month=${month}${repWsQ()}`); }
@@ -20982,6 +21986,7 @@ routes.reports = async (c) => {
         <div><label>Year</label><select id="mcr-year"></select></div>
         <div><label>Month</label><select id="mcr-month"></select></div>
         ${canEdit('reports') || canDo('reports.monthly_cost.edit') ? '<button class="sm" id="mcr-edit">✎ Edit monthly inputs</button>' : ''}
+        <button class="sm" id="mcr-ws-veh" title="Manage Fixed Workshop Vehicles (LO-9810, FL-03, 28-4314) & Date-Range Rotating Vehicles">🚗 Workshop Vehicles</button>
         <button class="sm secondary" id="mcr-reconcile" title="Reconcile Closed, Pending, Other Labour and Spares Supply with live daily work tally">⚖️ Repair Sections Reconciler</button>
         <a class="btn sm" id="mcr-rd" href="#" target="_blank">🖨 Repair Detail</a>
         <a class="btn primary sm" id="mcr-dl" href="#">⬇ Download Excel</a>
@@ -21488,7 +22493,7 @@ routes.reports = async (c) => {
       line('7. General Items', p.general.count, p.general.total),
       line('8. Fuel & Rental Cost', p.fuel.count, p.fuel.total, p.fuel.count === 0),
       line('9. Salaries Cost (Staff & Mechanics)', p.salary.count + ' staff', p.salary.staff_total + p.salary.mechanic_total, p.salary.count === 0),
-      line('10. Other Cost (Overheads)', p.other.count, p.other.total, p.other.count === 0),
+      `<tr><td><a href="#" data-nolink id="mcr-row-wsveh" style="font-weight:600;color:inherit;text-decoration:underline" title="Manage Fixed & Date-Range Workshop Vehicles">10. Other Cost (Overheads)</a> <button class="sm" style="padding:1px 6px;margin-left:6px;font-size:11px" data-click-target="mcr-ws-veh">🚗 Vehicles (${p.other.vehicle_fixed_count || 0} Fixed + ${p.other.vehicle_stays_count || 0} Temp)</button>${(p.other.vehicle_total > 0) ? `<div class="muted" style="font-size:11px">Manual: ${money(p.other.manual_total || 0)} · Vehicles Fuel: ${money(p.other.vehicle_fuel_total || 0)} · Vehicles Hire: ${money(p.other.vehicle_hire_total || 0)}</div>` : ''}</td><td class="num">${p.other.count}</td><td class="num">${money(p.other.total)}</td><td>${(p.other.overlap_warnings && p.other.overlap_warnings.length) ? `<span class="badge amber" title="Also in Sheet 8: ${esc(p.other.overlap_warnings.map((w) => w.vehicle).join(', '))}">⚠ Sheet 8 overlap</span>` : (p.other.count === 0 ? '<span class="badge amber">enter inputs</span>' : '')}</td></tr>`,
       line('11. Total cost (Consolidated)', 'Summary', p.total_cost ? p.total_cost.grand_total : p.grand_total),
       line('12. Material Summary (Consolidated materials)', 'Summary', p.material_summary ? p.material_summary.total_material : 0),
       line('13. Cost Comparison (Make-or-buy pricing)', 'Summary', p.cost_comparison ? p.cost_comparison.saving : 0),
@@ -21501,9 +22506,11 @@ routes.reports = async (c) => {
       rows) +
       `<p class="muted" style="font-size:12px;margin:6px 0 0">Repair, Service &amp; mechanic labour hours are pulled live from transactions. Tyre &amp; Battery come from the <a href="#/tyrebattery">Tyre &amp; Battery</a> ledger. Fuel, Overhead &amp; Staff salaries come from <b>Edit monthly inputs</b>.</p>`;
     if (qs('#mcr-row-repsec', c)) qs('#mcr-row-repsec', c).onclick = () => openRepairSectionsReconciler(+mcrYear.value, +mcrMonth.value, loadMcr);
+    if (qs('#mcr-row-wsveh', c)) qs('#mcr-row-wsveh', c).onclick = (ev) => { ev.preventDefault(); openWorkshopOverheadVehicles(+mcrYear.value, +mcrMonth.value, loadMcr); };
   };
   mcrYear.onchange = loadMcr; mcrMonth.onchange = loadMcr;
   if (qs('#mcr-edit', c)) qs('#mcr-edit', c).onclick = () => openMonthlyInputs(+mcrYear.value, +mcrMonth.value, loadMcr);
+  if (qs('#mcr-ws-veh', c)) qs('#mcr-ws-veh', c).onclick = () => openWorkshopOverheadVehicles(+mcrYear.value, +mcrMonth.value, loadMcr);
   qs('#mcr-reconcile', c).onclick = () => openRepairSectionsReconciler(+mcrYear.value, +mcrMonth.value, loadMcr);
   loadMcr();
 
@@ -22183,7 +23190,18 @@ async function mtnModal(existing, onDone) {
   // Places (Stage 2): workshops, projects and sites, offered as you type "From" and "To". Picking
   // one links the note to that place; anything else typed (a machine, "Head Office") stays text.
   const placeList = await api('/stores/places').catch(() => []);
-  const storeLocList = await api('/store-locations?active_only=true').catch(() => []);
+  const storeLocList = canDo('stores.locations.view')
+    ? await api('/store-locations?active_only=true').catch(() => [])
+    : [];
+  const defaultFromStoreId = !existing && !v.from_store_location_id && storeLocList.length
+    ? (() => {
+        const myId = Number((ME && (ME.activeStoreId || ME.storeLocationId || (ME.primaryStore && (ME.primaryStore.store_location_id || ME.primaryStore.id)))) || 0);
+        return myId && storeLocList.some((l) => Number(l.id) === myId) ? myId : null;
+      })()
+    : null;
+  const initFromStoreId = v.from_store_location_id != null ? Number(v.from_store_location_id) : defaultFromStoreId;
+  const initFromStore = initFromStoreId ? storeLocList.find((l) => Number(l.id) === initFromStoreId) : null;
+  const initFromLocation = v.from_location || (initFromStore ? `[${initFromStore.code}] ${initFromStore.name}` : '');
   const placeOf = (text) => { const p = placeList.find((x) => x.label === String(text || '').trim()); return p ? p.key : undefined; };
   const wsd = wsMulti() ? await workshopsData().catch(() => null) : null;
   const fld = (...args) => `<div class="fld">${field(...args)}</div>`;
@@ -22199,17 +23217,17 @@ async function mtnModal(existing, onDone) {
           <label style="font-size:12px;display:block;margin-bottom:3px">From physical store</label>
           <select name="from_store_location_id" class="input">
             <option value="">-- Non-store transfer / Free text --</option>
-            ${storeLocList.map(l => `<option value="${l.id}"${(v.from_store_location_id === l.id) ? ' selected' : ''}>[${esc(l.code)}] ${esc(l.name)}</option>`).join('')}
+            ${storeLocList.map(l => `<option value="${l.id}"${(initFromStoreId === Number(l.id)) ? ' selected' : ''}>[${esc(l.code)}] ${esc(l.name)}</option>`).join('')}
           </select>
         </div>
         <div class="fld">
           <label style="font-size:12px;display:block;margin-bottom:3px">To physical store</label>
           <select name="to_store_location_id" class="input">
             <option value="">-- Non-store transfer / Free text --</option>
-            ${storeLocList.map(l => `<option value="${l.id}"${(v.to_store_location_id === l.id) ? ' selected' : ''}>[${esc(l.code)}] ${esc(l.name)}</option>`).join('')}
+            ${storeLocList.map(l => `<option value="${l.id}"${(Number(v.to_store_location_id) === Number(l.id)) ? ' selected' : ''}>[${esc(l.code)}] ${esc(l.name)}</option>`).join('')}
           </select>
         </div>` : ''}
-        ${fld('From location', 'from_location', { value: v.from_location || '' })}
+        ${fld('From location', 'from_location', { value: initFromLocation })}
         ${fld('To location', 'to_location', { value: v.to_location || '' })}
         ${fld('Transferred by', 'transferred_by', { value: v.transferred_by || '' })}
         ${fld('Received by', 'received_by', { value: v.received_by || '' })}
@@ -23529,7 +24547,7 @@ async function stockPanel(host, section, opts = {}) {
 // Every kind of stock in one view — Parts & general, Lubricants, Filters, Tyres, Batteries — each
 // with its value, reorder level, last count and history (the shared stock panel above). Each kind
 // keeps its older book (catalogue, oil book, filter price book, battery register) one click away.
-const STOCK_KINDS = [['overview', '📊 Overview'], ['general', '🔩 Parts & general'], ['oil', '🛢️ Lubricants'],
+const STOCK_KINDS = [['overview', '📊 Overview'], ['partmaster', '🏷️ Part Number Master'], ['general', '🔩 Parts & general'], ['oil', '🛢️ Lubricants'],
   ['filter', '🧰 Filters'], ['tyre', '🛞 Tyres'], ['battery', '🔋 Batteries']];
 const KIND_LABEL = { all: 'All kinds', general: 'Parts & general', oil: 'Lubricants', filter: 'Filters', tyre: 'Tyres', battery: 'Batteries' };
 const STOCK_BOOKS = {
@@ -23567,6 +24585,7 @@ async function storesStock(body, sp) {
   qsa('[data-kind]', body).forEach((b) => { b.onclick = () => { location.hash = '#/stores?tab=stock' + (b.dataset.kind === 'overview' ? '' : '&kind=' + b.dataset.kind); }; });
   const host = qs('#stk-main', body);
   if (kind === 'overview') return stockOverview(host);
+  if (kind === 'partmaster' && window.PartNumberUI) return PartNumberUI.renderStockPartMaster(host, sp);
   if (sub && books.some(([k]) => k === sub)) {
     host.innerHTML = `<div class="toolbar" style="margin:0 0 8px"><a class="btn sm" href="#/stores?tab=stock&kind=${kind}">← ${esc(KIND_LABEL[kind])}: stock</a></div><div id="stk-book"></div>`;
     const bk = qs('#stk-book', host);
@@ -23599,6 +24618,16 @@ async function stockOverview(host) {
           <option value="all" ${store ? '' : 'selected'}>All stores</option>
           ${(d.stores || []).map((x) => `<option value="${x.id}" ${store && store.id === x.id ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select>`}
     </div>` : ''}
+    <div class="card" style="margin:0 0 10px;padding:10px 14px;display:flex;align-items:center;gap:10px;flex-wrap:wrap;border-left:4px solid var(--primary,#0f766e)">
+      <div>
+        <b>🏷️ Unique Part Number Master &amp; Live Bin Cards</b>
+        <div class="muted" style="font-size:12px">Assign unique category-prefix Part Numbers (<code>FLT-</code>, <code>LUB-</code>, <code>HYD-</code>, <code>ENG-</code>, <code>ELC-</code>, <code>CON-</code>), inspect immutable Bin Cards, and set Opening Stock Baselines.</div>
+      </div>
+      <div class="spacer"></div>
+      <a class="btn sm primary" href="#/stores?tab=stock&kind=partmaster">🏷️ Open Part Number Master</a>
+      <button class="sm" id="ov-open-baseline">📦 Opening Stock Audit</button>
+      <button class="sm" id="ov-open-unmapped">⚠ Unmapped MRN Queue</button>
+    </div>
     <p class="muted" style="margin:0 0 8px">All stock: <b>${money(total)}</b>${waiting ? ` · <a href="#/stores?tab=counts&status=open">${d.counts.counting} stock take(s) being counted, ${d.counts.submitted} waiting for head office</a>` : ''}</p>
     <div class="grid section">${STOCK_KINDS.map(([s]) => d.kinds.find((k) => k.section === s)).filter(Boolean).map((k) => `<a class="card stat" href="#/stores?tab=stock&kind=${k.section}" style="text-decoration:none">
         <span class="l" style="font-weight:600;color:inherit">${esc(KIND_LABEL[k.section])}</span>
@@ -23610,6 +24639,8 @@ async function stockOverview(host) {
     <h3 style="margin:14px 0 6px">Reorder &amp; restock</h3>
     <div id="ov-cockpit"></div>`;
   if (qs('#ov-store', host)) qs('#ov-store', host).onchange = (e) => { STOCK_STORE = e.target.value; stockOverview(host); };
+  if (qs('#ov-open-baseline', host) && window.PartNumberUI) qs('#ov-open-baseline', host).onclick = () => PartNumberUI.openOpeningBaselineModal(null, STOCK_STORE || null, () => stockOverview(host));
+  if (qs('#ov-open-unmapped', host) && window.PartNumberUI) qs('#ov-open-unmapped', host).onclick = () => PartNumberUI.openUnmappedMrnQueueModal(() => stockOverview(host));
   renderStockCockpitSection(qs('#ov-cockpit', host));
 }
 
