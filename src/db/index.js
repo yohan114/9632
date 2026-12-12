@@ -1535,6 +1535,23 @@ function migrate() {
     console.warn('Migration 092 Permission Remediations skipped:', err.message);
   }
 
+  // Migration 093: Workshop Overhead Vehicles — Fixed (LO-9810, FL-03, 28-4314) & Date-Range Rotating
+  try {
+    const hasFixed = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workshop_fixed_vehicles'").get();
+    const hasStays = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workshop_temp_vehicle_stays'").get();
+    const needs093 = !db.prepare("SELECT 1 FROM settings WHERE key = 'migration_093_done'").get()
+      || !hasFixed || !hasStays;
+    if (needs093) {
+      const r093 = require('../migrate/093_workshop_overhead_vehicles').runMigration(db);
+      db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('migration_093_done', '1')").run();
+      if (r093 && r093.seeded) {
+        console.log('=== Migration 093 Completed (Workshop Overhead Vehicles):', JSON.stringify(r093), '===');
+      }
+    }
+  } catch (err) {
+    console.warn('Migration 093 Workshop Overhead Vehicles skipped:', err.message);
+  }
+
   return db;
 }
 

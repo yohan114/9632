@@ -19996,6 +19996,707 @@ const MRI_SEEDED = new Set(['daily_outside', 'service_outside']);
 let REP_WS = '';
 const repWsQ = () => (REP_WS ? '&workshop_id=' + encodeURIComponent(REP_WS) : '');
 
+
+// ---- Workshop Overhead Vehicles (Fixed: LO-9810, FL-03, 28-4314 + Rotating Date-Range Stays)
+async function openWorkshopOverheadVehicles(year, month, onSaved) {
+  const HIRE_MODES = [
+    ['DRY', 'Auto DRY (KM / Hr — Recommended)'],
+    ['WET', 'Auto WET (KM / Hr)'],
+    ['DAILY_DRY', 'Daily Rate (DRY)'],
+    ['DAILY_WET', 'Daily Rate (WET)'],
+    ['KM_DRY', 'Per-KM Rate (DRY)'],
+    ['HOURLY_DRY', 'Hourly Rate (DRY)'],
+    ['FIXED_MONTHLY', 'Fixed Monthly Override'],
+    ['MANUAL', 'Manual Hire Override'],
+  ];
+  const STAY_MODES = [
+    ['DAILY_DRY', 'Daily Rate (DRY — Recommended)'],
+    ['DAILY_WET', 'Daily Rate (WET)'],
+    ['KM_DRY', 'Per-KM Rate (DRY, 3000km min prorated)'],
+    ['HOURLY_DRY', 'Hourly Rate (DRY, 120hr min prorated)'],
+    ['DRY', 'Auto DRY'],
+    ['WET', 'Auto WET'],
+    ['MANUAL', 'Manual Hire Amount'],
+  ];
+  const ym = `${year}-${String(month).padStart(2, '0')}`;
+  const lastDay = new Date(year, month, 0).getDate();
+  const defFrom = `${ym}-01`;
+  const pad2 = (n) => String(n).padStart(2, '0');
+  const dayStr = (d) => `${ym}-${pad2(d)}`;
+
+  const assetLabel = (a) => {
+    const reg = (a.registration || '').trim();
+    const code = (a.code || a.ec_code || '').trim();
+    const main = reg && code && reg.toUpperCase() !== code.toUpperCase() ? `${reg} (${code})` : (reg || code || `#${a.id}`);
+    const desc = [a.brand, a.type].filter(Boolean).join(' ').trim();
+    return desc ? `${main} — ${desc}` : main;
+  };
+  const rateTag = (a) => {
+    const bits = [];
+    if (Number(a.dy_dry_rs) > 0) bits.push(`Day Rs ${Number(a.dy_dry_rs).toLocaleString()}`);
+    if (Number(a.km_dry_rs) > 0) bits.push(`KM Rs ${Number(a.km_dry_rs).toLocaleString()}`);
+    if (Number(a.hr_dry_rs) > 0) bits.push(`Hr Rs ${Number(a.hr_dry_rs).toLocaleString()}`);
+    return bits.length ? bits.join(' · ') : 'No rate card';
+  };
+  const groupDaysToRanges = (daysSet) => {
+    const sorted = Array.from(daysSet).map(Number).filter((d) => d >= 1 && d <= lastDay).sort((a, b) => a - b);
+    const out = [];
+    for (const d of sorted) {
+      if (!out.length || d !== out[out.length - 1].end + 1) out.push({ start: d, end: d });
+      else out[out.length - 1].end = d;
+    }
+    return out.map((g) => ({
+      date_from: dayStr(g.start),
+      date_to: dayStr(g.end),
+      label: g.start === g.end ? `${MONTH_NAMES[month].slice(0, 3)} ${g.start} (1d)` : `${MONTH_NAMES[month].slice(0, 3)} ${g.start}–${g.end} (${g.end - g.start + 1}d)`,
+    }));
+  };
+
+  const bg = modal(`Workshop Overhead Vehicles — ${MONTH_NAMES[month]} ${year}`, `
+    <div id="wov-wrap" class="muted">Loading workshop vehicle costs…</div>
+  `, async (body) => {
+    // Widen modal dialog using `body` (avoid referencing `bg` before modal() returns)
+    const dlg = (body && body.closest && body.closest('.modal')) || (body && body.parentElement);
+    if (dlg) {
+      dlg.style.maxWidth = '1140px';
+      dlg.style.width = '95vw';
+    }
+    const wrap = qs('#wov-wrap', body);
+    const canModify = canEdit('reports') || canDo('reports.monthly_cost.edit') || (typeof ME !== 'undefined' && ME && ['admin', 'manager'].includes(ME.role));
+    let changed = false;
+
+    let activeWsId = REP_WS ? Number(REP_WS) : null;
+    let pickMode = 'range'; // 'range' | 'calendar'
+    let selectedAsset = null;
+    let selectedDays = new Set([1]);
+    let lastClickedDay = null;
+    let editingStayId = null;
+    let lastPreview = null;
+    let pendingQueue = [];
+    let lastSavedMsg = '';
+
+    const load = async () => {
+      let d;
+      const wsParam = activeWsId ? `&workshop_id=${encodeURIComponent(activeWsId)}` : repWsQ();
+      try { d = await api(`/reports/workshop-overhead-vehicles?year=${year}&month=${month}${wsParam}`); }
+      catch (e) { wrap.innerHTML = `<div class="badge red">${esc(e.message)}</div>`; return; }
+
+      const wsList = Array.isArray(d.workshops) ? d.workshops : [];
+      if (!activeWsId) {
+        activeWsId = Number(d.workshop_id || d.default_workshop_id || (wsList[0] && wsList[0].id) || 1);
+      }
+      const isEditable = d.editable !== false;
+      const wsSelectHtml = wsList.length > 1 ? `
+        <div style="display:flex;align-items:center;gap:8px;margin-bottom:10px;padding:6px 10px;background:var(--surface-2,#f8fafc);border:1px solid var(--border,#e2e8f0);border-radius:6px;font-size:12px">
+          <label style="font-weight:600;margin:0">Workshop:</label>
+          <select id="wov-ws-sel" style="max-width:280px;font-size:12px">${wsList.map((w) => `<option value="${w.id}"${Number(w.id) === Number(activeWsId) ? ' selected' : ''}>${esc(w.name)}</option>`).join('')}</select>
+          <span class="muted" style="font-size:11px">All Fixed &amp; Temp vehicles below belong to this workshop.</span>
+        </div>` : '';
+
+      const catalog = Array.isArray(d.vehicles_catalog) ? d.vehicles_catalog : [];
+      const fixedIds = new Set((d.fixed || []).map((v) => Number(v.asset_id)));
+      const catalogById = new Map(catalog.map((a) => [Number(a.id), a]));
+
+      const datalistOpts = catalog.map((a) => `<option value="${esc(assetLabel(a))}"></option>`).join('');
+      const resolveFixedAssetId = (txt) => {
+        const key = String(txt || '').trim().toUpperCase();
+        if (!key) return null;
+        const exact = catalog.find((a) => assetLabel(a).toUpperCase() === key
+          || String(a.registration || '').trim().toUpperCase() === key
+          || String(a.code || '').trim().toUpperCase() === key);
+        if (exact) return exact.id;
+        const part = catalog.find((a) => assetLabel(a).toUpperCase().includes(key));
+        return part ? part.id : null;
+      };
+
+      const warnHtml = (d.sheet8_overlap_warnings && d.sheet8_overlap_warnings.length)
+        ? `<div style="background:#fef7e0;border:1px solid #f9ab00;color:#8a5300;padding:8px 10px;border-radius:6px;margin-bottom:10px;font-size:12px">
+             <b>⚠ Sheet 8 Overlap Warning:</b> ${d.sheet8_overlap_warnings.map((w) => esc(w.vehicle)).join(', ')} also appear in manual <b>Sheet 8 (Fuel &amp; Rental Cost)</b> for ${MONTH_NAMES[month]} ${year}. Remove them from Sheet 8 if you want to avoid double-counting in Overheads.
+           </div>` : '';
+
+      const s = d.summary || {};
+      const kpiHtml = `
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:8px;margin-bottom:12px">
+          <div class="card" style="padding:8px 10px;margin:0"><div class="muted" style="font-size:11px">Vehicles Included</div><div style="font-weight:700;font-size:15px">${s.fixed_count || 0} Fixed + ${s.stays_count || 0} Temp</div></div>
+          <div class="card" style="padding:8px 10px;margin:0"><div class="muted" style="font-size:11px">Total Fuel Cost</div><div style="font-weight:700;font-size:15px;color:#1e40af">${money(s.fuel_total || 0)}</div></div>
+          <div class="card" style="padding:8px 10px;margin:0"><div class="muted" style="font-size:11px">Total Hire Cost</div><div style="font-weight:700;font-size:15px;color:#0f766e">${money(s.hire_total || 0)}</div></div>
+          <div class="card" style="padding:8px 10px;margin:0;border-left:3px solid #2563eb"><div class="muted" style="font-size:11px">Added to Other Cost (Overheads)</div><div style="font-weight:700;font-size:15px">${money(s.grand_total || 0)}</div></div>
+        </div>`;
+
+      const fixedRows = (d.fixed || []).map((v) => `
+        <tr>
+          <td><b>${esc(v.reg_no)}</b>${v.code && v.code !== v.reg_no ? ` <span class="muted">(${esc(v.code)})</span>` : ''}<div class="muted" style="font-size:11px">${esc([v.brand, v.type].filter(Boolean).join(' '))}</div></td>
+          <td>${canModify && isEditable ? `<select class="wov-fmode" data-id="${v.id}" style="font-size:11px;max-width:170px">${HIRE_MODES.map(([k, lbl]) => `<option value="${k}"${v.hire_rate_mode === k ? ' selected' : ''}>${esc(lbl)}</option>`).join('')}</select>` : esc(v.hire_rate_mode)}</td>
+          <td class="num">${v.litres} L<div class="muted" style="font-size:11px">${v.fuel_issue_count} issue(s)</div></td>
+          <td class="num">${money(v.fuel_cost_rs)}</td>
+          <td style="font-size:11px">${v.min_applied ? '<span class="badge amber" style="margin-right:4px">MIN</span>' : ''}${esc(v.hire_basis_detail)}</td>
+          <td class="num">${money(v.hire_cost_rs)}</td>
+          <td class="num"><b>${money(v.total_cost_rs)}</b></td>
+          <td>${canModify && isEditable ? `<button class="sm wov-fdel" data-id="${v.id}" title="Remove fixed vehicle">✕</button>` : ''}</td>
+        </tr>`).join('') || `<tr><td colspan="8" class="muted">No fixed workshop vehicles configured.</td></tr>`;
+
+      const addFixedHtml = (canModify && isEditable) ? `
+        <datalist id="wov-assets-dl">${datalistOpts}</datalist>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:end;margin-top:8px;padding:8px;background:var(--surface-2,#f8fafc);border-radius:6px">
+          <div style="flex:1;min-width:200px"><label style="font-size:11px">Add Fixed Workshop Vehicle</label><input id="wov-f-asset" list="wov-assets-dl" placeholder="Type reg no or code (e.g. LO-9810)…"></div>
+          <div><label style="font-size:11px">Hire Mode</label><select id="wov-f-mode" style="font-size:12px">${HIRE_MODES.map(([k, lbl]) => `<option value="${k}">${esc(lbl)}</option>`).join('')}</select></div>
+          <div style="width:130px"><label style="font-size:11px">Custom Monthly (opt.)</label><input id="wov-f-custom" type="number" step="0.01" placeholder="Rs"></div>
+          <button class="sm primary" id="wov-f-add">+ Add Fixed</button>
+        </div>` : '';
+
+      const stayRows = (d.stays || []).map((v) => `
+        <tr${editingStayId === v.id ? ' style="background:#eff6ff"' : ''}>
+          <td><b>${esc(v.reg_no)}</b><div class="muted" style="font-size:11px">${esc([v.brand, v.type].filter(Boolean).join(' '))}</div></td>
+          <td style="white-space:nowrap">${esc(v.date_from)} → ${esc(v.date_to)}<div class="muted" style="font-size:11px">${v.days} day(s) in ${MONTH_NAMES[month]}</div></td>
+          <td class="num">${v.litres} L${v.fuel_source === 'MANUAL' ? ' <span class="badge amber">manual</span>' : ''}</td>
+          <td class="num">${money(v.fuel_cost_rs)}</td>
+          <td style="font-size:11px">${v.min_applied ? '<span class="badge amber" style="margin-right:4px">MIN</span>' : ''}${esc(v.hire_basis_detail)}${v.remarks ? `<div class="muted">${esc(v.remarks)}</div>` : ''}</td>
+          <td class="num">${money(v.hire_cost_rs)}</td>
+          <td class="num"><b>${money(v.total_cost_rs)}</b></td>
+          <td style="white-space:nowrap">${canModify && isEditable ? `<button class="sm wov-sedit" data-id="${v.id}" title="Edit stay">✎</button> <button class="sm wov-sdel" data-id="${v.id}" title="Remove date-range stay">✕</button>` : ''}</td>
+        </tr>`).join('') || `<tr><td colspan="8" class="muted">No additional temp / rotating vehicles added for ${MONTH_NAMES[month]} ${year}.</td></tr>`;
+
+      const firstDow = (new Date(year, month - 1, 1).getDay() + 6) % 7;
+      const calCells = [];
+      for (let i = 0; i < firstDow; i++) calCells.push('<div></div>');
+      for (let day = 1; day <= lastDay; day++) {
+        const on = selectedDays.has(day);
+        calCells.push(`<button type="button" class="wov-cal-day" data-day="${day}" style="padding:5px 0;border:1px solid ${on ? '#2563eb' : '#cbd5e1'};background:${on ? '#2563eb' : '#fff'};color:${on ? '#fff' : '#1e293b'};border-radius:4px;font-size:12px;font-weight:${on ? '700' : '500'};cursor:pointer">${day}</button>`);
+      }
+
+      const addStayHtml = (canModify && isEditable) ? `
+        <div id="wov-stay-form" style="margin-top:10px;padding:12px;background:var(--surface-2,#f8fafc);border:1px solid ${editingStayId ? '#2563eb' : 'var(--border,#e2e8f0)'};border-radius:8px">
+          <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px;margin-bottom:8px">
+            <div style="font-weight:700;font-size:13px">${editingStayId ? '✎ Edit Temp Vehicle Stay' : '+ Select Temp Vehicle &amp; Day Range'}</div>
+            <div style="display:flex;gap:4px">
+              <button type="button" class="sm ${pickMode === 'range' ? 'primary' : ''}" id="wov-mode-range">📅 Date Range (From → To)</button>
+              <button type="button" class="sm ${pickMode === 'calendar' ? 'primary' : ''}" id="wov-mode-cal"${editingStayId ? ' disabled title="Use Date Range when editing a single stay"' : ''}>🗓 Pick Specific Days</button>
+              ${editingStayId ? '<button type="button" class="sm" id="wov-cancel-edit">Cancel Edit</button>' : ''}
+            </div>
+          </div>
+
+          <div style="margin-bottom:10px;position:relative">
+            <label style="font-size:11px;font-weight:600;display:block;margin-bottom:3px">1. Select Vehicle Manually *</label>
+            <div id="wov-veh-chip" style="display:${selectedAsset ? 'flex' : 'none'};align-items:center;justify-content:space-between;padding:6px 10px;background:#eff6ff;border:1px solid #93c5fd;border-radius:6px;font-size:12px">
+              <div><b id="wov-veh-chip-lbl">${selectedAsset ? esc(assetLabel(selectedAsset)) : ''}</b> <span class="muted" id="wov-veh-chip-rate" style="margin-left:6px">${selectedAsset ? esc(rateTag(selectedAsset)) : ''}</span></div>
+              <button type="button" class="sm" id="wov-veh-clear">Change ✕</button>
+            </div>
+            <div id="wov-veh-search-box" style="display:${selectedAsset ? 'none' : 'block'}">
+              <input id="wov-s-search" type="text" autocomplete="off" placeholder="Click or type reg no, code, brand, or type (e.g. 57-3062, Double Cab, Lorry)…" style="width:100%">
+              <div id="wov-s-dd" style="display:none;position:absolute;left:0;right:0;top:100%;z-index:50;max-height:220px;overflow-y:auto;background:#fff;border:1px solid #cbd5e1;border-radius:6px;box-shadow:0 6px 18px rgba(0,0,0,.12);margin-top:2px"></div>
+            </div>
+          </div>
+
+          <div style="margin-bottom:10px">
+            <label style="font-size:11px;font-weight:600;display:block;margin-bottom:4px">2. Select Day Range *</label>
+            <div id="wov-panel-range" style="display:${pickMode === 'range' ? 'block' : 'none'}">
+              <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:end">
+                <div><label style="font-size:11px">From Date</label><input id="wov-s-from" type="date" value="${defFrom}"></div>
+                <div><label style="font-size:11px">To Date</label><input id="wov-s-to" type="date" value="${defFrom}"></div>
+                <div style="display:flex;gap:4px;flex-wrap:wrap">
+                  <button type="button" class="sm wov-preset" data-days="1">1 Day</button>
+                  <button type="button" class="sm wov-preset" data-days="3">3 Days</button>
+                  <button type="button" class="sm wov-preset" data-days="5">5 Days</button>
+                  <button type="button" class="sm wov-preset" data-days="7">7 Days</button>
+                  <button type="button" class="sm wov-preset" data-days="full">Full Month</button>
+                </div>
+              </div>
+            </div>
+            <div id="wov-panel-cal" style="display:${pickMode === 'calendar' ? 'block' : 'none'}">
+              <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:6px;font-size:11px">
+                <span class="muted">Click days to toggle · <b>Shift+Click</b> to select a span</span>
+                <div class="spacer"></div>
+                <button type="button" class="sm" id="wov-cal-weekdays">Weekdays</button>
+                <button type="button" class="sm" id="wov-cal-full">Full Month</button>
+                <button type="button" class="sm" id="wov-cal-clear">Clear</button>
+              </div>
+              <div style="display:grid;grid-template-columns:repeat(7,1fr);gap:4px;max-width:360px;text-align:center">
+                <div class="muted" style="font-size:10px;font-weight:600">Mo</div><div class="muted" style="font-size:10px;font-weight:600">Tu</div><div class="muted" style="font-size:10px;font-weight:600">We</div><div class="muted" style="font-size:10px;font-weight:600">Th</div><div class="muted" style="font-size:10px;font-weight:600">Fr</div><div class="muted" style="font-size:10px;font-weight:600">Sa</div><div class="muted" style="font-size:10px;font-weight:600">Su</div>
+                ${calCells.join('')}
+              </div>
+              <div id="wov-cal-summary" style="font-size:11px;margin-top:6px;color:#1e40af;font-weight:600"></div>
+            </div>
+          </div>
+
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px;align-items:end">
+            <div><label style="font-size:11px">Hire Basis</label><select id="wov-s-mode" style="font-size:12px">${STAY_MODES.map(([k, lbl]) => `<option value="${k}">${esc(lbl)}</option>`).join('')}</select></div>
+            <div><label style="font-size:11px">Manual Fuel Rs (opt.)</label><input id="wov-s-mfuel" type="number" step="0.01" placeholder="Auto live"></div>
+            <div><label style="font-size:11px">Manual Hire Rs (opt.)</label><input id="wov-s-mhire" type="number" step="0.01" placeholder="Auto rate"></div>
+            <div style="grid-column:span 2"><label style="font-size:11px">Remarks</label><input id="wov-s-rem" type="text" placeholder="e.g. Relief vehicle for field breakdown"></div>
+          </div>
+          <div id="wov-s-prev" class="muted" style="font-size:12px;margin-top:10px;padding:10px 12px;background:#fff;border:1px solid #cbd5e1;border-radius:6px;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px">
+            <span>Select a vehicle and day range above to preview live Fuel + Hire cost and save…</span>
+          </div>
+          <div id="wov-batch-wrap" style="margin-top:10px"></div>
+        </div>` : `<div class="muted" style="font-size:12px;margin-top:6px">Choose a specific workshop at the top of the Reports page to edit workshop vehicles.</div>`;
+
+      const savedBannerHtml = lastSavedMsg
+        ? `<div style="background:#e6f4ea;border:1px solid #34a853;color:#137333;padding:8px 12px;border-radius:6px;margin-bottom:10px;font-size:12px;font-weight:600">✔ ${esc(lastSavedMsg)}</div>` : '';
+
+      wrap.innerHTML = `
+        ${wsSelectHtml}${savedBannerHtml}${warnHtml}${kpiHtml}
+        <h4 style="margin:6px 0">1. Fixed Workshop Vehicles (Full Month — Auto Fuel + Hire)</h4>
+        <div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:12px">
+          <thead><tr><th>Vehicle</th><th>Hire Mode</th><th class="num">Fuel Qty</th><th class="num">Fuel Cost</th><th>Hire Calculation</th><th class="num">Hire Cost</th><th class="num">Total</th><th></th></tr></thead>
+          <tbody>${fixedRows}</tbody>
+        </table></div>
+        ${addFixedHtml}
+        <h4 style="margin:14px 0 6px">2. Additional Temp / Rotating Vehicles (Manual Select &amp; Custom Day Range)</h4>
+        <div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:12px">
+          <thead><tr><th>Vehicle</th><th>Date Range</th><th class="num">Fuel Qty</th><th class="num">Fuel Cost</th><th>Hire Calculation / Remarks</th><th class="num">Hire Cost</th><th class="num">Total</th><th></th></tr></thead>
+          <tbody>${stayRows}</tbody>
+        </table></div>
+        ${addStayHtml}
+        <div class="toolbar" style="margin-top:12px">
+          <span class="muted" style="font-size:11px">All saved vehicle Fuel &amp; Hire costs roll automatically into <b>Sheet 10: Other Cost (Overheads)</b> and <b>Total Cost / P&amp;L</b>.</span>
+          <div class="spacer"></div>
+          <button class="primary sm" id="wov-close">✔ Done &amp; Refresh Report</button>
+        </div>
+      `;
+
+      if (qs('#wov-ws-sel', wrap)) {
+        qs('#wov-ws-sel', wrap).onchange = () => {
+          activeWsId = Number(qs('#wov-ws-sel', wrap).value);
+          editingStayId = null;
+          selectedAsset = null;
+          load();
+        };
+      }
+
+      qsa('.wov-fmode', wrap).forEach((sel) => {
+        sel.onchange = async () => {
+          try {
+            await api(`/reports/workshop-overhead-vehicles/fixed/${sel.dataset.id}`, { method: 'PUT', body: { hire_rate_mode: sel.value } });
+            changed = true; toast('Updated hire mode'); load();
+          } catch (e) { toast(e.message, 'err'); }
+        };
+      });
+      qsa('.wov-fdel', wrap).forEach((btn) => {
+        btn.onclick = async () => {
+          if (!confirm('Remove this fixed vehicle from workshop overheads?')) return;
+          try {
+            await api(`/reports/workshop-overhead-vehicles/fixed/${btn.dataset.id}`, { method: 'DELETE' });
+            changed = true; toast('Removed'); load();
+          } catch (e) { toast(e.message, 'err'); }
+        };
+      });
+      if (qs('#wov-f-add', wrap)) {
+        qs('#wov-f-add', wrap).onclick = async () => {
+          const aid = resolveFixedAssetId(qs('#wov-f-asset', wrap).value);
+          if (!aid) return toast('Select a valid vehicle from the list', 'err');
+          try {
+            await api(`/reports/workshop-overhead-vehicles/fixed?workshop_id=${encodeURIComponent(activeWsId)}`, {
+              method: 'POST',
+              body: {
+                workshop_id: activeWsId,
+                asset_id: aid,
+                hire_rate_mode: qs('#wov-f-mode', wrap).value,
+                custom_monthly_hire_rs: qs('#wov-f-custom', wrap).value || null,
+              },
+            });
+            changed = true; toast('Fixed vehicle added'); load();
+          } catch (e) { toast(e.message, 'err'); }
+        };
+      }
+
+      const getActiveRanges = () => {
+        if (pickMode === 'calendar') {
+          return groupDaysToRanges(selectedDays).map((g) => ({ date_from: g.date_from, date_to: g.date_to }));
+        }
+        const df = qs('#wov-s-from', wrap) ? qs('#wov-s-from', wrap).value : '';
+        const dt = qs('#wov-s-to', wrap) ? (qs('#wov-s-to', wrap).value || df) : df;
+        if (!df || !dt || dt < df) return [];
+        return [{ date_from: df, date_to: dt }];
+      };
+
+      const paintCalSummary = () => {
+        const el = qs('#wov-cal-summary', wrap);
+        if (!el) return;
+        const groups = groupDaysToRanges(selectedDays);
+        if (!groups.length) { el.textContent = 'No days selected — click any day above.'; return; }
+        el.textContent = `${selectedDays.size} day(s) selected: ${groups.map((g) => g.label).join(', ')}`;
+      };
+      paintCalSummary();
+
+      const saveCurrentStay = async () => {
+        if (!selectedAsset) return toast('Please select a vehicle first', 'err');
+        const ranges = getActiveRanges();
+        if (!ranges.length) return toast('Please select at least one valid day / date range', 'err');
+        const payload = {
+          asset_id: selectedAsset.id,
+          hire_rate_mode: qs('#wov-s-mode', wrap).value,
+          manual_fuel_rs: qs('#wov-s-mfuel', wrap).value === '' ? null : qs('#wov-s-mfuel', wrap).value,
+          manual_hire_rs: qs('#wov-s-mhire', wrap).value === '' ? null : qs('#wov-s-mhire', wrap).value,
+          remarks: qs('#wov-s-rem', wrap).value.trim() || null,
+        };
+        const regLbl = selectedAsset.registration || selectedAsset.code || '#' + selectedAsset.id;
+        const totLbl = lastPreview ? money(lastPreview.total_cost_rs) : '';
+        try {
+          if (editingStayId) {
+            await api(`/reports/workshop-overhead-vehicles/stays/${editingStayId}`, {
+              method: 'PUT',
+              body: { ...payload, date_from: ranges[0].date_from, date_to: ranges[0].date_to },
+            });
+            lastSavedMsg = `Updated ${regLbl}${totLbl ? ' (' + totLbl + ')' : ''} in Sheet 10 (Other Cost).`;
+            toast('Temp vehicle stay updated');
+            editingStayId = null;
+          } else {
+            const res = await api(`/reports/workshop-overhead-vehicles/stays?workshop_id=${encodeURIComponent(activeWsId)}`, {
+              method: 'POST',
+              body: { ...payload, workshop_id: activeWsId, ranges },
+            });
+            lastSavedMsg = `Saved ${regLbl}${totLbl ? ' (' + totLbl + ')' : ''} to Sheet 10 (Other Cost). You can select another vehicle below to add more.`;
+            toast(res.saved > 1 ? `Saved ${res.saved} date-range stays` : 'Temp vehicle cost added to report');
+          }
+          changed = true;
+          selectedAsset = null;
+          lastPreview = null;
+          selectedDays = new Set([1]);
+          load();
+        } catch (e) { toast(e.message, 'err'); }
+      };
+
+      const renderBatchQueue = () => {
+        const bw = qs('#wov-batch-wrap', wrap);
+        if (!bw) return;
+        if (!pendingQueue.length) { bw.innerHTML = ''; return; }
+        const sumFuel = pendingQueue.reduce((a, b) => a + (b.preview ? b.preview.fuel_cost_rs : 0), 0);
+        const sumHire = pendingQueue.reduce((a, b) => a + (b.preview ? b.preview.hire_cost_rs : 0), 0);
+        const sumTot = pendingQueue.reduce((a, b) => a + (b.preview ? b.preview.total_cost_rs : 0), 0);
+        bw.innerHTML = `
+          <div style="padding:10px 12px;background:#fffbeb;border:1px solid #f59e0b;border-radius:8px">
+            <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:6px">
+              <div style="font-weight:700;font-size:12px;color:#92400e">📋 Batch Queue — ${pendingQueue.length} Vehicle(s) Ready to Save Together</div>
+              <div style="display:flex;gap:6px">
+                <button type="button" class="sm" id="wov-batch-clear">Clear Queue</button>
+                <button type="button" class="sm" id="wov-batch-save" style="background:#16a34a;color:#fff;border-color:#16a34a;font-weight:700">💾 Save All (${pendingQueue.length}) Vehicles to Report (${money(sumTot)})</button>
+              </div>
+            </div>
+            <div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:12px;background:#fff">
+              <thead><tr><th>#</th><th>Vehicle</th><th>Day Range(s)</th><th>Hire Mode</th><th class="num">Fuel</th><th class="num">Hire</th><th class="num">Total</th><th></th></tr></thead>
+              <tbody>
+                ${pendingQueue.map((item, idx) => `
+                  <tr>
+                    <td>${idx + 1}</td>
+                    <td><b>${esc(item.asset.registration || item.asset.code || '#' + item.asset.id)}</b></td>
+                    <td style="font-size:11px">${item.ranges.map((r) => `${esc(r.date_from)}${r.date_to !== r.date_from ? ' → ' + esc(r.date_to) : ''}`).join(', ')} (${item.preview ? item.preview.days : 0}d)</td>
+                    <td style="font-size:11px">${esc(item.hire_rate_mode)}</td>
+                    <td class="num">${money(item.preview ? item.preview.fuel_cost_rs : 0)}</td>
+                    <td class="num">${money(item.preview ? item.preview.hire_cost_rs : 0)}</td>
+                    <td class="num"><b>${money(item.preview ? item.preview.total_cost_rs : 0)}</b></td>
+                    <td><button type="button" class="sm wov-qdel" data-idx="${idx}" title="Remove from queue">✕</button></td>
+                  </tr>`).join('')}
+                <tr style="background:#f8fafc;font-weight:700">
+                  <td colspan="4" style="text-align:right">Batch Total (${pendingQueue.length} vehicles)</td>
+                  <td class="num">${money(sumFuel)}</td>
+                  <td class="num">${money(sumHire)}</td>
+                  <td class="num">${money(sumTot)}</td>
+                  <td></td>
+                </tr>
+              </tbody>
+            </table></div>
+          </div>`;
+        qsa('.wov-qdel', bw).forEach((b) => {
+          b.onclick = () => { pendingQueue.splice(Number(b.dataset.idx), 1); renderBatchQueue(); };
+        });
+        qs('#wov-batch-clear', bw).onclick = () => { pendingQueue = []; renderBatchQueue(); };
+        qs('#wov-batch-save', bw).onclick = async () => {
+          const remaining = [];
+          let okCount = 0;
+          let savedSum = 0;
+          for (const item of pendingQueue) {
+            try {
+              await api(`/reports/workshop-overhead-vehicles/stays?workshop_id=${encodeURIComponent(activeWsId)}`, {
+                method: 'POST',
+                body: {
+                  workshop_id: activeWsId,
+                  asset_id: item.asset.id,
+                  ranges: item.ranges,
+                  hire_rate_mode: item.hire_rate_mode,
+                  manual_fuel_rs: item.manual_fuel_rs,
+                  manual_hire_rs: item.manual_hire_rs,
+                  remarks: item.remarks,
+                },
+              });
+              okCount++;
+              savedSum += item.preview ? item.preview.total_cost_rs : 0;
+            } catch (e) {
+              toast(`${item.asset.registration || item.asset.code}: ${e.message}`, 'err');
+              remaining.push(item);
+            }
+          }
+          pendingQueue = remaining;
+          if (okCount > 0) {
+            changed = true;
+            lastSavedMsg = `Saved ${okCount} temp vehicle(s) (${money(savedSum)}) to Sheet 10 (Other Cost)!`;
+            toast(`Saved ${okCount} vehicle(s) to report`);
+            load();
+          } else {
+            renderBatchQueue();
+          }
+        };
+      };
+      renderBatchQueue();
+
+      const runPreview = async () => {
+        const prevEl = qs('#wov-s-prev', wrap);
+        if (!prevEl) return;
+        const ranges = getActiveRanges();
+        if (!selectedAsset || !ranges.length) {
+          lastPreview = null;
+          prevEl.innerHTML = '<span>Select a vehicle and day range above to preview live Fuel + Hire cost and save…</span>';
+          return;
+        }
+        prevEl.innerHTML = '<span>Calculating live Fuel + Hire cost…</span>';
+        try {
+          const p = await api('/reports/workshop-overhead-vehicles/preview-cost', {
+            method: 'POST',
+            body: {
+              asset_id: selectedAsset.id,
+              ranges,
+              hire_rate_mode: qs('#wov-s-mode', wrap).value,
+              manual_fuel_rs: qs('#wov-s-mfuel', wrap).value === '' ? null : qs('#wov-s-mfuel', wrap).value,
+              manual_hire_rs: qs('#wov-s-mhire', wrap).value === '' ? null : qs('#wov-s-mhire', wrap).value,
+            },
+          });
+          lastPreview = p;
+          prevEl.innerHTML = `
+            <div style="color:#111;flex:1;min-width:260px">
+              <b>Preview (${esc(p.reg_no)} · ${p.days}d${p.range_count > 1 ? ` across ${p.range_count} ranges` : ''}):</b>
+              Fuel <b>${money(p.fuel_cost_rs)}</b> (${p.litres}L, ${p.fuel_issue_count} issues) +
+              Hire <b>${money(p.hire_cost_rs)}</b> (${p.min_applied ? '<span class="badge amber">MIN</span> ' : ''}${esc(p.hire_basis_detail)}) =
+              <b style="color:#1e40af;font-size:13px">${money(p.total_cost_rs)}</b>
+            </div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
+              ${editingStayId ? '' : '<button type="button" class="sm" id="wov-prev-queue" title="Queue this vehicle so you can add 2, 3, or more vehicles and save all together">+ Add to Batch List</button>'}
+              <button type="button" class="sm" id="wov-prev-save" style="background:#16a34a;color:#fff;border-color:#16a34a;font-weight:700">${editingStayId ? '💾 Update Stay Cost' : '✔ Add This Cost to Report'}</button>
+            </div>`;
+          if (qs('#wov-prev-save', prevEl)) qs('#wov-prev-save', prevEl).onclick = saveCurrentStay;
+          if (qs('#wov-prev-queue', prevEl)) {
+            qs('#wov-prev-queue', prevEl).onclick = () => {
+              if (!selectedAsset || !lastPreview) return;
+              const curRanges = getActiveRanges();
+              if (!curRanges.length) return toast('Pick at least one valid day range', 'err');
+              pendingQueue.push({
+                asset: selectedAsset,
+                ranges: curRanges,
+                hire_rate_mode: qs('#wov-s-mode', wrap).value,
+                manual_fuel_rs: qs('#wov-s-mfuel', wrap).value === '' ? null : qs('#wov-s-mfuel', wrap).value,
+                manual_hire_rs: qs('#wov-s-mhire', wrap).value === '' ? null : qs('#wov-s-mhire', wrap).value,
+                remarks: qs('#wov-s-rem', wrap).value.trim() || null,
+                preview: lastPreview,
+              });
+              toast(`Added ${selectedAsset.registration || selectedAsset.code} to batch (${pendingQueue.length} queued)`);
+              // Reset picker so user can immediately choose vehicle #2, #3, etc.
+              selectedAsset = null;
+              lastPreview = null;
+              qs('#wov-veh-chip', wrap).style.display = 'none';
+              qs('#wov-veh-search-box', wrap).style.display = 'block';
+              if (qs('#wov-s-search', wrap)) { qs('#wov-s-search', wrap).value = ''; qs('#wov-s-search', wrap).focus(); }
+              if (qs('#wov-s-mfuel', wrap)) qs('#wov-s-mfuel', wrap).value = '';
+              if (qs('#wov-s-mhire', wrap)) qs('#wov-s-mhire', wrap).value = '';
+              if (qs('#wov-s-rem', wrap)) qs('#wov-s-rem', wrap).value = '';
+              renderBatchQueue();
+              runPreview();
+            };
+          }
+        } catch (e) {
+          lastPreview = null;
+          prevEl.innerHTML = `<span style="color:#b91c1c">${esc(e.message)}</span>`;
+        }
+      };
+
+      const sInp = qs('#wov-s-search', wrap);
+      const sDd = qs('#wov-s-dd', wrap);
+      const renderDropdown = (q) => {
+        if (!sDd) return;
+        const term = String(q || '').trim().toUpperCase();
+        const matches = catalog.filter((a) => !term || assetLabel(a).toUpperCase().includes(term)).slice(0, 40);
+        if (!matches.length) {
+          sDd.innerHTML = '<div class="muted" style="padding:8px 10px;font-size:12px">No matching vehicles found.</div>';
+        } else {
+          sDd.innerHTML = matches.map((a) => `
+            <div class="wov-dd-item" data-id="${a.id}" style="padding:6px 10px;cursor:pointer;border-bottom:1px solid #f1f5f9;display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:12px">
+              <div><b>${esc(a.registration || a.code || '#' + a.id)}</b>${a.code && a.registration && a.code !== a.registration ? ` <span class="muted">(${esc(a.code)})</span>` : ''} <span class="muted">${esc([a.brand, a.type].filter(Boolean).join(' '))}</span>${fixedIds.has(Number(a.id)) ? ' <span class="badge amber">Fixed</span>' : ''}</div>
+              <div class="muted" style="font-size:11px;white-space:nowrap">${esc(rateTag(a))}</div>
+            </div>`).join('');
+          qsa('.wov-dd-item', sDd).forEach((item) => {
+            item.onmouseenter = () => { item.style.background = '#eff6ff'; };
+            item.onmouseleave = () => { item.style.background = ''; };
+            item.onclick = () => {
+              selectedAsset = catalogById.get(Number(item.dataset.id)) || null;
+              sDd.style.display = 'none';
+              if (selectedAsset) {
+                qs('#wov-veh-chip-lbl', wrap).textContent = assetLabel(selectedAsset);
+                qs('#wov-veh-chip-rate', wrap).textContent = rateTag(selectedAsset);
+                qs('#wov-veh-chip', wrap).style.display = 'flex';
+                qs('#wov-veh-search-box', wrap).style.display = 'none';
+                runPreview();
+              }
+            };
+          });
+        }
+        sDd.style.display = 'block';
+      };
+      if (sInp && sDd) {
+        sInp.onfocus = () => renderDropdown(sInp.value);
+        sInp.oninput = () => renderDropdown(sInp.value);
+        body.addEventListener('click', (ev) => {
+          if (!ev.target.closest('#wov-veh-search-box')) sDd.style.display = 'none';
+        });
+      }
+      if (qs('#wov-veh-clear', wrap)) {
+        qs('#wov-veh-clear', wrap).onclick = () => {
+          selectedAsset = null;
+          qs('#wov-veh-chip', wrap).style.display = 'none';
+          qs('#wov-veh-search-box', wrap).style.display = 'block';
+          if (sInp) { sInp.value = ''; sInp.focus(); renderDropdown(''); }
+          runPreview();
+        };
+      }
+
+      if (qs('#wov-mode-range', wrap)) {
+        qs('#wov-mode-range', wrap).onclick = () => {
+          pickMode = 'range';
+          qs('#wov-mode-range', wrap).classList.add('primary');
+          qs('#wov-mode-cal', wrap).classList.remove('primary');
+          qs('#wov-panel-range', wrap).style.display = 'block';
+          qs('#wov-panel-cal', wrap).style.display = 'none';
+          runPreview();
+        };
+      }
+      if (qs('#wov-mode-cal', wrap)) {
+        qs('#wov-mode-cal', wrap).onclick = () => {
+          if (editingStayId) return;
+          pickMode = 'calendar';
+          qs('#wov-mode-cal', wrap).classList.add('primary');
+          qs('#wov-mode-range', wrap).classList.remove('primary');
+          qs('#wov-panel-cal', wrap).style.display = 'block';
+          qs('#wov-panel-range', wrap).style.display = 'none';
+          paintCalSummary();
+          runPreview();
+        };
+      }
+
+      qsa('.wov-preset', wrap).forEach((btn) => {
+        btn.onclick = () => {
+          const fromEl = qs('#wov-s-from', wrap), toEl = qs('#wov-s-to', wrap);
+          if (!fromEl || !toEl) return;
+          if (btn.dataset.days === 'full') {
+            fromEl.value = dayStr(1);
+            toEl.value = dayStr(lastDay);
+          } else {
+            const n = Number(btn.dataset.days) || 1;
+            const base = fromEl.value ? new Date(fromEl.value + 'T00:00:00Z') : new Date(`${ym}-01T00:00:00Z`);
+            const end = new Date(base.getTime() + (n - 1) * 86400000);
+            const endStr = end.toISOString().slice(0, 10);
+            fromEl.value = base.toISOString().slice(0, 10);
+            toEl.value = endStr > dayStr(lastDay) ? dayStr(lastDay) : endStr;
+          }
+          runPreview();
+        };
+      });
+
+      const paintCalButtons = () => {
+        qsa('.wov-cal-day', wrap).forEach((b) => {
+          const on = selectedDays.has(Number(b.dataset.day));
+          b.style.borderColor = on ? '#2563eb' : '#cbd5e1';
+          b.style.background = on ? '#2563eb' : '#fff';
+          b.style.color = on ? '#fff' : '#1e293b';
+          b.style.fontWeight = on ? '700' : '500';
+        });
+        paintCalSummary();
+      };
+      qsa('.wov-cal-day', wrap).forEach((b) => {
+        b.onclick = (ev) => {
+          const day = Number(b.dataset.day);
+          if (ev.shiftKey && lastClickedDay != null) {
+            const lo = Math.min(lastClickedDay, day), hi = Math.max(lastClickedDay, day);
+            for (let k = lo; k <= hi; k++) selectedDays.add(k);
+          } else {
+            if (selectedDays.has(day)) selectedDays.delete(day);
+            else selectedDays.add(day);
+          }
+          lastClickedDay = day;
+          paintCalButtons();
+          runPreview();
+        };
+      });
+      if (qs('#wov-cal-clear', wrap)) qs('#wov-cal-clear', wrap).onclick = () => { selectedDays.clear(); lastClickedDay = null; paintCalButtons(); runPreview(); };
+      if (qs('#wov-cal-full', wrap)) qs('#wov-cal-full', wrap).onclick = () => { for (let k = 1; k <= lastDay; k++) selectedDays.add(k); paintCalButtons(); runPreview(); };
+      if (qs('#wov-cal-weekdays', wrap)) qs('#wov-cal-weekdays', wrap).onclick = () => {
+        selectedDays.clear();
+        for (let k = 1; k <= lastDay; k++) {
+          const dow = new Date(year, month - 1, k).getDay();
+          if (dow !== 0 && dow !== 6) selectedDays.add(k);
+        }
+        paintCalButtons(); runPreview();
+      };
+
+      ['#wov-s-from', '#wov-s-to', '#wov-s-mode', '#wov-s-mfuel', '#wov-s-mhire'].forEach((id) => {
+        const el = qs(id, wrap);
+        if (el) el.onchange = runPreview;
+      });
+      if (qs('#wov-s-from', wrap) && qs('#wov-s-to', wrap)) {
+        qs('#wov-s-from', wrap).addEventListener('change', () => {
+          if (qs('#wov-s-to', wrap).value < qs('#wov-s-from', wrap).value) {
+            qs('#wov-s-to', wrap).value = qs('#wov-s-from', wrap).value;
+          }
+          runPreview();
+        });
+      }
+
+      qsa('.wov-sedit', wrap).forEach((btn) => {
+        btn.onclick = () => {
+          const st = (d.stays || []).find((x) => Number(x.id) === Number(btn.dataset.id));
+          if (!st) return;
+          editingStayId = st.id;
+          pickMode = 'range';
+          selectedAsset = catalogById.get(Number(st.asset_id)) || { id: st.asset_id, registration: st.reg_no, code: st.code, brand: st.brand, type: st.type };
+          load().then(() => {
+            if (qs('#wov-s-from', wrap)) qs('#wov-s-from', wrap).value = st.date_from;
+            if (qs('#wov-s-to', wrap)) qs('#wov-s-to', wrap).value = st.date_to;
+            if (qs('#wov-s-mode', wrap)) qs('#wov-s-mode', wrap).value = st.hire_rate_mode || 'DAILY_DRY';
+            if (qs('#wov-s-mfuel', wrap)) qs('#wov-s-mfuel', wrap).value = st.manual_fuel_rs != null ? st.manual_fuel_rs : '';
+            if (qs('#wov-s-mhire', wrap)) qs('#wov-s-mhire', wrap).value = st.manual_hire_rs != null ? st.manual_hire_rs : '';
+            if (qs('#wov-s-rem', wrap)) qs('#wov-s-rem', wrap).value = st.remarks || '';
+            runPreview();
+          });
+        };
+      });
+      if (qs('#wov-cancel-edit', wrap)) {
+        qs('#wov-cancel-edit', wrap).onclick = () => {
+          editingStayId = null;
+          selectedAsset = null;
+          load();
+        };
+      }
+
+      if (qs('#wov-s-add', wrap)) {
+        qs('#wov-s-add', wrap).onclick = saveCurrentStay;
+      }
+
+      qsa('.wov-sdel', wrap).forEach((btn) => {
+        btn.onclick = async () => {
+          if (!confirm('Remove this temp vehicle stay?')) return;
+          try {
+            await api(`/reports/workshop-overhead-vehicles/stays/${btn.dataset.id}`, { method: 'DELETE' });
+            if (editingStayId === Number(btn.dataset.id)) editingStayId = null;
+            changed = true; toast('Removed stay'); load();
+          } catch (e) { toast(e.message, 'err'); }
+        };
+      });
+
+      qs('#wov-close', wrap).onclick = () => {
+        bg.remove();
+        if (changed && onSaved) onSaved();
+      };
+      if (selectedAsset) runPreview();
+    };
+    load();
+  });
+}
+
 async function openMonthlyInputs(year, month, onSaved) {
   let data;
   try { data = await api(`/reports/monthly-inputs?year=${year}&month=${month}${repWsQ()}`); }
@@ -21285,6 +21986,7 @@ routes.reports = async (c) => {
         <div><label>Year</label><select id="mcr-year"></select></div>
         <div><label>Month</label><select id="mcr-month"></select></div>
         ${canEdit('reports') || canDo('reports.monthly_cost.edit') ? '<button class="sm" id="mcr-edit">✎ Edit monthly inputs</button>' : ''}
+        <button class="sm" id="mcr-ws-veh" title="Manage Fixed Workshop Vehicles (LO-9810, FL-03, 28-4314) & Date-Range Rotating Vehicles">🚗 Workshop Vehicles</button>
         <button class="sm secondary" id="mcr-reconcile" title="Reconcile Closed, Pending, Other Labour and Spares Supply with live daily work tally">⚖️ Repair Sections Reconciler</button>
         <a class="btn sm" id="mcr-rd" href="#" target="_blank">🖨 Repair Detail</a>
         <a class="btn primary sm" id="mcr-dl" href="#">⬇ Download Excel</a>
@@ -21791,7 +22493,7 @@ routes.reports = async (c) => {
       line('7. General Items', p.general.count, p.general.total),
       line('8. Fuel & Rental Cost', p.fuel.count, p.fuel.total, p.fuel.count === 0),
       line('9. Salaries Cost (Staff & Mechanics)', p.salary.count + ' staff', p.salary.staff_total + p.salary.mechanic_total, p.salary.count === 0),
-      line('10. Other Cost (Overheads)', p.other.count, p.other.total, p.other.count === 0),
+      `<tr><td><a href="#" data-nolink id="mcr-row-wsveh" style="font-weight:600;color:inherit;text-decoration:underline" title="Manage Fixed & Date-Range Workshop Vehicles">10. Other Cost (Overheads)</a> <button class="sm" style="padding:1px 6px;margin-left:6px;font-size:11px" data-click-target="mcr-ws-veh">🚗 Vehicles (${p.other.vehicle_fixed_count || 0} Fixed + ${p.other.vehicle_stays_count || 0} Temp)</button>${(p.other.vehicle_total > 0) ? `<div class="muted" style="font-size:11px">Manual: ${money(p.other.manual_total || 0)} · Vehicles Fuel: ${money(p.other.vehicle_fuel_total || 0)} · Vehicles Hire: ${money(p.other.vehicle_hire_total || 0)}</div>` : ''}</td><td class="num">${p.other.count}</td><td class="num">${money(p.other.total)}</td><td>${(p.other.overlap_warnings && p.other.overlap_warnings.length) ? `<span class="badge amber" title="Also in Sheet 8: ${esc(p.other.overlap_warnings.map((w) => w.vehicle).join(', '))}">⚠ Sheet 8 overlap</span>` : (p.other.count === 0 ? '<span class="badge amber">enter inputs</span>' : '')}</td></tr>`,
       line('11. Total cost (Consolidated)', 'Summary', p.total_cost ? p.total_cost.grand_total : p.grand_total),
       line('12. Material Summary (Consolidated materials)', 'Summary', p.material_summary ? p.material_summary.total_material : 0),
       line('13. Cost Comparison (Make-or-buy pricing)', 'Summary', p.cost_comparison ? p.cost_comparison.saving : 0),
@@ -21804,9 +22506,11 @@ routes.reports = async (c) => {
       rows) +
       `<p class="muted" style="font-size:12px;margin:6px 0 0">Repair, Service &amp; mechanic labour hours are pulled live from transactions. Tyre &amp; Battery come from the <a href="#/tyrebattery">Tyre &amp; Battery</a> ledger. Fuel, Overhead &amp; Staff salaries come from <b>Edit monthly inputs</b>.</p>`;
     if (qs('#mcr-row-repsec', c)) qs('#mcr-row-repsec', c).onclick = () => openRepairSectionsReconciler(+mcrYear.value, +mcrMonth.value, loadMcr);
+    if (qs('#mcr-row-wsveh', c)) qs('#mcr-row-wsveh', c).onclick = (ev) => { ev.preventDefault(); openWorkshopOverheadVehicles(+mcrYear.value, +mcrMonth.value, loadMcr); };
   };
   mcrYear.onchange = loadMcr; mcrMonth.onchange = loadMcr;
   if (qs('#mcr-edit', c)) qs('#mcr-edit', c).onclick = () => openMonthlyInputs(+mcrYear.value, +mcrMonth.value, loadMcr);
+  if (qs('#mcr-ws-veh', c)) qs('#mcr-ws-veh', c).onclick = () => openWorkshopOverheadVehicles(+mcrYear.value, +mcrMonth.value, loadMcr);
   qs('#mcr-reconcile', c).onclick = () => openRepairSectionsReconciler(+mcrYear.value, +mcrMonth.value, loadMcr);
   loadMcr();
 
