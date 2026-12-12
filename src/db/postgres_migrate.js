@@ -167,6 +167,15 @@ async function migratePostgres(adapter = createAdapter()) {
       }
       await tx.query('INSERT INTO public.schema_migrations (version) VALUES (?)', ['phase3b4a-fuel-void-actor']);
     }
+    if (!await tx.get('SELECT version FROM public.schema_migrations WHERE version = ?', ['phase3b4c-audit-entity-id-and-service-void-actor'])) {
+      // audit_log.entity_id stores string IDs (e.g. fuel_requests/fuel_issues) alongside integer IDs.
+      // service_jobs.voided_by stores the actor user_id, not a boolean.
+      await tx.query('ALTER TABLE core.audit_log ALTER COLUMN entity_id TYPE TEXT USING entity_id::TEXT');
+      for (const schema of ['cw', 'mtr']) {
+        await tx.query(`ALTER TABLE ${schema}.service_jobs ALTER COLUMN voided_by TYPE BIGINT USING NULL::BIGINT`);
+      }
+      await tx.query('INSERT INTO public.schema_migrations (version) VALUES (?)', ['phase3b4c-audit-entity-id-and-service-void-actor']);
+    }
   });
   return { statements: statements.length, version, client: adapter.client };
 }
