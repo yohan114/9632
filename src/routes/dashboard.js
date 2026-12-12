@@ -8,6 +8,8 @@
 
 const express = require('express');
 const { get, all } = require('../db');
+const { clientName } = require('../db/adapter');
+const dashboardPg = require('../db/repos/dashboardPostgres');
 const { requireAuth } = require('../lib/auth');
 const { asyncHandler } = require('../lib/http');
 
@@ -384,7 +386,8 @@ function mechanicsPulse(user, ws) {
 }
 
 // ---- overview -------------------------------------------------------------
-router.get('/overview', asyncHandler((req, res) => {
+router.get('/overview', asyncHandler(async (req, res) => {
+  if (clientName === 'postgres') return res.json(await dashboardPg.getDashboardOverview(req.user));
   const ws = scope.reach(req.user);   // Step 2b: null = every workshop
   const canReports = permissions.reaches(req.user, 'reports') || hasCap(req.user, 'reports.financial');
   const canJobs = permissions.reaches(req.user, 'jobs') || permissions.reaches(req.user, 'jobrequests');
@@ -453,7 +456,8 @@ function unsignedFor(wsList) {
 }
 
 // ---- workflow-monitor (process roads, process-wise approvals, on-hold watchboard) ----
-router.get('/workflow-monitor', asyncHandler((req, res) => {
+router.get('/workflow-monitor', asyncHandler(async (req, res) => {
+  if (clientName === 'postgres') return res.json(await dashboardPg.getWorkflowMonitor(req.user));
   const user = req.user;
   const may = (cap) => hasCap(user, cap);
   const canMod = (m) => permissions.reaches(user, m);
@@ -908,7 +912,8 @@ router.get('/workflow-monitor', asyncHandler((req, res) => {
  * Phase 6 Site Stores & Warehouse Controls Dashboard
  * Scoped strictly to the active physical store location from user context.
  */
-router.get('/stores-controls', asyncHandler((req, res) => {
+router.get('/stores-controls', asyncHandler(async (req, res) => {
+  if (clientName === 'postgres') return res.json(await dashboardPg.getStoresControls(req.user));
   const user = req.user;
   const isMainStore = context.isMainStoreUser(user);
   const storeScope = context.storeScopeFor(user);
@@ -1047,7 +1052,8 @@ router.get('/stores-controls', asyncHandler((req, res) => {
   });
 }));
 
-router.get('/live-stats', asyncHandler((req, res) => {
+router.get('/live-stats', asyncHandler(async (req, res) => {
+  if (clientName === 'postgres') return res.json(await dashboardPg.getLiveStats(req.user));
   const ws = scope.reach(req.user);   // Step 2b: as the overview
   const projId = (req.user && !req.user.isAllSitesMode) ? req.user.activeProjectId : null;
   const canReports = permissions.reaches(req.user, 'reports') || hasCap(req.user, 'reports.financial');

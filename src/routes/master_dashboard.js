@@ -12,6 +12,8 @@ const path = require('path');
 const router = express.Router();
 
 const { get, all } = require('../db');
+const { clientName } = require('../db/adapter');
+const dashboardPg = require('../db/repos/dashboardPostgres');
 const { requireAuth, requireCap } = require('../lib/auth');
 const { asyncHandler, toInt } = require('../lib/http');
 const { sendXlsx } = require('../lib/export');
@@ -21,6 +23,7 @@ const backup = require('../lib/backup');
 const config = require('../config');
 
 router.get('/summary', requireAuth, requireCap('master_dashboard.view'), asyncHandler(async (req, res) => {
+  if (clientName === 'postgres') return res.json(await dashboardPg.getMasterSummary(req.user));
   const today = new Date().toISOString().slice(0, 10);
   const monthStart = today.slice(0, 7) + '-01';
   const y = new Date().getFullYear();

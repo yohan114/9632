@@ -8,8 +8,11 @@ const cookieParser = require('cookie-parser');
 const { Server } = require('socket.io');
 
 const config = require('./config');
-const { migrate, get, multidb } = require('./db');
-const { authenticateAsync, enforcePasswordChange, enforceMfaSetup, requireAuth, hasCap, rolesForUser, liveSession, COOKIE } = require('./lib/auth');
+const { migrate, multidb } = require('./db');
+const { coreDb, workshopDb } = require('./db/runtime');
+const authRepo = require('./db/repos/authRepo');
+const { liveSessionAsync } = require('./middleware/asyncAuth');
+const { authenticateAsync, enforcePasswordChange, enforceMfaSetup, requireAuth, hasCap, COOKIE } = require('./lib/auth');
 const { requireModule } = require('./lib/permissions');
 const { errorHandler, asyncHandler } = require('./lib/http');
 const { startScheduler } = require('./lib/backup');
@@ -144,10 +147,10 @@ app.get('/uploads/*', requireAuth, asyncHandler(async (req, res) => {
     const parts = normalized.split('/');
     const assetId = Number(parts[1]);
     if (assetId && user && !user.isAllSitesMode && user.activeProjectId) {
-      const asset = get('SELECT current_project_id, home_project_id FROM assets WHERE id = ?', assetId);
+      const asset = await coreDb().get('SELECT current_project_id, home_project_id FROM core.assets WHERE id = ?', [assetId]);
       if (asset) {
-        const isCurrent = asset.current_project_id === user.activeProjectId;
-        const isHome = asset.home_project_id === user.activeProjectId;
+        const isCurrent = Number(asset.current_project_id) === Number(user.activeProjectId);
+        const isHome = Number(asset.home_project_id) === Number(user.activeProjectId);
         if (!isCurrent && !isHome) {
           return res.status(403).json({ error: 'Forbidden: Document belongs to a vehicle outside your project site' });
         }
@@ -174,8 +177,9 @@ app.get('/uploads/*', requireAuth, asyncHandler(async (req, res) => {
     const jobMatch = normalized.match(/^inspections\/job_(\d+)\//);
     if (jobMatch) {
       const jobId = Number(jobMatch[1]);
-      const jobRow = get('SELECT workshop_id FROM job_cards WHERE id = ?', jobId);
-      if (jobRow && !require('./lib/scope').mayRead(user, jobRow.workshop_id, 'job')) {
+      const wsDb = await workshopDb(user);
+      const jobRow = await wsDb.get(`SELECT workshop_id FROM ${wsDb.table('job_cards')} WHERE id = ?`, [jobId]);
+      if (jobRow && !require('./lib/scope').mayRead(user, Number(jobRow.workshop_id), 'job')) {
         return res.status(403).json({ error: 'Forbidden: Inspection photo belongs to a job card outside your workshop' });
       }
     }
@@ -644,39 +648,52 @@ function sessionTokenFromCookies(header) {
   return null;
 }
 
-io.use((socket, next) => {
-  const token = sessionTokenFromCookies(socket.handshake.headers.cookie);
-  // The message matters: the browser client reads it to tell "not signed in" (stop retrying, wait
-  // for a login) apart from "server is down" (keep retrying). Without that distinction the login
-  // page reconnects once a second forever and toasts about it.
-  if (!token) return next(new Error('unauthorized'));
-  if (!socketAllowed(token)) return next(new Error('unauthorized'));
-  const { sess } = liveSession(token);
-  socket.data.user = { id: sess.user_id, username: sess.username };
-  socket.data.token = token;
-  return next();
+io.use(async (socket, next) => {
+  try {
+    const token = sessionTokenFromCookies(socket.handshake.headers.cookie);
+    // The message matters: the browser client reads it to tell "not signed in" (stop retrying, wait
+    // for a login) apart from "server is down" (keep retrying). Without that distinction the login
+    // page reconnects once a second forever and toasts about it.
+    if (!token) return next(new Error('unauthorized'));
+    const sess = await socketAllowed(token);
+    if (!sess) return next(new Error('unauthorized'));
+    socket.data.user = { id: sess.user_id, username: sess.username };
+    socket.data.token = token;
+    return next();
+  } catch (err) {
+    return next(err instanceof Error ? err : new Error('unauthorized'));
+  }
 });
 
 // The live feed carries the same data as the API, so it follows the same session rules: expired,
 // idle, revoked, or a second factor not passed — and someone who still has to enrol gets no feed.
-function socketAllowed(token) {
-  const { sess } = liveSession(token);
-  if (!sess) return false;
-  if (!sess.mfa_enabled && require('./lib/mfa').requiredByRoles(rolesForUser(sess.user_id))) return false;
-  return true;
+async function socketAllowed(token) {
+  const { sess } = await liveSessionAsync(token);
+  if (!sess) return null;
+  if (!sess.mfa_enabled) {
+    const roles = await authRepo.rolesForUser(sess.user_id);
+    if (await authRepo.requiredByRoles(roles)) return null;
+  }
+  return sess;
 }
 
 // A socket is checked when it connects — and that used to be the only time. Signing someone out,
 // resetting their password or deactivating them left their open socket receiving every live update
 // until they happened to reconnect. So every connected socket is re-checked: at once when sessions
 // change, and every minute (which also catches sessions that simply ran out).
-function sweepSockets() {
+async function sweepSockets() {
   for (const [, socket] of io.of('/').sockets) {
-    if (!socket.data || !socket.data.token || !socketAllowed(socket.data.token)) socket.disconnect(true);
+    try {
+      if (!socket.data || !socket.data.token || !(await socketAllowed(socket.data.token))) {
+        socket.disconnect(true);
+      }
+    } catch {
+      socket.disconnect(true);
+    }
   }
 }
-emitter.on('sessions_changed', () => setImmediate(sweepSockets));
-setInterval(sweepSockets, 60 * 1000).unref();
+emitter.on('sessions_changed', () => setImmediate(() => { sweepSockets().catch(() => {}); }));
+setInterval(() => { sweepSockets().catch(() => {}); }, 60 * 1000).unref();
 
 const LIVE_EVENTS = ['stock_updated', 'oil_updated', 'filter_updated', 'job_updated', 'request_updated', 'fuel_request_updated', 'fuel_issue_updated', 'fuel_tank_transfer_updated', 'hydraulic_updated', 'hydraulic_labour_bill_updated', 'dashboard_refresh', 'data_changed', 'maintenance_alert'];
 for (const event of LIVE_EVENTS) {

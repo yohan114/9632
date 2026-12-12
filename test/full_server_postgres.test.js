@@ -78,9 +78,36 @@ test('Full Express server boots and serves all core modules on PostgreSQL 16', {
   assert.ok(setCookie, 'login must set session cookie');
   const cookieHeader = setCookie.split(';')[0];
 
+  // Verify Socket.IO polling auth (unauthenticated refused + authenticated succeeds without crashing)
+  async function connectSocket(cookie) {
+    const headers = cookie ? { cookie } : {};
+    const q = `${baseUrl}/socket.io/?EIO=4&transport=polling`;
+    const open = await (await fetch(q, { headers })).text();
+    const sid = (open.match(/"sid"\s*:\s*"([^"]+)"/) || [])[1];
+    assert.ok(sid, `engine.io did not open a transport: ${open.slice(0, 160)}`);
+    await fetch(`${q}&sid=${sid}`, { method: 'POST', headers, body: '40' });
+    return (await fetch(`${q}&sid=${sid}`, { headers })).text();
+  }
+  const socketOpened = (body) => /(^|\x1e)40[{[]/.test(body) || /(^|\x1e)40$/.test(body);
+
+  const anonReply = await connectSocket(null);
+  assert.ok(!socketOpened(anonReply), `anonymous socket should be refused: ${anonReply.slice(0, 200)}`);
+  assert.match(anonReply, /unauthorized/);
+
+  const authReply = await connectSocket(cookieHeader);
+  assert.ok(socketOpened(authReply), `authenticated socket was refused on PostgreSQL: ${authReply.slice(0, 200)}`);
+
   const endpoints = [
     '/app',
+    '/legacy',
     '/api/auth/me',
+    '/api/notifications',
+    '/api/notifications/nav-badges',
+    '/api/dashboard/overview',
+    '/api/dashboard/workflow-monitor',
+    '/api/dashboard/stores-controls',
+    '/api/dashboard/live-stats',
+    '/api/master-dashboard/summary',
     '/api/reports/dashboard',
     '/api/reports/service-due',
     '/api/reports/anomalies',
