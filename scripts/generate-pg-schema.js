@@ -171,6 +171,7 @@ function isBoolean(name, column) {
 function pgType(column) {
   const name = String(column.name).toLowerCase();
   const declared = String(column.type || '').toUpperCase();
+  if (name === 'entity_id') return 'TEXT';
   if (isBoolean(name, column)) return 'BOOLEAN';
   if (declared.includes('INT')) return name.endsWith('_cents') || /(^|_)(cents|cent)$/i.test(name) ? 'BIGINT' : 'BIGINT';
   if (declared.includes('REAL') || declared.includes('FLOA') || declared.includes('DOUB') || declared.includes('NUM')) {
