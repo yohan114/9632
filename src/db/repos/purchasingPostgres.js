@@ -4,13 +4,15 @@ const { coreDb, workshopDb } = require('../runtime');
 const scope = require('../../lib/scope');
 const flow = require('../../lib/purchasing_flow');
 
+const { rethrowIfPgSqlError } = require('./pgErrorGuard');
+
 const num = (v) => (v == null ? 0 : Number(v) || 0);
 
 async function safeGet(db, sql, params = [], fallback = null) {
-  try { return (await db.get(sql, params)) || fallback; } catch { return fallback; }
+  try { return (await db.get(sql, params)) || fallback; } catch (err) { rethrowIfPgSqlError(err); return fallback; }
 }
 async function safeAll(db, sql, params = []) {
-  try { return (await db.all(sql, params)) || []; } catch { return []; }
+  try { return (await db.all(sql, params)) || []; } catch (err) { rethrowIfPgSqlError(err); return []; }
 }
 
 const AT_BUYING_STAGE = `(m.approval_status = 'approved' OR m.purchase_requested_at IS NOT NULL)`;
@@ -28,7 +30,7 @@ async function monitor(user) {
            COALESCE(l.qty_received, 0) AS qty_received, l.qty
       FROM ${s}.mrn_lines l
       JOIN ${s}.mrn m ON m.id = l.mrn_id
-     WHERE ${AT_BUYING_STAGE} AND COALESCE(l.cancelled, FALSE) IS NOT TRUE ${wScope}
+     WHERE ${AT_BUYING_STAGE} AND COALESCE(l.is_cancelled, FALSE) IS NOT TRUE ${wScope}
   `, own.params);
 
   let unassigned = 0, to_buy_ho = 0, to_buy_local = 0, ordered = 0, bought_total = 0, received_full = 0;
@@ -86,7 +88,7 @@ async function lines(user, query = {}) {
   const mine = flow.channelsFor(user);
   const tab = ['to_buy', 'urgent', 'unassigned', 'ordered', 'bought', 'all'].includes(query.tab) ? query.tab : 'to_buy';
   const own = await scope.filterAsync(user, 'm.workshop_id');
-  const conds = [AT_BUYING_STAGE, 'COALESCE(l.cancelled, FALSE) IS NOT TRUE'];
+  const conds = [AT_BUYING_STAGE, 'COALESCE(l.is_cancelled, FALSE) IS NOT TRUE'];
   const params = [];
   if (own.sql) { conds.push(own.sql); params.push(...own.params); }
 
@@ -157,11 +159,11 @@ async function priorityHistory(user, id) {
 
 async function markSeen(user) {
   await coreDb().run(
-    `INSERT INTO core.user_seen_marks (user_id, mark_key, seen_at)
-     VALUES (?, 'purchasing', CURRENT_TIMESTAMP)
-     ON CONFLICT (user_id, mark_key) DO UPDATE SET seen_at = CURRENT_TIMESTAMP`,
+    `INSERT INTO core.user_seen_marks (user_id, "key", seen_at)
+     VALUES (?, 'purchasing', CURRENT_TIMESTAMP::text)
+     ON CONFLICT (user_id, "key") DO UPDATE SET seen_at = CURRENT_TIMESTAMP::text`,
     [user.id]
-  ).catch(() => {});
+  );
   return { ok: true };
 }
 

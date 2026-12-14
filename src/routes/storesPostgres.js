@@ -7,6 +7,8 @@ const { requireAuth, requireCap, hasCap } = require('../lib/auth');
 const { isAdmin } = require('../lib/access_rules');
 const jobstate = require('../lib/jobstate');
 const emitter = require('../lib/emitter');
+const scope = require('../lib/scope');
+const { diffDays, classifyDelayBand } = require('../lib/request_delay_report');
 const {
   fail, clean, day, marks, idOf, storeScope, location, workshopStore, legacyStore, workshopId,
   category, itemById, assetId, signer, noSelf, mrnSeal, approvalLimit, identity, balance, move, checkStock,
@@ -151,7 +153,298 @@ async function list(repo, req, access, type, column, order = 'id DESC') {
 }
 
 const mrnLines = (repo, id) => repo.all('SELECT * FROM mrn_lines WHERE mrn_id = ? ORDER BY id', id);
+
+// ---- Stores Flow & Monitor (PG parity for /api/stores/flow & /api/stores/flow/monitor) ----
+const FLOW_KINDS = ['general', 'oil', 'filter', 'tyre', 'battery'];
+const FLOW_KIND_SQL = `CASE
+  WHEN m.tb_kind IN ('tyre','battery') THEN m.tb_kind
+  WHEN LOWER(COALESCE(ml.category,'')) LIKE '%filter%' THEN 'filter'
+  WHEN LOWER(COALESCE(ml.category,'')) LIKE '%batter%' THEN 'battery'
+  WHEN LOWER(COALESCE(ml.category,'')) LIKE '%tyre%' OR LOWER(COALESCE(ml.category,'')) LIKE '%tire%' THEN 'tyre'
+  WHEN LOWER(COALESCE(ml.category,'')) LIKE '%lubric%' OR LOWER(COALESCE(ml.category,'')) LIKE '%oil%' THEN 'oil'
+  ELSE 'general' END`;
+const FLOW_ISSUED_SQL = `ROUND(CAST(
+    COALESCE((SELECT SUM(i.qty) FROM issues i JOIN grn g ON g.id = i.grn_id WHERE g.mrn_line_id = ml.id), 0)
+  - COALESCE((SELECT SUM(r.qty) FROM issue_returns r JOIN issues i ON i.id = r.issue_id JOIN grn g ON g.id = i.grn_id
+               WHERE g.mrn_line_id = ml.id), 0)
+  + COALESCE((SELECT SUM(t.qty) FROM tyre_battery_issues t WHERE t.mrn_line_id = ml.id), 0) AS numeric), 2)`;
+const FLOW_LINE_SQL = `
+  SELECT ml.id, ml.mrn_id, m.mrn_no, m.req_date, m.required_date, m.requested_by, m.approval_status,
+         m.status AS mrn_status, m.request_type, m.workshop_id,
+         w.code AS workshop_code, w.name AS workshop_name,
+         ml.description, ml.category, ml.unit, ml.qty,
+         ROUND(CAST(COALESCE(ml.qty_received, 0) AS numeric), 2) AS received,
+         COALESCE(ml.purchase_source, m.purchase_source) AS source,
+         ml.purchased_at, ml.supplier AS bought_from,
+         ml.buying_priority, ml.priority_note, ml.priority_updated_at, ml.priority_updated_by,
+         a.id AS asset_id, a.code AS asset_code, a.registration AS asset_reg,
+         j.id AS job_id, j.job_no,
+         ${FLOW_KIND_SQL} AS kind,
+         CASE WHEN TRIM(COALESCE(m.requested_by, '')) <> '' THEN 1 ELSE 0 END AS inflow,
+         (SELECT COUNT(*)::int FROM grn g WHERE g.mrn_line_id = ml.id AND g.unit_price IS NULL) AS unpriced,
+         (SELECT MIN(g.id) FROM grn g WHERE g.mrn_line_id = ml.id AND g.unit_price IS NULL) AS unpriced_grn_id,
+         (SELECT MIN(g.id) FROM grn g WHERE g.mrn_line_id = ml.id
+            AND g.qty > COALESCE((SELECT SUM(i.qty) FROM issues i WHERE i.grn_id = g.id), 0)
+                      - COALESCE((SELECT SUM(r.qty) FROM issue_returns r JOIN issues i ON i.id = r.issue_id WHERE i.grn_id = g.id), 0)) AS shelf_grn_id,
+         ${FLOW_ISSUED_SQL} AS issued,
+         (SELECT ROUND(CAST(COALESCE(SUM(g.qty * g.unit_price), 0) AS numeric), 2) FROM grn g WHERE g.mrn_line_id = ml.id AND g.unit_price IS NOT NULL) AS value,
+         m.approved_at,
+         (SELECT MIN(COALESCE(g.delivery_date, g.grn_date)) FROM grn g WHERE g.mrn_line_id = ml.id AND COALESCE(g.qty, 0) > 0) AS first_received,
+         (SELECT MAX(COALESCE(g.delivery_date, g.grn_date)) FROM grn g WHERE g.mrn_line_id = ml.id AND COALESCE(g.qty, 0) > 0) AS last_received
+    FROM mrn_lines ml
+    JOIN mrn m ON m.id = ml.mrn_id
+    LEFT JOIN core.assets a ON a.id = m.asset_id
+    LEFT JOIN job_cards j ON j.id = m.job_id
+    LEFT JOIN core.workshops w ON w.id = m.workshop_id`;
+const FLOW_LIVE = `x.inflow = 1 AND x.approval_status <> 'rejected' AND x.mrn_status <> 'cancelled'`;
+const FLOW_STEP_WHERE = {
+  requested: `${FLOW_LIVE} AND x.approval_status = 'requested'`,
+  certified: `${FLOW_LIVE} AND x.approval_status = 'certified'`,
+  to_buy: `${FLOW_LIVE} AND x.approval_status = 'approved' AND x.purchased_at IS NULL AND x.received = 0`,
+  on_order: `${FLOW_LIVE} AND x.received < x.qty - 0.001 AND (x.purchased_at IS NOT NULL OR x.received > 0)`,
+  unpriced: `x.inflow = 1 AND x.unpriced > 0`,
+  ready: `${FLOW_LIVE} AND x.request_type <> 'general' AND x.received - x.issued > 0.001`,
+  done: `${FLOW_LIVE} AND x.received >= x.qty - 0.001 AND x.unpriced = 0
+         AND (x.request_type = 'general' OR x.received - x.issued <= 0.001)`,
+  rejected: `x.inflow = 1 AND (x.approval_status = 'rejected' OR x.mrn_status = 'cancelled')`,
+  imported: 'x.inflow = 0',
+};
+FLOW_STEP_WHERE.open = `${FLOW_LIVE} AND NOT (${FLOW_STEP_WHERE.done})`;
+const FLOW_STEPS = Object.keys(FLOW_STEP_WHERE);
+
+function flowStepOf(x) {
+  if (!Number(x.inflow)) return 'imported';
+  if (x.approval_status === 'rejected' || x.mrn_status === 'cancelled') return 'rejected';
+  if (x.approval_status === 'requested') return 'requested';
+  if (x.approval_status === 'certified') return 'certified';
+  if (x.request_type !== 'general' && Number(x.received) - Number(x.issued) > 0.001) return 'ready';
+  if (Number(x.unpriced) > 0) return 'unpriced';
+  if (Number(x.received) < Number(x.qty) - 0.001) return x.purchased_at || Number(x.received) > 0 ? 'on_order' : 'to_buy';
+  return 'done';
+}
+
+function flowRoadOf(x, step) {
+  const receivedVal = Number(x.received || 0);
+  const qtyVal = Number(x.qty || 0);
+  const issuedVal = Number(x.issued || 0);
+  const unpricedVal = Number(x.unpriced || 0);
+  const approved = x.approval_status === 'approved' || (!Number(x.inflow) && receivedVal > 0);
+  const received = receivedVal >= qtyVal - 0.001 ? 'done' : (receivedVal > 0 ? 'part' : 'todo');
+  const road = [
+    { key: 'requested', label: 'Requested', state: 'done' },
+    { key: 'approved', label: 'Approved', state: approved ? 'done' : (x.approval_status === 'rejected' ? 'stop' : 'now') },
+    { key: 'bought', label: 'Bought', state: x.purchased_at || receivedVal > 0 ? 'done' : (approved ? 'now' : 'todo') },
+    { key: 'received', label: 'Received', state: received },
+    { key: 'priced', label: 'Priced', state: receivedVal === 0 ? 'todo' : (unpricedVal > 0 ? 'now' : 'done') },
+    {
+      key: 'issued',
+      label: x.request_type === 'general' ? 'To stock' : 'Issued',
+      state: x.request_type === 'general'
+        ? (received === 'done' ? 'done' : 'todo')
+        : (receivedVal === 0 ? 'todo' : (receivedVal - issuedVal > 0.001 ? 'now' : (received === 'done' ? 'done' : 'part'))),
+    },
+  ];
+  if (step === 'on_order' && road[3].state === 'todo') road[3].state = 'now';
+  return road;
+}
+
+router.get('/flow', read(async (repo, req) => {
+  const query = req.query || {};
+  const inner = [];
+  const p = [];
+  const own = await scope.filterAsync(req.user, 'm.workshop_id');
+  if (own.sql) { inner.push(own.sql); p.push(...own.params); }
+  if (query.workshop_id) { inner.push('m.workshop_id = ?'); p.push(Number(query.workshop_id)); }
+  if (query.mrn_id) { inner.push('m.id = ?'); p.push(Number(query.mrn_id)); }
+  if (query.job_id) { inner.push('m.job_id = ?'); p.push(Number(query.job_id)); }
+  if (query.source === 'head_office' || query.source === 'local_purchase') {
+    inner.push('COALESCE(ml.purchase_source, m.purchase_source) = ?');
+    p.push(query.source);
+  }
+  const q = String(query.q || '').trim();
+  if (q) {
+    const like = '%' + q + '%';
+    inner.push(`(m.mrn_no ILIKE ? OR ml.description ILIKE ? OR COALESCE(ml.category,'') ILIKE ? OR COALESCE(a.code,'') ILIKE ? OR COALESCE(a.registration,'') ILIKE ?
+                 OR COALESCE(a.ec_code,'') ILIKE ? OR COALESCE(j.job_no,'') ILIKE ? OR COALESCE(m.requested_by,'') ILIKE ? OR COALESCE(ml.supplier,'') ILIKE ?
+                 OR EXISTS (SELECT 1 FROM grn g WHERE g.mrn_line_id = ml.id AND (COALESCE(g.supplier,'') ILIKE ? OR COALESCE(g.invoice_no,'') ILIKE ? OR COALESCE(g.grn_no,'') ILIKE ?)))`);
+    for (let i = 0; i < 12; i++) p.push(like);
+  }
+  const outer = [];
+  const step = FLOW_STEPS.includes(query.step) ? query.step : (query.step === 'all' ? null : 'open');
+  if (step) outer.push(FLOW_STEP_WHERE[step]);
+  if (FLOW_KINDS.includes(query.kind)) { outer.push('x.kind = ?'); p.push(query.kind); }
+  const limit = Math.min(Math.max(Number(query.limit) || 300, 1), 5000);
+  const rows = await repo.all(
+    `SELECT x.* FROM (${FLOW_LINE_SQL} ${inner.length ? 'WHERE ' + inner.join(' AND ') : ''}) x
+      ${outer.length ? 'WHERE ' + outer.join(' AND ') : ''}
+      ORDER BY x.req_date DESC, x.mrn_id DESC, x.id
+      LIMIT ?`,
+    ...p,
+    limit
+  );
+  const todayStr = new Date().toISOString().slice(0, 10);
+  for (const r of rows) {
+    r.qty = Number(r.qty || 0);
+    r.received = Number(r.received || 0);
+    r.issued = Number(r.issued || 0);
+    r.value = Number(r.value || 0);
+    r.unpriced = Number(r.unpriced || 0);
+    r.step = flowStepOf(r);
+    const reqD = r.req_date ? String(r.req_date).slice(0, 10) : '';
+    const recD = r.last_received ? String(r.last_received).slice(0, 10) : '';
+    r.delay_days = (r.received > 0 && reqD && recD) ? diffDays(reqD, recD) : null;
+    r.waiting_days = (r.received < r.qty - 0.001 && reqD && r.approval_status !== 'rejected' && r.mrn_status !== 'cancelled')
+      ? diffDays(reqD, todayStr)
+      : null;
+    const eff = r.delay_days != null ? r.delay_days : r.waiting_days;
+    const band = classifyDelayBand(eff);
+    r.delay_band = band.key;
+    r.delay_badge = band.badge;
+    r.road = flowRoadOf(r, r.step);
+    r.on_shelf = r.request_type === 'general' ? 0 : Math.max(0, Math.round((r.received - r.issued) * 100) / 100);
+    if (r.unpriced_grn_id) {
+      r.price_grn = await repo.get(
+        'SELECT id, grn_no, qty, unit_price, supplier, invoice_no, invoice_date, purchase_source, description FROM grn WHERE id = ?',
+        r.unpriced_grn_id
+      );
+    }
+  }
+  return rows;
+}));
+
+router.get('/flow/monitor', read(async (repo, req) => {
+  const own = await scope.filterAsync(req.user, 'm.workshop_id');
+  const sums = FLOW_STEPS.filter((s) => !['imported', 'rejected'].includes(s))
+    .map((s) => `COALESCE(SUM(CASE WHEN ${FLOW_STEP_WHERE[s]} THEN 1 ELSE 0 END), 0)::int AS ${s}`)
+    .join(', ');
+  const counts = await repo.get(
+    `SELECT ${sums}, COALESCE(SUM(CASE WHEN ${FLOW_STEP_WHERE.unpriced} THEN x.unpriced ELSE 0 END), 0)::int AS unpriced_receipts
+       FROM (${FLOW_LINE_SQL} ${own.sql ? 'WHERE ' + own.sql : ''}) x`,
+    ...own.params
+  ) || {};
+  for (const k of Object.keys(counts)) counts[k] = Number(counts[k] || 0);
+
+  const mOwn = own.sql ? ` AND ${own.sql}` : '';
+  const INFLOW = "TRIM(COALESCE(m.requested_by, '')) <> ''";
+  const [
+    toCertRow, toAppRow, issuesTodayRow, tbIssuesTodayRow, recTodayRow,
+    mtnWeekRow, countSessRow, oldUnitsRow, dispRow, discRow,
+  ] = await Promise.all([
+    repo.get(`SELECT COUNT(*)::int AS n FROM mrn m WHERE ${INFLOW} AND m.approval_status = 'requested'${mOwn}`, ...own.params),
+    repo.get(`SELECT COUNT(*)::int AS n FROM mrn m WHERE ${INFLOW} AND m.approval_status = 'certified'${mOwn}`, ...own.params),
+    repo.get('SELECT COUNT(*)::int AS n FROM issues WHERE issue_date = CURRENT_DATE'),
+    repo.get('SELECT COUNT(*)::int AS n FROM tyre_battery_issues WHERE issue_date = CURRENT_DATE'),
+    repo.get('SELECT COUNT(*)::int AS n FROM grn WHERE delivery_date = CURRENT_DATE'),
+    repo.get("SELECT COUNT(*)::int AS n FROM mtn WHERE txn_date >= CURRENT_DATE - INTERVAL '6 days'"),
+    repo.get(`SELECT COALESCE(SUM(CASE WHEN status = 'counting' THEN 1 ELSE 0 END), 0)::int AS counting,
+                     COALESCE(SUM(CASE WHEN status = 'submitted' THEN 1 ELSE 0 END), 0)::int AS submitted
+                FROM count_sessions`),
+    repo.get(`SELECT COALESCE(SUM(CASE WHEN i.kind = 'tyre' THEN 1 ELSE 0 END), 0)::int AS tyre,
+                     COALESCE(SUM(CASE WHEN i.kind = 'battery' THEN 1 ELSE 0 END), 0)::int AS battery
+                FROM tyre_battery_issues i
+               WHERE i.source = 'request' AND i.kind IN ('tyre','battery')
+                 AND NOT EXISTS (SELECT 1 FROM tb_returns r WHERE r.issue_id = i.id)`),
+    repo.get(`SELECT COALESCE(SUM(CASE WHEN status = 'draft' THEN 1 ELSE 0 END), 0)::int AS draft,
+                     COALESCE(SUM(CASE WHEN status = 'submitted' THEN 1 ELSE 0 END), 0)::int AS submitted
+                FROM disposals`),
+    repo.get("SELECT COUNT(*)::int AS n FROM delivery_discrepancies WHERE status IN ('open', 'investigating')"),
+  ]);
+
+  return {
+    steps: counts,
+    to_certify: Number(toCertRow?.n || 0),
+    to_approve: Number(toAppRow?.n || 0),
+    issued_today: Number(issuesTodayRow?.n || 0) + Number(tbIssuesTodayRow?.n || 0),
+    received_today: Number(recTodayRow?.n || 0),
+    transfers_week: Number(mtnWeekRow?.n || 0),
+    low_stock: 0,
+    battery_warranty: 0,
+    stock_takes: { counting: Number(countSessRow?.counting || 0), submitted: Number(countSessRow?.submitted || 0) },
+    old_units_due: { tyre: Number(oldUnitsRow?.tyre || 0), battery: Number(oldUnitsRow?.battery || 0) },
+    disposals: { draft: Number(dispRow?.draft || 0), submitted: Number(dispRow?.submitted || 0) },
+    open_discrepancies: Number(discRow?.n || 0),
+    store: null,
+  };
+}));
+
 router.get('/mrn', read((repo, req, access) => list(repo, req, access, 'mrn', 'target_store_location_id')));
+// Unmapped MRN Queue — registered BEFORE '/mrn/:id' so the literal path isn't captured by :id.
+router.get('/mrn/unmapped-queue', read(async (repo, req) => {
+  const includeLegacy = req.query.include_legacy !== '0';
+  const lim = Math.min(Math.max(Number(req.query.limit) || 200, 1), 500);
+  const statusFilter = includeLegacy
+    ? `(ml.mapping_status = 'PENDING_MAPPING'
+        OR (ml.mapping_status = 'LEGACY_UNMAPPED'
+            AND COALESCE(m.requested_by,'') <> ''
+            AND (COALESCE(ml.qty_received,0) > COALESCE(ml.qty_issued,0) OR m.approval_status = 'approved')
+            AND COALESCE(m.status,'') NOT IN ('closed','cancelled','void')))`
+    : `ml.mapping_status = 'PENDING_MAPPING'`;
+
+  const [rows, counts] = await Promise.all([
+    repo.all(`
+      SELECT ml.id AS mrn_line_id,
+             ml.mrn_id,
+             m.mrn_no,
+             m.req_date,
+             m.requested_by,
+             m.approval_status,
+             m.status AS mrn_status,
+             m.job_id,
+             j.job_no,
+             m.asset_id,
+             a.code AS asset_code,
+             ml.description,
+             ml.qty,
+             ml.qty_approved,
+             ml.qty_received,
+             ml.qty_issued,
+             ml.unit,
+             ml.category,
+             ml.category_id,
+             ml.supply_route,
+             ml.mapping_status,
+             ml.stock_item_id,
+             ml.part_number,
+             (SELECT COUNT(*)::int FROM line_evidence_photos p WHERE p.entity_type = 'mrn_line' AND p.entity_id = ml.id) AS photo_count,
+             (SELECT g.id FROM grn g WHERE g.mrn_line_id = ml.id ORDER BY g.id DESC LIMIT 1) AS latest_grn_id,
+             (SELECT g.unit_price FROM grn g WHERE g.mrn_line_id = ml.id ORDER BY g.id DESC LIMIT 1) AS latest_unit_price
+        FROM mrn_lines ml
+        JOIN mrn m ON m.id = ml.mrn_id
+        LEFT JOIN job_cards j ON j.id = m.job_id
+        LEFT JOIN core.assets a ON a.id = m.asset_id
+       WHERE COALESCE(ml.is_cancelled, FALSE) IS NOT TRUE
+         AND COALESCE(m.status, '') NOT IN ('closed','cancelled','void')
+         AND ${statusFilter}
+       ORDER BY
+         CASE WHEN ml.mapping_status = 'PENDING_MAPPING' THEN 0 ELSE 1 END,
+         CASE WHEN COALESCE(ml.qty_received,0) > COALESCE(ml.qty_issued,0) THEN 0 ELSE 1 END,
+         m.req_date DESC,
+         ml.id DESC
+       LIMIT ?
+    `, lim),
+    repo.get(`
+      SELECT COALESCE(SUM(CASE WHEN ml.mapping_status = 'PENDING_MAPPING' THEN 1 ELSE 0 END), 0)::int AS pending_mapping,
+             COALESCE(SUM(CASE WHEN ml.mapping_status = 'LEGACY_UNMAPPED'
+                           AND COALESCE(m.requested_by,'') <> ''
+                           AND COALESCE(ml.qty_received,0) > COALESCE(ml.qty_issued,0) THEN 1 ELSE 0 END), 0)::int AS legacy_awaiting_issue
+        FROM mrn_lines ml
+        JOIN mrn m ON m.id = ml.mrn_id
+       WHERE COALESCE(ml.is_cancelled, FALSE) IS NOT TRUE
+         AND COALESCE(m.status, '') NOT IN ('closed','cancelled','void')
+    `),
+  ]);
+
+  const pendingMapping = Number(counts?.pending_mapping || 0);
+  const legacyAwaiting = Number(counts?.legacy_awaiting_issue || 0);
+  return {
+    items: rows,
+    counts: {
+      pending_mapping: pendingMapping,
+      legacy_awaiting_issue: legacyAwaiting,
+      total_actionable: pendingMapping + legacyAwaiting,
+    },
+  };
+}));
 router.get('/mrn/:id', read(async (repo, req, access) => {
   const mrn = await document(repo, 'mrn', req.params.id, access);
   return { mrn, lines: await mrnLines(repo, mrn.id), approvals: await repo.all('SELECT * FROM mrn_approvals WHERE mrn_id = ? ORDER BY id', mrn.id) };

@@ -2,14 +2,15 @@
 
 const { coreDb, workshopDb } = require('../runtime');
 const authRepo = require('./authRepo');
+const { rethrowIfPgSqlError } = require('./pgErrorGuard');
 
 const num = (v) => (v == null ? 0 : Number(v) || 0);
 
 async function safeGet(db, sql, params = [], fallback = null) {
-  try { return (await db.get(sql, params)) || fallback; } catch { return fallback; }
+  try { return (await db.get(sql, params)) || fallback; } catch (err) { rethrowIfPgSqlError(err); return fallback; }
 }
 async function safeAll(db, sql, params = []) {
-  try { return (await db.all(sql, params)) || []; } catch { return []; }
+  try { return (await db.all(sql, params)) || []; } catch (err) { rethrowIfPgSqlError(err); return []; }
 }
 
 // ===========================================================================
@@ -130,14 +131,14 @@ async function transitionRequest(user, id, newStatus, note = null) {
   if (!existing) return null;
   await core.run('UPDATE core.outsourcing_requests SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?', [newStatus, Number(id)]);
   await core.run(
-    'INSERT INTO core.outsourcing_events (request_id, event_type, actor_id, note) VALUES (?, ?, ?, ?)',
-    [Number(id), newStatus, user.id, note]
-  ).catch(() => {});
+    'INSERT INTO core.outsourcing_events (request_id, event_type, user_id, details_json) VALUES (?, ?, ?, ?)',
+    [Number(id), newStatus, user.id, note ? JSON.stringify({ note }) : null]
+  ).catch((err) => { rethrowIfPgSqlError(err); });
   return getRequestById(id);
 }
 
 async function listRequestEmails(id) {
-  return safeAll(coreDb(), 'SELECT * FROM core.outsourcing_emails WHERE request_id = ? ORDER BY id DESC', [Number(id) || 0]);
+  return safeAll(coreDb(), 'SELECT * FROM core.outsourcing_email_outbox WHERE request_id = ? ORDER BY id DESC', [Number(id) || 0]);
 }
 
 async function listRequestEvents(id) {

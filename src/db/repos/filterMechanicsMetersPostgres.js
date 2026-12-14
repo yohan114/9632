@@ -2,15 +2,16 @@
 
 const { coreDb, workshopDb } = require('../runtime');
 const authRepo = require('./authRepo');
+const { rethrowIfPgSqlError } = require('./pgErrorGuard');
 
 const num = (v) => (v == null ? 0 : Number(v) || 0);
 const statusOf = (qty, reorder) => (num(qty) <= 0 ? 'critical' : (num(qty) <= num(reorder) ? 'low' : 'ok'));
 
 async function safeGet(db, sql, params = [], fallback = null) {
-  try { return (await db.get(sql, params)) || fallback; } catch { return fallback; }
+  try { return (await db.get(sql, params)) || fallback; } catch (err) { rethrowIfPgSqlError(err); return fallback; }
 }
 async function safeAll(db, sql, params = []) {
-  try { return (await db.all(sql, params)) || []; } catch { return []; }
+  try { return (await db.all(sql, params)) || []; } catch (err) { rethrowIfPgSqlError(err); return []; }
 }
 
 // ===========================================================================
@@ -150,7 +151,9 @@ async function listMechanics(user, query = {}) {
   const activeOnly = query.active === '1' || query.active === 'true';
   const where = activeOnly ? 'WHERE COALESCE(m.active, TRUE) IS TRUE' : '';
   return safeAll(ws, `
-    SELECT m.*, (SELECT lr.rate FROM ${s}.labour_rates lr WHERE lr.role = m.role ORDER BY lr.effective_from DESC, lr.id DESC LIMIT 1) AS current_rate
+    SELECT m.*,
+           (SELECT lr.rate FROM ${s}.labour_rates lr WHERE lr.mechanic = m.name ORDER BY lr.effective_from DESC, lr.id DESC LIMIT 1) AS current_rate,
+           (SELECT lr.rate FROM ${s}.labour_rates lr WHERE lr.mechanic = m.name ORDER BY lr.effective_from DESC, lr.id DESC LIMIT 1) AS rate
       FROM ${s}.mechanics m ${where}
      ORDER BY m.name ASC
   `);
@@ -161,10 +164,10 @@ async function createMechanic(user, body = {}) {
   const s = ws.schema;
   const name = String(body.name || '').trim();
   if (!name) { const e = new Error('Mechanic name is required'); e.status = 400; throw e; }
-  const role = String(body.role || 'mechanic').trim();
+  const nameNorm = name.toUpperCase().replace(/[^A-Z0-9]+/g, ' ').trim();
   const res = await ws.run(
-    `INSERT INTO ${s}.mechanics (name, role, emp_no, active) VALUES (?, ?, ?, TRUE)`,
-    [name, role, body.emp_no || null],
+    `INSERT INTO ${s}.mechanics (name, name_norm, active, status, notes) VALUES (?, ?, TRUE, 'active', ?)`,
+    [name, nameNorm, body.notes || null],
     { returning: 'id' }
   );
   const id = Number(res.lastInsertRowid);
@@ -187,7 +190,7 @@ async function updateMechanic(user, id, body = {}) {
   if (!m) return null;
   const sets = [];
   const params = [];
-  for (const field of ['name', 'role', 'emp_no', 'section']) {
+  for (const field of ['name', 'status', 'left_date', 'left_reason', 'notes']) {
     if (body[field] !== undefined) { sets.push(`${field} = ?`); params.push(body[field]); }
   }
   if (sets.length) {
@@ -212,24 +215,33 @@ async function transferMechanic(user, id, body = {}) {
 async function listRates(user) {
   const ws = await workshopDb(user);
   const s = ws.schema;
-  return safeAll(ws, `SELECT * FROM ${s}.labour_rates ORDER BY role, effective_from DESC, id DESC`);
+  return safeAll(ws, `SELECT * FROM ${s}.labour_rates ORDER BY mechanic, effective_from DESC, id DESC`);
 }
 
 async function upsertRate(user, body = {}) {
   const ws = await workshopDb(user);
   const s = ws.schema;
-  const role = String(body.role || '').trim();
+  const mechanic = String(body.mechanic || body.role || '').trim();
   const rate = num(body.rate);
-  if (!role || !(rate >= 0)) { const e = new Error('role and rate are required'); e.status = 400; throw e; }
+  if (!mechanic || !(rate >= 0)) { const e = new Error('mechanic and rate are required'); e.status = 400; throw e; }
   const eff = body.effective_from ? String(body.effective_from).slice(0, 10) : new Date().toISOString().slice(0, 10);
-  await ws.run(`INSERT INTO ${s}.labour_rates (role, rate, effective_from) VALUES (?, ?, ?)`, [role, rate, eff]);
-  return { ok: true, role, rate, effective_from: eff };
+  await ws.run(`INSERT INTO ${s}.labour_rates (mechanic, rate, effective_from) VALUES (?, ?, ?)`, [mechanic, rate, eff]);
+  return { ok: true, mechanic, rate, effective_from: eff };
 }
 
 async function listUnassignedMechanics(user) {
   const ws = await workshopDb(user);
   const s = ws.schema;
-  return safeAll(ws, `SELECT * FROM ${s}.mechanics WHERE COALESCE(active, TRUE) IS TRUE AND (role IS NULL OR TRIM(role) = '') ORDER BY name`);
+  return safeAll(ws, `
+    SELECT w.mechanic AS name, LOWER(TRIM(w.mechanic)) AS norm, COUNT(*)::int AS entries
+      FROM ${s}.job_daily_work w
+     WHERE w.mechanic IS NOT NULL AND TRIM(w.mechanic) <> ''
+       AND NOT EXISTS (
+         SELECT 1 FROM ${s}.labour_rates lr WHERE LOWER(TRIM(lr.mechanic)) = LOWER(TRIM(w.mechanic))
+       )
+     GROUP BY w.mechanic
+     ORDER BY entries DESC, w.mechanic ASC
+  `);
 }
 
 async function listMechanicAliases(user) {

@@ -1,13 +1,15 @@
 'use strict';
 
 const { coreDb, workshopDb } = require('../runtime');
+const { rethrowIfPgSqlError } = require('./pgErrorGuard');
 
 const num = (v) => (v == null ? 0 : Number(v) || 0);
 
 async function safeGet(db, sql, params = [], fallback = null) {
   try {
     return (await db.get(sql, params)) || fallback;
-  } catch {
+  } catch (err) {
+    rethrowIfPgSqlError(err);
     return fallback;
   }
 }
@@ -15,7 +17,8 @@ async function safeGet(db, sql, params = [], fallback = null) {
 async function safeAll(db, sql, params = []) {
   try {
     return (await db.all(sql, params)) || [];
-  } catch {
+  } catch (err) {
+    rethrowIfPgSqlError(err);
     return [];
   }
 }
@@ -25,25 +28,25 @@ async function getNotifications(user) {
   const ws = await workshopDb(user);
   const s = ws.schema;
 
-  const seenRows = await safeAll(core, 'SELECT mark_key FROM core.user_seen_marks WHERE user_id = ?', [user.id]);
-  const seen = new Set(seenRows.map((r) => String(r.mark_key)));
+  const seenRows = await safeAll(core, 'SELECT "key" FROM core.user_seen_marks WHERE user_id = ?', [user.id]);
+  const seen = new Set(seenRows.map((r) => String(r.key)));
 
   const [pendingJr, pendingMrn, pendingMtn, pendingFuel] = await Promise.all([
-    safeAll(ws, `SELECT id, request_no, status, created_at FROM ${s}.job_requests WHERE status IN ('pending','submitted') ORDER BY id DESC LIMIT 15`),
+    safeAll(ws, `SELECT id, jr_no, approval_status, created_at FROM ${s}.job_requests WHERE LOWER(COALESCE(approval_status,'')) IN ('requested','pending','submitted') ORDER BY id DESC LIMIT 15`),
     safeAll(ws, `SELECT id, mrn_no, status, req_date FROM ${s}.mrn WHERE status IN ('pending','submitted','certified') ORDER BY id DESC LIMIT 15`),
     safeAll(ws, `SELECT id, mtn_no, status, created_at FROM ${s}.mtn WHERE status IN ('pending','dispatched','in_transit') ORDER BY id DESC LIMIT 15`),
-    safeAll(core, `SELECT id, fuel_issue_id, correction_type, created_at FROM core.fuel_corrections WHERE status = 'PENDING' ORDER BY created_at DESC LIMIT 10`),
+    safeAll(core, `SELECT id, fuel_issue_id, correction_type, requested_at FROM core.fuel_corrections WHERE status = 'PENDING' ORDER BY requested_at DESC LIMIT 10`),
   ]);
 
   const items = [];
   for (const r of pendingJr) {
-    const key = `jr:${r.id}:${r.status}`;
+    const key = `jr:${r.id}:${r.approval_status}`;
     items.push({
       key,
       category: 'jobs',
       severity: 'info',
-      title: `Job Request ${r.request_no || '#' + r.id}`,
-      message: `Status: ${r.status}`,
+      title: `Job Request ${r.jr_no || '#' + r.id}`,
+      message: `Status: ${r.approval_status}`,
       link: '#/jobrequests',
       created_at: r.created_at || null,
       read: seen.has(key),
@@ -84,7 +87,7 @@ async function getNotifications(user) {
       title: `Fuel Correction (${r.correction_type || 'edit'})`,
       message: `Pending review for issue ${r.fuel_issue_id || ''}`,
       link: '#/fuel',
-      created_at: r.created_at || null,
+      created_at: r.requested_at || null,
       read: seen.has(key),
     });
   }
@@ -110,7 +113,7 @@ async function getNavBadges(user) {
   const s = ws.schema;
 
   const [jr, mrn, mtn, fuelCorr] = await Promise.all([
-    safeGet(ws, `SELECT COUNT(*)::int AS n FROM ${s}.job_requests WHERE status IN ('pending','submitted')`, [], { n: 0 }),
+    safeGet(ws, `SELECT COUNT(*)::int AS n FROM ${s}.job_requests WHERE LOWER(COALESCE(approval_status,'')) IN ('requested','pending','submitted')`, [], { n: 0 }),
     safeGet(ws, `SELECT COUNT(*)::int AS n FROM ${s}.mrn WHERE status IN ('pending','submitted','certified')`, [], { n: 0 }),
     safeGet(ws, `SELECT COUNT(*)::int AS n FROM ${s}.mtn WHERE status IN ('pending','dispatched','in_transit')`, [], { n: 0 }),
     safeGet(core, `SELECT COUNT(*)::int AS n FROM core.fuel_corrections WHERE status = 'PENDING'`, [], { n: 0 }),
@@ -137,14 +140,14 @@ async function markNotificationsRead(userId, keys) {
     if (!key) continue;
     try {
       await core.run(
-        `INSERT INTO core.user_seen_marks (user_id, mark_key, seen_at)
-         VALUES (?, ?, CURRENT_TIMESTAMP)
-         ON CONFLICT (user_id, mark_key) DO UPDATE SET seen_at = CURRENT_TIMESTAMP`,
+        `INSERT INTO core.user_seen_marks (user_id, "key", seen_at)
+         VALUES (?, ?, CURRENT_TIMESTAMP::text)
+         ON CONFLICT (user_id, "key") DO UPDATE SET seen_at = CURRENT_TIMESTAMP::text`,
         [userId, key]
       );
       marked++;
-    } catch {
-      // ignore if schema differs
+    } catch (err) {
+      rethrowIfPgSqlError(err);
     }
   }
   return marked;
@@ -168,7 +171,7 @@ async function getDashboardOverview(user) {
     recentAudit,
   ] = await Promise.all([
     safeGet(ws, `SELECT COUNT(*)::int AS n FROM ${s}.job_cards WHERE LOWER(COALESCE(status,'')) NOT IN ('closed','cancelled','completed') AND partial_closed_at IS NULL`, [], { n: 0 }),
-    safeGet(ws, `SELECT COUNT(*)::int AS n FROM ${s}.job_requests WHERE LOWER(COALESCE(status,'')) IN ('pending','submitted')`, [], { n: 0 }),
+    safeGet(ws, `SELECT COUNT(*)::int AS n FROM ${s}.job_requests WHERE LOWER(COALESCE(approval_status,'')) IN ('requested','pending','submitted')`, [], { n: 0 }),
     safeGet(ws, `SELECT COUNT(DISTINCT asset_id)::int AS n FROM ${s}.job_cards WHERE asset_id IS NOT NULL AND LOWER(COALESCE(status,'')) NOT IN ('closed','cancelled','completed') AND partial_closed_at IS NULL`, [], { n: 0 }),
     safeGet(ws, `SELECT COALESCE(SUM(COALESCE(line_total, qty * COALESCE(unit_price, 0))), 0) AS total FROM ${s}.issues WHERE CAST(issue_date AS TEXT) LIKE ?`, [`${today}%`], { total: 0 }),
     safeGet(ws, `SELECT COALESCE(SUM(total_cost), 0) AS total FROM ${s}.vehicle_monthly_costs WHERE year = ? AND month = ?`, [yr, mo], { total: 0 }),

@@ -2,6 +2,7 @@
 
 const { clientName } = require('../adapter');
 const { coreDb: rawCoreDb, workshopDb: rawWorkshopDb } = require('../runtime');
+const { rethrowIfPgSqlError } = require('./pgErrorGuard');
 
 function isPg() {
   return clientName === 'postgres';
@@ -29,8 +30,8 @@ function wrapDb(raw, inTx = false) {
 
 const coreDb = () => wrapDb(rawCoreDb());
 const workshopDb = async (user) => wrapDb(await rawWorkshopDb(user));
-const safeAll = async (db, sql, ...params) => { try { return (await db.all(sql, ...params)) || []; } catch (_) { return []; } };
-const safeGet = async (db, sql, ...params) => { try { return (await db.get(sql, ...params)) || null; } catch (_) { return null; } };
+const safeAll = async (db, sql, ...params) => { try { return (await db.all(sql, ...params)) || []; } catch (err) { rethrowIfPgSqlError(err); return []; } };
+const safeGet = async (db, sql, ...params) => { try { return (await db.get(sql, ...params)) || null; } catch (err) { rethrowIfPgSqlError(err); return null; } };
 
 function parsePeriod(query = {}) {
   const now = new Date();
@@ -81,7 +82,7 @@ async function listBills(user, query = {}) {
   }
   if (query.year && query.month) {
     const pk = `${Number(query.year)}-${String(Number(query.month)).padStart(2, '0')}`;
-    where.push('LEFT(CAST(b.bill_date AS TEXT), 7) = ?');
+    where.push('b.period_key = ?');
     params.push(pk);
   }
   const w = where.length ? `WHERE ${where.join(' AND ')}` : '';
@@ -93,16 +94,16 @@ async function listBills(user, query = {}) {
       LEFT JOIN assets a ON a.id = b.asset_id
       LEFT JOIN projects p ON p.id = b.project_id
       ${w}
-     ORDER BY b.id DESC
+     ORDER BY b.created_at DESC, b.id DESC
      LIMIT 500
   `, ...params);
-  const totalCents = bills.reduce((s, b) => s + Math.round(Number(b.total_amount_cents || b.rental_amount_cents || 0)), 0);
+  const totalCents = bills.reduce((s, b) => s + Math.round(Number(b.grand_total_cents || b.rental_amount_cents || 0)), 0);
   return { bills, total: bills.length, total_amount_cents: totalCents };
 }
 
 async function getBill(user, id) {
   const db = await workshopDb(user);
-  const bid = Number(id);
+  const bid = String(id);
   const bill = await safeGet(db, `
     SELECT b.*,
            a.code AS asset_code, a.registration AS asset_registration, a.ec_code AS asset_ec_code,
@@ -113,7 +114,9 @@ async function getBill(user, id) {
      WHERE b.id = ?
   `, bid);
   if (!bill) return null;
-  const payments = await safeAll(db, 'SELECT * FROM fleet_bill_payments WHERE bill_id = ? ORDER BY id DESC', bid);
+  const payments = bill.paid_amount_cents && Number(bill.paid_amount_cents) > 0
+    ? [{ paid_date: bill.paid_date, amount_cents: Number(bill.paid_amount_cents), ref: bill.payment_ref, note: bill.payment_note }]
+    : [];
   return { ...bill, payments };
 }
 
@@ -144,14 +147,14 @@ async function siteSummary(user, query = {}) {
     SELECT b.project_id,
            COALESCE(p.name, 'Unassigned') AS project_name,
            COALESCE(p.code, '') AS project_code,
-           COUNT(*) AS bill_count,
+           COUNT(*)::int AS bill_count,
            COALESCE(SUM(b.rental_amount_cents), 0) AS rental_amount_cents,
-           COALESCE(SUM(b.fuel_recharge_cents), 0) AS fuel_recharge_cents,
-           COALESCE(SUM(COALESCE(b.total_amount_cents, b.rental_amount_cents, 0)), 0) AS total_amount_cents
+           COALESCE(SUM(b.fuel_cost_cents), 0) AS fuel_recharge_cents,
+           COALESCE(SUM(COALESCE(b.grand_total_cents, b.rental_amount_cents, 0)), 0) AS total_amount_cents
       FROM fleet_bills b
       LEFT JOIN projects p ON p.id = b.project_id
      WHERE b.status != 'VOID'
-       AND LEFT(CAST(b.bill_date AS TEXT), 7) = ?
+       AND b.period_key = ?
      GROUP BY b.project_id, p.name, p.code
      ORDER BY project_name ASC
   `, periodKey);
@@ -161,20 +164,22 @@ async function siteSummary(user, query = {}) {
 
 async function periodLocks() {
   const db = coreDb();
-  const locks = await safeAll(db, 'SELECT * FROM billing_period_locks ORDER BY period_key DESC');
+  const locks = await safeAll(db, 'SELECT * FROM core.fleet_billing_period_locks ORDER BY period_key DESC');
   return { locks };
 }
 
 async function aging(user) {
   const db = await workshopDb(user);
   const rows = await safeAll(db, `
-    SELECT b.id, b.bill_no, b.bill_date, b.status, b.project_id, p.name AS project_name,
-           COALESCE(b.total_amount_cents, b.rental_amount_cents, 0) AS total_amount_cents,
+    SELECT b.id, b.invoice_number AS bill_no,
+           COALESCE(CAST(b.issued_date AS TEXT), b.period_end, b.period_start) AS bill_date,
+           b.status, b.project_id, p.name AS project_name,
+           COALESCE(b.grand_total_cents, b.rental_amount_cents, 0) AS total_amount_cents,
            COALESCE(b.paid_amount_cents, 0) AS paid_amount_cents
       FROM fleet_bills b
       LEFT JOIN projects p ON p.id = b.project_id
      WHERE b.status NOT IN ('VOID', 'PAID')
-     ORDER BY b.bill_date ASC
+     ORDER BY COALESCE(CAST(b.issued_date AS TEXT), b.period_end, b.period_start) ASC
   `);
   const buckets = { current_cents: 0, d30_cents: 0, d60_cents: 0, d90_cents: 0, over90_cents: 0 };
   const now = Date.now();
@@ -197,7 +202,7 @@ async function listRates(user) {
   const db = await workshopDb(user);
   return safeAll(db, `
     SELECT r.*, a.code AS asset_code, a.registration AS asset_registration, a.ec_code AS asset_ec_code, a.type AS asset_type
-      FROM fleet_hire_rates r
+      FROM core.fleet_rental_rates r
       LEFT JOIN assets a ON a.id = r.asset_id
      ORDER BY a.code ASC, r.id DESC
   `);
@@ -214,7 +219,7 @@ async function ratesUnrated(user) {
     SELECT a.id, a.code, a.registration, a.ec_code, a.type, a.category, a.ownership, a.status
       FROM assets a
      WHERE COALESCE(a.status, '') <> 'DISPOSED'
-       AND a.id NOT IN (SELECT asset_id FROM fleet_hire_rates WHERE asset_id IS NOT NULL)
+       AND a.id NOT IN (SELECT asset_id FROM core.fleet_rental_rates WHERE asset_id IS NOT NULL)
      ORDER BY a.code ASC
   `);
   return { count: rows.length, assets: rows };

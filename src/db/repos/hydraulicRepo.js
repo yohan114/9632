@@ -2,6 +2,7 @@
 
 const { clientName } = require('../adapter');
 const { runtimeDb, coreDb } = require('../runtime');
+const { rethrowIfPgSqlError } = require('./pgErrorGuard');
 
 const isPg = () => clientName === 'postgres';
 
@@ -214,7 +215,9 @@ async function recordAudit(entry) {
       entry.Entity, entry.EntityID, entry.Action, entry.Status,
       entry.Before, entry.After, entry.IP,
     ]);
-  } catch (_) {}
+  } catch (err) {
+    rethrowIfPgSqlError(err);
+  }
 }
 
 async function loadW1AssetIndexAsync() {
@@ -238,7 +241,9 @@ async function loadW1AssetIndexAsync() {
         byAlias.set(al.raw_norm, byId.get(Number(al.asset_id)));
       }
     }
-  } catch (_) {}
+  } catch (err) {
+    rethrowIfPgSqlError(err);
+  }
   return { assets, byId, byNorm, byAlias };
 }
 

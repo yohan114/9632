@@ -2,15 +2,16 @@
 
 const { coreDb, workshopDb } = require('../runtime');
 const scope = require('../../lib/scope');
+const { rethrowIfPgSqlError } = require('./pgErrorGuard');
 
 const num = (v) => (v == null ? 0 : Number(v) || 0);
 const KINDS = ['tyre', 'battery'];
 
 async function safeGet(db, sql, params = [], fallback = null) {
-  try { return (await db.get(sql, params)) || fallback; } catch { return fallback; }
+  try { return (await db.get(sql, params)) || fallback; } catch (err) { rethrowIfPgSqlError(err); return fallback; }
 }
 async function safeAll(db, sql, params = []) {
-  try { return (await db.all(sql, params)) || []; } catch { return []; }
+  try { return (await db.all(sql, params)) || []; } catch (err) { rethrowIfPgSqlError(err); return []; }
 }
 
 async function ownIssuesAsync(user) {
@@ -193,7 +194,17 @@ async function tyreById(user, id) {
 async function returnsOutstanding(user) {
   const ws = await workshopDb(user);
   const s = ws.schema;
-  const rows = await safeAll(ws, `SELECT * FROM ${s}.tb_returns WHERE COALESCE(status, '') <> 'returned' ORDER BY id DESC LIMIT 200`);
+  const own = await ownIssuesAsync(user);
+  const rows = await safeAll(ws, `
+    SELECT i.id AS issue_id, i.kind, i.issue_date, i.qty, i.category AS spec_label, i.serial_no,
+           i.position, i.min_number AS mrn_no, a.code AS asset_code, a.registration, i.issued_by
+      FROM ${s}.tyre_battery_issues i
+      LEFT JOIN core.assets a ON a.id = i.asset_id
+     WHERE i.source = 'request' AND i.kind IN ('tyre','battery')
+       AND NOT EXISTS (SELECT 1 FROM ${s}.tb_returns r WHERE r.issue_id = i.id)${own.sql}
+     ORDER BY i.issue_date, i.id
+     LIMIT 200
+  `, own.params);
   return { rows, outstanding: rows };
 }
 

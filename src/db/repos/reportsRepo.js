@@ -3,6 +3,7 @@
 const { clientName } = require('../adapter');
 const { runtimeDb, coreDb, workshopDb } = require('../runtime');
 const config = require('../../config');
+const { rethrowIfPgSqlError } = require('./pgErrorGuard');
 
 const isPg = () => clientName === 'postgres';
 const round = (n) => Math.round((Number(n) || 0) * 100) / 100;
@@ -226,7 +227,8 @@ async function hydraulicAttentionDetails() {
        LIMIT 20
     `);
     return { pending_labour_bills, low_stock, recon_overlaps: [], pending_reclassifications };
-  } catch (_) {
+  } catch (err) {
+    rethrowIfPgSqlError(err);
     return empty;
   }
 }
@@ -479,7 +481,9 @@ async function dashboard(req) {
         invoices: Number(invRow?.invoices || 0),
         total_billed: round(invRow?.total_billed || 0),
       };
-    } catch (_) {}
+    } catch (err) {
+      rethrowIfPgSqlError(err);
+    }
   }
 
   const needs_attention = sees('attention') ? await needsAttentionSummary(user, {}) : {};

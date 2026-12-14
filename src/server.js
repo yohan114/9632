@@ -771,8 +771,8 @@ if (require.main === module) {
     const pruneExpiredSessions = () => {
       if (isPostgresRuntime) {
         require('./db/runtime').coreDb()
-          .run('DELETE FROM core.sessions WHERE expires_at < CURRENT_TIMESTAMP')
-          .catch(() => {});
+          .run(`DELETE FROM core.sessions WHERE (CASE WHEN CAST(expires_at AS TEXT) ~ '(Z|[+-][0-9]{2}(:?[0-9]{2})?)$' THEN CAST(expires_at AS TIMESTAMPTZ) ELSE CAST(expires_at AS TIMESTAMP) AT TIME ZONE 'UTC' END) < CURRENT_TIMESTAMP`)
+          .catch((err) => { console.error('[sessions] pruneExpiredSessions failed:', err.message); });
         return;
       }
       try {

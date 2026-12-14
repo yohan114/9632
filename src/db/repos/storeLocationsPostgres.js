@@ -2,6 +2,7 @@
 
 const { clientName } = require('../adapter');
 const { coreDb: rawCoreDb, workshopDb: rawWorkshopDb } = require('../runtime');
+const { rethrowIfPgSqlError } = require('./pgErrorGuard');
 
 function wrapDb(raw, inTx = false) {
   const sp = raw.schema === 'core' ? 'core, public' : `${raw.schema}, core, public`;
@@ -136,25 +137,36 @@ async function reconcileLegacyAndPhysicalStores(user) {
 
 async function inTransit(user, section = null, locationId = null) {
   const db = await workshopDb(user);
-  const where = ["status IN ('DISPATCHED', 'IN_TRANSIT', 'PARTIAL')"];
+  const where = ["t.status IN ('dispatched', 'received')", 'COALESCE(l.qty, 0) > 0'];
   const params = [];
   if (section) {
-    where.push('section = ?');
-    params.push(String(section));
+    where.push('(l.category = ? OR si.category = ?)');
+    params.push(String(section), String(section));
   }
   if (locationId) {
-    where.push('(from_location_id = ? OR to_location_id = ?)');
+    where.push('(COALESCE(l.from_store_location_id, t.from_store_location_id) = ? OR COALESCE(l.to_store_location_id, t.to_store_location_id) = ?)');
     params.push(Number(locationId), Number(locationId));
   }
   try {
     return await db.all(`
-      SELECT *
-        FROM stock_transfers
+      SELECT l.id AS line_id, l.mtn_id, t.mtn_no, t.txn_date, t.status,
+             l.description, l.qty, l.qty AS qty_in_transit, l.unit, l.store_item_id, l.category,
+             COALESCE(l.from_store_location_id, t.from_store_location_id) AS from_location_id,
+             COALESCE(l.to_store_location_id, t.to_store_location_id) AS to_location_id,
+             fl.code AS from_location_code, fl.name AS from_location_name,
+             tl.code AS to_location_code, tl.name AS to_location_name,
+             si.name AS item_name, si.item_no AS item_code
+        FROM mtn_lines l
+        JOIN mtn t ON t.id = l.mtn_id
+        LEFT JOIN core.store_locations fl ON fl.id = COALESCE(l.from_store_location_id, t.from_store_location_id)
+        LEFT JOIN core.store_locations tl ON tl.id = COALESCE(l.to_store_location_id, t.to_store_location_id)
+        LEFT JOIN store_items si ON si.id = l.store_item_id
        WHERE ${where.join(' AND ')}
-       ORDER BY id DESC
+       ORDER BY t.txn_date DESC, l.id DESC
        LIMIT 200
     `, ...params);
-  } catch (_) {
+  } catch (err) {
+    rethrowIfPgSqlError(err);
     return [];
   }
 }
@@ -230,7 +242,9 @@ async function getStoreLocationStock(user, id, query = {}) {
        ORDER BY sm.txn_date DESC, sm.id DESC
        LIMIT 40
     `, Number(id));
-  } catch (_) {}
+  } catch (err) {
+    rethrowIfPgSqlError(err);
+  }
 
   return { store, summaries, items, in_transit, recent_moves };
 }

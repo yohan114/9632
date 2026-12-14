@@ -1,14 +1,15 @@
 'use strict';
 
 const { coreDb } = require('../runtime');
+const { rethrowIfPgSqlError } = require('./pgErrorGuard');
 
 const num = (v) => (v == null ? 0 : Number(v) || 0);
 
 async function safeGet(db, sql, params = [], fallback = null) {
-  try { return (await db.get(sql, params)) || fallback; } catch { return fallback; }
+  try { return (await db.get(sql, params)) || fallback; } catch (err) { rethrowIfPgSqlError(err); return fallback; }
 }
 async function safeAll(db, sql, params = []) {
-  try { return (await db.all(sql, params)) || []; } catch { return []; }
+  try { return (await db.all(sql, params)) || []; } catch (err) { rethrowIfPgSqlError(err); return []; }
 }
 
 async function listDocTypes() {
@@ -22,13 +23,13 @@ async function getFleetComplianceSummary({ today } = {}) {
     listDocTypes(),
     safeAll(core, `
       SELECT d.id, d.asset_id, d.doc_type_id, d.is_required, d.is_exempt, d.current_version_id,
-             v.expiry_date, v.status AS version_status,
+             v.valid_until AS expiry_date, v.valid_until, v.status AS version_status,
              t.code AS type_code, t.name AS type_name
         FROM core.vehicle_documents d
         LEFT JOIN core.vehicle_doc_versions v ON v.id = d.current_version_id
         LEFT JOIN core.vehicle_doc_types t ON t.id = d.doc_type_id
     `),
-    safeGet(core, "SELECT COUNT(*)::int AS n FROM core.vehicle_renewal_tasks WHERE LOWER(COALESCE(status,'')) IN ('open','pending','in_progress')", [], { n: 0 }),
+    safeGet(core, "SELECT COUNT(*)::int AS n FROM core.vehicle_renewal_tasks WHERE LOWER(COALESCE(stage,'')) NOT IN ('completed','cancelled')", [], { n: 0 }),
   ]);
 
   let valid = 0, expiring_soon = 0, expired = 0, missing = 0, exempt = 0;
@@ -72,15 +73,16 @@ async function getUpcomingExpirations({ daysAhead = 30, today } = {}) {
   return safeAll(core, `
     SELECT d.id AS document_id, d.asset_id, a.code AS asset_code, a.registration,
            t.code AS type_code, t.name AS type_name,
-           v.document_no, v.issue_date, v.expiry_date
+           v.doc_number AS document_no, v.doc_number, v.issue_date, v.valid_until AS expiry_date, v.valid_until
       FROM core.vehicle_documents d
       JOIN core.vehicle_doc_versions v ON v.id = d.current_version_id
       JOIN core.vehicle_doc_types t ON t.id = d.doc_type_id
       JOIN core.assets a ON a.id = d.asset_id
      WHERE d.is_exempt IS NOT TRUE
-       AND v.expiry_date IS NOT NULL
-       AND CAST(v.expiry_date AS TEXT) <= ?
-     ORDER BY v.expiry_date ASC
+       AND v.valid_until IS NOT NULL
+       AND v.valid_until <> '9999-12-31'
+       AND CAST(v.valid_until AS TEXT) <= ?
+     ORDER BY v.valid_until ASC
      LIMIT 300
   `, [limitDate]);
 }
@@ -127,7 +129,7 @@ async function getAssetDocuments(assetId) {
   const id = Number(assetId) || 0;
   const rows = await safeAll(core, `
     SELECT d.*, t.code AS type_code, t.name AS type_name,
-           v.document_no, v.issue_date, v.expiry_date, v.verified_at
+           v.doc_number AS document_no, v.doc_number, v.issue_date, v.valid_until AS expiry_date, v.valid_until, v.verified_at
       FROM core.vehicle_documents d
       JOIN core.vehicle_doc_types t ON t.id = d.doc_type_id
       LEFT JOIN core.vehicle_doc_versions v ON v.id = d.current_version_id
@@ -140,7 +142,7 @@ async function getAssetDocuments(assetId) {
 async function getDocumentById(docId) {
   return safeGet(coreDb(), `
     SELECT d.*, t.code AS type_code, t.name AS type_name,
-           v.document_no, v.issue_date, v.expiry_date
+           v.doc_number AS document_no, v.doc_number, v.issue_date, v.valid_until AS expiry_date, v.valid_until
       FROM core.vehicle_documents d
       JOIN core.vehicle_doc_types t ON t.id = d.doc_type_id
       LEFT JOIN core.vehicle_doc_versions v ON v.id = d.current_version_id
@@ -158,10 +160,19 @@ async function getAttachment(attId) {
 
 async function createTask(user, docId, body = {}) {
   const core = coreDb();
+  const stage = body.stage || body.status || 'not_started';
   const res = await core.run(
-    `INSERT INTO core.vehicle_renewal_tasks (document_id, status, target_date, notes, assigned_to, created_by)
-     VALUES (?, ?, ?, ?, ?, ?)`,
-    [Number(docId), body.status || 'open', body.target_date || null, body.notes || null, body.assigned_to ? Number(body.assigned_to) : null, user.id],
+    `INSERT INTO core.vehicle_renewal_tasks (document_id, stage, target_date, assigned_to, checklist_json, estimated_cost, temporary_receipt_no)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    [
+      Number(docId),
+      stage,
+      body.target_date || null,
+      body.assigned_to ? Number(body.assigned_to) : (user ? user.id : null),
+      body.checklist_json || null,
+      Number(body.estimated_cost || 0),
+      body.temporary_receipt_no || null,
+    ],
     { returning: 'id' }
   );
   return safeGet(core, 'SELECT * FROM core.vehicle_renewal_tasks WHERE id = ?', [Number(res.lastInsertRowid)]);
@@ -169,9 +180,16 @@ async function createTask(user, docId, body = {}) {
 
 async function updateTask(taskId, body = {}) {
   const core = coreDb();
+  const stage = body.stage || body.status || null;
   await core.run(
-    `UPDATE core.vehicle_renewal_tasks SET status = COALESCE(?, status), target_date = COALESCE(?, target_date), notes = COALESCE(?, notes), updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
-    [body.status || null, body.target_date || null, body.notes || null, Number(taskId)]
+    `UPDATE core.vehicle_renewal_tasks
+        SET stage = COALESCE(?, stage),
+            target_date = COALESCE(?, target_date),
+            assigned_to = COALESCE(?, assigned_to),
+            temporary_receipt_no = COALESCE(?, temporary_receipt_no),
+            updated_at = CURRENT_TIMESTAMP
+      WHERE id = ?`,
+    [stage, body.target_date || null, body.assigned_to ? Number(body.assigned_to) : null, body.temporary_receipt_no || null, Number(taskId)]
   );
   return safeGet(core, 'SELECT * FROM core.vehicle_renewal_tasks WHERE id = ?', [Number(taskId)]);
 }

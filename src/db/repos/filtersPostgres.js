@@ -3,6 +3,7 @@
 const { clientName } = require('../adapter');
 const { coreDb: rawCoreDb, workshopDb: rawWorkshopDb } = require('../runtime');
 const scope = require('../../lib/scope');
+const { rethrowIfPgSqlError } = require('./pgErrorGuard');
 
 function isPg() {
   return clientName === 'postgres';
@@ -29,16 +30,16 @@ function wrapDb(raw, inTx = false) {
 }
 
 const workshopDb = async (user) => wrapDb(await rawWorkshopDb(user));
-const safeAll = async (db, sql, ...params) => { try { return (await db.all(sql, ...params)) || []; } catch (_) { return []; } };
-const safeGet = async (db, sql, ...params) => { try { return (await db.get(sql, ...params)) || null; } catch (_) { return null; } };
+const safeAll = async (db, sql, ...params) => { try { return (await db.all(sql, ...params)) || []; } catch (err) { rethrowIfPgSqlError(err); return []; } };
+const safeGet = async (db, sql, ...params) => { try { return (await db.get(sql, ...params)) || null; } catch (err) { rethrowIfPgSqlError(err); return null; } };
 
 const normKey = (v) => String(v || '').trim().toUpperCase().replace(/[^A-Z0-9]+/g, '');
 
 async function reference(user) {
   const db = await workshopDb(user);
   const [categories, brands, assets, projects, stores] = await Promise.all([
-    safeAll(db, 'SELECT DISTINCT category FROM filter_prices WHERE category IS NOT NULL ORDER BY category'),
-    safeAll(db, 'SELECT DISTINCT brand FROM filter_xref WHERE brand IS NOT NULL ORDER BY brand'),
+    safeAll(db, 'SELECT DISTINCT category FROM core.filter_prices WHERE category IS NOT NULL ORDER BY category'),
+    safeAll(db, 'SELECT DISTINCT brand FROM core.filter_xrefs WHERE brand IS NOT NULL ORDER BY brand'),
     safeAll(db, 'SELECT id, code, registration, ec_code, type, brand, current_project_id FROM assets ORDER BY code'),
     safeAll(db, 'SELECT id, code, name, location FROM projects WHERE COALESCE(active, TRUE) = TRUE ORDER BY name'),
     safeAll(db, 'SELECT id, code, name, store_type FROM store_locations WHERE COALESCE(active, TRUE) = TRUE ORDER BY name'),
@@ -67,8 +68,8 @@ async function stats(user) {
   const db = await workshopDb(user);
   const [svc, pr, xr, pend] = await Promise.all([
     safeGet(db, "SELECT COUNT(*) AS total, COALESCE(SUM(grand_total), 0) AS total_cost FROM service_jobs WHERE COALESCE(status, 'ACTIVE') <> 'VOIDED'"),
-    safeGet(db, 'SELECT COUNT(*) AS total FROM filter_prices'),
-    safeGet(db, 'SELECT COUNT(*) AS total FROM filter_xref'),
+    safeGet(db, 'SELECT COUNT(*) AS total FROM core.filter_prices'),
+    safeGet(db, 'SELECT COUNT(*) AS total FROM core.filter_xrefs'),
     safeGet(db, "SELECT COUNT(*) AS total FROM job_requests WHERE type = 'service' AND approval_status = 'approved' AND service_id IS NULL"),
   ]);
   return {
@@ -86,7 +87,7 @@ async function listPrices(user, query = {}) {
   const params = [];
   if (query.q && String(query.q).trim()) {
     const like = `%${String(query.q).trim()}%`;
-    where.push('(filter_no ILIKE ? OR description ILIKE ? OR category ILIKE ? OR brand ILIKE ?)');
+    where.push('(filter_no ILIKE ? OR filter_no_norm ILIKE ? OR notes ILIKE ? OR category ILIKE ?)');
     params.push(like, like, like, like);
   }
   if (query.category && String(query.category).trim()) {
@@ -94,7 +95,7 @@ async function listPrices(user, query = {}) {
     params.push(String(query.category).trim());
   }
   const w = where.length ? `WHERE ${where.join(' AND ')}` : '';
-  return safeAll(db, `SELECT * FROM filter_prices ${w} ORDER BY filter_no ASC LIMIT 1000`, ...params);
+  return safeAll(db, `SELECT * FROM core.filter_prices ${w} ORDER BY filter_no ASC LIMIT 1000`, ...params);
 }
 
 async function listCategories(user) {
@@ -117,8 +118,8 @@ async function searchFilters(user, query = {}) {
   if (!q) return safeAll(db, 'SELECT * FROM filter_prices ORDER BY filter_no ASC LIMIT ?', limit);
   const like = `%${q}%`;
   return safeAll(db, `
-    SELECT * FROM filter_prices
-     WHERE filter_no ILIKE ? OR filter_no_norm ILIKE ? OR description ILIKE ? OR category ILIKE ?
+    SELECT * FROM core.filter_prices
+     WHERE filter_no ILIKE ? OR filter_no_norm ILIKE ? OR notes ILIKE ? OR category ILIKE ?
      ORDER BY filter_no ASC
      LIMIT ?
   `, like, `%${normKey(q)}%`, like, like, limit);
@@ -166,36 +167,36 @@ async function savePrice(user, body = {}) {
   const filterNo = String(body.filter_no || '').trim();
   const norm = normKey(filterNo);
   if (!filterNo || !norm) throw Object.assign(new Error('filter_no is required'), { status: 400 });
-  const existing = await safeGet(db, 'SELECT id FROM filter_prices WHERE filter_no_norm = ?', norm);
+  const existing = await safeGet(db, 'SELECT id FROM core.filter_prices WHERE filter_no_norm = ?', norm);
   if (existing) {
     await db.run(
-      'UPDATE filter_prices SET filter_no = ?, description = ?, category = ?, brand = ?, unit_price = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
-      filterNo, body.description || null, body.category || null, body.brand || null, Number(body.unit_price || 0), existing.id
+      'UPDATE core.filter_prices SET filter_no = ?, category = ?, unit_price = ?, notes = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
+      filterNo, body.category || null, Number(body.unit_price || 0), body.notes || body.description || null, existing.id
     );
-    return safeGet(db, 'SELECT * FROM filter_prices WHERE id = ?', existing.id);
+    return safeGet(db, 'SELECT * FROM core.filter_prices WHERE id = ?', existing.id);
   }
   return db.get(
-    'INSERT INTO filter_prices (filter_no, filter_no_norm, description, category, brand, unit_price) VALUES (?, ?, ?, ?, ?, ?) RETURNING *',
-    filterNo, norm, body.description || null, body.category || null, body.brand || null, Number(body.unit_price || 0)
+    'INSERT INTO core.filter_prices (filter_no, filter_no_norm, category, unit_price, notes) VALUES (?, ?, ?, ?, ?) RETURNING *',
+    filterNo, norm, body.category || null, Number(body.unit_price || 0), body.notes || body.description || null
   );
 }
 
 async function xrefBrands(user) {
   const db = await workshopDb(user);
-  const rows = await safeAll(db, 'SELECT DISTINCT brand FROM filter_xref WHERE brand IS NOT NULL AND TRIM(brand) <> \'\' ORDER BY brand');
-  return rows.map((r) => r.brand);
+  const rows = await safeAll(db, 'SELECT brand, COUNT(*)::int AS n FROM core.filter_xrefs WHERE brand IS NOT NULL AND TRIM(brand) <> \'\' GROUP BY brand ORDER BY n DESC, brand ASC');
+  return rows;
 }
 
 async function xrefLookup(user, q) {
   const db = await workshopDb(user);
   const norm = normKey(q);
   if (!norm) return [];
-  return safeAll(db, 'SELECT * FROM filter_xref WHERE part_no_norm = ? OR equiv_no_norm = ? ORDER BY id DESC LIMIT 100', norm, norm);
+  return safeAll(db, 'SELECT * FROM core.filter_xrefs WHERE part_number_norm = ? ORDER BY id DESC LIMIT 100', norm);
 }
 
 async function xrefVehicle(user, assetId) {
   const db = await workshopDb(user);
-  const asset = await safeGet(db, 'SELECT id, code, registration, ec_code, type, brand, model FROM assets WHERE id = ?', Number(assetId));
+  const asset = await safeGet(db, 'SELECT id, code, registration, ec_code, type, brand, model_no AS model FROM assets WHERE id = ?', Number(assetId));
   if (!asset) return null;
   const filters = await safeAll(db, `
     SELECT sf.filter_no, sf.filter_type, MAX(sf.brand) AS brand, COUNT(*) AS usage_count, MAX(s.service_date) AS last_used
@@ -210,20 +211,25 @@ async function xrefVehicle(user, assetId) {
 
 async function xrefCatalogue(user, id) {
   const db = await workshopDb(user);
-  const item = await safeGet(db, 'SELECT * FROM filter_prices WHERE id = ?', Number(id));
+  const item = await safeGet(db, 'SELECT * FROM core.filter_catalogue WHERE id = ?', Number(id));
   if (!item) return null;
-  const xrefs = await safeAll(db, 'SELECT * FROM filter_xref WHERE part_no_norm = ? OR equiv_no_norm = ? ORDER BY id DESC', item.filter_no_norm || normKey(item.filter_no), item.filter_no_norm || normKey(item.filter_no));
+  const xrefs = await safeAll(db, 'SELECT * FROM core.filter_xrefs WHERE catalogue_id = ? ORDER BY id DESC', Number(id));
   return { item, xrefs };
 }
 
 async function saveXref(user, body = {}) {
   const db = await workshopDb(user);
-  const partNo = String(body.part_no || '').trim();
-  const equivNo = String(body.equiv_no || '').trim();
-  if (!partNo || !equivNo) throw Object.assign(new Error('part_no and equiv_no are required'), { status: 400 });
+  const partNumber = String(body.part_number || body.part_no || '').trim();
+  if (!partNumber) throw Object.assign(new Error('part_number is required'), { status: 400 });
   return db.get(
-    'INSERT INTO filter_xref (part_no, part_no_norm, equiv_no, equiv_no_norm, brand, notes) VALUES (?, ?, ?, ?, ?, ?) RETURNING *',
-    partNo, normKey(partNo), equivNo, normKey(equivNo), body.brand || null, body.notes || null
+    'INSERT INTO core.filter_xrefs (catalogue_id, brand, part_number, part_number_norm, ref_type, source, note) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING *',
+    body.catalogue_id ? Number(body.catalogue_id) : null,
+    body.brand || null,
+    partNumber,
+    normKey(partNumber),
+    body.ref_type || 'cross',
+    body.source || 'manual',
+    body.note || body.notes || null
   );
 }
 
@@ -307,7 +313,8 @@ async function getAttachment(user, aid) {
 async function servicePlan(user, query = {}) {
   const db = await workshopDb(user);
   const assets = await safeAll(db, `
-    SELECT a.id, a.code, a.registration, a.ec_code, a.type, a.category, a.current_hours, a.current_km,
+    SELECT a.id, a.code, a.registration, a.ec_code, a.type, a.category,
+           a.current_hours, a.running_hours, a.running_km, a.running_km AS current_km, a.meter_type,
            p.name AS project_name,
            (SELECT MAX(CAST(s.service_date AS TEXT)) FROM service_jobs s WHERE s.asset_id = a.id AND COALESCE(s.status, 'ACTIVE') <> 'VOIDED') AS last_service_date,
            (SELECT MAX(s.meter_reading) FROM service_jobs s WHERE s.asset_id = a.id AND COALESCE(s.status, 'ACTIVE') <> 'VOIDED') AS last_service_meter
@@ -344,7 +351,7 @@ async function servicePlanVehicle(user, assetId) {
 
 async function servicePlanCategoryRules(user) {
   const db = await workshopDb(user);
-  const rules = await safeAll(db, 'SELECT * FROM service_category_rules ORDER BY category ASC');
+  const rules = await safeAll(db, 'SELECT * FROM filter_category_rules ORDER BY category ASC');
   return { rules };
 }
 

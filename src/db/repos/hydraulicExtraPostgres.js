@@ -1,6 +1,7 @@
 'use strict';
 
 const connection = require('../../hydraulic/db');
+const { rethrowIfPgSqlError } = require('./pgErrorGuard');
 
 function isPg() {
   return connection.client === 'postgres';
@@ -11,7 +12,8 @@ const r2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
 async function safeQuery(sql, params = []) {
   try {
     return await connection.query(sql, params);
-  } catch (_) {
+  } catch (err) {
+    rethrowIfPgSqlError(err);
     return [];
   }
 }
@@ -29,7 +31,7 @@ async function listCredits(query = {}) {
     SELECT c.*, cu.Name AS CustomerName, i.InvoiceNo
       FROM CustomerCredits c
       LEFT JOIN Customers cu ON cu.CustomerID = c.CustomerID
-      LEFT JOIN Invoices i ON i.InvoiceID = c.SourceInvoiceID
+      LEFT JOIN Invoices i ON c.SourceType = 'invoice' AND i.InvoiceID = c.SourceID
       ${w}
      ORDER BY c.CreditID DESC
      LIMIT 300
@@ -41,7 +43,7 @@ async function getCredit(id) {
     SELECT c.*, cu.Name AS CustomerName, i.InvoiceNo
       FROM CustomerCredits c
       LEFT JOIN Customers cu ON cu.CustomerID = c.CustomerID
-      LEFT JOIN Invoices i ON i.InvoiceID = c.SourceInvoiceID
+      LEFT JOIN Invoices i ON c.SourceType = 'invoice' AND i.InvoiceID = c.SourceID
      WHERE c.CreditID = ?
   `, [Number(id)]);
   if (!rows.length) return null;
@@ -67,10 +69,10 @@ async function listFixedAssets() {
 
 async function stockValuation() {
   const rows = await safeQuery(`
-    SELECT InventoryID, SKU, ProductName, Category, Unit,
-           COALESCE(Quantity, 0) AS Quantity,
-           COALESCE(UnitCost, 0) AS UnitCost,
-           ROUND(COALESCE(Quantity, 0) * COALESCE(UnitCost, 0), 2) AS Value
+    SELECT InventoryID, UniqueID AS SKU, UniqueID, ProductName, Category, Unit,
+           COALESCE(Qty, 0) AS Quantity,
+           COALESCE(Cost, 0) AS UnitCost,
+           ROUND(COALESCE(Qty, 0) * COALESCE(Cost, 0), 2) AS Value
       FROM Inventory
      ORDER BY ProductName ASC
   `);
@@ -88,7 +90,7 @@ async function getStockTake(id) {
   const head = await safeQuery('SELECT * FROM StockTakes WHERE StockTakeID = ?', [Number(id)]);
   if (!head.length) return null;
   const items = await safeQuery(`
-    SELECT sti.*, inv.SKU, inv.ProductName, inv.Unit
+    SELECT sti.*, inv.UniqueID AS SKU, inv.UniqueID, inv.ProductName, inv.Unit
       FROM StockTakeItems sti
       LEFT JOIN Inventory inv ON inv.InventoryID = sti.InventoryID
      WHERE sti.StockTakeID = ?
@@ -103,7 +105,7 @@ async function receivablesAgeing() {
            COALESCE(i.GrandTotal, 0) AS GrandTotal,
            COALESCE((SELECT SUM(p.Amount) FROM Payments p WHERE p.InvoiceID = i.InvoiceID), 0) AS Paid
       FROM Invoices i
-     WHERE COALESCE(i.IsInternal, FALSE) = FALSE
+     WHERE COALESCE(i.IsInternal, 0) = 0
        AND COALESCE(i.Status, '') NOT IN ('Void', 'Voided', 'Cancelled', 'Draft')
      ORDER BY i.InvoiceDate ASC
   `);
@@ -126,14 +128,15 @@ async function receivablesAgeing() {
 
 async function payablesAgeing() {
   const rows = await safeQuery(`
-    SELECT p.PurchaseID, p.PurchaseDate, p.InvoiceNo, p.SupplierID, s.Name AS SupplierName,
-           COALESCE(p.TotalAmount, 0) AS TotalAmount,
-           COALESCE(p.PaidAmount, 0) AS PaidAmount,
-           p.Status
-      FROM Purchases p
-      LEFT JOIN Suppliers s ON s.SupplierID = p.SupplierID
-     WHERE COALESCE(p.Status, '') NOT IN ('Void', 'Cancelled', 'Paid')
-     ORDER BY p.PurchaseDate ASC
+    SELECT b.BillID AS PurchaseID, b.BillDate AS PurchaseDate, b.BillNo AS InvoiceNo,
+           b.SupplierID, s.Name AS SupplierName,
+           COALESCE(b.Total, 0) AS TotalAmount,
+           COALESCE(b.AmountPaid, 0) AS PaidAmount,
+           b.Status
+      FROM PurchaseBills b
+      LEFT JOIN Suppliers s ON s.SupplierID = b.SupplierID
+     WHERE COALESCE(b.Status, '') NOT IN ('Void', 'Cancelled', 'Paid')
+     ORDER BY b.BillDate ASC
   `);
   const buckets = { current: 0, d30: 0, d60: 0, d90: 0, over90: 0 };
   let total = 0;
@@ -320,7 +323,7 @@ async function accountLedger(code, query = {}) {
   if (!accs.length) return null;
   const acc = accs[0];
   const entries = await safeQuery(`
-    SELECT j.JournalID, j.EntryDate, j.Period, j.Description, j.RefType, j.RefID,
+    SELECT j.JournalID, j.EntryDate, j.Period, j.Memo AS Description, j.SourceType AS RefType, j.SourceID AS RefID,
            l.Debit, l.Credit, l.Memo
       FROM JournalLines l
       JOIN JournalEntries j ON j.JournalID = l.JournalID
@@ -337,7 +340,7 @@ async function accountLedger(code, query = {}) {
 }
 
 async function reversalLogs() {
-  return safeQuery('SELECT * FROM JournalEntries WHERE ReversedBy IS NOT NULL OR ReversesJournalID IS NOT NULL ORDER BY JournalID DESC LIMIT 200');
+  return safeQuery('SELECT * FROM JournalEntries WHERE ReversalOf IS NOT NULL ORDER BY JournalID DESC LIMIT 200');
 }
 
 // ===========================================================================
@@ -348,14 +351,14 @@ async function listLabourBills(query = {}) {
   const params = [];
   if (query.status) { where.push('Status = ?'); params.push(String(query.status)); }
   const w = where.length ? `WHERE ${where.join(' AND ')}` : '';
-  const bills = await safeQuery(`SELECT * FROM LabourBills ${w} ORDER BY LabourBillID DESC LIMIT 200`, params);
+  const bills = await safeQuery(`SELECT * FROM LabourBills ${w} ORDER BY BillID DESC LIMIT 200`, params);
   return { bills, total: bills.length };
 }
 
 async function getLabourBill(id) {
-  const rows = await safeQuery('SELECT * FROM LabourBills WHERE LabourBillID = ?', [Number(id)]);
+  const rows = await safeQuery('SELECT * FROM LabourBills WHERE BillID = ?', [Number(id)]);
   if (!rows.length) return null;
-  const items = await safeQuery('SELECT * FROM LabourBillItems WHERE LabourBillID = ? ORDER BY ItemID ASC', [Number(id)]);
+  const items = await safeQuery('SELECT * FROM LabourBillItems WHERE BillID = ? ORDER BY BillItemID ASC', [Number(id)]);
   return { bill: rows[0], items };
 }
 
@@ -370,10 +373,14 @@ async function getLabourBillSettings() {
 
 async function getUnbilledLabour() {
   const rows = await safeQuery(`
-    SELECT i.InvoiceID, i.InvoiceNo, i.InvoiceDate, i.BilledToName, i.GrandTotal, i.LabourCharge
+    SELECT i.InvoiceID, i.InvoiceNo, i.InvoiceDate, i.BilledToName, i.GrandTotal,
+           COALESCE(SUM(ii.LabourPayAmount), 0) AS LabourCharge
       FROM Invoices i
-     WHERE COALESCE(i.LabourCharge, 0) > 0
+      JOIN InvoiceItems ii ON ii.InvoiceID = i.InvoiceID
+     WHERE COALESCE(i.Status, '') NOT IN ('Void', 'Voided', 'Cancelled', 'Draft')
        AND i.InvoiceID NOT IN (SELECT InvoiceID FROM LabourBillItems WHERE InvoiceID IS NOT NULL)
+     GROUP BY i.InvoiceID, i.InvoiceNo, i.InvoiceDate, i.BilledToName, i.GrandTotal
+     HAVING COALESCE(SUM(ii.LabourPayAmount), 0) > 0
      ORDER BY i.InvoiceDate DESC
      LIMIT 200
   `);
@@ -410,9 +417,9 @@ async function procurementMatch(query = {}) {
 }
 
 async function jobInvoicePayload(jobId) {
-  const rows = await safeQuery('SELECT * FROM Jobs WHERE JobID = ?', [Number(jobId)]);
+  const rows = await safeQuery('SELECT * FROM JobCards WHERE JobID = ?', [Number(jobId)]);
   if (!rows.length) return null;
-  const items = await safeQuery('SELECT * FROM JobItems WHERE JobID = ? ORDER BY JobItemID ASC', [Number(jobId)]);
+  const items = await safeQuery('SELECT * FROM JobCardItems WHERE JobID = ? ORDER BY JobItemID ASC', [Number(jobId)]);
   return { job: rows[0], items };
 }
 

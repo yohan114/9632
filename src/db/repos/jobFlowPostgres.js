@@ -4,13 +4,15 @@ const { coreDb, workshopDb } = require('../runtime');
 const scope = require('../../lib/scope');
 const flow = require('../../lib/jobs_flow');
 
+const { rethrowIfPgSqlError } = require('./pgErrorGuard');
+
 const num = (v) => (v == null ? 0 : Number(v) || 0);
 
 async function safeGet(db, sql, params = [], fallback = null) {
-  try { return (await db.get(sql, params)) || fallback; } catch { return fallback; }
+  try { return (await db.get(sql, params)) || fallback; } catch (err) { rethrowIfPgSqlError(err); return fallback; }
 }
 async function safeAll(db, sql, params = []) {
-  try { return (await db.all(sql, params)) || []; } catch { return []; }
+  try { return (await db.all(sql, params)) || []; } catch (err) { rethrowIfPgSqlError(err); return []; }
 }
 
 async function requests(user, query = {}) {
@@ -25,53 +27,70 @@ async function requests(user, query = {}) {
   const fab = scope.fabricationClause(user, 'r');
   if (fab) conds.push(fab);
   if (step === 'open') {
-    conds.push("LOWER(COALESCE(r.status,'')) IN ('pending','submitted','certified','approved','open')");
+    conds.push("(LOWER(COALESCE(r.approval_status,'')) IN ('requested','pending','submitted','certified','open') OR (LOWER(COALESCE(r.approval_status,'')) = 'approved' AND r.job_id IS NULL))");
   } else if (step === 'to_certify') {
-    conds.push("LOWER(COALESCE(r.status,'')) IN ('pending','submitted')");
+    conds.push("LOWER(COALESCE(r.approval_status,'')) IN ('requested','pending','submitted')");
   } else if (step === 'to_approve') {
-    conds.push("LOWER(COALESCE(r.status,'')) = 'certified'");
+    conds.push("LOWER(COALESCE(r.approval_status,'')) = 'certified'");
   } else if (step === 'to_open') {
-    conds.push("LOWER(COALESCE(r.status,'')) = 'approved'");
+    conds.push("LOWER(COALESCE(r.approval_status,'')) = 'approved' AND r.job_id IS NULL");
+  } else if (step === 'approved') {
+    conds.push("LOWER(COALESCE(r.approval_status,'')) = 'approved' AND r.job_id IS NOT NULL");
+  } else if (step === 'rejected') {
+    conds.push("LOWER(COALESCE(r.approval_status,'')) = 'rejected'");
   }
   const q = String(query.q || '').trim();
   if (q) {
     const like = `%${q.toLowerCase()}%`;
-    conds.push('(LOWER(COALESCE(r.request_no,\'\')) LIKE ? OR LOWER(COALESCE(r.description,\'\')) LIKE ? OR LOWER(COALESCE(a.code,\'\')) LIKE ? OR LOWER(COALESCE(a.registration,\'\')) LIKE ?)');
-    params.push(like, like, like, like);
+    conds.push('(LOWER(COALESCE(r.jr_no,\'\')) LIKE ? OR LOWER(COALESCE(r.description,\'\')) LIKE ? OR LOWER(COALESCE(a.code,\'\')) LIKE ? OR LOWER(COALESCE(a.registration,\'\')) LIKE ? OR LOWER(COALESCE(jc.job_no,\'\')) LIKE ?)');
+    params.push(like, like, like, like, like);
   }
   const where = conds.length ? `WHERE ${conds.join(' AND ')}` : '';
   const rows = await safeAll(ws, `
-    SELECT r.id, r.request_no AS no, r.created_at AS date, r.type, r.description,
-           r.requested_by, r.status, r.workshop_id, r.asset_id, r.job_card_id,
+    SELECT r.id, r.jr_no AS no, COALESCE(CAST(r.req_date AS TEXT), CAST(r.created_at AS TEXT)) AS date,
+           r.type, r.description, r.requested_by, r.approval_status, r.workshop_id, r.asset_id, r.job_id,
            a.code AS asset_code, a.registration AS asset_reg,
            jc.job_no
       FROM ${s}.job_requests r
       LEFT JOIN core.assets a ON a.id = r.asset_id
-      LEFT JOIN ${s}.job_cards jc ON jc.id = r.job_card_id
+      LEFT JOIN ${s}.job_cards jc ON jc.id = r.job_id
       ${where}
      ORDER BY r.id DESC
      LIMIT ?
   `, [...params, limit]);
 
-  return rows.map((r) => ({
-    kind: 'jr',
-    id: num(r.id),
-    no: r.no || `JR-${r.id}`,
-    date: r.date ? String(r.date).slice(0, 10) : null,
-    type: r.type || 'repair',
-    description: r.description || '',
-    requested_by: r.requested_by || '',
-    status: r.status || 'pending',
-    step: r.status === 'certified' ? 'to_approve' : r.status === 'approved' ? 'to_open' : 'to_certify',
-    waiting_for: r.status === 'certified' ? 'Approval' : r.status === 'approved' ? 'Open Job Card' : 'Certification',
-    since: r.date ? String(r.date).slice(0, 10) : null,
-    days: 0,
-    asset_id: r.asset_id ? num(r.asset_id) : null,
-    asset_code: r.asset_code || null,
-    asset_reg: r.asset_reg || null,
-    job_no: r.job_no || null,
-    workshop_id: r.workshop_id ? num(r.workshop_id) : null,
-  }));
+  return rows.map((r) => {
+    const st = String(r.approval_status || 'requested').toLowerCase();
+    const rowStep = st === 'certified' ? 'to_approve'
+      : st === 'approved' ? (r.job_id ? 'approved' : 'to_open')
+      : st === 'rejected' ? 'rejected'
+      : 'to_certify';
+    return {
+      kind: 'jr',
+      id: num(r.id),
+      no: r.no || `JR-${r.id}`,
+      date: r.date ? String(r.date).slice(0, 10) : null,
+      type: r.type || 'repair',
+      description: r.description || '',
+      requested_by: r.requested_by || '',
+      status: st,
+      approval_status: st,
+      step: rowStep,
+      waiting_for: rowStep === 'to_approve' ? 'Operational Manager to approve'
+        : rowStep === 'to_open' ? 'Workshop to open the job card'
+        : rowStep === 'approved' ? 'Approved — card opened'
+        : rowStep === 'rejected' ? 'Rejected'
+        : 'Transport Manager to certify',
+      since: r.date ? String(r.date).slice(0, 10) : null,
+      days: 0,
+      asset_id: r.asset_id ? num(r.asset_id) : null,
+      asset_code: r.asset_code || null,
+      asset_reg: r.asset_reg || null,
+      job_id: r.job_id ? num(r.job_id) : null,
+      job_no: r.job_no || null,
+      workshop_id: r.workshop_id ? num(r.workshop_id) : null,
+    };
+  });
 }
 
 async function counts(user) {
@@ -79,15 +98,24 @@ async function counts(user) {
   const s = ws.schema;
   const own = await scope.filterAsync(user, 'r.workshop_id');
   const where = own.sql ? `WHERE ${own.sql}` : '';
-  const rows = await safeAll(ws, `SELECT LOWER(COALESCE(r.status,'')) AS st, COUNT(*)::int AS n FROM ${s}.job_requests r ${where} GROUP BY LOWER(COALESCE(r.status,''))`, own.params);
-  const bySt = Object.fromEntries(rows.map((r) => [r.st, num(r.n)]));
-  const to_certify = (bySt.pending || 0) + (bySt.submitted || 0);
-  const to_approve = bySt.certified || 0;
-  const to_open = bySt.approved || 0;
+  const rows = await safeAll(ws, `
+    SELECT LOWER(COALESCE(r.approval_status,'')) AS st,
+           SUM(CASE WHEN r.job_id IS NULL THEN 1 ELSE 0 END)::int AS no_job,
+           COUNT(*)::int AS n
+      FROM ${s}.job_requests r
+      ${where}
+     GROUP BY LOWER(COALESCE(r.approval_status,''))
+  `, own.params);
+  const bySt = Object.fromEntries(rows.map((r) => [r.st, { n: num(r.n), no_job: num(r.no_job) }]));
+  const to_certify = (bySt.requested?.n || 0) + (bySt.pending?.n || 0) + (bySt.submitted?.n || 0);
+  const to_approve = bySt.certified?.n || 0;
+  const to_open = bySt.approved?.no_job || 0;
   const n = Object.fromEntries(flow.STEPS.map((st) => [st, 0]));
   n.to_certify = to_certify;
   n.to_approve = to_approve;
   n.to_open = to_open;
+  n.approved = Math.max(0, (bySt.approved?.n || 0) - to_open);
+  n.rejected = bySt.rejected?.n || 0;
   n.open = to_certify + to_approve + to_open;
   return n;
 }
@@ -112,8 +140,8 @@ async function ongoing(user, query = {}) {
     params.push(like, like, like, like);
   }
   const rows = await safeAll(ws, `
-    SELECT j.id, j.job_no, j.type, j.status, j.description, j.open_date, j.workshop_id,
-           j.asset_id, a.code AS asset_code, a.registration AS asset_reg, a.brand, a.model,
+    SELECT j.id, j.job_no, j.type, j.status, j.description, j.requested_at AS open_date, j.requested_at, j.workshop_id,
+           j.asset_id, a.code AS asset_code, a.registration AS asset_reg, a.brand, a.model_no AS model,
            w.name AS workshop_name
       FROM ${s}.job_cards j
       LEFT JOIN core.assets a ON a.id = j.asset_id
@@ -157,7 +185,7 @@ async function finishing(user, query = {}) {
   const fab = scope.fabricationClause(user, 'j');
   if (fab) conds.push(fab);
   const rows = await safeAll(ws, `
-    SELECT j.id, j.job_no, j.type, j.status, j.description, j.open_date, j.partial_closed_at,
+    SELECT j.id, j.job_no, j.type, j.status, j.description, j.requested_at AS open_date, j.requested_at, j.partial_closed_at,
            j.total_cost, j.workshop_id, j.asset_id,
            a.code AS asset_code, a.registration AS asset_reg
       FROM ${s}.job_cards j

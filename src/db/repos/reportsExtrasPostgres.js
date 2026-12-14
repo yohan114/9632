@@ -4,14 +4,16 @@ const { coreDb, workshopDb } = require('../runtime');
 const scope = require('../../lib/scope');
 const workshops = require('../../lib/workshops');
 
+const { rethrowIfPgSqlError } = require('./pgErrorGuard');
+
 const num = (v) => (v == null ? 0 : Number(v) || 0);
 const r2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
 
 async function safeGet(db, sql, params = [], fallback = null) {
-  try { return (await db.get(sql, params)) || fallback; } catch { return fallback; }
+  try { return (await db.get(sql, params)) || fallback; } catch (err) { rethrowIfPgSqlError(err); return fallback; }
 }
 async function safeAll(db, sql, params = []) {
-  try { return (await db.all(sql, params)) || []; } catch { return []; }
+  try { return (await db.all(sql, params)) || []; } catch (err) { rethrowIfPgSqlError(err); return []; }
 }
 
 async function monthlyRollupPg(req) {
@@ -34,10 +36,10 @@ async function monthlyRollupPg(req) {
   `);
 
   const jobCounts = await safeAll(ws, `
-    SELECT SUBSTRING(CAST(j.open_date AS TEXT) FROM 1 FOR 7) AS month, COUNT(*)::int AS jobs
+    SELECT SUBSTRING(CAST(j.requested_at AS TEXT) FROM 1 FOR 7) AS month, COUNT(*)::int AS jobs
       FROM ${s}.job_cards j
-     WHERE j.open_date IS NOT NULL${wsFilter}
-     GROUP BY SUBSTRING(CAST(j.open_date AS TEXT) FROM 1 FOR 7)
+     WHERE j.requested_at IS NOT NULL${wsFilter}
+     GROUP BY SUBSTRING(CAST(j.requested_at AS TEXT) FROM 1 FOR 7)
   `, wsParams);
   const jobsByMonth = new Map(jobCounts.map((r) => [r.month, num(r.jobs)]));
 
@@ -131,7 +133,7 @@ async function pendingApprovalsPg(req) {
   const s = ws.schema;
   const [mrns, jrs, mtns] = await Promise.all([
     safeAll(ws, `SELECT id, mrn_no, req_date, status, approval_status, requested_by FROM ${s}.mrn WHERE approval_status IN ('pending','submitted','certified') ORDER BY id DESC LIMIT 100`),
-    safeAll(ws, `SELECT id, request_no, created_at, status, requested_by FROM ${s}.job_requests WHERE status IN ('pending','submitted','certified') ORDER BY id DESC LIMIT 100`),
+    safeAll(ws, `SELECT id, jr_no AS request_no, created_at, approval_status AS status, requested_by FROM ${s}.job_requests WHERE LOWER(COALESCE(approval_status,'')) IN ('requested','pending','submitted','certified') ORDER BY id DESC LIMIT 100`),
     safeAll(ws, `SELECT id, mtn_no, created_at, status FROM ${s}.mtn WHERE status IN ('pending','submitted') ORDER BY id DESC LIMIT 100`),
   ]);
   return { mrns, job_requests: jrs, mtns, count: mrns.length + jrs.length + mtns.length };
@@ -249,9 +251,34 @@ async function monthlyInputsPg(req, year, month) {
 }
 
 async function repairSectionsPg(req, year, month) {
-  const core = coreDb();
-  const sections = await safeAll(core, 'SELECT * FROM core.cost_teardown_sections ORDER BY sort_order, id');
-  return { year, month, ym: `${year}-${String(month).padStart(2, '0')}`, sections, rows: [] };
+  const ws = await workshopDb(req.user);
+  const s = ws.schema;
+  const ym = `${year}-${String(month).padStart(2, '0')}`;
+  const wsId = await scope.reportWsAsync(req.user, req.query && req.query.workshop_id);
+  const wsFilter = wsId ? ' AND j.workshop_id = ?' : '';
+  const wsParams = wsId ? [Number(wsId)] : [];
+  const rows = await safeAll(ws, `
+    SELECT j.id, j.job_no, j.type, j.status, j.description,
+           COALESCE(j.labour_cost, 0) AS labour_cost,
+           COALESCE(j.material_cost, 0) AS material_cost,
+           COALESCE(j.oil_cost, 0) AS oil_cost,
+           COALESCE(j.general_cost, 0) AS general_cost,
+           COALESCE(j.external_cost, 0) AS external_cost,
+           COALESCE(j.total_cost, 0) AS total_cost,
+           a.code AS asset_code, a.registration
+      FROM ${s}.job_cards j
+      LEFT JOIN core.assets a ON a.id = j.asset_id
+     WHERE LEFT(CAST(j.requested_at AS TEXT), 7) = ?${wsFilter}
+     ORDER BY j.id DESC
+     LIMIT 500
+  `, [ym, ...wsParams]);
+  return {
+    year,
+    month,
+    ym,
+    sections: [],
+    rows: rows.map((r) => ({ ...r, id: num(r.id), total_cost: r2(r.total_cost) })),
+  };
 }
 
 async function workshopOverheadVehiclesPg(req, year, month) {
@@ -291,7 +318,7 @@ async function jobReportPg(req, jobId) {
   const ws = await workshopDb(req.user);
   const s = ws.schema;
   const job = await safeGet(ws, `
-    SELECT j.*, a.code AS asset_code, a.registration, a.brand, a.model
+    SELECT j.*, a.code AS asset_code, a.registration, a.brand, a.model_no AS model
       FROM ${s}.job_cards j
       LEFT JOIN core.assets a ON a.id = j.asset_id
      WHERE j.id = ?

@@ -2,6 +2,7 @@
 
 const { clientName } = require('../adapter');
 const { coreDb: rawCoreDb, workshopDb: rawWorkshopDb } = require('../runtime');
+const { rethrowIfPgSqlError } = require('./pgErrorGuard');
 
 function wrapDb(raw, inTx = false) {
   const sp = raw.schema === 'core' ? 'core, public' : `${raw.schema}, core, public`;
@@ -413,7 +414,9 @@ async function transitionJobRequest(user, id, stage, note = '') {
       'INSERT INTO job_request_approvals (job_request_id, stage, approver_id, approver_name, decision, note, decided_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
       jrId, stage, user ? user.id : null, signerName, stage, note || null, now
     );
-  } catch (_) {}
+  } catch (err) {
+    rethrowIfPgSqlError(err);
+  }
   return db.get('SELECT * FROM job_requests WHERE id = ?', jrId);
 }
 
@@ -766,12 +769,12 @@ async function computeVehicleProfitabilityPg(user, rawQuery = {}) {
     SELECT asset_id,
            COALESCE(SUM(billable_units), 0) AS billable_units,
            COALESCE(SUM(rental_amount_cents), 0) AS rental_cents,
-           COALESCE(SUM(fuel_recharge_cents), 0) AS fuel_recharge_cents
+           COALESCE(SUM(fuel_cost_cents), 0) AS fuel_recharge_cents
       FROM fleet_bills
      WHERE status != 'VOID'
-       AND LEFT(CAST(bill_date AS TEXT), 7) = ?
+       AND period_key = ?
      GROUP BY asset_id
-  `, periodKey).catch(() => []);
+  `, periodKey).catch((err) => { rethrowIfPgSqlError(err); return []; });
   const billByAsset = new Map(bills.map((b) => [Number(b.asset_id), b]));
 
   const fuels = await db.all(`
@@ -789,7 +792,7 @@ async function computeVehicleProfitabilityPg(user, rawQuery = {}) {
        AND asset_id IS NOT NULL
        AND CAST(issue_date AS TEXT) >= ? AND CAST(issue_date AS TEXT) <= ?
      GROUP BY asset_id
-  `, periodStart, periodEnd + ' 23:59:59').catch(() => []);
+  `, periodStart, periodEnd + ' 23:59:59').catch((err) => { rethrowIfPgSqlError(err); return []; });
   const fuelByAsset = new Map(fuels.map((f) => [Number(f.asset_id), f]));
 
   const jobs = await db.all(`
@@ -803,7 +806,7 @@ async function computeVehicleProfitabilityPg(user, rawQuery = {}) {
        AND COALESCE(status, '') != 'REJECTED'
        AND LEFT(CAST(requested_at AS TEXT), 7) = ?
      GROUP BY asset_id
-  `, periodKey).catch(() => []);
+  `, periodKey).catch((err) => { rethrowIfPgSqlError(err); return []; });
   const jobByAsset = new Map(jobs.map((j) => [Number(j.asset_id), j]));
 
   const summary = {
