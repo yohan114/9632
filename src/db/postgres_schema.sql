@@ -732,7 +732,7 @@ CREATE TABLE IF NOT EXISTS "core"."fuel_issues" (
   "is_voided" BOOLEAN NOT NULL DEFAULT FALSE,
   "void_reason" TEXT,
   "voided_at" TIMESTAMPTZ,
-  "voided_by" BOOLEAN,
+  "voided_by" BIGINT,
   "is_manual" BOOLEAN NOT NULL DEFAULT FALSE,
   "is_direct_billed" BOOLEAN NOT NULL DEFAULT FALSE,
   "import_key" TEXT,
@@ -2875,7 +2875,7 @@ CREATE TABLE IF NOT EXISTS "cw"."fuel_issues" (
   "is_voided" BOOLEAN NOT NULL DEFAULT FALSE,
   "void_reason" TEXT,
   "voided_at" TIMESTAMPTZ,
-  "voided_by" BOOLEAN,
+  "voided_by" BIGINT,
   "is_manual" BOOLEAN NOT NULL DEFAULT FALSE,
   "is_direct_billed" BOOLEAN NOT NULL DEFAULT FALSE,
   "import_key" TEXT,
@@ -4389,7 +4389,7 @@ CREATE TABLE IF NOT EXISTS "cw"."service_jobs" (
   "job_card_id" BIGINT,
   "status" TEXT NOT NULL DEFAULT 'ACTIVE',
   "voided_at" TIMESTAMPTZ,
-  "voided_by" BOOLEAN,
+  "voided_by" BIGINT,
   "void_reason" TEXT,
   "updated_at" TIMESTAMPTZ,
   "project_id" BIGINT,
@@ -5744,7 +5744,7 @@ CREATE TABLE IF NOT EXISTS "mtr"."fuel_issues" (
   "is_voided" BOOLEAN NOT NULL DEFAULT FALSE,
   "void_reason" TEXT,
   "voided_at" TIMESTAMPTZ,
-  "voided_by" BOOLEAN,
+  "voided_by" BIGINT,
   "is_manual" BOOLEAN NOT NULL DEFAULT FALSE,
   "is_direct_billed" BOOLEAN NOT NULL DEFAULT FALSE,
   "import_key" TEXT,
@@ -7258,7 +7258,7 @@ CREATE TABLE IF NOT EXISTS "mtr"."service_jobs" (
   "job_card_id" BIGINT,
   "status" TEXT NOT NULL DEFAULT 'ACTIVE',
   "voided_at" TIMESTAMPTZ,
-  "voided_by" BOOLEAN,
+  "voided_by" BIGINT,
   "void_reason" TEXT,
   "updated_at" TIMESTAMPTZ,
   "project_id" BIGINT,
@@ -9206,7 +9206,7 @@ ALTER TABLE "core"."fuel_issues" ADD COLUMN IF NOT EXISTS "issued_by" BIGINT;
 ALTER TABLE "core"."fuel_issues" ADD COLUMN IF NOT EXISTS "is_voided" BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE "core"."fuel_issues" ADD COLUMN IF NOT EXISTS "void_reason" TEXT;
 ALTER TABLE "core"."fuel_issues" ADD COLUMN IF NOT EXISTS "voided_at" TIMESTAMPTZ;
-ALTER TABLE "core"."fuel_issues" ADD COLUMN IF NOT EXISTS "voided_by" BOOLEAN;
+ALTER TABLE "core"."fuel_issues" ADD COLUMN IF NOT EXISTS "voided_by" BIGINT;
 ALTER TABLE "core"."fuel_issues" ADD COLUMN IF NOT EXISTS "is_manual" BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE "core"."fuel_issues" ADD COLUMN IF NOT EXISTS "is_direct_billed" BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE "core"."fuel_issues" ADD COLUMN IF NOT EXISTS "import_key" TEXT;
@@ -10791,7 +10791,7 @@ ALTER TABLE "cw"."fuel_issues" ADD COLUMN IF NOT EXISTS "issued_by" BIGINT;
 ALTER TABLE "cw"."fuel_issues" ADD COLUMN IF NOT EXISTS "is_voided" BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE "cw"."fuel_issues" ADD COLUMN IF NOT EXISTS "void_reason" TEXT;
 ALTER TABLE "cw"."fuel_issues" ADD COLUMN IF NOT EXISTS "voided_at" TIMESTAMPTZ;
-ALTER TABLE "cw"."fuel_issues" ADD COLUMN IF NOT EXISTS "voided_by" BOOLEAN;
+ALTER TABLE "cw"."fuel_issues" ADD COLUMN IF NOT EXISTS "voided_by" BIGINT;
 ALTER TABLE "cw"."fuel_issues" ADD COLUMN IF NOT EXISTS "is_manual" BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE "cw"."fuel_issues" ADD COLUMN IF NOT EXISTS "is_direct_billed" BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE "cw"."fuel_issues" ADD COLUMN IF NOT EXISTS "import_key" TEXT;
@@ -11980,7 +11980,7 @@ ALTER TABLE "cw"."service_jobs" ADD COLUMN IF NOT EXISTS "notes" TEXT;
 ALTER TABLE "cw"."service_jobs" ADD COLUMN IF NOT EXISTS "job_card_id" BIGINT;
 ALTER TABLE "cw"."service_jobs" ADD COLUMN IF NOT EXISTS "status" TEXT NOT NULL DEFAULT 'ACTIVE';
 ALTER TABLE "cw"."service_jobs" ADD COLUMN IF NOT EXISTS "voided_at" TIMESTAMPTZ;
-ALTER TABLE "cw"."service_jobs" ADD COLUMN IF NOT EXISTS "voided_by" BOOLEAN;
+ALTER TABLE "cw"."service_jobs" ADD COLUMN IF NOT EXISTS "voided_by" BIGINT;
 ALTER TABLE "cw"."service_jobs" ADD COLUMN IF NOT EXISTS "void_reason" TEXT;
 ALTER TABLE "cw"."service_jobs" ADD COLUMN IF NOT EXISTS "updated_at" TIMESTAMPTZ;
 ALTER TABLE "cw"."service_jobs" ADD COLUMN IF NOT EXISTS "project_id" BIGINT;
@@ -12998,7 +12998,7 @@ ALTER TABLE "mtr"."fuel_issues" ADD COLUMN IF NOT EXISTS "issued_by" BIGINT;
 ALTER TABLE "mtr"."fuel_issues" ADD COLUMN IF NOT EXISTS "is_voided" BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE "mtr"."fuel_issues" ADD COLUMN IF NOT EXISTS "void_reason" TEXT;
 ALTER TABLE "mtr"."fuel_issues" ADD COLUMN IF NOT EXISTS "voided_at" TIMESTAMPTZ;
-ALTER TABLE "mtr"."fuel_issues" ADD COLUMN IF NOT EXISTS "voided_by" BOOLEAN;
+ALTER TABLE "mtr"."fuel_issues" ADD COLUMN IF NOT EXISTS "voided_by" BIGINT;
 ALTER TABLE "mtr"."fuel_issues" ADD COLUMN IF NOT EXISTS "is_manual" BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE "mtr"."fuel_issues" ADD COLUMN IF NOT EXISTS "is_direct_billed" BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE "mtr"."fuel_issues" ADD COLUMN IF NOT EXISTS "import_key" TEXT;
@@ -14187,7 +14187,7 @@ ALTER TABLE "mtr"."service_jobs" ADD COLUMN IF NOT EXISTS "notes" TEXT;
 ALTER TABLE "mtr"."service_jobs" ADD COLUMN IF NOT EXISTS "job_card_id" BIGINT;
 ALTER TABLE "mtr"."service_jobs" ADD COLUMN IF NOT EXISTS "status" TEXT NOT NULL DEFAULT 'ACTIVE';
 ALTER TABLE "mtr"."service_jobs" ADD COLUMN IF NOT EXISTS "voided_at" TIMESTAMPTZ;
-ALTER TABLE "mtr"."service_jobs" ADD COLUMN IF NOT EXISTS "voided_by" BOOLEAN;
+ALTER TABLE "mtr"."service_jobs" ADD COLUMN IF NOT EXISTS "voided_by" BIGINT;
 ALTER TABLE "mtr"."service_jobs" ADD COLUMN IF NOT EXISTS "void_reason" TEXT;
 ALTER TABLE "mtr"."service_jobs" ADD COLUMN IF NOT EXISTS "updated_at" TIMESTAMPTZ;
 ALTER TABLE "mtr"."service_jobs" ADD COLUMN IF NOT EXISTS "project_id" BIGINT;
