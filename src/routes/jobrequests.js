@@ -24,9 +24,11 @@ const requestRules = require('../lib/request_rules');   // Step 3a: no self sign
 const router = express.Router();
 const scope = require('../lib/scope');
 const workshops = require('../lib/workshops');
+const batchAPg = require('../db/repos/batchAPostgres');
 
 // Stage 3: a request of another workshop is out of reach for anyone outside head office.
 router.param('id', (req, res, next, id) => {
+  if (batchAPg.isPg()) return next();
   const no = scope.jobRequestRefusal(req.user, toInt(id));
   return no ? res.status(no.status || 403).json(no) : next();
 });
@@ -57,10 +59,14 @@ const SEVERITIES = ['major', 'minor'];
 const PRIORITIES = ['normal', 'urgent'];
 
 // ---- next number ----------------------------------------------------------
-router.get('/numbers', asyncHandler((_req, res) => res.json({ next_jr: nextJrNo() })));
+router.get('/numbers', asyncHandler(async (req, res) => {
+  if (batchAPg.isPg()) return res.json({ next_jr: await batchAPg.nextJrNo(req.user) });
+  res.json({ next_jr: nextJrNo() });
+}));
 
 // ---- list -----------------------------------------------------------------
-router.get('/', asyncHandler((req, res) => {
+router.get('/', asyncHandler(async (req, res) => {
+  if (batchAPg.isPg()) return res.json(await batchAPg.listJobRequests(req.user, req.query || {}));
   const clauses = [];
   const params = [];
   if (req.query.q) {
@@ -92,8 +98,13 @@ router.get('/', asyncHandler((req, res) => {
 }));
 
 // ---- detail ---------------------------------------------------------------
-router.get('/:id', asyncHandler((req, res) => {
+router.get('/:id', asyncHandler(async (req, res) => {
   const id = toInt(req.params.id);
+  if (batchAPg.isPg()) {
+    const detail = await batchAPg.getJobRequest(req.user, id);
+    if (!detail) return res.status(404).json({ error: 'Job request not found' });
+    return res.json(detail);
+  }
   const jr = get(
     `SELECT r.*, a.code AS asset_code, a.registration AS asset_reg, a.ec_code AS asset_ec,
             p.name AS project_name, j.job_no AS job_no, j.status AS job_status,
@@ -115,9 +126,13 @@ router.get('/:id', asyncHandler((req, res) => {
 }));
 
 // ---- create (Transport Assistant Manager) ---------------------------------
-router.post('/', requireCap('jobrequests.create', 'jobrequests.create_fabrication'), asyncHandler((req, res) => {
+router.post('/', requireCap('jobrequests.create', 'jobrequests.create_fabrication'), asyncHandler(async (req, res) => {
   const b = req.body;
   require_(b, ['description']);
+  if (batchAPg.isPg()) {
+    const created = await batchAPg.createJobRequest(req.user, b);
+    return res.status(201).json(created);
+  }
   const type = TYPES.includes(b.type) ? b.type : 'repair';
   if (type !== 'fabrication' && !hasCap(req.user, 'jobrequests.create') && !isAdmin(req.user)) {
     return res.status(403).json({ error: 'Permission denied: jobrequests.create required.' });
@@ -222,8 +237,13 @@ router.post('/', requireCap('jobrequests.create', 'jobrequests.create_fabricatio
 // A job request may be corrected right up until Operational Manager approval.
 // Editing a CERTIFIED request withdraws that certification so it must be re-certified
 // against the updated request (Step 3a seal protection).
-router.patch('/:id', requireCap('jobrequests.edit'), asyncHandler((req, res) => {
+router.patch('/:id', requireCap('jobrequests.edit'), asyncHandler(async (req, res) => {
   const id = toInt(req.params.id);
+  if (batchAPg.isPg()) {
+    const updated = await batchAPg.updateJobRequest(req.user, id, req.body || {});
+    if (!updated) return res.status(404).json({ error: 'Job request not found' });
+    return res.json(updated);
+  }
   const jr = get('SELECT * FROM job_requests WHERE id = ?', id);
   if (!jr || (jr.type === 'fabrication' && !isAdmin(req.user) && !hasCap(req.user, 'fabrication.view', 'jobrequests.certify', 'jobrequests.approve'))) {
     return res.status(404).json({ error: 'Job request not found' });
@@ -413,8 +433,13 @@ router.patch('/:id', requireCap('jobrequests.edit'), asyncHandler((req, res) => 
 }));
 
 // ---- cancel / delete unapproved job request -------------------------------
-router.delete('/:id', asyncHandler((req, res) => {
+router.delete('/:id', asyncHandler(async (req, res) => {
   const id = toInt(req.params.id);
+  if (batchAPg.isPg()) {
+    const out = await batchAPg.deleteJobRequest(req.user, id);
+    if (!out) return res.status(404).json({ error: 'Job request not found' });
+    return res.json(out);
+  }
   const jr = get('SELECT * FROM job_requests WHERE id = ?', id);
   if (!jr || (jr.type === 'fabrication' && !isAdmin(req.user) && !hasCap(req.user, 'fabrication.view', 'jobrequests.certify', 'jobrequests.approve'))) {
     return res.status(404).json({ error: 'Job request not found' });
@@ -442,8 +467,13 @@ router.delete('/:id', asyncHandler((req, res) => {
 }));
 
 // ---- certify (Transport Manager) ------------------------------------------
-router.post('/:id/certify', requireCap('jobrequests.certify'), asyncHandler((req, res) => {
+router.post('/:id/certify', requireCap('jobrequests.certify'), asyncHandler(async (req, res) => {
   const id = toInt(req.params.id);
+  if (batchAPg.isPg()) {
+    const out = await batchAPg.transitionJobRequest(req.user, id, 'certify', req.body && req.body.reason);
+    if (!out) return res.status(404).json({ error: 'Job request not found' });
+    return res.json(out);
+  }
   const jr = get('SELECT * FROM job_requests WHERE id = ?', id);
   if (!jr || (jr.type === 'fabrication' && !isAdmin(req.user) && !hasCap(req.user, 'fabrication.view', 'jobrequests.certify'))) {
     return res.status(404).json({ error: 'Job request not found' });
@@ -470,8 +500,13 @@ router.post('/:id/certify', requireCap('jobrequests.certify'), asyncHandler((req
 // THERE, where a card is actually made. Here it is only reported: a request that has been through
 // three signatures must not be left unapprovable because of an unrelated card still open on the
 // vehicle — by the time the workshop opens this one, that card may well be closed.
-router.post('/:id/approve', requireCap('jobrequests.approve'), asyncHandler((req, res) => {
+router.post('/:id/approve', requireCap('jobrequests.approve'), asyncHandler(async (req, res) => {
   const id = toInt(req.params.id);
+  if (batchAPg.isPg()) {
+    const out = await batchAPg.transitionJobRequest(req.user, id, 'approve', req.body && req.body.reason);
+    if (!out) return res.status(404).json({ error: 'Job request not found' });
+    return res.json({ request: out, open_job: null });
+  }
   const jr = get('SELECT * FROM job_requests WHERE id = ?', id);
   if (!jr || (jr.type === 'fabrication' && !isAdmin(req.user) && !hasCap(req.user, 'fabrication.view', 'jobrequests.certify', 'jobrequests.approve'))) {
     return res.status(404).json({ error: 'Job request not found' });
@@ -506,8 +541,14 @@ router.post('/:id/approve', requireCap('jobrequests.approve'), asyncHandler((req
 }));
 
 // ---- reject (Transport Manager or Operational Manager) --------------------
-router.post('/:id/reject', requireCap('jobrequests.reject'), asyncHandler((req, res) => {
+router.post('/:id/reject', requireCap('jobrequests.reject'), asyncHandler(async (req, res) => {
   const id = toInt(req.params.id);
+  if (batchAPg.isPg()) {
+    if (!String((req.body && req.body.reason) || '').trim()) return res.status(400).json({ error: 'A reason is required to reject' });
+    const out = await batchAPg.transitionJobRequest(req.user, id, 'reject', req.body.reason);
+    if (!out) return res.status(404).json({ error: 'Job request not found' });
+    return res.json(out);
+  }
   const jr = get('SELECT * FROM job_requests WHERE id = ?', id);
   if (!jr || (jr.type === 'fabrication' && !isAdmin(req.user) && !hasCap(req.user, 'fabrication.view', 'jobrequests.certify', 'jobrequests.approve'))) {
     return res.status(404).json({ error: 'Job request not found' });
@@ -529,9 +570,11 @@ router.post('/:id/reject', requireCap('jobrequests.reject'), asyncHandler((req, 
 }));
 
 // ---- printable Job Request form (with e-signature blocks) -----------------
-router.get('/:id/print.html', asyncHandler((req, res) => {
+router.get('/:id/print.html', asyncHandler(async (req, res) => {
   const id = toInt(req.params.id);
-  const jr = get(
+  const jr = batchAPg.isPg()
+    ? ((await batchAPg.getJobRequest(req.user, id)) || {}).request
+    : get(
     `SELECT r.*, a.code AS asset_code, a.registration AS asset_reg, a.ec_code AS asset_ec, p.name AS project_name, j.job_no AS job_no
        FROM job_requests r LEFT JOIN assets a ON a.id = r.asset_id LEFT JOIN projects p ON p.id = r.project_id
        LEFT JOIN job_cards j ON j.id = r.job_id WHERE r.id = ?`, id);

@@ -21,6 +21,7 @@ const workshops = require('../lib/workshops');
 const stores = require('../lib/stores');
 const audit = require('../lib/audit');
 const operationsRepo = require('../db/repos/operationsRepo');
+const batchAPg = require('../db/repos/batchAPostgres');
 
 const router = express.Router();
 router.use(requireAuth);
@@ -74,13 +75,17 @@ router.patch('/:id', requireCap('workshops.manage'), asyncHandler((req, res) => 
   res.json(w);
 }));
 
-router.get('/mechanics', asyncHandler((_req, res) => {
+router.get('/mechanics', asyncHandler(async (req, res) => {
+  if (batchAPg.isPg()) return res.json(await batchAPg.listWorkshopMechanics(req.user));
   res.json(all(`SELECT m.id, m.name, COALESCE(m.active, 1) AS active, ${workshops.mechanicWorkshopSql('m')} AS workshop_id,
       (SELECT MAX(from_date) FROM mechanic_workshops mw WHERE mw.mechanic_id = m.id AND mw.from_date > '2000-01-01') AS last_move
     FROM mechanics m ORDER BY COALESCE(m.active, 1) DESC, m.name`));
 }));
 
-router.get('/mechanics/:id/history', asyncHandler((req, res) => res.json(workshops.mechanicHistory(toInt(req.params.id)))));
+router.get('/mechanics/:id/history', asyncHandler(async (req, res) => {
+  if (batchAPg.isPg()) return res.json(await batchAPg.mechanicHistory(req.user, toInt(req.params.id)));
+  res.json(workshops.mechanicHistory(toInt(req.params.id)));
+}));
 
 router.post('/mechanics/:id/move', requireCap('mechanics.move'), asyncHandler((req, res) => {
   require_(req.body, ['workshop_id']);

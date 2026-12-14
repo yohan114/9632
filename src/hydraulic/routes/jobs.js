@@ -93,6 +93,12 @@ router.put('/api/jobs/:id', async (req, res) => {
 /** The payload to hand to /api/invoices/finalize for this job. */
 router.get('/api/jobs/:id/invoice-payload', async (req, res) => {
   try {
+    const hydPg = require('../../db/repos/hydraulicExtraPostgres');
+    if (hydPg.isPg()) {
+      const out = await hydPg.jobInvoicePayload(sql.n(req.params.id));
+      if (!out) return res.status(404).json({ error: 'Job not found' });
+      return res.json(out);
+    }
     const { job, payload } = jobs.invoicePayloadFor(sql.n(req.params.id));
     res.json({ jobNo: job.JobNo, ...payload });
   } catch (err) { fail(res, err); }
@@ -119,7 +125,11 @@ router.post('/api/jobs/:id/labour', async (req, res) => {
 });
 
 router.get('/api/labour/owed', async (req, res) => {
-  try { res.json(jobs.labourOwed()); } catch (err) { fail(res, err); }
+  try {
+    const hydPg = require('../../db/repos/hydraulicExtraPostgres');
+    if (hydPg.isPg()) return res.json(await hydPg.labourOwed());
+    res.json(jobs.labourOwed());
+  } catch (err) { fail(res, err); }
 });
 
 router.post('/api/labour/pay', async (req, res) => {

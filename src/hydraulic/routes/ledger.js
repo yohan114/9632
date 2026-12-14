@@ -39,12 +39,16 @@ router.get('/api/accounts', async (req, res) => {
 
 router.get('/api/ledger/trial-balance', async (req, res) => {
   try {
+    const hydPg = require('../../db/repos/hydraulicExtraPostgres');
+    if (hydPg.isPg()) return res.json(await hydPg.trialBalance(range(req.query)));
     res.json(ledger.trialBalance(ledgerSvc.accountTotals(range(req.query))));
   } catch (err) { fail(res, err); }
 });
 
 router.get('/api/ledger/pl', async (req, res) => {
   try {
+    const hydPg = require('../../db/repos/hydraulicExtraPostgres');
+    if (hydPg.isPg()) return res.json(await hydPg.profitAndLoss(range(req.query)));
     const tb = ledger.trialBalance(ledgerSvc.accountTotals(range(req.query)));
     res.json({ ...ledger.profitAndLoss(tb.accounts), balanced: tb.totals.balanced });
   } catch (err) { fail(res, err); }
@@ -53,6 +57,8 @@ router.get('/api/ledger/pl', async (req, res) => {
 /** Month-by-month profit & loss, with the cash that actually moved. */
 router.get('/api/ledger/pl/monthly', async (req, res) => {
   try {
+    const hydPg = require('../../db/repos/hydraulicExtraPostgres');
+    if (hydPg.isPg()) return res.json(await hydPg.monthlyPL(range(req.query)));
     const months = ledgerSvc.monthlyProfitAndLoss(range(req.query));
     const totals = months.reduce((a, m) => ({
       revenue: a.revenue + m.revenue, cogs: a.cogs + m.cogs, grossProfit: a.grossProfit + m.grossProfit,
@@ -67,6 +73,8 @@ router.get('/api/ledger/pl/monthly', async (req, res) => {
 
 router.get('/api/ledger/balance-sheet', async (req, res) => {
   try {
+    const hydPg = require('../../db/repos/hydraulicExtraPostgres');
+    if (hydPg.isPg()) return res.json(await hydPg.balanceSheet(req.query || {}));
     // A balance sheet is always as-at a date, never a window: assets are what
     // you hold on the day, not what moved during a month.
     const asAt = req.query.asAt || req.query.to || null;
@@ -78,6 +86,12 @@ router.get('/api/ledger/balance-sheet', async (req, res) => {
 
 router.get('/api/ledger/account/:code', async (req, res) => {
   try {
+    const hydPg = require('../../db/repos/hydraulicExtraPostgres');
+    if (hydPg.isPg()) {
+      const out = await hydPg.accountLedger(req.params.code, range(req.query));
+      if (!out) return res.status(404).json({ error: 'Account not found' });
+      return res.json(out);
+    }
     res.json(ledgerSvc.accountLedger(req.params.code, range(req.query)));
   } catch (err) { fail(res, err); }
 });
@@ -157,7 +171,7 @@ router.get('/api/ledger/periods', async (req, res) => {
       FROM JournalEntries j
       LEFT JOIN JournalLines l ON l.JournalID = j.JournalID
       LEFT JOIN Periods p ON p.Period = j.Period
-      GROUP BY j.Period ORDER BY j.Period DESC`);
+      GROUP BY j.Period, p.Status, p.ClosedAt, p.ClosedBy ORDER BY j.Period DESC`);
     res.json(rows);
   } catch (err) { fail(res, err); }
 });
@@ -190,6 +204,8 @@ router.post('/api/ledger/periods/:period/reopen', async (req, res) => {
  */
 router.get('/api/ledger/reversal-logs', async (req, res) => {
   try {
+    const hydPg = require('../../db/repos/hydraulicExtraPostgres');
+    if (hydPg.isPg()) return res.json(await hydPg.reversalLogs());
     const db = connection._db;
     ledgerSvc.ensureAuditReversalLogTable(db);
     const { sourceId, limit } = req.query;

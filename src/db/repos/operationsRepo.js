@@ -100,13 +100,26 @@ async function attendanceMonth(user, ym) {
     `SELECT id, name FROM ${s}.mechanics WHERE COALESCE(active, TRUE) = TRUE ORDER BY name`
   );
   const attRows = await db.all(
-    `SELECT mechanic_id, COUNT(*)::int AS days_present, COALESCE(SUM(attended_hours), 0)::double precision AS attended_hours
+    `SELECT mechanic_id, time_in, time_out, break_minutes, status
        FROM ${s}.mechanic_attendance
-      WHERE TO_CHAR(work_date, 'YYYY-MM') = ? AND status = 'present'
-      GROUP BY mechanic_id`,
+      WHERE TO_CHAR(work_date, 'YYYY-MM') = ? AND status IN ('present', 'half_day')`,
     [ym]
   );
-  const attMap = new Map(attRows.map((r) => [Number(r.mechanic_id), r]));
+  const attMap = new Map();
+  for (const r of attRows) {
+    const mid = Number(r.mechanic_id);
+    const cur = attMap.get(mid) || { days_present: 0, attended_hours: 0 };
+    cur.days_present += r.status === 'half_day' ? 0.5 : 1;
+    let hrs = r.status === 'half_day' ? 4 : 8;
+    if (r.time_in && r.time_out && /^\d{2}:\d{2}/.test(r.time_in) && /^\d{2}:\d{2}/.test(r.time_out)) {
+      const [h1, m1] = r.time_in.split(':').map(Number);
+      const [h2, m2] = r.time_out.split(':').map(Number);
+      const mins = (h2 * 60 + m2) - (h1 * 60 + m1) - (Number(r.break_minutes) || 0);
+      if (mins > 0) hrs = mins / 60;
+    }
+    cur.attended_hours += hrs;
+    attMap.set(mid, cur);
+  }
   const workRows = await db.all(
     `SELECT mechanic, COALESCE(SUM(hours), 0)::double precision AS booked_hours
        FROM ${s}.job_daily_work

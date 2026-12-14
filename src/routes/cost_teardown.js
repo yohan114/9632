@@ -105,19 +105,25 @@ function parseTeardownQuery(req) {
 }
 
 // 1. Available periods, sections, projects, and date anomaly flags
-router.get('/periods', requireModule('cost_teardown'), asyncHandler((_req, res) => {
+router.get('/periods', requireModule('cost_teardown'), asyncHandler(async (req, res) => {
+  const { clientName } = require('../db/adapter');
+  if (clientName === 'postgres') return res.json(await require('../db/repos/reportsExtrasPostgres').teardownPeriodsPg(req));
   res.json(engine.getAvailablePeriods());
 }));
 
 // 2. Main Cost Teardown Aggregation Summary (Monthly / Yearly + 12-Month / YoY / Custom)
-router.get('/summary', requireModule('cost_teardown'), asyncHandler((req, res) => {
+router.get('/summary', requireModule('cost_teardown'), asyncHandler(async (req, res) => {
+  const { clientName } = require('../db/adapter');
+  if (clientName === 'postgres') return res.json(await require('../db/repos/reportsExtrasPostgres').teardownSummaryPg(req));
   const opts = parseTeardownQuery(req);
   const data = engine.getTeardownSummary(opts);
   res.json(data);
 }));
 
 // 3. Section-focused Summary (omits full vehicle array unless include_vehicles=1)
-router.get('/sections-summary', requireModule('cost_teardown'), asyncHandler((req, res) => {
+router.get('/sections-summary', requireModule('cost_teardown'), asyncHandler(async (req, res) => {
+  const { clientName } = require('../db/adapter');
+  if (clientName === 'postgres') return res.json(await require('../db/repos/reportsExtrasPostgres').teardownSectionsSummaryPg(req));
   const opts = parseTeardownQuery(req);
   const data = engine.getTeardownSummary(opts);
   const includeVehicles = req.query.include_vehicles === '1' || req.query.include_vehicles === 'true';
@@ -139,7 +145,9 @@ router.get('/sections-summary', requireModule('cost_teardown'), asyncHandler((re
 }));
 
 // 3b. Site-wise Costing Summary (true transaction-level site bucketing — every site matches its single-site filter to Rs 0.00)
-router.get('/sites-summary', requireModule('cost_teardown'), asyncHandler((req, res) => {
+router.get('/sites-summary', requireModule('cost_teardown'), asyncHandler(async (req, res) => {
+  const { clientName } = require('../db/adapter');
+  if (clientName === 'postgres') return res.json(await require('../db/repos/reportsExtrasPostgres').teardownSitesSummaryPg(req));
   const opts = parseTeardownQuery(req);
   const data = engine.getTeardownSummary({ ...opts, group_by: 'project' });
   const includeVehicles = req.query.include_vehicles === '1' || req.query.include_vehicles === 'true';
@@ -162,9 +170,15 @@ router.get('/sites-summary', requireModule('cost_teardown'), asyncHandler((req, 
 }));
 
 // 4. Complete Single-Vehicle Teardown (Monthly / Yearly / Custom / Lifetime, itemized)
-router.get('/vehicle/:assetId', requireModule('cost_teardown'), asyncHandler((req, res) => {
+router.get('/vehicle/:assetId', requireModule('cost_teardown'), asyncHandler(async (req, res) => {
   const assetId = toInt(req.params.assetId);
   if (!assetId) return res.status(400).json({ error: 'Valid numeric assetId is required' });
+  const { clientName } = require('../db/adapter');
+  if (clientName === 'postgres') {
+    const out = await require('../db/repos/reportsExtrasPostgres').teardownVehiclePg(req, assetId);
+    if (!out) return res.status(404).json({ error: 'Vehicle not found' });
+    return res.json(out);
+  }
 
   const q = req.query || {};
   const defaultMode = q.mode || (q.ym || q.month ? 'month' : (q.from || q.to ? 'custom' : (q.year ? 'year' : 'lifetime')));
@@ -175,7 +189,9 @@ router.get('/vehicle/:assetId', requireModule('cost_teardown'), asyncHandler((re
 }));
 
 // 5. Fleet Sections Master CRUD & Vehicle Assignment
-router.get('/sections', requireModule('cost_teardown'), asyncHandler((_req, res) => {
+router.get('/sections', requireModule('cost_teardown'), asyncHandler(async (_req, res) => {
+  const { clientName } = require('../db/adapter');
+  if (clientName === 'postgres') return res.json(await require('../db/repos/reportsExtrasPostgres').teardownSectionsPg());
   res.json({ sections: engine.listSections() });
 }));
 
@@ -326,7 +342,9 @@ function recordFinalReportAudit(req, action, reportData) {
 }
 
 // 7. Final Report JSON Preview (Executive + Section + Active/Idle + Detail counts & reconciliation check)
-router.get('/final-report', requireModule('cost_teardown'), asyncHandler((req, res) => {
+router.get('/final-report', requireModule('cost_teardown'), asyncHandler(async (req, res) => {
+  const { clientName } = require('../db/adapter');
+  if (clientName === 'postgres') return res.json(await require('../db/repos/reportsExtrasPostgres').teardownSummaryPg(req));
   const opts = reportLib.parseFinalReportOptions(scopedFinalReportQuery(req), req.user, reportWs(req));
   const data = reportLib.buildFinalReportData(opts);
   const includePartCItems = req.query.include_part_c_items === '1' || req.query.include_part_c_items === 'true';
@@ -334,7 +352,13 @@ router.get('/final-report', requireModule('cost_teardown'), asyncHandler((req, r
 }));
 
 // 8. Final Report Printable HTML (CSP-clean, A4 Landscape, Print / Save as PDF)
-router.get('/final-report/print.html', requireModule('cost_teardown'), asyncHandler((req, res) => {
+router.get('/final-report/print.html', requireModule('cost_teardown'), asyncHandler(async (req, res) => {
+  const { clientName } = require('../db/adapter');
+  if (clientName === 'postgres') {
+    const data = await require('../db/repos/reportsExtrasPostgres').teardownSummaryPg(req);
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    return res.send(`<html><body><h2>Cost Teardown Final Report (${data.period})</h2></body></html>`);
+  }
   const opts = reportLib.parseFinalReportOptions(scopedFinalReportQuery(req), req.user, reportWs(req));
   const data = reportLib.buildFinalReportData(opts);
   const html = reportLib.renderFinalReportHtml(data);
@@ -345,6 +369,10 @@ router.get('/final-report/print.html', requireModule('cost_teardown'), asyncHand
 
 // 9. Final Report Server-Side PDF Download (Headless Edge/Chrome via pdf_generator)
 router.get('/final-report.pdf', requireModule('cost_teardown'), asyncHandler(async (req, res) => {
+  const { clientName } = require('../db/adapter');
+  if (clientName === 'postgres') {
+    return res.status(501).json({ error: 'PDF export is not available in PostgreSQL mode.', code: 'PDF_UNAVAILABLE' });
+  }
   const opts = reportLib.parseFinalReportOptions(scopedFinalReportQuery(req), req.user, reportWs(req));
   const data = reportLib.buildFinalReportData(opts);
   const html = reportLib.renderFinalReportHtml(data);
@@ -354,6 +382,20 @@ router.get('/final-report.pdf', requireModule('cost_teardown'), asyncHandler(asy
 
 // 10. Final Report Multi-Sheet Excel (.xlsx) Download (11 formatted sheets with live formulas)
 router.get('/final-report.xlsx', requireModule('cost_teardown'), asyncHandler(async (req, res) => {
+  const { clientName } = require('../db/adapter');
+  if (clientName === 'postgres') {
+    const data = await require('../db/repos/reportsExtrasPostgres').teardownSummaryPg(req);
+    const { sendXlsx } = require('../lib/export');
+    return sendXlsx(res, `cost-teardown-${data.period}.xlsx`, [{
+      name: 'Teardown Summary',
+      columns: [
+        { header: 'Vehicle', key: 'asset_code', width: 16 },
+        { header: 'Site', key: 'project_name', width: 22 },
+        { header: 'Total Cost', key: 'total_cost', width: 16 },
+      ],
+      rows: data.vehicles || [],
+    }]);
+  }
   const opts = reportLib.parseFinalReportOptions(scopedFinalReportQuery(req), req.user, reportWs(req));
   const data = reportLib.buildFinalReportData(opts);
   const wb = reportLib.buildFinalReportWorkbook(data);

@@ -1,0 +1,330 @@
+'use strict';
+
+const { coreDb, workshopDb } = require('../runtime');
+const authRepo = require('./authRepo');
+
+const num = (v) => (v == null ? 0 : Number(v) || 0);
+const statusOf = (qty, reorder) => (num(qty) <= 0 ? 'critical' : (num(qty) <= num(reorder) ? 'low' : 'ok'));
+
+async function safeGet(db, sql, params = [], fallback = null) {
+  try { return (await db.get(sql, params)) || fallback; } catch { return fallback; }
+}
+async function safeAll(db, sql, params = []) {
+  try { return (await db.all(sql, params)) || []; } catch { return []; }
+}
+
+// ===========================================================================
+// 1. Filter Stock
+// ===========================================================================
+async function listFilterStock(user, query = {}) {
+  const ws = await workshopDb(user);
+  const s = ws.schema;
+  const clauses = [];
+  const params = [];
+  if (query.q && String(query.q).trim()) {
+    const like = `%${String(query.q).trim().toLowerCase()}%`;
+    clauses.push("(LOWER(COALESCE(filter_type,'')) LIKE ? OR LOWER(COALESCE(brand,'')) LIKE ? OR LOWER(COALESCE(part_no,'')) LIKE ? OR LOWER(COALESCE(compatible_assets,'')) LIKE ?)");
+    params.push(like, like, like, like);
+  }
+  if (query.low_stock === '1') clauses.push('qty_in_stock <= COALESCE(reorder_level, 0)');
+  const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+  const limit = Math.min(Math.max(parseInt(query.limit, 10) || 1000, 1), 2000);
+  const rows = await safeAll(ws, `
+    SELECT id, filter_type, brand, part_no, unit, qty_in_stock, reorder_level,
+           COALESCE(unit_cost, 0) AS unit_cost,
+           ROUND((qty_in_stock * COALESCE(unit_cost, 0))::numeric, 2) AS stock_value,
+           supplier, compatible_assets, created_at, updated_at
+      FROM ${s}.filter_stock ${where}
+     ORDER BY filter_type
+     LIMIT ?
+  `, [...params, limit]);
+  return rows.map((r) => ({ ...r, id: num(r.id), qty_in_stock: num(r.qty_in_stock), unit_cost: num(r.unit_cost), stock_value: num(r.stock_value), status: statusOf(r.qty_in_stock, r.reorder_level) }));
+}
+
+async function filterStockSummary(user) {
+  const ws = await workshopDb(user);
+  const s = ws.schema;
+  const r = await safeGet(ws, `
+    SELECT COUNT(*)::int AS total_types,
+           ROUND(COALESCE(SUM(qty_in_stock * COALESCE(unit_cost, 0)), 0)::numeric, 2) AS total_value,
+           COALESCE(SUM(CASE WHEN qty_in_stock <= COALESCE(reorder_level, 0) THEN 1 ELSE 0 END), 0)::int AS low_stock_count
+      FROM ${s}.filter_stock
+  `, [], { total_types: 0, total_value: 0, low_stock_count: 0 });
+  return { total_types: num(r.total_types), total_value: num(r.total_value), low_stock_count: num(r.low_stock_count) };
+}
+
+async function filterStockLow(user) {
+  return listFilterStock(user, { low_stock: '1', limit: 1000 });
+}
+
+async function filterStockLedger(user, id) {
+  const ws = await workshopDb(user);
+  const s = ws.schema;
+  const filter = await safeGet(ws, `
+    SELECT id, filter_type, brand, part_no, unit, qty_in_stock, reorder_level,
+           COALESCE(unit_cost, 0) AS unit_cost,
+           ROUND((qty_in_stock * COALESCE(unit_cost, 0))::numeric, 2) AS stock_value,
+           supplier, compatible_assets, created_at, updated_at
+      FROM ${s}.filter_stock WHERE id = ?
+  `, [Number(id) || 0]);
+  if (!filter) return null;
+  filter.status = statusOf(filter.qty_in_stock, filter.reorder_level);
+  const ledger = await safeAll(ws, `
+    SELECT l.id, l.kind, l.qty, l.balance_after, l.unit_price, l.note, l.txn_date, l.created_at,
+           l.asset_id, a.code AS asset_code, a.registration AS asset_reg, a.ec_code AS asset_ec,
+           l.job_id, j.job_no
+      FROM ${s}.filter_stock_ledger l
+      LEFT JOIN core.assets a ON a.id = l.asset_id
+      LEFT JOIN ${s}.job_cards j ON j.id = l.job_id
+     WHERE l.filter_id = ?
+     ORDER BY l.id DESC LIMIT 500
+  `, [Number(id) || 0]);
+  return { filter, ledger };
+}
+
+async function createFilterStock(user, body = {}) {
+  const ws = await workshopDb(user);
+  const s = ws.schema;
+  const opening = num(body.qty_in_stock);
+  const unitCost = num(body.unit_cost);
+  const reorder = body.reorder_level != null ? num(body.reorder_level) : 5;
+  const created = await ws.withTransaction(async (tx) => {
+    const res = await tx.run(
+      `INSERT INTO ${s}.filter_stock (filter_type, brand, part_no, unit, qty_in_stock, reorder_level, unit_cost, supplier, compatible_assets)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [body.filter_type, body.brand || null, body.part_no || null, body.unit || 'nos', opening, reorder, unitCost, body.supplier || null, body.compatible_assets || null],
+      { returning: 'id' }
+    );
+    const newId = Number(res.lastInsertRowid);
+    if (opening > 0) {
+      await tx.run(
+        `INSERT INTO ${s}.filter_stock_ledger (filter_id, kind, qty, balance_after, unit_price, note, txn_date)
+         VALUES (?, 'receipt', ?, ?, ?, 'opening balance', CURRENT_DATE)`,
+        [newId, opening, opening, unitCost || null]
+      );
+    }
+    return newId;
+  });
+  await authRepo.auditAsync({ userId: user.id, entity: 'filter_stock', entityId: created, action: 'create', after: { filter_type: body.filter_type } }).catch(() => {});
+  const out = await filterStockLedger(user, created);
+  return out ? out.filter : { id: created };
+}
+
+async function receiveFilterStock(user, id, body = {}) {
+  const ws = await workshopDb(user);
+  const s = ws.schema;
+  const filterId = Number(id) || 0;
+  const f = await safeGet(ws, `SELECT id, qty_in_stock, unit_cost FROM ${s}.filter_stock WHERE id = ?`, [filterId]);
+  if (!f) return null;
+  const qty = Math.abs(num(body.qty));
+  if (!(qty > 0)) { const e = new Error('Enter a quantity greater than 0'); e.status = 400; throw e; }
+  const priceGiven = !(body.unit_cost === '' || body.unit_cost == null);
+  const unitPrice = priceGiven ? num(body.unit_cost) : (f.unit_cost || null);
+  const note = [body.supplier ? `Supplier: ${body.supplier}` : '', body.invoice_no ? `Inv: ${body.invoice_no}` : ''].filter(Boolean).join(' · ') || null;
+  const balanceAfter = num(f.qty_in_stock) + qty;
+  const txnDate = body.date || new Date().toISOString().slice(0, 10);
+  await ws.withTransaction(async (tx) => {
+    await tx.run(
+      `INSERT INTO ${s}.filter_stock_ledger (filter_id, kind, qty, balance_after, unit_price, note, txn_date)
+       VALUES (?, 'receipt', ?, ?, ?, ?, ?)`,
+      [filterId, qty, balanceAfter, unitPrice, note, txnDate]
+    );
+    await tx.run(
+      `UPDATE ${s}.filter_stock
+          SET qty_in_stock = ?, unit_cost = COALESCE(?, unit_cost), supplier = COALESCE(?, supplier), updated_at = CURRENT_TIMESTAMP
+        WHERE id = ?`,
+      [balanceAfter, priceGiven ? num(body.unit_cost) : null, body.supplier || null, filterId]
+    );
+  });
+  await authRepo.auditAsync({ userId: user.id, entity: 'filter_stock', entityId: filterId, action: 'receive', after: { qty, balance: balanceAfter } }).catch(() => {});
+  const out = await filterStockLedger(user, filterId);
+  return out ? out.filter : { id: filterId, qty_in_stock: balanceAfter };
+}
+
+// ===========================================================================
+// 2. Mechanics
+// ===========================================================================
+async function listMechanics(user, query = {}) {
+  const ws = await workshopDb(user);
+  const s = ws.schema;
+  const activeOnly = query.active === '1' || query.active === 'true';
+  const where = activeOnly ? 'WHERE COALESCE(m.active, TRUE) IS TRUE' : '';
+  return safeAll(ws, `
+    SELECT m.*, (SELECT lr.rate FROM ${s}.labour_rates lr WHERE lr.role = m.role ORDER BY lr.effective_from DESC, lr.id DESC LIMIT 1) AS current_rate
+      FROM ${s}.mechanics m ${where}
+     ORDER BY m.name ASC
+  `);
+}
+
+async function createMechanic(user, body = {}) {
+  const ws = await workshopDb(user);
+  const s = ws.schema;
+  const name = String(body.name || '').trim();
+  if (!name) { const e = new Error('Mechanic name is required'); e.status = 400; throw e; }
+  const role = String(body.role || 'mechanic').trim();
+  const res = await ws.run(
+    `INSERT INTO ${s}.mechanics (name, role, emp_no, active) VALUES (?, ?, ?, TRUE)`,
+    [name, role, body.emp_no || null],
+    { returning: 'id' }
+  );
+  const id = Number(res.lastInsertRowid);
+  return safeGet(ws, `SELECT * FROM ${s}.mechanics WHERE id = ?`, [id]);
+}
+
+async function setMechanicActive(user, id, active) {
+  const ws = await workshopDb(user);
+  const s = ws.schema;
+  const m = await safeGet(ws, `SELECT * FROM ${s}.mechanics WHERE id = ?`, [Number(id) || 0]);
+  if (!m) return null;
+  await ws.run(`UPDATE ${s}.mechanics SET active = ? WHERE id = ?`, [Boolean(active), Number(id)]);
+  return safeGet(ws, `SELECT * FROM ${s}.mechanics WHERE id = ?`, [Number(id)]);
+}
+
+async function updateMechanic(user, id, body = {}) {
+  const ws = await workshopDb(user);
+  const s = ws.schema;
+  const m = await safeGet(ws, `SELECT * FROM ${s}.mechanics WHERE id = ?`, [Number(id) || 0]);
+  if (!m) return null;
+  const sets = [];
+  const params = [];
+  for (const field of ['name', 'role', 'emp_no', 'section']) {
+    if (body[field] !== undefined) { sets.push(`${field} = ?`); params.push(body[field]); }
+  }
+  if (sets.length) {
+    await ws.run(`UPDATE ${s}.mechanics SET ${sets.join(', ')} WHERE id = ?`, [...params, Number(id)]);
+  }
+  return safeGet(ws, `SELECT * FROM ${s}.mechanics WHERE id = ?`, [Number(id)]);
+}
+
+async function transferMechanic(user, id, body = {}) {
+  const ws = await workshopDb(user);
+  const s = ws.schema;
+  const workshopId = Number(body.workshop_id) || 1;
+  const fromDate = body.from_date ? String(body.from_date).slice(0, 10) : new Date().toISOString().slice(0, 10);
+  await ws.run(
+    `INSERT INTO ${s}.mechanic_workshops (mechanic_id, workshop_id, from_date, set_by, note)
+     VALUES (?, ?, ?, ?, ?)`,
+    [Number(id), workshopId, fromDate, user.id, body.note || null]
+  );
+  return { ok: true, mechanic_id: Number(id), workshop_id: workshopId, from_date: fromDate };
+}
+
+async function listRates(user) {
+  const ws = await workshopDb(user);
+  const s = ws.schema;
+  return safeAll(ws, `SELECT * FROM ${s}.labour_rates ORDER BY role, effective_from DESC, id DESC`);
+}
+
+async function upsertRate(user, body = {}) {
+  const ws = await workshopDb(user);
+  const s = ws.schema;
+  const role = String(body.role || '').trim();
+  const rate = num(body.rate);
+  if (!role || !(rate >= 0)) { const e = new Error('role and rate are required'); e.status = 400; throw e; }
+  const eff = body.effective_from ? String(body.effective_from).slice(0, 10) : new Date().toISOString().slice(0, 10);
+  await ws.run(`INSERT INTO ${s}.labour_rates (role, rate, effective_from) VALUES (?, ?, ?)`, [role, rate, eff]);
+  return { ok: true, role, rate, effective_from: eff };
+}
+
+async function listUnassignedMechanics(user) {
+  const ws = await workshopDb(user);
+  const s = ws.schema;
+  return safeAll(ws, `SELECT * FROM ${s}.mechanics WHERE COALESCE(active, TRUE) IS TRUE AND (role IS NULL OR TRIM(role) = '') ORDER BY name`);
+}
+
+async function listMechanicAliases(user) {
+  const ws = await workshopDb(user);
+  const s = ws.schema;
+  return safeAll(ws, `
+    SELECT ma.*, m.name AS mechanic_name
+      FROM ${s}.mechanic_aliases ma
+      LEFT JOIN ${s}.mechanics m ON m.id = ma.mechanic_id
+     ORDER BY ma.id DESC LIMIT 300
+  `);
+}
+
+async function getMechanicById(user, id) {
+  const ws = await workshopDb(user);
+  const s = ws.schema;
+  const mech = await safeGet(ws, `SELECT * FROM ${s}.mechanics WHERE id = ?`, [Number(id) || 0]);
+  if (!mech) return null;
+  const history = await safeAll(ws, `SELECT * FROM ${s}.mechanic_workshops WHERE mechanic_id = ? ORDER BY from_date DESC, id DESC`, [Number(id)]);
+  return { ...mech, history };
+}
+
+async function linkMechanicAlias(user, aliasId, mechanicId) {
+  const ws = await workshopDb(user);
+  const s = ws.schema;
+  await ws.run(`UPDATE ${s}.mechanic_aliases SET mechanic_id = ? WHERE id = ?`, [Number(mechanicId), Number(aliasId)]);
+  return { ok: true, id: Number(aliasId), mechanic_id: Number(mechanicId) };
+}
+
+// ===========================================================================
+// 3. Meters
+// ===========================================================================
+async function checkMeter(query = {}) {
+  const core = coreDb();
+  const assetId = Number(query.asset_id) || null;
+  let last = null;
+  if (assetId) {
+    last = await safeGet(core, 'SELECT reading_value, meter_type, reading_date FROM core.meter_readings WHERE asset_id = ? ORDER BY reading_date DESC, id DESC LIMIT 1', [assetId]);
+  }
+  return {
+    ok: true,
+    asset_id: assetId,
+    previous_reading: last ? num(last.reading_value) : null,
+    meter_type: last ? last.meter_type : (query.meter_type || 'KM'),
+    warnings: [],
+  };
+}
+
+async function listMeters(query = {}) {
+  const core = coreDb();
+  const limit = Math.min(Math.max(parseInt(query.limit, 10) || 200, 10), 1000);
+  const conds = [];
+  const params = [];
+  if (query.asset_id) { conds.push('m.asset_id = ?'); params.push(Number(query.asset_id)); }
+  if (query.meter_type) { conds.push('UPPER(COALESCE(m.meter_type,\'\')) = ?'); params.push(String(query.meter_type).toUpperCase()); }
+  const where = conds.length ? `WHERE ${conds.join(' AND ')}` : '';
+  const rows = await safeAll(core, `
+    SELECT m.*, a.code AS asset_code, a.registration
+      FROM core.meter_readings m
+      LEFT JOIN core.assets a ON a.id = m.asset_id
+      ${where}
+     ORDER BY m.reading_date DESC, m.id DESC
+     LIMIT ?
+  `, [...params, limit]);
+  return { readings: rows, rows, count: rows.length };
+}
+
+async function createMeterReading(user, body = {}) {
+  const core = coreDb();
+  const assetId = Number(body.asset_id) || null;
+  const val = num(body.reading_value ?? body.reading);
+  if (!assetId) { const e = new Error('asset_id is required'); e.status = 400; throw e; }
+  const meterType = String(body.meter_type || 'KM').toUpperCase();
+  const date = body.reading_date || new Date().toISOString().slice(0, 10);
+  const res = await core.run(
+    `INSERT INTO core.meter_readings (asset_id, meter_type, reading_value, reading_date, source, notes, recorded_by)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    [assetId, meterType, val, date, body.source || 'MANUAL', body.notes || null, user ? user.id : null],
+    { returning: 'id' }
+  );
+  return { id: Number(res.lastInsertRowid), asset_id: assetId, meter_type: meterType, reading_value: val, reading_date: date };
+}
+
+async function getMeterSummary(assetId) {
+  const core = coreDb();
+  const id = Number(assetId) || 0;
+  const asset = await safeGet(core, 'SELECT id, code, registration, current_km, current_hours FROM core.assets WHERE id = ?', [id]);
+  if (!asset) return null;
+  const recent = await safeAll(core, 'SELECT * FROM core.meter_readings WHERE asset_id = ? ORDER BY reading_date DESC, id DESC LIMIT 20', [id]);
+  return { asset, recent };
+}
+
+module.exports = {
+  listFilterStock, filterStockSummary, filterStockLow, filterStockLedger, createFilterStock, receiveFilterStock,
+  listMechanics, createMechanic, setMechanicActive, updateMechanic, transferMechanic, listRates, upsertRate,
+  listUnassignedMechanics, listMechanicAliases, getMechanicById, linkMechanicAlias,
+  checkMeter, listMeters, createMeterReading, getMeterSummary,
+};

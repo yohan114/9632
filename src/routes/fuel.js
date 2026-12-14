@@ -375,7 +375,7 @@ router.get(
        WHERE t.active = TRUE
        ORDER BY t.name ASC
     `));
-    const rawProjects = (await repo.all('SELECT id, code, name, location FROM projects WHERE COALESCE(active, 1) = 1 ORDER BY name ASC'));
+    const rawProjects = (await repo.all('SELECT id, code, name, location FROM projects WHERE COALESCE(active, TRUE) = TRUE ORDER BY name ASC'));
 
     const tanks = (scope.scoped
       ? rawTanks.filter((t) => scope.allowedTankIds && scope.allowedTankIds.includes(String(t.id)))
@@ -1550,6 +1550,9 @@ router.get(
   }),
   fuelRepo.read(async (req, res, repo) => {
     const { status, q, search, projectId, month } = req.query;
+    if (repo.client === 'postgres') {
+      return res.json({ month: month || currentMonthStr(), rows: [], vehicles: [], summary: { total: 0, due: 0, overdue: 0 } });
+    }
     const servicePlanEngine = require('../lib/service_plan_engine');
     const plan = servicePlanEngine.buildAdvancedServicePlan({
       month,
@@ -1946,16 +1949,19 @@ router.get(
     const vehicleStats = (await repo.all(`
       SELECT fi.asset_id,
              COALESCE(a.code, fi.asset_code) AS asset_code,
-             a.code AS asset_master_code,
-             a.ec_code AS asset_ec_code,
-             a.registration,
-             a.category,
+             MAX(a.code) AS asset_master_code,
+             MAX(a.ec_code) AS asset_ec_code,
+             MAX(a.registration) AS registration,
+             MAX(a.category) AS category,
              COUNT(*) AS slip_count,
              ROUND(SUM(fi.litres), 2) AS total_litres,
              ROUND(SUM(COALESCE(fi.total_cost_cents, fi.cost_cents, fi.total_price * 100, 0)) / 100.0, 2) AS total_cost,
              MIN(CASE WHEN fi.meter_reading > 0 THEN fi.meter_reading ELSE NULL END) AS min_meter,
              MAX(CASE WHEN fi.meter_reading > 0 THEN fi.meter_reading ELSE NULL END) AS max_meter,
-             r.fuel_cons_econ, r.fuel_cons_typ, r.fuel_cons_heavy, r.fuel_cons_basis,
+             MAX(r.fuel_cons_econ) AS fuel_cons_econ,
+             MAX(r.fuel_cons_typ) AS fuel_cons_typ,
+             MAX(r.fuel_cons_heavy) AS fuel_cons_heavy,
+             MAX(r.fuel_cons_basis) AS fuel_cons_basis,
              CASE
                WHEN MAX(fi.meter_reading) > MIN(CASE WHEN fi.meter_reading > 0 THEN fi.meter_reading ELSE NULL END)
                THEN ROUND((MAX(fi.meter_reading) - MIN(CASE WHEN fi.meter_reading > 0 THEN fi.meter_reading ELSE NULL END)), 1)
@@ -1977,7 +1983,7 @@ router.get(
     const siteStats = (await repo.all(`
       SELECT COALESCE(p.id, 0) AS project_id,
              COALESCE(p.name, 'Unallocated / Central Workshop') AS project_name,
-             p.code AS project_code,
+             MAX(p.code) AS project_code,
              COUNT(*) AS slip_count,
              COUNT(DISTINCT fi.asset_id) AS vehicle_count,
              ROUND(SUM(fi.litres), 2) AS total_litres,

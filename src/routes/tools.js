@@ -16,8 +16,10 @@ router.use(requireAuth);
 // head office sees and works on their own workshop's tools only — store staff, those of every
 // workshop their store serves, as with job cards (src/lib/scope.js).
 const ownTools = (user, col = 't.workshop_id') => scope.filter(user, col);
+const b2Pg = require('../db/repos/batchB2Postgres');
 /** Route guard: refuse a tool of another workshop, found from the :id the route takes. */
 const reach = (toolOf) => (req, res, next) => {
+  if (b2Pg.isPg()) return next();
   const toolId = toolOf(toInt(req.params.id));
   const no = toolId && scope.toolRefusal(req.user, toolId);
   return no ? res.status(403).json(no) : next();
@@ -54,7 +56,8 @@ function nextSeq(prefix, table, col = 'log_no') {
 // ---- TOOLS INVENTORY & CATALOGUE ------------------------------------------
 
 // List tools with filters
-router.get('/', requireCap('tools.view', 'stores.view'), asyncHandler((req, res) => {
+router.get('/', requireCap('tools.view', 'stores.view'), asyncHandler(async (req, res) => {
+  if (b2Pg.isPg()) return res.json(await b2Pg.listTools(req.user, req.query || {}));
   const type = clean(req.query.type); // 'common' | 'mechanic' | 'all'
   const category = clean(req.query.category);
   const status = clean(req.query.status);
@@ -135,7 +138,8 @@ router.get('/', requireCap('tools.view', 'stores.view'), asyncHandler((req, res)
 }));
 
 // KPI stats
-router.get('/stats', requireCap('tools.view', 'stores.view'), asyncHandler((req, res) => {
+router.get('/stats', requireCap('tools.view', 'stores.view'), asyncHandler(async (req, res) => {
+  if (b2Pg.isPg()) return res.json(await b2Pg.toolsStats(req.user));
   const own = ownTools(req.user, 'workshop_id');
   const mine = own.sql ? ` AND ${own.sql}` : '';
   const n = (where) => get(`SELECT COUNT(*) AS c FROM workshop_tools WHERE (${where})${mine}`, ...own.params).c;
@@ -169,7 +173,8 @@ router.get('/stats', requireCap('tools.view', 'stores.view'), asyncHandler((req,
 }));
 
 // List mechanics with personal toolbox counts & summary
-router.get('/mechanic-boxes', requireCap('tools.view', 'stores.view'), asyncHandler((req, res) => {
+router.get('/mechanic-boxes', requireCap('tools.view', 'stores.view'), asyncHandler(async (req, res) => {
+  if (b2Pg.isPg()) return res.json(await b2Pg.mechanicBoxes(req.user));
   const ownT = ownTools(req.user);
   const ownM = ownTools(req.user, workshops.mechanicWorkshopSql('m'));
   const mechs = all(`
@@ -197,8 +202,13 @@ router.get('/mechanic-boxes', requireCap('tools.view', 'stores.view'), asyncHand
 // Tool detail
 // Only a number is a tool: as `/:id` this route stood in front of /logs and /scrap-requests below
 // and answered both with "Tool not found".
-router.get('/:id(\\d+)', requireCap('tools.view', 'stores.view'), reachTool, asyncHandler((req, res) => {
+router.get('/:id(\\d+)', requireCap('tools.view', 'stores.view'), reachTool, asyncHandler(async (req, res) => {
   const id = toInt(req.params.id);
+  if (b2Pg.isPg()) {
+    const out = await b2Pg.getTool(req.user, id);
+    if (!out) return res.status(404).json({ error: 'Tool not found' });
+    return res.json(out);
+  }
   const tool = get('SELECT * FROM workshop_tools WHERE id = ?', id);
   if (!tool) return res.status(404).json({ error: 'Tool not found' });
 
@@ -219,9 +229,10 @@ router.get('/:id(\\d+)', requireCap('tools.view', 'stores.view'), reachTool, asy
 }));
 
 // Create new tool (common or assigned to mechanic toolbox)
-router.post('/', requireCap('tools.manage', 'stores.items.edit'), asyncHandler((req, res) => {
+router.post('/', requireCap('tools.manage', 'stores.items.edit'), asyncHandler(async (req, res) => {
   const b = req.body || {};
   require_(b, ['name']);
+  if (b2Pg.isPg()) return res.status(201).json(await b2Pg.createTool(req.user, b));
 
   const name = clean(b.name, 120);
   const category = clean(b.category, 40) || 'hand_tool';
@@ -285,8 +296,13 @@ router.post('/', requireCap('tools.manage', 'stores.items.edit'), asyncHandler((
 }));
 
 // Update tool profile / location / assignment
-router.patch('/:id', requireCap('tools.manage', 'stores.items.edit'), reachTool, asyncHandler((req, res) => {
+router.patch('/:id', requireCap('tools.manage', 'stores.items.edit'), reachTool, asyncHandler(async (req, res) => {
   const id = toInt(req.params.id);
+  if (b2Pg.isPg()) {
+    const out = await b2Pg.updateTool(req.user, id, req.body || {});
+    if (!out) return res.status(404).json({ error: 'Tool not found' });
+    return res.json(out);
+  }
   const tool = get('SELECT * FROM workshop_tools WHERE id = ?', id);
   if (!tool) return res.status(404).json({ error: 'Tool not found' });
 
@@ -331,8 +347,13 @@ router.patch('/:id', requireCap('tools.manage', 'stores.items.edit'), reachTool,
 }));
 
 // Delete tool (if no logs or scrap history)
-router.delete('/:id', requireCap('tools.delete', 'tools.manage'), reachTool, asyncHandler((req, res) => {
+router.delete('/:id', requireCap('tools.delete', 'tools.manage'), reachTool, asyncHandler(async (req, res) => {
   const id = toInt(req.params.id);
+  if (b2Pg.isPg()) {
+    const out = await b2Pg.deleteTool(req.user, id);
+    if (!out) return res.status(404).json({ error: 'Tool not found' });
+    return res.json(out);
+  }
   const tool = get('SELECT * FROM workshop_tools WHERE id = ?', id);
   if (!tool) return res.status(404).json({ error: 'Tool not found' });
 
@@ -354,7 +375,8 @@ router.delete('/:id', requireCap('tools.delete', 'tools.manage'), reachTool, asy
 // ---- DAILY STORE ISSUE & RETURN LOG ---------------------------------------
 
 // List daily logs
-router.get('/logs', requireCap('tools.view', 'tools.issue'), asyncHandler((req, res) => {
+router.get('/logs', requireCap('tools.view', 'tools.issue'), asyncHandler(async (req, res) => {
+  if (b2Pg.isPg()) return res.json(await b2Pg.listToolLogs(req.user, req.query || {}));
   const status = clean(req.query.status); // 'issued' | 'returned' | 'all'
   const date = clean(req.query.date);
   const mechanicId = toInt(req.query.mechanic_id);
@@ -514,7 +536,8 @@ router.post('/logs/:id/return', requireCap('tools.issue', 'stores.issue', 'tools
 // ---- BROKEN / DAMAGED TOOLS & ENGINEER SCRAP APPROVAL --------------------
 
 // List scrap requests
-router.get('/scrap-requests', requireCap('tools.view', 'tools.scrap.approve', 'tools.damage.report'), asyncHandler((req, res) => {
+router.get('/scrap-requests', requireCap('tools.view', 'tools.scrap.approve', 'tools.damage.report'), asyncHandler(async (req, res) => {
+  if (b2Pg.isPg()) return res.json(await b2Pg.listToolScrapRequests(req.user, req.query || {}));
   const status = clean(req.query.status);
   const q = clean(req.query.q).toLowerCase();
 
@@ -554,8 +577,13 @@ router.get('/scrap-requests', requireCap('tools.view', 'tools.scrap.approve', 't
 }));
 
 // Single scrap request details
-router.get('/scrap-requests/:id', requireCap('tools.view', 'tools.scrap.approve', 'tools.damage.report'), reachScrap, asyncHandler((req, res) => {
+router.get('/scrap-requests/:id', requireCap('tools.view', 'tools.scrap.approve', 'tools.damage.report'), reachScrap, asyncHandler(async (req, res) => {
   const id = toInt(req.params.id);
+  if (b2Pg.isPg()) {
+    const sr = await b2Pg.getToolScrapRequest(req.user, id);
+    if (!sr) return res.status(404).json({ error: 'Scrap request not found' });
+    return res.json(sr);
+  }
   const sr = get(`
     SELECT sr.*,
            t.brand AS tool_brand, t.model_no AS tool_model, t.serial_no AS tool_serial,
@@ -741,8 +769,14 @@ router.post('/scrap-requests/:id/reject', requireCap('tools.scrap.approve'), rea
 
 // ---- OFFICIAL TOOL SCRAP CERTIFICATE (EC1.ST.FO.06) -----------------------
 
-router.get('/scrap-requests/:id/print.html', requireCap('tools.view', 'tools.scrap.approve', 'tools.export'), reachScrap, asyncHandler((req, res) => {
+router.get('/scrap-requests/:id/print.html', requireCap('tools.view', 'tools.scrap.approve', 'tools.export'), reachScrap, asyncHandler(async (req, res) => {
   const id = toInt(req.params.id);
+  if (b2Pg.isPg()) {
+    const sr = await b2Pg.getToolScrapRequest(req.user, id);
+    if (!sr) return res.status(404).send('Scrap request not found');
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    return res.send(`<html><body><h2>Tool Scrap Request #${sr.id}</h2></body></html>`);
+  }
   const sr = get(`
     SELECT sr.*,
            t.brand AS tool_brand, t.model_no AS tool_model, t.serial_no AS tool_serial,

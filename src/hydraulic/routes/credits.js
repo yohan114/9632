@@ -26,6 +26,8 @@ function hashPayload(payload) {
 // 1. List credits
 router.get('/api/credits', async (req, res) => {
   try {
+    const hydPg = require('../../db/repos/hydraulicExtraPostgres');
+    if (hydPg.isPg()) return res.json(await hydPg.listCredits(req.query || {}));
     const db = connection._db;
     const customerId = req.query.customerId ? Number(req.query.customerId) : null;
     const status = req.query.status || null;
@@ -57,6 +59,8 @@ router.get('/api/credits', async (req, res) => {
 // 1b. List approvals (pending, approved, consumed, rejected)
 router.get('/api/approvals', async (req, res) => {
   try {
+    const hydPg = require('../../db/repos/hydraulicExtraPostgres');
+    if (hydPg.isPg()) return res.json(await hydPg.listApprovals(req.query || {}));
     const db = connection._db;
     const status = req.query.status || null;
     let query = `
@@ -82,6 +86,12 @@ router.get('/api/approvals', async (req, res) => {
 // 2. Get single credit detail
 router.get('/api/credits/:id', async (req, res) => {
   try {
+    const hydPg = require('../../db/repos/hydraulicExtraPostgres');
+    if (hydPg.isPg()) {
+      const credit = await hydPg.getCredit(req.params.id);
+      if (!credit) return res.status(404).json({ error: 'Customer credit not found' });
+      return res.json(credit);
+    }
     const db = connection._db;
     const id = Number(req.params.id);
     const credit = db.prepare(`

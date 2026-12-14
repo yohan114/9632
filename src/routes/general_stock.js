@@ -57,7 +57,9 @@ const oneItem = (id, user) => {
 };
 
 // ---- list -----------------------------------------------------------------
-router.get('/items', asyncHandler((req, res) => {
+router.get('/items', asyncHandler(async (req, res) => {
+  const b2Pg = require('../db/repos/batchB2Postgres');
+  if (b2Pg.isPg()) return res.json(await b2Pg.generalStockItems(req.user, req.query || {}));
   const clauses = ['is_general = 1'];
   const params = [];
   if (req.query.q) {
@@ -78,12 +80,21 @@ router.get('/items', asyncHandler((req, res) => {
 }));
 
 // Distinct categories (for the filter dropdown).
-router.get('/categories', asyncHandler((_req, res) =>
-  res.json(all(`SELECT category, COUNT(*) n FROM store_items WHERE is_general = 1 AND category IS NOT NULL AND TRIM(category) <> '' GROUP BY category ORDER BY category`).map((r) => r.category))));
+router.get('/categories', asyncHandler(async (req, res) => {
+  const b2Pg = require('../db/repos/batchB2Postgres');
+  if (b2Pg.isPg()) return res.json(await b2Pg.generalStockCategories(req.user));
+  res.json(all(`SELECT category, COUNT(*) n FROM store_items WHERE is_general = 1 AND category IS NOT NULL AND TRIM(category) <> '' GROUP BY category ORDER BY category`).map((r) => r.category));
+}));
 
 // ---- single item + full ledger --------------------------------------------
-router.get('/items/:id', asyncHandler((req, res) => {
+router.get('/items/:id', asyncHandler(async (req, res) => {
   const id = toInt(req.params.id);
+  const b2Pg = require('../db/repos/batchB2Postgres');
+  if (b2Pg.isPg()) {
+    const item = await b2Pg.generalStockItem(req.user, id);
+    if (!item) return res.status(404).json({ error: 'Item not found' });
+    return res.json(item);
+  }
   const item = get(`SELECT ${ITEM_COLS} FROM store_items WHERE id = ? AND is_general = 1`, id);
   if (!item) return res.status(404).json({ error: 'Item not found' });
   item.status = statusOf(item.balance, item.min_stock);
@@ -105,9 +116,11 @@ router.get('/items/:id', asyncHandler((req, res) => {
 }));
 
 // ---- create ---------------------------------------------------------------
-router.post('/items', requireCap('general.items.edit'), asyncHandler((req, res) => {
+router.post('/items', requireCap('general.items.edit'), asyncHandler(async (req, res) => {
   const b = req.body;
   require_(b, ['name']);
+  const b2Pg = require('../db/repos/batchB2Postgres');
+  if (b2Pg.isPg()) return res.status(201).json(await b2Pg.createGeneralStockItem(req.user, b));
   const givenNo = b.item_no && String(b.item_no).trim();
   const opening = toNum(b.balance, 0);
   const unitCost = toNum(b.unit_cost, 0);
@@ -221,7 +234,9 @@ router.post('/items/:id/adjust', requireCap('general.stock.adjust'), asyncHandle
 }));
 
 // ---- summary (KPI cards) --------------------------------------------------
-router.get('/summary', asyncHandler((req, res) => {
+router.get('/summary', asyncHandler(async (req, res) => {
+  const b2Pg = require('../db/repos/batchB2Postgres');
+  if (b2Pg.isPg()) return res.json(await b2Pg.generalStockSummary(req.user));
   if (scope.ownStore(req.user)) {
     const rows = onOwnShelf(req.user, all(`SELECT ${ITEM_COLS} FROM store_items WHERE is_general = 1`));
     return res.json({
@@ -241,7 +256,9 @@ router.get('/summary', asyncHandler((req, res) => {
 }));
 
 // ---- low stock ------------------------------------------------------------
-router.get('/low-stock', asyncHandler((req, res) => {
+router.get('/low-stock', asyncHandler(async (req, res) => {
+  const b2Pg = require('../db/repos/batchB2Postgres');
+  if (b2Pg.isPg()) return res.json(await b2Pg.generalStockLowStock(req.user));
   if (scope.ownStore(req.user)) {
     return res.json(onOwnShelf(req.user, all(`SELECT ${ITEM_COLS} FROM store_items WHERE is_general = 1`)).filter(isLow)
       .sort((a, b) => (a.balance - a.min_stock) - (b.balance - b.min_stock) || String(a.name).localeCompare(String(b.name))));
@@ -333,7 +350,9 @@ const _norm = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
 const _tok = (s) => [...new Set(String(s || '').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean))].sort().join('|');
 function _lev(a, b) { const m = a.length, n = b.length; if (!m) return n; if (!n) return m; const d = Array.from({ length: m + 1 }, (_, i) => [i, ...Array(n).fill(0)]); for (let j = 1; j <= n; j++) d[0][j] = j; for (let i = 1; i <= m; i++) for (let j = 1; j <= n; j++) d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1)); return d[m][n]; }
 function _match(k, gk, tA, tB) { if (!k || !gk) return false; if (gk === k) return true; if (tA && tA === tB && tA.includes('|')) return true; if (k.length >= 6 && gk.startsWith(k)) { const r = gk.slice(k.length); if (/^\d/.test(r) || r.length <= 2) return true; } if (gk.length >= 6 && k.startsWith(gk)) { const r = k.slice(gk.length); if (/^\d/.test(r) || r.length <= 2) return true; } if (k[0] !== gk[0] || Math.abs(k.length - gk.length) > 2) return false; /* cheap prefilter — a typo within d/mx<=0.12 keeps the first char & length; skips the O(n^2) Levenshtein for the vast majority of pairs */ const d = _lev(k, gk), mx = Math.max(k.length, gk.length); return mx >= 6 && d / mx <= 0.12; }
-router.get('/suggestions', asyncHandler((_req, res) => {
+router.get('/suggestions', asyncHandler(async (req, res) => {
+  const b2Pg = require('../db/repos/batchB2Postgres');
+  if (b2Pg.isPg()) return res.json(await b2Pg.generalStockSuggestions(req.user, req.query && req.query.q));
   const gmap = new Map();
   for (const r of all("SELECT description, unit_price FROM grn WHERE unit_price > 0 AND TRIM(COALESCE(description,'')) <> ''")) {
     const k = _norm(r.description); if (!k) continue;

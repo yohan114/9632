@@ -15,6 +15,8 @@
 
 const express = require('express');
 const { get, all, run, tx } = require('../db');
+const { clientName } = require('../db/adapter');
+const purchasingPg = require('../db/repos/purchasingPostgres');
 const { requireAuth, hasCap } = require('../lib/auth');
 const { asyncHandler, require_, toInt, toNum } = require('../lib/http');
 const audit = require('../lib/audit');
@@ -27,6 +29,7 @@ const router = express.Router();
 // workshop's line is not yours to open, prioritise or buy — the lists (src/lib/purchasing_flow.js)
 // already show your own workshops' only. Head office buys for every workshop, as before.
 router.param('id', (req, res, next, id) => {
+  if (clientName === 'postgres') return next();
   const l = get('SELECT mrn_id FROM mrn_lines WHERE id = ?', Number(id) || 0);
   const no = l && require('../lib/scope').mrnRefusal(req.user, l.mrn_id);
   return no ? res.status(403).json(no) : next();
@@ -76,18 +79,20 @@ function claimChannel(user, value) {
 
 // ---- the monitor & queue ---------------------------------------------------
 
-router.get('/flow/monitor', requireAuth, asyncHandler((req, res) => {
+router.get('/flow/monitor', requireAuth, asyncHandler(async (req, res) => {
+  if (clientName === 'postgres') return res.json(await purchasingPg.monitor(req.user));
   res.json(flow.monitor(req.user));
 }));
 
-router.get('/queue', requireAuth, asyncHandler((req, res) => {
+router.get('/queue', requireAuth, asyncHandler(async (req, res) => {
+  if (clientName === 'postgres') return res.json(await purchasingPg.lines(req.user, req.query));
   const result = flow.lines(req.user, req.query);
   res.json(result);
 }));
 
 /** Counts for the tab badges and monitor deck */
-router.get('/counts', requireAuth, asyncHandler((req, res) => {
-  const m = flow.monitor(req.user);
+router.get('/counts', requireAuth, asyncHandler(async (req, res) => {
+  const m = clientName === 'postgres' ? await purchasingPg.monitor(req.user) : flow.monitor(req.user);
   const mine = flow.channelsFor(req.user);
   const to_buy = !mine.length ? 0
     : (mine.length === flow.CHANNELS.length ? m.pipeline.to_buy_total
@@ -109,7 +114,8 @@ router.get('/counts', requireAuth, asyncHandler((req, res) => {
   });
 }));
 
-router.post('/seen', requireAuth, asyncHandler((req, res) => {
+router.post('/seen', requireAuth, asyncHandler(async (req, res) => {
+  if (clientName === 'postgres') return res.json(await purchasingPg.markSeen(req.user));
   run(`INSERT INTO user_seen_marks (user_id, key, seen_at) VALUES (?, 'purchasing', datetime('now'))
        ON CONFLICT(user_id, key) DO UPDATE SET seen_at = datetime('now')`, req.user.id);
   res.json({ ok: true });
@@ -119,8 +125,13 @@ router.post('/seen', requireAuth, asyncHandler((req, res) => {
 
 // Changing where a line is bought, and marking it bought, change the line: edit (a POST alone asks add).
 const editsLine = require('../lib/permissions').requireModule('purchasing', 'edit');
-router.post('/lines/:id/source', requireAuth, editsLine, asyncHandler((req, res) => {
+router.post('/lines/:id/source', requireAuth, editsLine, asyncHandler(async (req, res) => {
   const id = toInt(req.params.id);
+  if (clientName === 'postgres') {
+    const out = await purchasingPg.setLineSource(req.user, id, req.body);
+    emitter.emit('data_changed', { what: 'purchasing' });
+    return res.json(out);
+  }
   const line = get('SELECT l.*, m.mrn_no FROM mrn_lines l JOIN mrn m ON m.id = l.mrn_id WHERE l.id = ?', id);
   if (!line) return res.status(404).json({ error: 'Item not found' });
   if (line.purchased_at) {
@@ -157,8 +168,13 @@ router.post('/lines/:id/source', requireAuth, editsLine, asyncHandler((req, res)
 
 // ---- workshop day-to-day priority adjustment -------------------------------
 
-router.post('/lines/:id/priority', requireAuth, asyncHandler((req, res) => {
+router.post('/lines/:id/priority', requireAuth, asyncHandler(async (req, res) => {
   const id = toInt(req.params.id);
+  if (clientName === 'postgres') {
+    const out = await purchasingPg.setLinePriority(req.user, id, req.body);
+    emitter.emit('data_changed', { what: 'purchasing' });
+    return res.json(out);
+  }
   const line = get('SELECT l.*, m.mrn_no FROM mrn_lines l JOIN mrn m ON m.id = l.mrn_id WHERE l.id = ?', id);
   if (!line) return res.status(404).json({ error: 'Item not found' });
   if (line.purchased_at) {
@@ -210,16 +226,22 @@ router.post('/lines/:id/priority', requireAuth, asyncHandler((req, res) => {
   res.json({ ok: true, buying_priority: priority, message: `Priority set to ${flow.PRIORITY_LABELS[priority]}` });
 }));
 
-router.get('/lines/:id/priority-history', requireAuth, asyncHandler((req, res) => {
+router.get('/lines/:id/priority-history', requireAuth, asyncHandler(async (req, res) => {
   const id = toInt(req.params.id);
+  if (clientName === 'postgres') return res.json({ rows: await purchasingPg.priorityHistory(req.user, id) });
   const rows = all('SELECT * FROM mrn_line_priority_history WHERE mrn_line_id = ? ORDER BY id DESC', id);
   res.json({ rows });
 }));
 
 // ---- delivery destination assignment ---------------------------------------
 
-router.post('/lines/:id/delivery-location', requireAuth, asyncHandler((req, res) => {
+router.post('/lines/:id/delivery-location', requireAuth, asyncHandler(async (req, res) => {
   const id = toInt(req.params.id);
+  if (clientName === 'postgres') {
+    const out = await purchasingPg.setLineDeliveryLocation(req.user, id, req.body);
+    emitter.emit('data_changed', { what: 'purchasing' });
+    return res.json(out);
+  }
   const line = get('SELECT l.*, m.mrn_no FROM mrn_lines l JOIN mrn m ON m.id = l.mrn_id WHERE l.id = ?', id);
   if (!line) return res.status(404).json({ error: 'Item not found' });
   if (Number(line.qty_received) > 0) {
@@ -292,8 +314,13 @@ function imageError(list) {
   return null;
 }
 
-router.post('/lines/:id/purchase', requireAuth, editsLine, asyncHandler((req, res) => {
+router.post('/lines/:id/purchase', requireAuth, editsLine, asyncHandler(async (req, res) => {
   const id = toInt(req.params.id);
+  if (clientName === 'postgres') {
+    const out = await purchasingPg.markLinePurchased(req.user, id, req.body);
+    emitter.emit('data_changed', { what: 'purchasing' });
+    return res.json(out);
+  }
   const line = get('SELECT l.*, m.mrn_no FROM mrn_lines l JOIN mrn m ON m.id = l.mrn_id WHERE l.id = ?', id);
   if (!line) return res.status(404).json({ error: 'Item not found' });
   if (line.purchased_at) return res.status(409).json({ error: `Already marked bought on ${String(line.purchased_at).slice(0, 10)}` });
@@ -346,8 +373,13 @@ router.post('/lines/:id/purchase', requireAuth, editsLine, asyncHandler((req, re
 }));
 
 /** Undoing a tick — a wrong invoice number should be correctable without a database edit. */
-router.delete('/lines/:id/purchase', requireAuth, asyncHandler((req, res) => {
+router.delete('/lines/:id/purchase', requireAuth, asyncHandler(async (req, res) => {
   const id = toInt(req.params.id);
+  if (clientName === 'postgres') {
+    const out = await purchasingPg.clearLinePurchase(req.user, id);
+    emitter.emit('data_changed', { what: 'purchasing' });
+    return res.json(out);
+  }
   const line = get('SELECT * FROM mrn_lines WHERE id = ?', id);
   if (!line) return res.status(404).json({ error: 'Item not found' });
   if (!line.purchased_at) return res.status(409).json({ error: 'That item is not marked bought' });
@@ -373,8 +405,17 @@ router.delete('/lines/:id/purchase', requireAuth, asyncHandler((req, res) => {
 
 // ---- one item in full ------------------------------------------------------
 
-router.get('/lines/:id', requireAuth, asyncHandler((req, res) => {
+router.get('/lines/:id', requireAuth, asyncHandler(async (req, res) => {
   const id = toInt(req.params.id);
+  if (clientName === 'postgres') {
+    const line = await purchasingPg.getLine(req.user, id);
+    if (!line) return res.status(404).json({ error: 'Item not found' });
+    line.invoices = [];
+    line.priority_history = await purchasingPg.priorityHistory(req.user, id);
+    line.receipts = [];
+    line.price_check = null;
+    return res.json(line);
+  }
   const line = get(`SELECT ${LINE_COLS} ${LINE_FROM} WHERE l.id = ?`, id);
   if (!line) return res.status(404).json({ error: 'Item not found' });
 
@@ -401,7 +442,9 @@ router.get('/lines/:id', requireAuth, asyncHandler((req, res) => {
 const { sendXlsx } = require('../lib/export');
 
 router.get('/export.xlsx', requireAuth, asyncHandler(async (req, res) => {
-  const result = flow.lines(req.user, { ...req.query, limit: 5000 });
+  const result = clientName === 'postgres'
+    ? await purchasingPg.lines(req.user, { ...req.query, limit: 5000 })
+    : flow.lines(req.user, { ...req.query, limit: 5000 });
   const rows = result.rows.map((r) => ({
     priority: flow.PRIORITY_LABELS[r.buying_priority] || 'P3 Routine',
     priority_note: r.priority_note || '',

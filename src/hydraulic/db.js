@@ -17,11 +17,121 @@ const { clientName } = require('../db/adapter');
 
 if (clientName === 'postgres') {
   const { runtimeDb } = require('../db/runtime');
+
+  let metaPromise = null;
+  async function loadHydraulicMeta() {
+    if (!metaPromise) {
+      metaPromise = (async () => {
+        const db = runtimeDb();
+        const rows = await db.all(
+          `SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = 'hydraulic'`
+        );
+        const tables = new Map();
+        const columns = new Map();
+        const exactColumns = new Set();
+        for (const r of rows) {
+          tables.set(String(r.table_name).toLowerCase(), String(r.table_name));
+          columns.set(String(r.column_name).toLowerCase(), String(r.column_name));
+          exactColumns.add(String(r.column_name));
+        }
+        return { tables, columns, exactColumns };
+      })().catch((err) => {
+        metaPromise = null;
+        throw err;
+      });
+    }
+    return metaPromise;
+  }
+
+  function translateHydraulicSql(sql, meta) {
+    let out = String(sql || '')
+      .replace(/\bNow\s*\(\s*\)/gi, 'NOW()')
+      .replace(/\bdatetime\(\s*'now'\s*(?:,\s*'localtime'\s*)?\)/gi, 'NOW()')
+      .replace(/\bdate\(\s*'now'\s*(?:,\s*'localtime'\s*)?\)/gi, 'CURRENT_DATE')
+      .replace(/\bIFNULL\s*\(/gi, 'COALESCE(')
+      .replace(/\bstrftime\s*\(\s*'%Y-%m'\s*,\s*([^)]+)\)/gi, "TO_CHAR(CAST($1 AS TIMESTAMP), 'YYYY-MM')")
+      .replace(/\bstrftime\s*\(\s*'%Y-%m-%d'\s*,\s*([^)]+)\)/gi, "TO_CHAR(CAST($1 AS TIMESTAMP), 'YYYY-MM-DD')");
+
+    const KEYWORDS = new Set([
+      'select', 'from', 'where', 'join', 'left', 'right', 'inner', 'outer', 'cross', 'on', 'as', 'and', 'or', 'not',
+      'in', 'is', 'null', 'true', 'false', 'order', 'by', 'group', 'having', 'limit', 'offset', 'asc', 'desc',
+      'distinct', 'case', 'when', 'then', 'else', 'end', 'count', 'sum', 'avg', 'min', 'max', 'coalesce', 'round',
+      'cast', 'like', 'ilike', 'between', 'exists', 'union', 'all', 'insert', 'into', 'values', 'update', 'set',
+      'delete', 'create', 'table', 'if', 'returning', 'conflict', 'do', 'nothing', 'now', 'current_date',
+      'current_timestamp', 'to_char', 'timestamp', 'numeric', 'text', 'integer', 'bigint', 'double', 'precision',
+      'date', 'substr', 'substring', 'upper', 'lower', 'trim', 'length', 'abs', 'replace', 'nullif', 'with',
+    ]);
+
+    // Tokenize skipping single-quoted strings and double-quoted identifiers
+    const tableCtx = new Set(['from', 'join', 'into', 'update']);
+    let res = '';
+    let i = 0;
+    let prevWord = '';
+    let afterDot = false;
+    while (i < out.length) {
+      const ch = out[i];
+      if (ch === "'" || ch === '"') {
+        const q = ch;
+        let j = i + 1;
+        while (j < out.length) {
+          if (out[j] === q) {
+            if (out[j + 1] === q) { j += 2; continue; }
+            j++;
+            break;
+          }
+          j++;
+        }
+        res += out.slice(i, j);
+        afterDot = false;
+        i = j;
+        continue;
+      }
+      if (/[A-Za-z_]/.test(ch)) {
+        let j = i + 1;
+        while (j < out.length && /[A-Za-z0-9_]/.test(out[j])) j++;
+        const tok = out.slice(i, j);
+        const low = tok.toLowerCase();
+        const nextCh = out[j];
+        if (!afterDot && tableCtx.has(prevWord) && meta.tables.has(low)) {
+          res += `"hydraulic"."${meta.tables.get(low)}"`;
+        } else if (!afterDot && nextCh === '.' && meta.tables.has(low)) {
+          res += `"${meta.tables.get(low)}"`;
+        } else if (afterDot && meta.columns.has(low)) {
+          res += `"${meta.exactColumns.has(tok) ? tok : meta.columns.get(low)}"`;
+        } else if (!KEYWORDS.has(low) && nextCh !== '(' && nextCh !== '.' && meta.columns.has(low) && !meta.tables.has(low)) {
+          res += `"${meta.exactColumns.has(tok) ? tok : meta.columns.get(low)}"`;
+        } else {
+          res += tok;
+        }
+        prevWord = low;
+        afterDot = false;
+        i = j;
+        continue;
+      }
+      if (ch === '.') afterDot = true;
+      else if (!/\s/.test(ch)) {
+        afterDot = false;
+        if (ch !== '(') prevWord = '';
+      }
+      res += ch;
+      i++;
+    }
+    return res;
+  }
+
   const pgConn = {
     client: 'postgres',
     dbPath: 'postgres://hydraulic',
-    query: (sql, params = []) => runtimeDb().withSchema('hydraulic').all(sql, params),
-    execute: (sql, params = []) => runtimeDb().withSchema('hydraulic').run(sql, params),
+    async query(sql, params = []) {
+      const meta = await loadHydraulicMeta();
+      const translated = translateHydraulicSql(sql, meta);
+      return runtimeDb().withSchema('hydraulic').all(translated, params);
+    },
+    async execute(sql, params = []) {
+      const meta = await loadHydraulicMeta();
+      const translated = translateHydraulicSql(sql, meta);
+      return runtimeDb().withSchema('hydraulic').run(translated, params);
+    },
     close: () => {},
     _db: null,
   };

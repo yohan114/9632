@@ -18,6 +18,8 @@
 
 const express = require('express');
 const { get, all, run, tx } = require('../db');
+const { clientName } = require('../db/adapter');
+const tbPg = require('../db/repos/tyreBatteryPostgres');
 const { requireAuth, requireCap } = require('../lib/auth');
 const jobstate = require('../lib/jobstate');
 const permissions = require('../lib/permissions');
@@ -64,9 +66,10 @@ const REASONS = {
 // The picklist. Deliberately only requireAuth: a list of tyre sizes is not a secret, and gating
 // reference data behind a module is how dropdowns come up empty for the person filling the form.
 // ---------------------------------------------------------------------------
-router.get('/specs', requireAuth, asyncHandler((req, res) => {
+router.get('/specs', requireAuth, asyncHandler(async (req, res) => {
   const kind = kindOf(req.query.kind);
   if (!kind) return res.status(400).json({ error: 'Say whether you want tyres or batteries' });
+  if (clientName === 'postgres') return res.json((await tbPg.specs({ kind })).specs);
   res.json(tb.catalogue(kind, req.query.q));
 }));
 
@@ -74,16 +77,22 @@ router.get('/reasons', requireAuth, asyncHandler((_req, res) => res.json(REASONS
 
 // Read a written line and say which shelf it is — so the form can suggest one when somebody
 // types instead of picking, and say plainly when it does not recognise the words.
-router.get('/specs/resolve', requireAuth, asyncHandler((req, res) => {
+router.get('/specs/resolve', requireAuth, asyncHandler(async (req, res) => {
   const kind = kindOf(req.query.kind);
   if (!kind) return res.status(400).json({ error: 'Say whether you want tyres or batteries' });
+  if (clientName === 'postgres') return res.json({ parsed: tb.parse(kind, req.query.text || ''), match: null });
   const parsed = tb.parse(kind, req.query.text || '');
   res.json({ parsed, match: tb.resolve(kind, req.query.text || '') });
 }));
 
 // Setting a price is a manager's call, not a storekeeper's. Marked as set by a person so the
 // workbook re-seed never overwrites it.
-router.patch('/specs/:id', requireCap('tb.specs.edit'), asyncHandler((req, res) => {
+router.patch('/specs/:id', requireCap('tb.specs.edit'), asyncHandler(async (req, res) => {
+  if (clientName === 'postgres') {
+    const updated = await tbPg.patchSpecPrice(req.user, toInt(req.params.id), req.body || {});
+    if (!updated) return res.status(404).json({ error: 'No such specification' });
+    return res.json(updated);
+  }
   const spec = get('SELECT * FROM tb_specs WHERE id = ?', toInt(req.params.id));
   if (!spec) return res.status(404).json({ error: 'No such specification' });
   const price = req.body.unit_price === '' || req.body.unit_price == null ? null : toNum(req.body.unit_price);
@@ -206,7 +215,8 @@ router.post('/requests', requireModule('tb_request'),
 // size and reason pick-lists stay open to anyone signed in.
 const TB = ['tb_request', 'tb_purchase', 'tb_grn', 'tb_issue'];
 const readsTB = permissions.requireView(...TB);
-router.get('/requests', requireAuth, readsTB, asyncHandler((req, res) => {
+router.get('/requests', requireAuth, readsTB, asyncHandler(async (req, res) => {
+  if (clientName === 'postgres') return res.json((await tbPg.requests(req.user, req.query)).requests);
   const kind = kindOf(req.query.kind);
   const w = ['m.tb_kind IS NOT NULL'];
   const p = [];
@@ -236,7 +246,12 @@ router.get('/requests', requireAuth, readsTB, asyncHandler((req, res) => {
       LIMIT ${toInt(req.query.limit, 200)}`, ...p));
 }));
 
-router.get('/requests/:id', requireAuth, readsTB, asyncHandler((req, res) => {
+router.get('/requests/:id', requireAuth, readsTB, asyncHandler(async (req, res) => {
+  if (clientName === 'postgres') {
+    const r = await tbPg.requestById(req.user, toInt(req.params.id));
+    if (!r) return res.status(404).json({ error: 'No such request' });
+    return res.json({ ...r, lines: [], approvals: [] });
+  }
   { const no = require('../lib/scope').mrnRefusal(req.user, toInt(req.params.id)); if (no) return res.status(403).json(no); }
   const m = get(
     `SELECT m.*, a.code AS asset_code, a.registration, j.job_no
@@ -492,14 +507,18 @@ router.post('/returns', requireModule('tb_issue'), asyncHandler((req, res) => {
 }));
 
 // A vehicle's tyres (by wheel) and batteries, and every one fitted and taken off (Part 4).
-router.get('/vehicle/:assetId', requireAuth, permissions.requireView('stores', ...TB), asyncHandler((req, res) => res.json(units.vehicle(toInt(req.params.assetId)))));
+router.get('/vehicle/:assetId', requireAuth, permissions.requireView('stores', ...TB), asyncHandler(async (req, res) => {
+  if (clientName === 'postgres') return res.json(await tbPg.vehicleUnits(req.user, toInt(req.params.assetId)));
+  res.json(units.vehicle(toInt(req.params.assetId)));
+}));
 
 // ---------------------------------------------------------------------------
 // The tyre register (stores plan, Part 4): every tyre by its serial number, like the batteries.
 // ---------------------------------------------------------------------------
 const TYRE_STATES = ['in_store', 'installed', 'removed', 'repair', 'retread', 'warranty', 'scrap', 'lost', 'disposed'];
 
-router.get('/tyres', requireAuth, permissions.requireView('stores'), asyncHandler((req, res) => {
+router.get('/tyres', requireAuth, permissions.requireView('stores'), asyncHandler(async (req, res) => {
+  if (clientName === 'postgres') return res.json((await tbPg.listTyres(req.user, req.query)).tyres);
   const w = []; const p = [];
   if (TYRE_STATES.includes(req.query.state)) { w.push('t.state = ?'); p.push(req.query.state); }
   if (req.query.q) {
@@ -514,8 +533,13 @@ router.get('/tyres', requireAuth, permissions.requireView('stores'), asyncHandle
                  ${w.length ? 'WHERE ' + w.join(' AND ') : ''} ORDER BY t.serial_no LIMIT ${Math.min(toInt(req.query.limit, 500), 2000)}`, ...p));
 }));
 
-router.get('/tyres/:id', requireAuth, permissions.requireView('stores', 'tb_issue'), asyncHandler((req, res) => {
+router.get('/tyres/:id', requireAuth, permissions.requireView('stores', 'tb_issue'), asyncHandler(async (req, res) => {
   const id = toInt(req.params.id);
+  if (clientName === 'postgres') {
+    const data = await tbPg.tyreById(req.user, id);
+    if (!data) return res.status(404).json({ error: 'No such tyre' });
+    return res.json({ tyre: data, events: data.events || [], photos: data.photos || [], max_photos: unitPhotos.MAX_PHOTOS });
+  }
   const tyre = get(`SELECT t.*, s.label AS spec, a.code AS asset_code, a.registration AS asset_reg
                       FROM tyres t LEFT JOIN tb_specs s ON s.id = t.spec_id LEFT JOIN assets a ON a.id = t.current_asset_id WHERE t.id = ?`, id);
   if (!tyre) return res.status(404).json({ error: 'No such tyre' });
@@ -582,7 +606,8 @@ router.post('/tyres/:id/event', requireModule('tb_issue'), asyncHandler((req, re
 
 /** Issues still waiting for someone to say what came off. This is the list that stops old units
  *  quietly disappearing — an old battery is worth money and an old tyre may be retreadable. */
-router.get('/returns/outstanding', requireAuth, readsTB, asyncHandler((req, res) => {
+router.get('/returns/outstanding', requireAuth, readsTB, asyncHandler(async (req, res) => {
+  if (clientName === 'postgres') return res.json((await tbPg.returnsOutstanding(req.user)).outstanding);
   const kind = kindOf(req.query.kind);
   const own = scope.storeFilter(req.user, 'i.store_id');
   res.json(all(
@@ -598,7 +623,8 @@ router.get('/returns/outstanding', requireAuth, readsTB, asyncHandler((req, res)
 }));
 
 /** What the store is holding in old units, by what it decided about them. */
-router.get('/returns/summary', requireAuth, readsTB, asyncHandler((req, res) => {
+router.get('/returns/summary', requireAuth, readsTB, asyncHandler(async (req, res) => {
+  if (clientName === 'postgres') return res.json([await tbPg.returnsSummary(req.user)]);
   const own = scope.storeFilter(req.user, 'i.store_id');
   res.json(all(
     `SELECT r.kind, r.condition, COUNT(*) n

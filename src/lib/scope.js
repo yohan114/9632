@@ -421,9 +421,101 @@ function wsSql(column, ws) {
   return ` AND ${storeOfRow(column)} ${ids.length === 1 ? `= ${ids[0]}` : `IN (${ids.join(',')})`}`;
 }
 
+// ---- Async PostgreSQL-safe equivalents (SQLite sync exports above remain untouched) ----
+
+async function switchedOnAsync() {
+  const { coreDb } = require('../db/runtime');
+  try {
+    const r = await coreDb().get('SELECT value FROM core.settings WHERE key = ?', [FLAG]);
+    return !!(r && r.value === '1');
+  } catch {
+    return false;
+  }
+}
+
+async function enabledAsync() {
+  return (await switchedOnAsync()) && (await workshops.isMultiAsync());
+}
+
+async function seesAllAsync(user) {
+  return !(await enabledAsync()) || headOffice(user);
+}
+
+async function reachAsync(user, { store = true } = {}) {
+  if (contextWorkshop(user)) return [Number(contextWorkshop(user))];
+  if (await seesAllAsync(user)) return null;
+  const home = await workshops.homeOfAsync(user);
+  if (store && storeStaff(user) && home != null) {
+    const active = await workshops.listActiveAsync();
+    if (active.length <= 1) return null;
+  }
+  return home != null ? [home] : null;
+}
+
+async function filterAsync(user, column, opts) {
+  const r = await reachAsync(user, opts);
+  if (r == null) return { sql: '', params: [] };
+  return r.length === 1
+    ? { sql: `${column} = ?`, params: r }
+    : { sql: `${column} IN (${r.map(() => '?').join(',')})`, params: r };
+}
+
+async function reportWorkshopAsync(user, asked) {
+  if (!(await workshops.isMultiAsync())) return { ws: null, fixed: false, choices: null };
+  if (contextWorkshop(user)) {
+    const w = Number(contextWorkshop(user));
+    return { ws: w, fixed: true, choices: [w] };
+  }
+  const a = Number(asked) || null;
+  const r = await reachAsync(user);
+  if (r == null) return { ws: a && (await workshops.byIdAsync(a)) ? a : null, fixed: false, choices: null };
+  return { ws: a && r.includes(a) ? a : await workshops.homeOfAsync(user), fixed: r.length === 1, choices: r };
+}
+
+async function reportWsAsync(user, asked) {
+  return (await reportWorkshopAsync(user, asked)).ws;
+}
+
+async function ownStoreAsync(user) {
+  const { coreDb } = require('../db/runtime');
+  if (user && !user.isAllSitesMode && user.activeStoreId) {
+    try {
+      const sl = await coreDb().get('SELECT workshop_id FROM core.store_locations WHERE id = ?', [Number(user.activeStoreId)]);
+      if (sl && sl.workshop_id) return Number(sl.workshop_id);
+    } catch (_) {}
+    return null;
+  }
+  if (!(await enabledAsync()) || headOffice(user)) return null;
+  try {
+    const uStores = await coreDb().all(
+      `SELECT sla.store_location_id, sl.store_type, sl.workshop_id
+         FROM core.store_location_access sla
+         JOIN core.store_locations sl ON sl.id = sla.store_location_id
+        WHERE sla.user_id = ? AND sl.active = TRUE`,
+      [user.id]
+    );
+    if (uStores && uStores.length > 0) {
+      const siteStore = uStores.find((s) => s.store_type === 'SITE_STORE') || uStores[0];
+      if (siteStore && siteStore.workshop_id) return Number(siteStore.workshop_id);
+    }
+  } catch (_) {}
+  return workshops.homeOfAsync(user);
+}
+
+async function storeFilterAsync(user, column) {
+  const s = await ownStoreAsync(user);
+  if (s == null) return { sql: '', params: [] };
+  const { clientName } = require('../db/adapter');
+  const colExpr = clientName === 'postgres'
+    ? `COALESCE(${column}, (SELECT id FROM core.workshops WHERE is_default = TRUE ORDER BY id LIMIT 1))`
+    : storeOfRow(column);
+  return { sql: `${colExpr} = ?`, params: [s] };
+}
+
 module.exports = {
   FLAG, switchedOn, setSwitch, enabled, headOffice, storeStaff, seesAll, seesAllJobs, reach, onlyWorkshop,
   filter, mayReach, mayRead, readFilter, isReadOnly, reportWorkshop, refusal, jobRefusal, jobReadRefusal, mrnRefusal, jobRequestRefusal, jobParam,
   jobReadParam, serviceRefusal, serviceReadRefusal, toolRefusal, ownStore, storeOfRow, storeFilter, storeRefusal, reportWs, wsSql,
   fabricationFilter, fabricationClause, fabricationJobRefusal, fabricationRequestRefusal,
+  switchedOnAsync, enabledAsync, seesAllAsync, reachAsync, filterAsync, reportWorkshopAsync, reportWsAsync, ownStoreAsync, storeFilterAsync,
 };

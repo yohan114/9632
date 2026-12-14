@@ -13,6 +13,8 @@ const fs = require('fs');
 const path = require('path');
 
 const { run, get, all, tx } = require('../db');
+const { clientName } = require('../db/adapter');
+const ocPg = require('../db/repos/outsourcingCockpitPostgres');
 const auth = require('../lib/auth');
 const audit = require('../lib/audit');
 const costing = require('../lib/costing');
@@ -37,6 +39,96 @@ function requireCap(...caps) {
 
 function asyncHandler(fn) {
   return (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
+}
+
+if (clientName === 'postgres') {
+  router.get('/vendors', requireCap('outsourcing.view', 'outsourcing.create'), asyncHandler(async (_req, res) => {
+    res.json({ vendors: await ocPg.listVendors() });
+  }));
+  router.post('/vendors', requireCap('outsourcing.settings'), asyncHandler(async (req, res) => {
+    res.status(201).json(await ocPg.createVendor(req.user, req.body));
+  }));
+  router.post('/vendors/:id/contacts', requireCap('outsourcing.settings'), asyncHandler(async (req, res) => {
+    res.status(201).json(await ocPg.createVendorContact(req.params.id, req.body));
+  }));
+  router.get('/approval-inbox', requireCap('outsourcing.approve'), asyncHandler(async (_req, res) => {
+    res.json({ requests: await ocPg.listApprovalInbox() });
+  }));
+  router.get('/requests', requireCap('outsourcing.view'), asyncHandler(async (req, res) => {
+    res.json(await ocPg.listRequests(req.query));
+  }));
+  router.post('/requests', requireCap('outsourcing.create'), asyncHandler(async (req, res) => {
+    res.status(201).json(await ocPg.createRequest(req.user, req.body));
+  }));
+  router.get('/requests/:id', requireCap('outsourcing.view'), asyncHandler(async (req, res) => {
+    const row = await ocPg.getRequestById(req.params.id);
+    if (!row) return res.status(404).json({ error: 'Request not found' });
+    res.json(row);
+  }));
+  router.patch('/requests/:id', requireCap('outsourcing.edit_draft'), asyncHandler(async (req, res) => {
+    const row = await ocPg.updateRequest(req.params.id, req.body);
+    if (!row) return res.status(404).json({ error: 'Request not found' });
+    res.json(row);
+  }));
+  router.post('/requests/:id/submit', requireCap('outsourcing.submit'), asyncHandler(async (req, res) => {
+    const row = await ocPg.transitionRequest(req.user, req.params.id, 'SUBMITTED', req.body?.note || null);
+    if (!row) return res.status(404).json({ error: 'Request not found' });
+    res.json(row);
+  }));
+  router.post('/requests/:id/return', requireCap('outsourcing.approve'), asyncHandler(async (req, res) => {
+    const row = await ocPg.transitionRequest(req.user, req.params.id, 'RETURNED', req.body?.reason || req.body?.note || null);
+    if (!row) return res.status(404).json({ error: 'Request not found' });
+    res.json(row);
+  }));
+  router.post('/requests/:id/approve', asyncHandler(async (req, res) => {
+    const row = await ocPg.transitionRequest(req.user, req.params.id, 'APPROVED', req.body?.note || null);
+    if (!row) return res.status(404).json({ error: 'Request not found' });
+    res.json(row);
+  }));
+  router.get('/requests/:id/preview', requireCap('outsourcing.view'), asyncHandler(async (req, res) => {
+    const row = await ocPg.getRequestById(req.params.id);
+    if (!row) return res.status(404).send('Request not found');
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.send(`<!doctype html><html><body><h2>Outsource Request ${row.request_no || row.id}</h2><p>${row.description || ''}</p></body></html>`);
+  }));
+  router.get('/requests/:id/pdf', requireCap('outsourcing.view'), asyncHandler(async (req, res) => {
+    const row = await ocPg.getRequestById(req.params.id);
+    if (!row) return res.status(404).json({ error: 'Request not found' });
+    res.status(501).json({ error: 'PDF export not yet enabled in PostgreSQL mode', request_id: row.id });
+  }));
+  router.post('/requests/:id/send', requireCap('outsourcing.send'), asyncHandler(async (req, res) => {
+    const row = await ocPg.transitionRequest(req.user, req.params.id, 'SENT', req.body?.note || null);
+    if (!row) return res.status(404).json({ error: 'Request not found' });
+    res.json(row);
+  }));
+  router.get('/requests/:id/emails', requireCap('outsourcing.send', 'outsourcing.view'), asyncHandler(async (req, res) => {
+    res.json({ emails: await ocPg.listRequestEmails(req.params.id) });
+  }));
+  router.post('/requests/:id/progress', requireCap('outsourcing.record_progress'), asyncHandler(async (req, res) => {
+    const row = await ocPg.transitionRequest(req.user, req.params.id, 'IN_PROGRESS', req.body?.note || null);
+    if (!row) return res.status(404).json({ error: 'Request not found' });
+    res.json(row);
+  }));
+  router.post('/requests/:id/verify-completion', requireCap('outsourcing.verify_completion'), asyncHandler(async (req, res) => {
+    const row = await ocPg.transitionRequest(req.user, req.params.id, 'COMPLETED', req.body?.note || null);
+    if (!row) return res.status(404).json({ error: 'Request not found' });
+    res.json(row);
+  }));
+  router.post('/requests/:id/post-cost', requireCap('outsourcing.cost.post'), asyncHandler(async (req, res) => {
+    const row = await ocPg.transitionRequest(req.user, req.params.id, 'COST_POSTED', req.body?.note || null);
+    if (!row) return res.status(404).json({ error: 'Request not found' });
+    res.json(row);
+  }));
+  router.post('/requests/:id/cancel', requireCap('outsourcing.cancel'), asyncHandler(async (req, res) => {
+    const row = await ocPg.transitionRequest(req.user, req.params.id, 'CANCELLED', req.body?.reason || req.body?.note || null);
+    if (!row) return res.status(404).json({ error: 'Request not found' });
+    res.json(row);
+  }));
+  router.get('/requests/:id/events', requireCap('outsourcing.view'), asyncHandler(async (req, res) => {
+    res.json({ events: await ocPg.listRequestEvents(req.params.id) });
+  }));
+  module.exports = router;
+  return;
 }
 
 // ---------------------------------------------------------------------------

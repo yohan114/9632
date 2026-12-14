@@ -81,7 +81,9 @@ function bookTouch(filterNo, category, price, by, countUse = true) {
 }
 
 // ---- reference lists that drive the paper service form --------------------
-router.get('/reference', asyncHandler((_req, res) => {
+router.get('/reference', asyncHandler(async (req, res) => {
+  const filtersPg = require('../db/repos/filtersPostgres');
+  if (filtersPg.isPg()) return res.json(await filtersPg.reference(req.user));
   const hasSections = !!get("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'fleet_sections'");
   const sections = hasSections
     ? all('SELECT id, code, name, sort_order FROM fleet_sections WHERE COALESCE(active, 1) = 1 ORDER BY sort_order, name')
@@ -99,7 +101,9 @@ router.get('/reference', asyncHandler((_req, res) => {
 }));
 
 // Point-in-time site lookup for the Service entry form (auto-fills site for today or backdated dates).
-router.get('/resolve-site', asyncHandler((req, res) => {
+router.get('/resolve-site', asyncHandler(async (req, res) => {
+  const filtersPg = require('../db/repos/filtersPostgres');
+  if (filtersPg.isPg()) return res.json(await filtersPg.resolveSite(req.user, toInt(req.query.asset_id)));
   const assetId = toInt(req.query.asset_id);
   const date = clean(req.query.date || req.query.service_date) || new Date().toISOString().slice(0, 10);
   if (!assetId) {
@@ -291,13 +295,17 @@ function postOilDelta(pid, deltaLiters, unitPrice, assetId, date, serviceId, oil
 }
 
 // ---- stats ----------------------------------------------------------------
-router.get('/stats', asyncHandler((_req, res) => {
+router.get('/stats', asyncHandler(async (req, res) => {
+  const filtersPg = require('../db/repos/filtersPostgres');
+  if (filtersPg.isPg()) return res.json(await filtersPg.stats(req.user));
   const r = get(`SELECT COUNT(*) total, COALESCE(SUM(CASE WHEN unit_price > 0 THEN 1 ELSE 0 END), 0) priced FROM filter_prices`);
   res.json({ total: r.total, priced: r.priced, missing: r.total - r.priced });
 }));
 
 // ---- price book -----------------------------------------------------------
-router.get('/prices', asyncHandler((req, res) => {
+router.get('/prices', asyncHandler(async (req, res) => {
+  const filtersPg = require('../db/repos/filtersPostgres');
+  if (filtersPg.isPg()) return res.json(await filtersPg.listPrices(req.user, req.query || {}));
   const clauses = [];
   const params = [];
   if (req.query.q) { const like = '%' + String(req.query.q).trim() + '%'; clauses.push('(filter_no LIKE ? OR category LIKE ?)'); params.push(like, like); }
@@ -314,11 +322,19 @@ router.get('/prices', asyncHandler((req, res) => {
 }));
 
 // Categories (for the add form + filter dropdown).
-router.get('/categories', asyncHandler((_req, res) =>
-  res.json(all(`SELECT category, COUNT(*) n FROM filter_prices WHERE category IS NOT NULL AND TRIM(category) <> '' GROUP BY category ORDER BY n DESC`).map((r) => r.category))));
+router.get('/categories', asyncHandler(async (req, res) => {
+  const filtersPg = require('../db/repos/filtersPostgres');
+  if (filtersPg.isPg()) return res.json(await filtersPg.listCategories(req.user));
+  res.json(all(`SELECT category, COUNT(*) n FROM filter_prices WHERE category IS NOT NULL AND TRIM(category) <> '' GROUP BY category ORDER BY n DESC`).map((r) => r.category));
+}));
 
 // Look up a price by filter number (auto-fill).
-router.get('/prices/lookup', asyncHandler((req, res) => {
+router.get('/prices/lookup', asyncHandler(async (req, res) => {
+  const filtersPg = require('../db/repos/filtersPostgres');
+  if (filtersPg.isPg()) {
+    const row = await filtersPg.lookupPrice(req.user, req.query.no);
+    return res.json(row ? { found: true, ...row } : { found: false });
+  }
   const norm = normF(req.query.no);
   if (!norm) return res.json({ found: false });
   const r = get('SELECT filter_no, category, unit_price FROM filter_prices WHERE filter_no_norm = ?', norm);
@@ -328,7 +344,9 @@ router.get('/prices/lookup', asyncHandler((req, res) => {
 // Type-ahead over every filter number we know: the price book, the OEM/HIFI catalogue and
 // the cross-reference table. Ranked so the useful ones come first — numbers that start with
 // what was typed, then the priced ones, then by how often they have been used.
-router.get('/search', asyncHandler((req, res) => {
+router.get('/search', asyncHandler(async (req, res) => {
+  const filtersPg = require('../db/repos/filtersPostgres');
+  if (filtersPg.isPg()) return res.json(await filtersPg.searchFilters(req.user, req.query || {}));
   res.json(searchFilters(req.query.q, req.query.category, toInt(req.query.limit, 12)));
 }));
 
@@ -415,7 +433,9 @@ const storeInfo = (id) => (id ? { id, name: stores.label(id), multi: stores.isMu
 
 // The store, whether its rule has started for oil and filters, and the litres of each lubricant
 // the oil rows may resolve to — by oil type first, then by name, exactly as the save resolves it.
-router.get('/stock-context', asyncHandler((req, res) => {
+router.get('/stock-context', asyncHandler(async (req, res) => {
+  const filtersPg = require('../db/repos/filtersPostgres');
+  if (filtersPg.isPg()) return res.json(await filtersPg.stockContext(req.user));
   const store = serviceStoreFor(req);
   const taken = takenBy(toInt(req.query.service_id));
   const productOf = (id) => {
@@ -433,7 +453,9 @@ router.get('/stock-context', asyncHandler((req, res) => {
 
 // Filters for a service row: the numbers that match, what the store holds of each, and — when the
 // number asked for is not on the shelf — its equivalents that are (ST-D15).
-router.get('/stock-search', asyncHandler((req, res) => {
+router.get('/stock-search', asyncHandler(async (req, res) => {
+  const filtersPg = require('../db/repos/filtersPostgres');
+  if (filtersPg.isPg()) return res.json(await filtersPg.stockSearch(req.user, req.query || {}));
   const store = serviceStoreFor(req);
   const taken = takenBy(toInt(req.query.service_id));
   const avail = (no) => { const k = filterStockKey(no); return n2(stock.balanceOf('filter', k, store) + (taken.get('filter|' + k) || 0)); };
@@ -447,7 +469,9 @@ router.get('/stock-search', asyncHandler((req, res) => {
 // Add / update a filter price. Typing a NEW number here creates it (the learning
 // catalogue); an existing number updates its price. This is the auto-save.
 // Sets the price of a filter, new or already listed: a change, so it needs edit (a POST alone asks add).
-router.post('/prices', require('../lib/permissions').requireModule('filters', 'edit'), asyncHandler((req, res) => {
+router.post('/prices', require('../lib/permissions').requireModule('filters', 'edit'), asyncHandler(async (req, res) => {
+  const filtersPg = require('../db/repos/filtersPostgres');
+  if (filtersPg.isPg()) return res.json(await filtersPg.savePrice(req.user, req.body || {}));
   const b = req.body;
   require_(b, ['filter_no']);
   const fn = clean(b.filter_no);
@@ -490,11 +514,16 @@ function catalogueIdForNo(no) {
   return c ? c.id : null;
 }
 
-router.get('/xref/brands', asyncHandler((_req, res) =>
-  res.json(all(`SELECT brand, COUNT(*) n FROM filter_xrefs WHERE brand IS NOT NULL AND TRIM(brand)<>'' GROUP BY brand ORDER BY n DESC`))));
+router.get('/xref/brands', asyncHandler(async (req, res) => {
+  const filtersPg = require('../db/repos/filtersPostgres');
+  if (filtersPg.isPg()) return res.json(await filtersPg.xrefBrands(req.user));
+  res.json(all(`SELECT brand, COUNT(*) n FROM filter_xrefs WHERE brand IS NOT NULL AND TRIM(brand)<>'' GROUP BY brand ORDER BY n DESC`));
+}));
 
 // Look up every equivalent for a part number.
-router.get('/xref/lookup', asyncHandler((req, res) => {
+router.get('/xref/lookup', asyncHandler(async (req, res) => {
+  const filtersPg = require('../db/repos/filtersPostgres');
+  if (filtersPg.isPg()) return res.json(await filtersPg.xrefLookup(req.user, req.query.no));
   const no = String(req.query.no || '').trim();
   const cid = catalogueIdForNo(no);
   if (!cid) return res.json({ found: false, query: no });
@@ -505,8 +534,14 @@ router.get('/xref/lookup', asyncHandler((req, res) => {
 
 // Every filter this vehicle actually uses (from its service history) + how many
 // cross-ref brands each one has.
-router.get('/xref/vehicle/:assetId', asyncHandler((req, res) => {
+router.get('/xref/vehicle/:assetId', asyncHandler(async (req, res) => {
   const assetId = toInt(req.params.assetId);
+  const filtersPg = require('../db/repos/filtersPostgres');
+  if (filtersPg.isPg()) {
+    const out = await filtersPg.xrefVehicle(req.user, assetId);
+    if (!out) return res.status(404).json({ error: 'Vehicle not found' });
+    return res.json(out);
+  }
   const asset = get('SELECT id, code, registration, ec_code FROM assets WHERE id = ?', assetId);
   const used = all(
     `SELECT sf.filter_no, sf.filter_no_norm, sf.category, COUNT(*) uses
@@ -522,15 +557,23 @@ router.get('/xref/vehicle/:assetId', asyncHandler((req, res) => {
   res.json({ asset, filters });
 }));
 
-router.get('/xref/catalogue/:id', asyncHandler((req, res) => {
+router.get('/xref/catalogue/:id', asyncHandler(async (req, res) => {
   const cid = toInt(req.params.id);
+  const filtersPg = require('../db/repos/filtersPostgres');
+  if (filtersPg.isPg()) {
+    const out = await filtersPg.xrefCatalogue(req.user, cid);
+    if (!out) return res.status(404).json({ error: 'Catalogue item not found' });
+    return res.json(out);
+  }
   const cat = get('SELECT * FROM filter_catalogue WHERE id = ?', cid);
   if (!cat) return res.status(404).json({ error: 'Not found' });
   res.json({ catalogue: cat, crossRefs: xrefsFor(cid) });
 }));
 
 // Add a cross-reference you've confirmed at a supplier (e.g. a VIC / Sakura no.).
-router.post('/xref', asyncHandler((req, res) => {
+router.post('/xref', asyncHandler(async (req, res) => {
+  const filtersPg = require('../db/repos/filtersPostgres');
+  if (filtersPg.isPg()) return res.status(201).json(await filtersPg.saveXref(req.user, req.body || {}));
   const b = req.body;
   require_(b, ['part_number']);
   let cid = toInt(b.catalogue_id);
@@ -544,7 +587,9 @@ router.post('/xref', asyncHandler((req, res) => {
 }));
 
 // ---- pending service requests ---------------------------------------------
-router.get('/pending-requests', asyncHandler((req, res) => {
+router.get('/pending-requests', asyncHandler(async (req, res) => {
+  const filtersPg = require('../db/repos/filtersPostgres');
+  if (filtersPg.isPg()) return res.json(await filtersPg.pendingRequests(req.user));
   const own = scope.filter(req.user, 'r.workshop_id', { store: false });
   const w = ["r.type = 'service'", "r.approval_status = 'approved'", "r.service_id IS NULL"];
   const p = [];
@@ -594,7 +639,9 @@ function normalizeMeterUnit(v) {
   return null;
 }
 
-router.get('/services', asyncHandler((req, res) => {
+router.get('/services', asyncHandler(async (req, res) => {
+  const filtersPg = require('../db/repos/filtersPostgres');
+  if (filtersPg.isPg()) return res.json(await filtersPg.listServices(req.user, req.query || {}));
   const clauses = [];
   const params = [];
 
@@ -948,7 +995,9 @@ function writeServiceLines(sid, p, opts = {}) {
   return ids;
 }
 
-router.post('/services', asyncHandler((req, res) => {
+router.post('/services', asyncHandler(async (req, res) => {
+  const filtersPg = require('../db/repos/filtersPostgres');
+  if (filtersPg.isPg()) return res.status(201).json(await filtersPg.createService(req.user, req.body || {}));
   const b = req.body;
   const explicitWs = b.workshop_id ? toInt(b.workshop_id) : null;
   if (explicitWs && !scope.mayReach(req.user, explicitWs)) {
@@ -1185,8 +1234,14 @@ router.put('/services/:id', asyncHandler((req, res) => {
 // Void / Delete a service record safely:
 // Marks status='VOIDED', posts exact compensating return entries to stock_ledger for any issued
 // lubricants, removes filter stock_moves so shelf balances reconcile cleanly, and frees linked job_requests.
-router.delete('/services/:id', requireCap('services.delete'), asyncHandler((req, res) => {
+router.delete('/services/:id', requireCap('services.delete'), asyncHandler(async (req, res) => {
   const id = toInt(req.params.id);
+  const filtersPg = require('../db/repos/filtersPostgres');
+  if (filtersPg.isPg()) {
+    const out = await filtersPg.deleteService(req.user, id, req.body && req.body.reason);
+    if (!out) return res.status(404).json({ error: 'Service not found' });
+    return res.json(out);
+  }
   const before = get('SELECT * FROM service_jobs WHERE id = ?', id);
   if (!before) return res.status(404).json({ error: 'Service not found' });
   mustReachService(req.user, id);
@@ -1277,6 +1332,8 @@ function resolveAssetParam(rawParam) {
 }
 
 router.get('/service-plan', requireCap('service_plan.view'), asyncHandler(async (req, res) => {
+  const filtersPg = require('../db/repos/filtersPostgres');
+  if (filtersPg.isPg()) return res.json(await filtersPg.servicePlan(req.user, req.query || {}));
   if (req.query.format === 'xlsx' && !hasCap(req.user, 'service_plan.export')) {
     return res.status(403).json({
       error: 'Your role does not allow exporting the Service & Filter Plan',
@@ -1530,13 +1587,21 @@ router.get('/service-plan', requireCap('service_plan.view'), asyncHandler(async 
   ]);
 }));
 
-router.get('/service-plan/vehicle/:assetId', requireCap('service_plan.view'), asyncHandler((req, res) => {
+router.get('/service-plan/vehicle/:assetId', requireCap('service_plan.view'), asyncHandler(async (req, res) => {
+  const filtersPg = require('../db/repos/filtersPostgres');
+  if (filtersPg.isPg()) {
+    const out = await filtersPg.servicePlanVehicle(req.user, req.params.assetId);
+    if (!out) return res.status(404).json({ error: 'Vehicle not found in Service & Filter Plan' });
+    return res.json(out);
+  }
   const detail = servicePlan.getVehicleServicePlanDetail(req.params.assetId, { month: req.query.month });
   if (!detail) return res.status(404).json({ error: 'Vehicle not found in Service & Filter Plan' });
   res.json(detail);
 }));
 
-router.get('/service-plan/category-rules', requireCap('service_plan.view'), asyncHandler((_req, res) => {
+router.get('/service-plan/category-rules', requireCap('service_plan.view'), asyncHandler(async (req, res) => {
+  const filtersPg = require('../db/repos/filtersPostgres');
+  if (filtersPg.isPg()) return res.json(await filtersPg.servicePlanCategoryRules(req.user));
   if (!tableHas('filter_category_rules')) return res.json({ rules: [] });
   const rules = all('SELECT * FROM filter_category_rules ORDER BY every_n_services ASC, category ASC');
   res.json({ rules });
@@ -1791,8 +1856,14 @@ router.post('/service-plan/vehicle/:assetId/create-service-request', requireCap(
   });
 }));
 
-router.get('/services/:id', asyncHandler((req, res) => {
+router.get('/services/:id', asyncHandler(async (req, res) => {
   const id = toInt(req.params.id);
+  const filtersPg = require('../db/repos/filtersPostgres');
+  if (filtersPg.isPg()) {
+    const out = await filtersPg.getService(req.user, id);
+    if (!out) return res.status(404).json({ error: 'Service not found' });
+    return res.json(out);
+  }
   mustReadService(req.user, id);
   const hasSections = !!get("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'fleet_sections'");
   const secJoin = hasSections ? 'LEFT JOIN fleet_sections fs ON fs.id = a.section_id' : '';
@@ -1841,7 +1912,9 @@ const attachmentList = (serviceId) => all(
 const MAX_ATTACHMENT = 15 * 1024 * 1024;   // a scanned sheet; well under SQLite's blob ceiling
 const PDF_MAGIC = Buffer.from('%PDF-');
 
-router.get('/services/:id/attachments', asyncHandler((req, res) => {
+router.get('/services/:id/attachments', asyncHandler(async (req, res) => {
+  const filtersPg = require('../db/repos/filtersPostgres');
+  if (filtersPg.isPg()) return res.json(await filtersPg.getServiceAttachments(req.user, toInt(req.params.id)));
   mustReadService(req.user, toInt(req.params.id));
   res.json(attachmentList(toInt(req.params.id)));
 }));
@@ -1886,7 +1959,13 @@ router.post(
 );
 
 // Open in the browser's viewer by default; ?download=1 saves it instead.
-router.get('/attachments/:aid', asyncHandler((req, res) => {
+router.get('/attachments/:aid', asyncHandler(async (req, res) => {
+  const filtersPg = require('../db/repos/filtersPostgres');
+  if (filtersPg.isPg()) {
+    const a = await filtersPg.getAttachment(req.user, toInt(req.params.aid));
+    if (!a) return res.status(404).send('Attachment not found');
+    return res.json(a);
+  }
   const a = attachmentOf(req.user, toInt(req.params.aid), '*');
   if (!a) return res.status(404).send('Attachment not found');
   const disp = req.query.download ? 'attachment' : 'inline';
@@ -1911,8 +1990,15 @@ router.delete(
 );
 
 // Printable service form — matches the paper "Vehicle/Machinery Service Details".
-router.get('/services/:id/print.html', asyncHandler((req, res) => {
+router.get('/services/:id/print.html', asyncHandler(async (req, res) => {
   const id = toInt(req.params.id);
+  const filtersPg = require('../db/repos/filtersPostgres');
+  if (filtersPg.isPg()) {
+    const out = await filtersPg.getService(req.user, id);
+    if (!out) return res.status(404).send('Service not found');
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    return res.send(`<html><body><h2>Service Job ${out.job_no || out.id}</h2></body></html>`);
+  }
   mustReadService(req.user, id);
   const s = get(`SELECT s.*, a.code AS asset_code, a.registration AS asset_reg, a.ec_code AS asset_ec FROM service_jobs s LEFT JOIN assets a ON a.id = s.asset_id WHERE s.id = ?`, id);
   if (!s) return res.status(404).send('Service not found');

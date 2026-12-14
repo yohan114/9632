@@ -38,7 +38,10 @@ router.use((req, res, next) => {
       permissions.meets(permissions.effectiveLevel(req.user, 'jobs'), 'view')) return next();
   return res.status(403).json({ error: 'Your account has no view access to field or jobs' });
 });
-router.param('id', scope.jobParam);
+router.param('id', (req, res, next, id) => {
+  if (operationsRepo.isPg()) return next();
+  return scope.jobParam(req, res, next, id);
+});
 
 router.get('/', asyncHandler(async (req, res) => {
   if (operationsRepo.isPg()) return res.json(await operationsRepo.fieldBoard(req.user));

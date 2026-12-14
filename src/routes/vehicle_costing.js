@@ -379,7 +379,9 @@ router.get('/single-vehicle', requireAuth, requireModule('costing'), handleSingl
 // -----------------------------------------------------------------------------
 // 2. FLEET-WIDE MONTHLY COSTING & PROFIT SUMMARY
 // -----------------------------------------------------------------------------
-router.get('/fleet-summary', requireAuth, requireModule('costing'), asyncHandler((req, res) => {
+router.get('/fleet-summary', requireAuth, requireModule('costing'), asyncHandler(async (req, res) => {
+  const b2Pg = require('../db/repos/batchB2Postgres');
+  if (b2Pg.isPg()) return res.json(await b2Pg.vehicleCostingFleetSummary(req.user, req.query || {}));
   let month = clean(req.query.month);
   if (!month) {
     const now = new Date();
@@ -734,7 +736,9 @@ router.get('/fleet-summary', requireAuth, requireModule('costing'), asyncHandler
 // -----------------------------------------------------------------------------
 // 3. VEHICLE HIRING REVENUE CRUD (/revenue AND /hiring-revenue)
 // -----------------------------------------------------------------------------
-const handleGetHiringRevenue = asyncHandler((req, res) => {
+const handleGetHiringRevenue = asyncHandler(async (req, res) => {
+  const b2Pg = require('../db/repos/batchB2Postgres');
+  if (b2Pg.isPg()) return res.json(await b2Pg.listHiringRevenue(req.user, req.query || {}));
   const assetId = resolveAssetId(req.query.asset_id);
   const month = clean(req.query.month);
   const where = [];
@@ -865,7 +869,9 @@ router.delete('/hiring-revenue/:id', requireAuth, requireModule('costing', 'edit
 // -----------------------------------------------------------------------------
 // 4. DRIVER & OTHER COSTS CRUD
 // -----------------------------------------------------------------------------
-router.get('/driver-costs', requireAuth, requireModule('costing'), asyncHandler((req, res) => {
+router.get('/driver-costs', requireAuth, requireModule('costing'), asyncHandler(async (req, res) => {
+  const b2Pg = require('../db/repos/batchB2Postgres');
+  if (b2Pg.isPg()) return res.json(await b2Pg.listDriverCosts(req.user, req.query || {}));
   const assetId = resolveAssetId(req.query.asset_id);
   const month = clean(req.query.month);
   const where = [];

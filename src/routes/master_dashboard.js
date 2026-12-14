@@ -345,27 +345,42 @@ router.get('/export-3system.xlsx', requireAuth, requireCap('master_dashboard.vie
   const toRs = (cents) => Math.round(Number(cents || 0)) / 100;
 
   // 1. Fleet P&L (Workshop + Fuel + Hire + Verified Hydraulic Hose)
-  const fleetFinance = require('./fleet_finance');
-  const pl = fleetFinance.computeVehicleProfitability({ year: y, month: m });
-  const s = pl.summary || {};
-
-  // 2. Hydraulic Shop Executive Summary & Reconciliation Audit Trail
+  const batchAPg = require('../db/repos/batchAPostgres');
+  let pl;
   let hy = null;
   let recon = { summary: {}, items: [] };
-  try {
-    if (config.hydraulicEnabled) {
-      const hydBridge = require('../hydraulic/assetBridge');
-      hy = hydBridge.getExecutiveSummary({ month: periodKey });
-      recon = hydBridge.getW1VehicleCostReconciliation({});
-    }
-  } catch (_) {}
+  let openJobsRow;
+  let assetRow;
+  let fuelMonth;
+  if (batchAPg.isPg()) {
+    const pgData = await batchAPg.getExport3SystemDataPg(req.user, y, m);
+    pl = pgData.pl;
+    hy = pgData.hy;
+    recon = pgData.recon;
+    openJobsRow = pgData.openJobsRow;
+    assetRow = pgData.assetRow;
+    fuelMonth = pgData.fuelMonth;
+  } else {
+    const fleetFinance = require('./fleet_finance');
+    pl = fleetFinance.computeVehicleProfitability({ year: y, month: m });
 
-  const openJobsRow = get(`SELECT COUNT(*) AS c FROM job_cards WHERE ${jobstate.openSql()}`) || { c: 0 };
-  const assetRow = get('SELECT COUNT(*) AS total, SUM(CASE WHEN in_register = 1 THEN 1 ELSE 0 END) AS reg FROM assets') || { total: 0, reg: 0 };
-  const fuelMonth = get(
-    'SELECT COUNT(*) AS cnt, COALESCE(SUM(litres),0) AS litres, COALESCE(SUM(total_cost_cents),0) AS cents FROM fuel_issues WHERE COALESCE(is_voided,0) = 0 AND issue_date >= ? AND issue_date <= ?',
-    monthStart, monthEnd + ' 23:59:59'
-  ) || { cnt: 0, litres: 0, cents: 0 };
+    // 2. Hydraulic Shop Executive Summary & Reconciliation Audit Trail
+    try {
+      if (config.hydraulicEnabled) {
+        const hydBridge = require('../hydraulic/assetBridge');
+        hy = hydBridge.getExecutiveSummary({ month: periodKey });
+        recon = hydBridge.getW1VehicleCostReconciliation({});
+      }
+    } catch (_) {}
+
+    openJobsRow = get(`SELECT COUNT(*) AS c FROM job_cards WHERE ${jobstate.openSql()}`) || { c: 0 };
+    assetRow = get('SELECT COUNT(*) AS total, SUM(CASE WHEN in_register = 1 THEN 1 ELSE 0 END) AS reg FROM assets') || { total: 0, reg: 0 };
+    fuelMonth = get(
+      'SELECT COUNT(*) AS cnt, COALESCE(SUM(litres),0) AS litres, COALESCE(SUM(total_cost_cents),0) AS cents FROM fuel_issues WHERE COALESCE(is_voided,0) = 0 AND issue_date >= ? AND issue_date <= ?',
+      monthStart, monthEnd + ' 23:59:59'
+    ) || { cnt: 0, litres: 0, cents: 0 };
+  }
+  const s = pl.summary || {};
 
   const execRows = [
     { domain: 'Period', metric: 'Accounting Period', value: periodKey },

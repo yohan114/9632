@@ -13,21 +13,38 @@ const { sendXlsx } = require('../lib/export');
 const flow = require('../lib/jobs_flow');
 const jobBlockers = require('../lib/job_blockers');
 const audit = require('../lib/audit');
+const { clientName } = require('../db/adapter');
+const jobFlowPg = require('../db/repos/jobFlowPostgres');
 
 const router = express.Router();
 
 router.use((req, res, next) => (flow.sees(req.user, 'jobs') || flow.sees(req.user, 'jobrequests')
   ? next() : res.status(403).json({ error: 'Your role has no view access to job cards or job requests' })));
 
-router.get('/monitor', asyncHandler((req, res) => res.json(flow.monitor(req.user))));
-router.get('/requests', asyncHandler((req, res) => res.json({ rows: flow.requests(req.user, req.query), counts: flow.counts(req.user) })));
+router.get('/monitor', asyncHandler(async (req, res) => {
+  if (clientName === 'postgres') return res.json(await jobFlowPg.monitor(req.user));
+  res.json(flow.monitor(req.user));
+}));
+router.get('/requests', asyncHandler(async (req, res) => {
+  if (clientName === 'postgres') {
+    const [rows, counts] = await Promise.all([jobFlowPg.requests(req.user, req.query), jobFlowPg.counts(req.user)]);
+    return res.json({ rows, counts });
+  }
+  res.json({ rows: flow.requests(req.user, req.query), counts: flow.counts(req.user) });
+}));
 
 // ---- Ongoing (Part 2): every card in the workshop, attended or not ----------------------------
 const cardsOnly = (req, res, next) => (flow.sees(req.user, 'jobs') ? next() : res.status(403).json({ error: 'Your role has no view access to job cards' }));
-router.get('/ongoing', cardsOnly, asyncHandler((req, res) => res.json(flow.ongoing(req.user, req.query))));
+router.get('/ongoing', cardsOnly, asyncHandler(async (req, res) => {
+  if (clientName === 'postgres') return res.json(await jobFlowPg.ongoing(req.user, req.query));
+  res.json(flow.ongoing(req.user, req.query));
+}));
 // Say why a card is not being worked on (JC-D5). Anyone allowed; the card must be within reach.
-router.post('/jobs/:id/reason', cardsOnly, requireCap('jobs.reason'), asyncHandler((req, res) => {
+router.post('/jobs/:id/reason', cardsOnly, requireCap('jobs.reason'), asyncHandler(async (req, res) => {
   const id = toInt(req.params.id);
+  if (clientName === 'postgres') {
+    return res.status(201).json(await jobFlowPg.setReason(req.user, id, req.body || {}));
+  }
   const no = scope.jobRefusal(req.user, id);
   if (no) return res.status(403).json(no);
   flow.setReason(req.user, id, req.body || {});
@@ -38,13 +55,24 @@ router.post('/jobs/:id/reason', cardsOnly, requireCap('jobs.reason'), asyncHandl
 // ---- Finishing and Ready to close (Part 3): cards whose work is done, until they close ----------
 // Closing, one card or many, goes through /api/jobs/:id/transition and /api/jobs/bulk-transition,
 // which make the close check and the approval-limit check themselves.
-router.get('/finishing', cardsOnly, asyncHandler((req, res) => res.json(flow.finishing(req.user, req.query))));
-router.get('/ready', cardsOnly, asyncHandler((req, res) => res.json(flow.ready(req.user, req.query))));
-router.get('/blockers', cardsOnly, asyncHandler((req, res) => res.json(jobBlockers.getBlockerSummary(req.user, req.query))));
+router.get('/finishing', cardsOnly, asyncHandler(async (req, res) => {
+  if (clientName === 'postgres') return res.json(await jobFlowPg.finishing(req.user, req.query));
+  res.json(flow.finishing(req.user, req.query));
+}));
+router.get('/ready', cardsOnly, asyncHandler(async (req, res) => {
+  if (clientName === 'postgres') return res.json(await jobFlowPg.ready(req.user, req.query));
+  res.json(flow.ready(req.user, req.query));
+}));
+router.get('/blockers', cardsOnly, asyncHandler(async (req, res) => {
+  if (clientName === 'postgres') return res.json(await jobFlowPg.blockers(req.user, req.query));
+  res.json(jobBlockers.getBlockerSummary(req.user, req.query));
+}));
 
 const KIND = { jr: 'Job request', card: 'Job card', reopen: 'Reopen request' };
 router.get('/requests/export.xlsx', asyncHandler(async (req, res) => {
-  const rows = flow.requests(req.user, { ...req.query, limit: 5000 });
+  const rows = clientName === 'postgres'
+    ? await jobFlowPg.requests(req.user, { ...req.query, limit: 5000 })
+    : flow.requests(req.user, { ...req.query, limit: 5000 });
   await sendXlsx(res, `job-requests-${req.query.step || 'open'}.xlsx`, [{
     name: 'Requests',
     columns: [

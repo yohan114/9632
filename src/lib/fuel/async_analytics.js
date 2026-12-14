@@ -110,9 +110,9 @@ function analyticsOperations(repo, fuelScope, tankTransfers, { resolveVehicle, i
         LEFT JOIN users u2 ON u2.id = fr.approved_by
        WHERE fr.status = 'APPROVED'
          AND (
-           (? IS NOT NULL AND fr.target_tank_id = ?)
-           OR (fr.target_tank_id IS NULL AND COALESCE(fr.source_mode, 'TANK') = 'TANK' AND ? IS NOT NULL AND COALESCE(fr.project_id, 0) = ?)
-           OR (? IS NULL AND ? IS NULL AND ? = 0)
+           (CAST(? AS TEXT) IS NOT NULL AND fr.target_tank_id = ?)
+           OR (fr.target_tank_id IS NULL AND COALESCE(fr.source_mode, 'TANK') = 'TANK' AND CAST(? AS INTEGER) IS NOT NULL AND COALESCE(fr.project_id, 0) = ?)
+           OR (CAST(? AS TEXT) IS NULL AND CAST(? AS INTEGER) IS NULL AND CAST(? AS INTEGER) = 0)
          )
        ORDER BY fr.requested_at ASC
     `, selTankId, selTankId, selectedProjectId, selectedProjectId, selTankId, selectedProjectId, scope.scoped ? 1 : 0));
@@ -158,7 +158,7 @@ function analyticsOperations(repo, fuelScope, tankTransfers, { resolveVehicle, i
             ${issueAssetJoin}
             LEFT JOIN fuel_requests fr ON fr.id = fi.fuel_request_id
             LEFT JOIN users u ON u.id = fi.issued_by
-           WHERE (fi.source_tank_id = ? OR fi.bulk_tank_id = ? OR (? IS NOT NULL AND COALESCE(fi.target_project_id, fi.project_id) = ?))
+           WHERE (fi.source_tank_id = ? OR fi.bulk_tank_id = ? OR (CAST(? AS INTEGER) IS NOT NULL AND COALESCE(fi.target_project_id, fi.project_id) = ?))
            ORDER BY fi.issue_date DESC, fi.created_at DESC
            LIMIT 80
         `, selTankId, selTankId, selectedProjectId, selectedProjectId));
@@ -220,7 +220,7 @@ function analyticsOperations(repo, fuelScope, tankTransfers, { resolveVehicle, i
             ${corrAssetJoin}
             LEFT JOIN users u1 ON u1.id = c.requested_by
             LEFT JOIN users u2 ON u2.id = c.approved_by
-           WHERE (fi.source_tank_id = ? OR fi.bulk_tank_id = ? OR (? IS NOT NULL AND c.requested_by = ?))
+           WHERE (fi.source_tank_id = ? OR fi.bulk_tank_id = ? OR (CAST(? AS INTEGER) IS NOT NULL AND c.requested_by = ?))
            ORDER BY CASE WHEN c.status = 'PENDING' THEN 0 ELSE 1 END, c.requested_at DESC
            LIMIT 30
         `, selTankId, selTankId, actorId, actorId));
@@ -239,7 +239,7 @@ function analyticsOperations(repo, fuelScope, tankTransfers, { resolveVehicle, i
             ${corrAssetJoin}
             LEFT JOIN users u1 ON u1.id = c.requested_by
             LEFT JOIN users u2 ON u2.id = c.approved_by
-           WHERE (COALESCE(c.project_id, fi.target_project_id, fi.project_id) = ? OR (? IS NOT NULL AND c.requested_by = ?))
+           WHERE (COALESCE(c.project_id, fi.target_project_id, fi.project_id) = ? OR (CAST(? AS INTEGER) IS NOT NULL AND c.requested_by = ?))
            ORDER BY CASE WHEN c.status = 'PENDING' THEN 0 ELSE 1 END, c.requested_at DESC
            LIMIT 30
         `, selectedProjectId, actorId, actorId));

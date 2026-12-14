@@ -595,7 +595,7 @@ function listIssues({
   const params = [];
 
   if (!showVoided) {
-    conditions.push('fi.is_voided = 0');
+    conditions.push('fi.is_voided = FALSE');
   }
 
   if (Array.isArray(allowedTankIds)) {

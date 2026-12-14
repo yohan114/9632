@@ -7,6 +7,7 @@ const { asyncHandler, require_, toInt } = require('../lib/http');
 const audit = require('../lib/audit');
 const costing = require('../lib/costing');
 const { sendXlsx } = require('../lib/export');
+const batchAPg = require('../db/repos/batchAPostgres');
 
 const { requireModule } = require('../lib/permissions');
 const router = express.Router();
@@ -16,9 +17,12 @@ const router = express.Router();
 const scope = require('../lib/scope');
 const reportWs = (req) => scope.reportWs(req.user, req.query && req.query.workshop_id);
 
-router.get('/', asyncHandler((req, res) => {
+router.get('/', asyncHandler(async (req, res) => {
   const permissions = require('../lib/permissions');
   const hasAccess = req.user && (req.user.roles.includes('admin') || permissions.meets(permissions.effectiveLevel(req.user, 'projects'), 'view'));
+  if (batchAPg.isPg()) {
+    return res.json(await batchAPg.listProjects(req.user, req.query || {}, hasAccess));
+  }
   if (!hasAccess) {
     // Unprivileged users only see safe project names and codes for dropdown selectors
     // location and active travel with the name: the pickers group by site and hide retired
@@ -34,15 +38,24 @@ router.get('/', asyncHandler((req, res) => {
   ));
 }));
 
-router.post('/', requireCap('projects.manage'), asyncHandler((req, res) => {
+router.post('/', requireCap('projects.manage'), asyncHandler(async (req, res) => {
   require_(req.body, ['name']);
+  if (batchAPg.isPg()) {
+    const created = await batchAPg.createProject(req.user, req.body || {});
+    return res.status(201).json(created);
+  }
   const info = run('INSERT INTO projects (code, name, location) VALUES (?, ?, ?)', req.body.code || null, req.body.name, req.body.location || null);
   audit.record({ userId: req.user.id, entity: 'project', entityId: info.lastInsertRowid, action: 'create' });
   res.status(201).json(get('SELECT * FROM projects WHERE id = ?', info.lastInsertRowid));
 }));
 
-router.get('/:id', requireModule('projects'), asyncHandler((req, res) => {
+router.get('/:id', requireModule('projects'), asyncHandler(async (req, res) => {
   const id = toInt(req.params.id);
+  if (batchAPg.isPg()) {
+    const detail = await batchAPg.getProjectDetail(req.user, id, req.query || {});
+    if (!detail) return res.status(404).json({ error: 'Project not found' });
+    return res.json(detail);
+  }
   const project = get('SELECT * FROM projects WHERE id = ?', id);
   if (!project) return res.status(404).json({ error: 'Project not found' });
   const sites = all('SELECT * FROM sites WHERE project_id = ? ORDER BY name', id);
@@ -156,8 +169,13 @@ router.get('/:id', requireModule('projects'), asyncHandler((req, res) => {
   res.json({ project, sites, assets, historical_assets, cost, site_cost_summary });
 }));
 
-router.patch('/:id', requireCap('projects.manage'), asyncHandler((req, res) => {
+router.patch('/:id', requireCap('projects.manage'), asyncHandler(async (req, res) => {
   const id = toInt(req.params.id);
+  if (batchAPg.isPg()) {
+    const out = await batchAPg.updateProject(id, req.body || {});
+    if (!out) return res.status(404).json({ error: 'Project not found' });
+    return res.json(out.after);
+  }
   const before = get('SELECT * FROM projects WHERE id = ?', id);
   if (!before) return res.status(404).json({ error: 'Project not found' });
   const sets = [];
@@ -173,7 +191,9 @@ router.patch('/:id', requireCap('projects.manage'), asyncHandler((req, res) => {
 
 router.get('/:id/cost', requireModule('projects'), asyncHandler(async (req, res) => {
   const id = toInt(req.params.id);
-  const rows = all(
+  const rows = batchAPg.isPg()
+    ? await batchAPg.getProjectCost(req.user, id, req.query || {})
+    : all(
     `SELECT strftime('%Y-%m', requested_at) AS month,
             COALESCE(SUM(labour_cost),0) labour, COALESCE(SUM(material_cost),0) material,
             COALESCE(SUM(oil_cost),0) oil, COALESCE(SUM(general_cost),0) general,
@@ -195,11 +215,15 @@ router.get('/:id/cost', requireModule('projects'), asyncHandler(async (req, res)
   res.json(rows);
 }));
 
-router.get('/:id/sites', asyncHandler((req, res) => res.json(all('SELECT * FROM sites WHERE project_id = ? ORDER BY name', toInt(req.params.id)))));
+router.get('/:id/sites', asyncHandler(async (req, res) => {
+  if (batchAPg.isPg()) return res.json(await batchAPg.listProjectSites(toInt(req.params.id)));
+  res.json(all('SELECT * FROM sites WHERE project_id = ? ORDER BY name', toInt(req.params.id)));
+}));
 
-router.post('/:id/sites', requireCap('projects.manage'), asyncHandler((req, res) => {
+router.post('/:id/sites', requireCap('projects.manage'), asyncHandler(async (req, res) => {
   require_(req.body, ['name']);
   const id = toInt(req.params.id);
+  if (batchAPg.isPg()) return res.status(201).json(await batchAPg.createProjectSite(id, req.body.name));
   const info = run('INSERT INTO sites (project_id, name) VALUES (?, ?)', id, req.body.name);
   res.status(201).json(get('SELECT * FROM sites WHERE id = ?', info.lastInsertRowid));
 }));

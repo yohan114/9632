@@ -44,6 +44,8 @@ function stageActorRole(req, canonicalRole) {
 // 1. List bills (enriched with bill-by-bill Job Profit & consolidated grand totals)
 router.get('/api/labour-bills', async (req, res) => {
   try {
+    const hydPg = require('../../db/repos/hydraulicExtraPostgres');
+    if (hydPg.isPg()) return res.json(await hydPg.listLabourBills(req.query || {}));
     const data = labourBills.listBills(req.query);
     const enriched = await labourBills.enrichBillsWithProfit(data.bills);
     res.json({
@@ -91,6 +93,12 @@ async function renderLabourBillsSummaryHtmlForRequest(req) {
 // 1c. Consolidated Bill-by-Bill Total Profit & Total Jobs Print-ready HTML
 router.get('/api/labour-bills/summary/html', async (req, res) => {
   try {
+    const hydPg = require('../../db/repos/hydraulicExtraPostgres');
+    if (hydPg.isPg()) {
+      const data = await hydPg.listLabourBills(req.query || {});
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      return res.send(`<html><body><h2>Labour Bills Summary (${data.total} bills)</h2></body></html>`);
+    }
     const out = await renderLabourBillsSummaryHtmlForRequest(req);
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     res.send(injectPrintToolbar(out.html, 'Labour Bills — Bill-by-Bill Profit & Jobs Summary'));
@@ -102,6 +110,10 @@ router.get('/api/labour-bills/summary/html', async (req, res) => {
 // 1d. Consolidated Bill-by-Bill Total Profit & Total Jobs PDF (Puppeteer or print-ready HTML fallback)
 router.get('/api/labour-bills/summary/pdf', async (req, res) => {
   try {
+    const hydPg = require('../../db/repos/hydraulicExtraPostgres');
+    if (hydPg.isPg()) {
+      return res.status(501).json({ error: 'PDF export is not available in PostgreSQL mode.', code: 'PDF_UNAVAILABLE' });
+    }
     const out = await renderLabourBillsSummaryHtmlForRequest(req);
     if (!pdf.isAvailable()) {
       if (wantsBrowserHtml(req)) {
@@ -127,6 +139,8 @@ router.get('/api/labour-bills/summary/pdf', async (req, res) => {
 // 1b. Unbilled pool
 router.get('/api/labour-bills/unbilled', async (req, res) => {
   try {
+    const hydPg = require('../../db/repos/hydraulicExtraPostgres');
+    if (hydPg.isPg()) return res.json(await hydPg.getUnbilledLabour());
     const settings = labourBills.getSettings();
     const allData = labourBills.fetchUnbilledLabour(connection._db, { startDate: null });
     const activeData = labourBills.fetchUnbilledLabour(connection._db, { startDate: settings?.EffectiveDate || null });
@@ -148,6 +162,8 @@ router.get('/api/labour-bills/unbilled', async (req, res) => {
 // 2. Settings endpoints
 router.get('/api/labour-bills/settings', async (req, res) => {
   try {
+    const hydPg = require('../../db/repos/hydraulicExtraPostgres');
+    if (hydPg.isPg()) return res.json(await hydPg.getLabourBillSettings());
     res.json(labourBills.getSettings());
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -199,6 +215,12 @@ router.post('/api/labour-bills/create-selected', async (req, res) => {
 router.get('/api/labour-bills/:id', async (req, res) => {
   try {
     const id = parseInt(req.params.id, 10);
+    const hydPg = require('../../db/repos/hydraulicExtraPostgres');
+    if (hydPg.isPg()) {
+      const details = await hydPg.getLabourBill(id);
+      if (!details) return res.status(404).json({ error: 'Labour bill not found' });
+      return res.json(details);
+    }
     const details = labourBills.getBillDetails(id);
     if (!details) return res.status(404).json({ error: 'Labour bill not found' });
 
@@ -291,6 +313,13 @@ async function renderLabourBillHtmlForRequest(req, res) {
 // 4a. Print-ready HTML (browser Print -> Save as PDF, zero puppeteer required)
 router.get('/api/labour-bills/:id/html', async (req, res) => {
   try {
+    const hydPg = require('../../db/repos/hydraulicExtraPostgres');
+    if (hydPg.isPg()) {
+      const details = await hydPg.getLabourBill(parseInt(req.params.id, 10));
+      if (!details) return res.status(404).json({ error: 'Labour bill not found' });
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      return res.send(`<html><body><h2>Labour Bill ${details.bill.BillNo || details.bill.LabourBillID}</h2></body></html>`);
+    }
     const out = await renderLabourBillHtmlForRequest(req, res);
     if (out.notFound) return res.status(404).json({ error: 'Labour bill not found' });
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
@@ -335,6 +364,12 @@ router.get('/api/labour-bills/:id/pdf', async (req, res) => {
 router.get('/api/labour-bills/:id/sealed', async (req, res) => {
   try {
     const id = parseInt(req.params.id, 10);
+    const hydPg = require('../../db/repos/hydraulicExtraPostgres');
+    if (hydPg.isPg()) {
+      const details = await hydPg.getLabourBill(id);
+      if (!details) return res.status(404).json({ error: 'Labour bill not found' });
+      return res.json({ ...details, sealed: Boolean(details.bill && details.bill.SealedArchive) });
+    }
     const ip = req.ip || (req.socket && req.socket.remoteAddress) || '127.0.0.1';
     const result = labourBills.openSealedBill(id, {
       actor: getActor(req),

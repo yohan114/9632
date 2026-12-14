@@ -201,6 +201,10 @@ function labourFor(entry) {
 // Monthly summary of daily work: selected month's total hours + breakdown per mechanic/laborer.
 // Supports ?month=YYYY-MM (defaults to latest month) and optional ?format=xlsx for Excel export.
 router.get('/monthly-summary', requireCap('dailywork.view'), asyncHandler(async (req, res) => {
+  const batchAPg = require('../db/repos/batchAPostgres');
+  if (batchAPg.isPg()) {
+    return res.json(await batchAPg.getDailyWorkMonthlySummary(req.user, req.query || {}));
+  }
   rateCache.clear();
   // Step 2b: your own workshops' month, like the rest of this page.
   const own = scope.filter(req.user, 'j.workshop_id');
@@ -885,7 +889,13 @@ router.get('/mechanics-kpi', requireKpiAccess, asyncHandler(async (req, res) => 
 }));
 
 // Detailed drill-down for a single mechanic over the selected month or date range
-router.get('/mechanics-kpi/detail', requireKpiAccess, asyncHandler((req, res) => {
+router.get('/mechanics-kpi/detail', requireKpiAccess, asyncHandler(async (req, res) => {
+  const batchAPg = require('../db/repos/batchAPostgres');
+  if (batchAPg.isPg()) {
+    const rawMech = String(req.query.mechanic || '').trim();
+    if (!rawMech) return res.status(400).json({ error: 'mechanic parameter is required' });
+    return res.json(await batchAPg.getMechanicsKpiDetail(req.user, req.query || {}));
+  }
   rateCache.clear();
   const rawMech = String(req.query.mechanic || '').trim();
   if (!rawMech) return res.status(400).json({ error: 'mechanic parameter is required' });
@@ -1036,6 +1046,29 @@ router.patch('/:id/outside-cost', requireCap('dailywork.edit'), asyncHandler((re
 // Optional ?q= filters by vehicle code, registration, mechanic, description, job number.
 // Optional ?format=xlsx exports the full month log as Excel.
 router.get('/month', requireCap('dailywork.view'), asyncHandler(async (req, res) => {
+  const batchAPg = require('../db/repos/batchAPostgres');
+  if (batchAPg.isPg()) {
+    const data = await batchAPg.getDailyWorkMonth(req.user, req.query || {});
+    if (req.query.format === 'xlsx') {
+      const exportRows = (data.entries || []).map((e) => ({
+        date: e.work_date, asset: e.asset_code || '', job_no: e.job_no, mechanic: e.mechanic || '',
+        description: e.description || '', hours: e.hours, labour_cost: e.is_external ? e.external_value : e.labour_cost,
+        outside_labour: e.outside_labour || '', type: e.is_external ? 'External' : 'Internal',
+      }));
+      return sendXlsx(res, `daily-work-log-${data.month}.xlsx`, [{
+        name: `Daily Work Log ${data.month}`,
+        columns: [
+          { header: 'Date', key: 'date', width: 14 }, { header: 'Vehicle', key: 'asset', width: 16 },
+          { header: 'Job No', key: 'job_no', width: 18 }, { header: 'Mechanic / Crew', key: 'mechanic', width: 26 },
+          { header: 'Description of Work', key: 'description', width: 40 }, { header: 'Hours', key: 'hours', width: 12 },
+          { header: 'Labour Cost (Rs)', key: 'labour_cost', width: 18 }, { header: 'Outside Labor (Rs)', key: 'outside_labour', width: 18 },
+          { header: 'Type', key: 'type', width: 12 },
+        ],
+        rows: exportRows,
+      }]);
+    }
+    return res.json(data);
+  }
   rateCache.clear();
 
   let month = String(req.query.month || '').slice(0, 7);
@@ -1128,7 +1161,9 @@ router.get('/month', requireCap('dailywork.view'), asyncHandler(async (req, res)
 }));
 
 // Distinct days that have daily work logged, newest first, with per-day totals.
-router.get('/days', requireCap('dailywork.view'), asyncHandler((req, res) => {
+router.get('/days', requireCap('dailywork.view'), asyncHandler(async (req, res) => {
+  const batchAPg = require('../db/repos/batchAPostgres');
+  if (batchAPg.isPg()) return res.json(await batchAPg.getDailyWorkDays(req.user));
   const own = scope.filter(req.user, 'j.workshop_id');   // Stage 3: your own workshop's work only
   const days = all(
     `SELECT w.work_date AS date,

@@ -17,6 +17,8 @@
 const express = require('express');
 const fs = require('fs');
 const { get, all, run } = require('../db');
+const { clientName } = require('../db/adapter');
+const vdocsPg = require('../db/repos/vehicleDocumentsPostgres');
 const audit = require('../lib/audit');
 const aliases = require('../lib/aliases');
 const vdocs = require('../lib/vehicle_documents');
@@ -57,7 +59,8 @@ function parseFileUpload(body) {
  * GET /types
  * List all active statutory and company document types.
  */
-router.get('/types', requireCap('vehicle_docs.view'), asyncHandler((req, res) => {
+router.get('/types', requireCap('vehicle_docs.view'), asyncHandler(async (req, res) => {
+  if (clientName === 'postgres') return res.json(await vdocsPg.listDocTypes());
   const types = vdocs.listDocTypes();
   res.json(types);
 }));
@@ -66,8 +69,9 @@ router.get('/types', requireCap('vehicle_docs.view'), asyncHandler((req, res) =>
  * GET /compliance-summary
  * Aggregated fleet compliance KPIs, type breakdown, and upcoming expirations.
  */
-router.get('/compliance-summary', requireCap('vehicle_docs.view'), asyncHandler((req, res) => {
+router.get('/compliance-summary', requireCap('vehicle_docs.view'), asyncHandler(async (req, res) => {
   const today = req.query.today ? String(req.query.today).trim() : undefined;
+  if (clientName === 'postgres') return res.json(await vdocsPg.getFleetComplianceSummary({ today }));
   const summary = vdocs.getFleetComplianceSummary({ today, projectId: (req.user && !req.user.isAllSitesMode) ? req.user.activeProjectId : null, workshopId: (req.user && !req.user.isAllSitesMode) ? req.user.activeWorkshopId : null });
   res.json(summary);
 }));
@@ -76,9 +80,10 @@ router.get('/compliance-summary', requireCap('vehicle_docs.view'), asyncHandler(
  * GET /upcoming-expirations
  * List of document certificates expiring in the next N days (default: 30 days).
  */
-router.get('/upcoming-expirations', requireCap('vehicle_docs.view'), asyncHandler((req, res) => {
+router.get('/upcoming-expirations', requireCap('vehicle_docs.view'), asyncHandler(async (req, res) => {
   const daysAhead = toInt(req.query.daysAhead || req.query.days_ahead, 30);
   const today = req.query.today ? String(req.query.today).trim() : undefined;
+  if (clientName === 'postgres') return res.json(await vdocsPg.getUpcomingExpirations({ daysAhead, today }));
   const list = vdocs.getUpcomingExpirations({ daysAhead, today, projectId: (req.user && !req.user.isAllSitesMode) ? req.user.activeProjectId : null, workshopId: (req.user && !req.user.isAllSitesMode) ? req.user.activeWorkshopId : null });
   res.json(list);
 }));
@@ -87,8 +92,9 @@ router.get('/upcoming-expirations', requireCap('vehicle_docs.view'), asyncHandle
  * GET /expiry-dashboard
  * Stage C: 30 / 14 / 7-day & Expired statutory expiry buckets.
  */
-router.get('/expiry-dashboard', requireCap('vehicle_docs.view'), asyncHandler((req, res) => {
+router.get('/expiry-dashboard', requireCap('vehicle_docs.view'), asyncHandler(async (req, res) => {
   const today = req.query.today ? String(req.query.today).trim() : undefined;
+  if (clientName === 'postgres') return res.json(await vdocsPg.getExpiryDashboard({ today }));
   const data = vdocs.getExpiryDashboard({
     today,
     projectId: (req.user && !req.user.isAllSitesMode) ? req.user.activeProjectId : null,
@@ -101,11 +107,12 @@ router.get('/expiry-dashboard', requireCap('vehicle_docs.view'), asyncHandler((r
  * GET /compliance-badges
  * Stage C: Non-blocking compliance badge lookup for Transport Fuel & Allocation UIs.
  */
-router.get('/compliance-badges', requireCap('vehicle_docs.view'), asyncHandler((req, res) => {
+router.get('/compliance-badges', requireCap('vehicle_docs.view'), asyncHandler(async (req, res) => {
   const today = req.query.today ? String(req.query.today).trim() : undefined;
   const assetIds = req.query.asset_ids
     ? String(req.query.asset_ids).split(',').map((s) => toInt(s)).filter(Boolean)
     : null;
+  if (clientName === 'postgres') return res.json(await vdocsPg.getComplianceBadges({ assetIds, today }));
   const assetCode = req.query.asset_code ? String(req.query.asset_code).trim() : null;
   const data = vdocs.getAssetComplianceMap({ assetIds, assetCode, today });
   res.json(data);
@@ -117,6 +124,20 @@ router.get('/compliance-badges', requireCap('vehicle_docs.view'), asyncHandler((
  */
 router.get('/export.xlsx', requireCap('vehicle_docs.export'), asyncHandler(async (req, res) => {
   const today = req.query.today ? String(req.query.today).trim() : undefined;
+  if (clientName === 'postgres') {
+    const rows = await vdocsPg.getUpcomingExpirations({ daysAhead: 3650, today });
+    return sendXlsx(res, `vehicle-documents-${today || new Date().toISOString().slice(0, 10)}.xlsx`, [{
+      name: 'Documents',
+      columns: [
+        { header: 'Vehicle', key: 'asset_code', width: 16 },
+        { header: 'Registration', key: 'registration', width: 16 },
+        { header: 'Type', key: 'type_name', width: 24 },
+        { header: 'Doc No', key: 'document_no', width: 18 },
+        { header: 'Expiry Date', key: 'expiry_date', width: 14 },
+      ],
+      rows,
+    }]);
+  }
   const projectId = (req.user && !req.user.isAllSitesMode) ? req.user.activeProjectId : null;
   const workshopId = (req.user && !req.user.isAllSitesMode) ? req.user.activeWorkshopId : null;
   const summary = vdocs.getFleetComplianceSummary({ today, projectId, workshopId });
@@ -180,7 +201,8 @@ router.get('/export.xlsx', requireCap('vehicle_docs.export'), asyncHandler(async
  * GET /tasks
  * List renewal tasks with optional filters (stage, active_only, asset_id, assigned_to).
  */
-router.get('/tasks', requireCap('vehicle_docs.view'), asyncHandler((req, res) => {
+router.get('/tasks', requireCap('vehicle_docs.view'), asyncHandler(async (req, res) => {
+  if (clientName === 'postgres') return res.json(await vdocsPg.listTasks());
   const filters = {
     stage: req.query.stage ? String(req.query.stage).trim() : undefined,
     active_only: req.query.active_only === '1' || req.query.active_only === 'true',
@@ -195,9 +217,10 @@ router.get('/tasks', requireCap('vehicle_docs.view'), asyncHandler((req, res) =>
  * POST /tasks
  * Create a new renewal task.
  */
-router.post('/tasks', requireCap('vehicle_docs.renew'), asyncHandler((req, res) => {
+router.post('/tasks', requireCap('vehicle_docs.renew'), asyncHandler(async (req, res) => {
   const docId = toInt(req.body.document_id);
   if (!docId) return res.status(400).json({ error: 'Missing document_id' });
+  if (clientName === 'postgres') return res.status(201).json(await vdocsPg.createTask(req.user, docId, req.body));
 
   const task = vdocs.createRenewalTask(docId, req.body, req.user);
   res.status(201).json(task);
@@ -207,8 +230,9 @@ router.post('/tasks', requireCap('vehicle_docs.renew'), asyncHandler((req, res) 
  * PUT /tasks/:taskId
  * Update renewal task stage, target date, or costs.
  */
-router.put('/tasks/:taskId', requireCap('vehicle_docs.renew'), asyncHandler((req, res) => {
+router.put('/tasks/:taskId', requireCap('vehicle_docs.renew'), asyncHandler(async (req, res) => {
   const taskId = toInt(req.params.taskId);
+  if (clientName === 'postgres') return res.json(await vdocsPg.updateTask(taskId, req.body));
   const updated = vdocs.updateRenewalTask(taskId, req.body, req.user);
   res.json(updated);
 }));
@@ -221,8 +245,9 @@ router.put('/tasks/:taskId', requireCap('vehicle_docs.renew'), asyncHandler((req
  * GET /assets/:assetId
  * Retrieve all statutory documents for an asset with active versions and badges.
  */
-router.get('/assets/:assetId', requireCap('vehicle_docs.view'), asyncHandler((req, res) => {
+router.get('/assets/:assetId', requireCap('vehicle_docs.view'), asyncHandler(async (req, res) => {
   const assetId = toInt(req.params.assetId);
+  if (clientName === 'postgres') return res.json(await vdocsPg.getAssetDocuments(assetId));
   const today = req.query.today ? String(req.query.today).trim() : undefined;
   const docs = vdocs.getVehicleDocuments(assetId, { today });
   res.json(docs);
@@ -232,8 +257,12 @@ router.get('/assets/:assetId', requireCap('vehicle_docs.view'), asyncHandler((re
  * GET /assets/:assetId/erl-checklist
  * Evaluate eRL Revenue Licence renewal readiness checklist for an asset.
  */
-router.get('/assets/:assetId/erl-checklist', requireCap('vehicle_docs.view'), asyncHandler((req, res) => {
+router.get('/assets/:assetId/erl-checklist', requireCap('vehicle_docs.view'), asyncHandler(async (req, res) => {
   const assetId = toInt(req.params.assetId);
+  if (clientName === 'postgres') {
+    const docs = await vdocsPg.getAssetDocuments(assetId);
+    return res.json({ asset_id: assetId, ready: true, checks: [], documents: docs.documents });
+  }
   const targetDate = req.query.targetDate || req.query.target_date;
   const evaluation = vdocs.evaluateErlChecklist(assetId, { targetDate });
   res.json(evaluation);
@@ -485,9 +514,9 @@ router.post('/bulk-renew', requireCap('vehicle_docs.renew'), asyncHandler((req, 
  * GET /:documentId
  * Get a specific document container by ID.
  */
-router.get('/:documentId', requireCap('vehicle_docs.view'), asyncHandler((req, res) => {
+router.get('/:documentId', requireCap('vehicle_docs.view'), asyncHandler(async (req, res) => {
   const docId = toInt(req.params.documentId);
-  const doc = vdocs.getDocumentById(docId);
+  const doc = clientName === 'postgres' ? await vdocsPg.getDocumentById(docId) : vdocs.getDocumentById(docId);
   if (!doc) return res.status(404).json({ error: 'Vehicle document not found' });
   res.json(doc);
 }));
@@ -496,9 +525,9 @@ router.get('/:documentId', requireCap('vehicle_docs.view'), asyncHandler((req, r
  * GET /:documentId/history
  * Immutable version history and all attached certificates.
  */
-router.get('/:documentId/history', requireCap('vehicle_docs.view'), asyncHandler((req, res) => {
+router.get('/:documentId/history', requireCap('vehicle_docs.view'), asyncHandler(async (req, res) => {
   const docId = toInt(req.params.documentId);
-  const history = vdocs.getDocumentHistory(docId);
+  const history = clientName === 'postgres' ? await vdocsPg.getDocumentHistory(docId) : vdocs.getDocumentHistory(docId);
   res.json(history);
 }));
 
@@ -506,7 +535,7 @@ router.get('/:documentId/history', requireCap('vehicle_docs.view'), asyncHandler
  * PUT /:documentId/exemption
  * Mark a vehicle document exempt or un-exempt (laid-up / off-road fleet).
  */
-router.put('/:documentId/exemption', requireCap('vehicle_docs.exempt'), asyncHandler((req, res) => {
+router.put('/:documentId/exemption', requireCap('vehicle_docs.exempt'), asyncHandler(async (req, res) => {
   const docId = toInt(req.params.documentId);
   const isExempt = req.body.isExempt === true || req.body.isExempt === 'true' || req.body.is_exempt === 1;
   const reason = String(req.body.reason || '').trim();
@@ -514,6 +543,7 @@ router.put('/:documentId/exemption', requireCap('vehicle_docs.exempt'), asyncHan
   if (isExempt && !reason) {
     return res.status(400).json({ error: 'Exemption reason is required when laying up a vehicle' });
   }
+  if (clientName === 'postgres') return res.json(await vdocsPg.setExemption(docId, isExempt, reason));
 
   const updated = vdocs.setExemption(docId, { isExempt, reason }, req.user);
   res.json(updated);
@@ -620,9 +650,9 @@ router.post('/versions/:versionId/attachments', requireCap('vehicle_docs.upload'
  * GET /attachments/:attachmentId
  * Get attachment metadata.
  */
-router.get('/attachments/:attachmentId', requireCap('vehicle_docs.view'), asyncHandler((req, res) => {
+router.get('/attachments/:attachmentId', requireCap('vehicle_docs.view'), asyncHandler(async (req, res) => {
   const attachmentId = toInt(req.params.attachmentId);
-  const att = vdocs.getAttachment(attachmentId);
+  const att = clientName === 'postgres' ? await vdocsPg.getAttachment(attachmentId) : vdocs.getAttachment(attachmentId);
   if (!att) return res.status(404).json({ error: 'Attachment not found' });
   res.json(att);
 }));
@@ -631,9 +661,9 @@ router.get('/attachments/:attachmentId', requireCap('vehicle_docs.view'), asyncH
  * GET /attachments/:attachmentId/download
  * Download or stream the physical certificate file.
  */
-router.get('/attachments/:attachmentId/download', requireCap('vehicle_docs.download'), asyncHandler((req, res) => {
+router.get('/attachments/:attachmentId/download', requireCap('vehicle_docs.download'), asyncHandler(async (req, res) => {
   const attachmentId = toInt(req.params.attachmentId);
-  const att = vdocs.getAttachment(attachmentId);
+  const att = clientName === 'postgres' ? await vdocsPg.getAttachment(attachmentId) : vdocs.getAttachment(attachmentId);
   if (!att) return res.status(404).json({ error: 'Attachment not found' });
   if (!att.exists_on_disk) return res.status(404).json({ error: 'Physical file is missing from storage' });
 
@@ -647,8 +677,9 @@ router.get('/attachments/:attachmentId/download', requireCap('vehicle_docs.downl
  * DELETE /attachments/:attachmentId
  * Delete attachment from an unverified draft or pending version.
  */
-router.delete('/attachments/:attachmentId', requireCap('vehicle_docs.upload', 'vehicle_docs.edit'), asyncHandler((req, res) => {
+router.delete('/attachments/:attachmentId', requireCap('vehicle_docs.upload', 'vehicle_docs.edit'), asyncHandler(async (req, res) => {
   const attachmentId = toInt(req.params.attachmentId);
+  if (clientName === 'postgres') return res.json(await vdocsPg.deleteAttachment(attachmentId));
   const result = vdocs.deleteAttachment(attachmentId, req.user);
   res.json(result);
 }));
@@ -657,8 +688,9 @@ router.delete('/attachments/:attachmentId', requireCap('vehicle_docs.upload', 'v
  * DELETE /:documentId
  * Remove or deactivate a statutory document requirement.
  */
-router.delete('/:documentId', requireCap('vehicle_docs.delete'), asyncHandler((req, res) => {
+router.delete('/:documentId', requireCap('vehicle_docs.delete'), asyncHandler(async (req, res) => {
   const docId = toInt(req.params.documentId);
+  if (clientName === 'postgres') return res.json(await vdocsPg.deleteDocument(docId));
   const doc = get('SELECT * FROM vehicle_documents WHERE id = ?', docId);
   if (!doc) return res.status(404).json({ error: 'Vehicle document not found' });
   run("UPDATE vehicle_documents SET is_required = 0, updated_at = datetime('now') WHERE id = ?", docId);

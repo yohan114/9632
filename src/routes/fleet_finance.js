@@ -18,6 +18,7 @@ const { asyncHandler } = require('../lib/http');
 const { sendXlsx } = require('../lib/export');
 const audit = require('../lib/audit');
 const siteAttribution = require('../lib/site_attribution');
+const batchAPg = require('../db/repos/batchAPostgres');
 
 const SERVICE_COST_SQL = `(
   (SELECT COALESCE(SUM(COALESCE(NULLIF(sf.price, 0), fp.unit_price, 0) * COALESCE(sf.qty, 1)), 0)
@@ -477,11 +478,14 @@ function scopedFinanceQuery(req) {
 }
 
 router.get('/vehicle-profitability', requireAuth, requireCap('fleet.profitability.view'), asyncHandler(async (req, res) => {
+  if (batchAPg.isPg()) return res.json(await batchAPg.computeVehicleProfitabilityPg(req.user, req.query || {}));
   res.json(computeVehicleProfitability(scopedFinanceQuery(req)));
 }));
 
 router.get('/vehicle-profitability.xlsx', requireAuth, requireCap('fleet.profitability.view'), asyncHandler(async (req, res) => {
-  const data = computeVehicleProfitability(scopedFinanceQuery(req));
+  const data = batchAPg.isPg()
+    ? await batchAPg.computeVehicleProfitabilityPg(req.user, req.query || {})
+    : computeVehicleProfitability(scopedFinanceQuery(req));
   const toRs = (cents) => Math.round(Number(cents || 0)) / 100;
 
   const detailColumns = [

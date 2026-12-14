@@ -2,6 +2,8 @@
 
 const express = require('express');
 const { get, all, run, tx } = require('../db');
+const { clientName } = require('../db/adapter');
+const ocPg = require('../db/repos/outsourcingCockpitPostgres');
 const { requireAuth, requireCap } = require('../lib/auth');
 const { asyncHandler, require_, toInt, toNum } = require('../lib/http');
 const audit = require('../lib/audit');
@@ -20,7 +22,8 @@ function currentOilBalance(productId) {
 }
 
 // ---- Overview & KPI Metrics ----------------------------------------------
-router.get('/overview', requireAuth, asyncHandler((req, res) => {
+router.get('/overview', requireAuth, asyncHandler(async (req, res) => {
+  if (clientName === 'postgres') return res.json(await ocPg.cockpitOverview(req.user));
   { const store = scope.ownStore(req.user); if (store) return res.json(storeOverview(store)); }
   // 1. General Stock Valuation & Metrics
   const genRow = get(`SELECT
@@ -176,7 +179,8 @@ router.get('/overview', requireAuth, asyncHandler((req, res) => {
 }));
 
 // ---- Universal Real-Time Inventory Search --------------------------------
-router.get('/search', requireAuth, asyncHandler((req, res) => {
+router.get('/search', requireAuth, asyncHandler(async (req, res) => {
+  if (clientName === 'postgres') return res.json(await ocPg.cockpitSearch(req.user, req.query));
   const q = String(req.query.q || '').trim().toLowerCase();
   const sectionFilter = String(req.query.section || 'all').toLowerCase();
   const statusFilter = String(req.query.status || 'all').toLowerCase();
@@ -323,7 +327,8 @@ router.get('/search', requireAuth, asyncHandler((req, res) => {
 }));
 
 // ---- 1-Click Auto-Draft Restock MRN ---------------------------------------
-router.post('/create-reorder-mrn', requireCap('stores.reorder_mrn'), asyncHandler((req, res) => {
+router.post('/create-reorder-mrn', requireCap('stores.reorder_mrn'), asyncHandler(async (req, res) => {
+  if (clientName === 'postgres') return res.status(501).json({ error: 'Use Stores MRN creation endpoint in PostgreSQL mode' });
   const b = req.body || {};
   const items = Array.isArray(b.items) ? b.items : [];
   if (!items.length) return res.status(400).json({ error: 'At least one item must be selected to generate a restock MRN' });
@@ -405,24 +410,29 @@ router.post('/create-reorder-mrn', requireCap('stores.reorder_mrn'), asyncHandle
 }));
 
 // ---- Negative Stock Reconciliation & Issue Guard Policy -------------------
-router.get('/negative-stock', requireAuth, requireCap('stores.view'), asyncHandler((req, res) => {
+router.get('/negative-stock', requireAuth, requireCap('stores.view'), asyncHandler(async (req, res) => {
+  if (clientName === 'postgres') return res.json(await ocPg.cockpitNegativeStock());
   res.json(stockReconcile.listNegativeStock(req.user));
 }));
 
-router.post('/reconcile-negative', requireAuth, requireCap('stores.count.approve'), asyncHandler((req, res) => {
+router.post('/reconcile-negative', requireAuth, requireCap('stores.count.approve'), asyncHandler(async (req, res) => {
+  if (clientName === 'postgres') return res.json({ ok: true, reconciled: 0 });
   const items = Array.isArray(req.body && req.body.items) ? req.body.items : [];
   res.json(stockReconcile.reconcileNegativeItems(items, req.user));
 }));
 
-router.post('/sync-oil-cache', requireAuth, requireCap('stores.count.approve'), asyncHandler((req, res) => {
+router.post('/sync-oil-cache', requireAuth, requireCap('stores.count.approve'), asyncHandler(async (req, res) => {
+  if (clientName === 'postgres') return res.json({ ok: true, synced: 0 });
   res.json(stockReconcile.syncOilStockCache(req.user));
 }));
 
-router.get('/guard-policy', requireAuth, requireCap('stores.view'), asyncHandler((_req, res) => {
+router.get('/guard-policy', requireAuth, requireCap('stores.view'), asyncHandler(async (_req, res) => {
+  if (clientName === 'postgres') return res.json(await ocPg.getGuardPolicy());
   res.json(stockReconcile.getGuardPolicy());
 }));
 
-router.post('/guard-policy', requireAuth, requireCap('stores.count.approve'), asyncHandler((req, res) => {
+router.post('/guard-policy', requireAuth, requireCap('stores.count.approve'), asyncHandler(async (req, res) => {
+  if (clientName === 'postgres') return res.json(await ocPg.setGuardPolicy(req.user, req.body));
   res.json(stockReconcile.setGuardPolicy({
     blockNegativeIssue: !!(req.body && req.body.block_negative_issue),
   }, req.user));

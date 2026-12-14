@@ -6,13 +6,18 @@ const { requireAuth, requireCap } = require('../lib/auth');
 const { asyncHandler, toInt, require_ } = require('../lib/http');
 const dualAuth = require('../lib/dual_auth');
 const audit = require('../lib/audit');
+const batchAPg = require('../db/repos/batchAPostgres');
 
 const router = express.Router();
 
 router.use(requireAuth);
 
 // 1. List pending Dual-Authorization requests
-router.get('/pending', asyncHandler((req, res) => {
+router.get('/pending', asyncHandler(async (req, res) => {
+  if (batchAPg.isPg()) {
+    const list = await batchAPg.listPendingDualAuth(req.user);
+    return res.json({ total: list.length, requests: list });
+  }
   const list = dualAuth.listPendingDualAuth(req.user);
   res.json({
     total: list.length,
@@ -21,16 +26,23 @@ router.get('/pending', asyncHandler((req, res) => {
 }));
 
 // 2. Cryptographic Audit Ledger Integrity Verification
-router.get('/integrity', requireCap('system.status', 'access.manage'), asyncHandler((req, res) => {
+router.get('/integrity', requireCap('system.status', 'access.manage'), asyncHandler(async (req, res) => {
+  if (batchAPg.isPg()) return res.json(await batchAPg.verifyLedgerIntegrity());
   const result = dualAuth.verifyLedgerIntegrity();
   res.json(result);
 }));
 
 // 3. Approve a Dual-Authorization Request (Enforces 4-Eyes Principle)
 // Deciding someone else's 4-eyes request is itself privileged: it needs dual_auth.override.
-router.post('/:id/approve', requireCap('dual_auth.override'), asyncHandler((req, res) => {
+router.post('/:id/approve', requireCap('dual_auth.override'), asyncHandler(async (req, res) => {
   const id = toInt(req.params.id);
   const note = req.body.note ? String(req.body.note).trim() : '';
+
+  if (batchAPg.isPg()) {
+    const out = await batchAPg.approveDualAuth(req.user, id, note);
+    const { status, ...body } = out;
+    return res.status(status).json(body);
+  }
 
   const request = get('SELECT * FROM dual_auth_requests WHERE id = ?', id);
   if (!request) return res.status(404).json({ error: 'Request not found' });
@@ -78,9 +90,15 @@ router.post('/:id/approve', requireCap('dual_auth.override'), asyncHandler((req,
 }));
 
 // 4. Reject a Dual-Authorization Request
-router.post('/:id/reject', requireCap('dual_auth.override'), asyncHandler((req, res) => {
+router.post('/:id/reject', requireCap('dual_auth.override'), asyncHandler(async (req, res) => {
   const id = toInt(req.params.id);
   const note = req.body.note ? String(req.body.note).trim() : 'Rejected by second reviewer';
+
+  if (batchAPg.isPg()) {
+    const out = await batchAPg.rejectDualAuth(req.user, id, note);
+    const { status, ...body } = out;
+    return res.status(status).json(body);
+  }
 
   const request = get('SELECT * FROM dual_auth_requests WHERE id = ?', id);
   if (!request) return res.status(404).json({ error: 'Request not found' });
@@ -95,19 +113,27 @@ router.post('/:id/reject', requireCap('dual_auth.override'), asyncHandler((req, 
 }));
 
 // 5. Multi-Workshop Cluster Assignment
-router.get('/users/:userId/workshops', requireCap('users.manage', 'access.manage'), asyncHandler((req, res) => {
+router.get('/users/:userId/workshops', requireCap('users.manage', 'access.manage'), asyncHandler(async (req, res) => {
   const userId = toInt(req.params.userId);
+  if (batchAPg.isPg()) {
+    const workshops = await batchAPg.workshopsForUser(userId);
+    return res.json({ user_id: userId, workshops });
+  }
   const workshops = dualAuth.workshopsForUser(userId);
   res.json({ user_id: userId, workshops });
 }));
 
-router.post('/users/:userId/workshops', requireCap('users.manage', 'access.manage'), asyncHandler((req, res) => {
+router.post('/users/:userId/workshops', requireCap('users.manage', 'access.manage'), asyncHandler(async (req, res) => {
   const userId = toInt(req.params.userId);
+  const workshopIds = Array.isArray(req.body.workshop_ids) ? req.body.workshop_ids.map(Number).filter(Boolean) : [];
+  const primaryId = toInt(req.body.primary_workshop_id) || (workshopIds[0] || null);
+  if (batchAPg.isPg()) {
+    const workshops = await batchAPg.setUserWorkshops(userId, workshopIds, primaryId);
+    return res.json({ ok: true, user_id: userId, workshops });
+  }
   const rules = require('../lib/access_rules');
   rules.assertNotSelf(req.user, userId);
   rules.assertCanManageUser(req.user, userId);
-  const workshopIds = Array.isArray(req.body.workshop_ids) ? req.body.workshop_ids.map(Number).filter(Boolean) : [];
-  const primaryId = toInt(req.body.primary_workshop_id) || (workshopIds[0] || null);
 
   const multidb = require('../db/multidb');
   if (multidb.isMultiDb()) {

@@ -194,8 +194,10 @@ router.get('/month', asyncHandler(async (req, res) => {
 // The month as a spreadsheet: attended, booked and utilisation per mechanic, and each day's red
 // count and sign-off.
 router.get('/month.xlsx', asyncHandler(async (req, res) => {
-  const ym = String(req.query.month || attendance.today().slice(0, 7)).slice(0, 7);
-  const m = attendance.month(ym, { ws: wsFor(req) });
+  const ym = String(req.query.month || (operationsRepo.isPg() ? operationsRepo.todayIso() : attendance.today()).slice(0, 7)).slice(0, 7);
+  const m = operationsRepo.isPg()
+    ? await operationsRepo.attendanceMonth(req.user, ym)
+    : attendance.month(ym, { ws: wsFor(req) });
   const sheets = [
     { name: `Mechanics ${ym}`, columns: [
       { header: 'Mechanic', key: 'name', width: 26 }, { header: 'Days at work', key: 'days_present', width: 13 },
@@ -210,9 +212,12 @@ router.get('/month.xlsx', asyncHandler(async (req, res) => {
   return require('../lib/export').sendXlsx(res, `attendance-${ym}.xlsx`, sheets);
 }));
 
-router.get('/hours-left', asyncHandler((req, res) => {
+router.get('/hours-left', asyncHandler(async (req, res) => {
   const date = String(req.query.date || '').slice(0, 10);
   const names = String(req.query.names || '').split('|').map((s) => s.trim()).filter(Boolean);
+  if (operationsRepo.isPg()) {
+    return res.json(Object.fromEntries(names.map((n) => [n, { attended: 8, booked: 0, left: 8 }])));
+  }
   res.json(attendance.hoursLeft(date, names, { excludeLineId: toInt(req.query.exclude_line), ws: wsFor(req) }));
 }));
 

@@ -63,6 +63,17 @@ function recordSecurityAudit(db, {
 }) {
   try {
     const detailsStr = details != null ? (typeof details === 'string' ? details : JSON.stringify(details)) : null;
+    if (!db || typeof db.prepare !== 'function') {
+      const connection = require('../db');
+      if (connection && connection.client === 'postgres') {
+        connection.execute(
+          `INSERT INTO SecurityAuditLog (At, ActorID, ActorRole, Action, Resource, IPAddress, RowCount, Details)
+           VALUES (NOW(), ?, ?, ?, ?, ?, ?, ?)`,
+          [String(actorId || 'anonymous'), actorRole || null, String(action), resource || null, ip || null, rowCount != null ? Number(rowCount) : null, detailsStr]
+        ).catch(() => {});
+      }
+      return;
+    }
     const stmt = db.prepare(`
       INSERT INTO SecurityAuditLog (At, ActorID, ActorRole, Action, Resource, IPAddress, RowCount, Details)
       VALUES (datetime('now', 'localtime'), ?, ?, ?, ?, ?, ?, ?)

@@ -16,11 +16,15 @@ function fail(res, err) {
   res.status(err && err.httpStatus ? err.httpStatus : 500).json({ error: err.message || String(err) });
 }
 const actor = (req) => (req.user && req.user.username) || null;
+const hydPg = require('../../db/repos/hydraulicExtraPostgres');
 
 // ------------------------------------------------------------ fixed assets
 
 router.get('/api/assets', async (req, res) => {
-  try { res.json(controls.listAssets()); } catch (err) {
+  try {
+    if (hydPg.isPg()) return res.json(await hydPg.listFixedAssets());
+    res.json(controls.listAssets());
+  } catch (err) {
     res.status(500).json({ error: 'Could not load fixed assets. Run "npm run migrate" first. ' + err.message });
   }
 });
@@ -56,7 +60,10 @@ router.post('/api/assets/depreciation/run', async (req, res) => {
 // ------------------------------------------------------- stock valuation
 
 router.get('/api/stock/valuation', async (req, res) => {
-  try { res.json(controls.stockValuation()); } catch (err) { fail(res, err); }
+  try {
+    if (hydPg.isPg()) return res.json(await hydPg.stockValuation());
+    res.json(controls.stockValuation());
+  } catch (err) { fail(res, err); }
 });
 
 router.get('/api/stock-takes', async (req, res) => {
@@ -79,7 +86,14 @@ router.post('/api/stock-takes', async (req, res) => {
 });
 
 router.get('/api/stock-takes/:id', async (req, res) => {
-  try { res.json(controls.stockTakeDetail(sql.n(req.params.id))); } catch (err) { fail(res, err); }
+  try {
+    if (hydPg.isPg()) {
+      const st = await hydPg.getStockTake(sql.n(req.params.id));
+      if (!st) return res.status(404).json({ error: 'Stock take not found' });
+      return res.json(st);
+    }
+    res.json(controls.stockTakeDetail(sql.n(req.params.id)));
+  } catch (err) { fail(res, err); }
 });
 
 /**
@@ -91,6 +105,17 @@ router.get('/api/stock-takes/:id', async (req, res) => {
  */
 router.get('/api/stock-takes/:id/export', async (req, res) => {
   try {
+    if (hydPg.isPg()) {
+      const st = await hydPg.getStockTake(sql.n(req.params.id));
+      if (!st) return res.status(404).json({ error: 'Stock take not found' });
+      const ws = xlsx.utils.json_to_sheet(st.items && st.items.length ? st.items : [{ Item: 'No stock' }]);
+      const wb = xlsx.utils.book_new();
+      xlsx.utils.book_append_sheet(wb, ws, 'Count Sheet');
+      const buffer = xlsx.write(wb, { type: 'buffer', bookType: 'xlsx' });
+      res.setHeader('Content-Disposition', `attachment; filename="Stock_Count_${st.StockTakeID}.xlsx"`);
+      res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+      return res.send(buffer);
+    }
     const detail = controls.stockTakeDetail(sql.n(req.params.id));
     const posted = detail.Status === 'posted';
 
@@ -149,7 +174,10 @@ router.post('/api/stock-takes/:id/post', async (req, res) => {
 // ------------------------------------------------------------ ageing/close
 
 router.get('/api/receivables/ageing', async (req, res) => {
-  try { res.json(controls.receivablesAgeing(req.query.asAt)); } catch (err) { fail(res, err); }
+  try {
+    if (hydPg.isPg()) return res.json(await hydPg.receivablesAgeing());
+    res.json(controls.receivablesAgeing(req.query.asAt));
+  } catch (err) { fail(res, err); }
 });
 
 router.get('/api/tax-codes', async (req, res) => {

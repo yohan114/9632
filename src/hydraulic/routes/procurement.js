@@ -31,7 +31,7 @@ router.get('/api/purchase-orders', async (req, res) => {
       FROM PurchaseOrders p
       LEFT JOIN Suppliers s ON s.SupplierID = p.SupplierID
       LEFT JOIN PurchaseOrderItems i ON i.POID = p.POID
-      GROUP BY p.POID ORDER BY p.OrderDate DESC, p.POID DESC`);
+      GROUP BY p.POID, s.Name ORDER BY p.OrderDate DESC, p.POID DESC`);
     res.json(rows);
   } catch (err) {
     res.status(500).json({ error: 'Could not load purchase orders. Run "npm run migrate" first. ' + err.message });
@@ -92,7 +92,7 @@ router.get('/api/goods-receipts', async (req, res) => {
       LEFT JOIN Suppliers s ON s.SupplierID = g.SupplierID
       LEFT JOIN PurchaseOrders p ON p.POID = g.POID
       LEFT JOIN GoodsReceiptItems gi ON gi.GRNID = g.GRNID
-      GROUP BY g.GRNID ORDER BY g.ReceiptDate DESC, g.GRNID DESC`);
+      GROUP BY g.GRNID, s.Name, p.PONo ORDER BY g.ReceiptDate DESC, g.GRNID DESC`);
     res.json(rows);
   } catch (err) {
     res.status(500).json({ error: 'Could not load goods receipts. Run "npm run migrate" first. ' + err.message });
@@ -160,15 +160,27 @@ router.post('/api/supplier-payments', async (req, res) => {
 // ------------------------------------------------------------- reports
 
 router.get('/api/payables/ageing', async (req, res) => {
-  try { res.json(proc.payablesAgeing(req.query.asAt)); } catch (err) { fail(res, err); }
+  try {
+    const hydPg = require('../../db/repos/hydraulicExtraPostgres');
+    if (hydPg.isPg()) return res.json(await hydPg.payablesAgeing());
+    res.json(proc.payablesAgeing(req.query.asAt));
+  } catch (err) { fail(res, err); }
 });
 
 router.get('/api/goods-receipts/open/uninvoiced', async (req, res) => {
-  try { res.json(proc.openReceipts()); } catch (err) { fail(res, err); }
+  try {
+    const hydPg = require('../../db/repos/hydraulicExtraPostgres');
+    if (hydPg.isPg()) return res.json(await hydPg.openUninvoicedGrns());
+    res.json(proc.openReceipts());
+  } catch (err) { fail(res, err); }
 });
 
 router.get('/api/procurement/match', async (req, res) => {
-  try { res.json(proc.matchReport(req.query.poId ? sql.n(req.query.poId) : null)); } catch (err) { fail(res, err); }
+  try {
+    const hydPg = require('../../db/repos/hydraulicExtraPostgres');
+    if (hydPg.isPg()) return res.json(await hydPg.procurementMatch(req.query || {}));
+    res.json(proc.matchReport(req.query.poId ? sql.n(req.query.poId) : null));
+  } catch (err) { fail(res, err); }
 });
 
 module.exports = router;

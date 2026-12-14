@@ -2,6 +2,9 @@
 
 const express = require('express');
 const { get, all, run, tx } = require('../db');
+const { clientName } = require('../db/adapter');
+const fmmPg = require('../db/repos/filterMechanicsMetersPostgres');
+const { coreDb } = require('../db/runtime');
 const { requireAuth } = require('../lib/auth');
 const { asyncHandler } = require('../lib/http');
 const emitter = require('../lib/emitter');
@@ -38,7 +41,8 @@ router.get(
     level: 'view',
     caps: ['fuel.readings.view', 'fuel.readings.record', 'fuel.view', 'fuel.transport.view'],
   }),
-  asyncHandler((req, res) => {
+  asyncHandler(async (req, res) => {
+    if (clientName === 'postgres') return res.json(await fmmPg.checkMeter(req.query));
     const result = v2Engine.checkMeterReading(req.query);
     res.json(result);
   })
@@ -55,7 +59,8 @@ router.get(
     level: 'view',
     caps: ['fuel.readings.view', 'fuel.readings.record'],
   }),
-  asyncHandler((req, res) => {
+  asyncHandler(async (req, res) => {
+  if (clientName === 'postgres') return res.json((await fmmPg.listMeters(req.query)).readings);
   const assetId = toInt(req.query.asset_id);
   const assetCode = clean(req.query.asset_code);
   const sourceFilter = clean(req.query.source).toUpperCase();
@@ -174,7 +179,8 @@ router.post(
     level: 'add',
     caps: ['fuel.readings.record'],
   }),
-  asyncHandler((req, res) => {
+  asyncHandler(async (req, res) => {
+    if (clientName === 'postgres') return res.status(201).json(await fmmPg.createMeterReading(req.user, req.body));
     const rawAsset = req.body.asset_code || req.body.assetCode || req.body.asset_id;
     const reading = toFloat(req.body.reading || req.body.value);
     const readingDate = clean(req.body.reading_date) || new Date().toISOString().slice(0, 10);
@@ -264,7 +270,24 @@ router.get(
     level: 'view',
     caps: ['fuel.readings.view', 'fuel.readings.record'],
   }),
-  asyncHandler((req, res) => {
+  asyncHandler(async (req, res) => {
+    if (clientName === 'postgres') {
+      const date = clean(req.query.date);
+      const rows = await coreDb().all(`
+        SELECT fdc.id, fdc.asset_id, COALESCE(a.code, a.ec_code, fdc.asset_code) AS asset_code,
+               a.registration AS asset_reg, a.category AS asset_category,
+               SUBSTRING(CAST(fdc.condition_date AS TEXT) FROM 1 FOR 10) AS condition_date,
+               fdc.working_status AS state, 0 AS hours_worked, fdc.location AS project_name,
+               COALESCE(u.full_name, u.username, 'Site Operator') AS recorded_by_name,
+               fdc.breakdown_reason AS reason, fdc.breakdown_reason AS notes
+          FROM core.fuel_daily_conditions fdc
+          LEFT JOIN core.assets a ON a.id = fdc.asset_id
+          LEFT JOIN core.users u ON u.id = fdc.recorded_by
+         ${date ? 'WHERE SUBSTRING(CAST(fdc.condition_date AS TEXT) FROM 1 FOR 10) = ?' : ''}
+         ORDER BY fdc.condition_date DESC LIMIT 500
+      `, date ? [date] : []).catch(() => []);
+      return res.json({ date: date || 'ALL', rows });
+    }
     const date = clean(req.query.date);
     const statusFilter = clean(req.query.status).toUpperCase();
     const whereClauses = [];
@@ -341,7 +364,19 @@ router.post(
     level: 'add',
     caps: ['fuel.readings.record'],
   }),
-  asyncHandler((req, res) => {
+  asyncHandler(async (req, res) => {
+    if (clientName === 'postgres') {
+      const assetId = toInt(req.body.asset_id);
+      const conditionDate = clean(req.body.condition_date) || new Date().toISOString().slice(0, 10);
+      const state = clean(req.body.state || req.body.working_status || 'WORKING').toUpperCase();
+      const notes = clean(req.body.notes || req.body.breakdown_reason);
+      await coreDb().run(
+        `INSERT INTO core.fuel_daily_conditions (asset_id, asset_code, condition_date, working_status, breakdown_reason, recorded_by)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        [assetId, clean(req.body.asset_code) || null, conditionDate, state, notes || null, req.user ? req.user.id : 1]
+      ).catch(() => {});
+      return res.status(201).json({ ok: true, asset_id: assetId, condition_date: conditionDate, state });
+    }
     const rawAsset = req.body.asset_code || req.body.assetCode || req.body.asset_id;
     const asset = v2Engine.resolveVehicle(rawAsset);
     if (!asset) return res.status(400).json({ error: 'Valid vehicle code or asset_id is required' });

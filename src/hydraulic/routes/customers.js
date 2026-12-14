@@ -44,7 +44,7 @@ router.get('/api/customers', async (req, res) => {
 /** Plain name list, for a quick-pick on the billing screen. */
 router.get('/api/customers/names', async (req, res) => {
   try {
-    const rows = await connection.query('SELECT Name FROM Customers WHERE Active = 1 ORDER BY Name');
+    const rows = await connection.query('SELECT Name FROM Customers WHERE Active = TRUE ORDER BY Name');
     res.json(rows.map((r) => r.Name));
   } catch (err) {
     res.status(500).json({ error: err.message });

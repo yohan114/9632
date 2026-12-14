@@ -7,6 +7,8 @@
 
 const express = require('express');
 const { get, all, run, tx } = require('../db');
+const { clientName } = require('../db/adapter');
+const tbPg = require('../db/repos/tyreBatteryPostgres');
 const { requireAuth } = require('../lib/auth');
 const { requireModule } = require('../lib/permissions');
 const { asyncHandler, toInt, toNum } = require('../lib/http');
@@ -22,7 +24,8 @@ const MONTH_RE = /^\d{4}-\d{2}$/;
 const reqKind = (v) => (KINDS.includes(String(v)) ? String(v) : null);
 
 // Landing summary: totals + how much of the ledger is priced (by category or per-issue).
-router.get('/summary', requireAuth, asyncHandler((req, res) => {
+router.get('/summary', requireAuth, asyncHandler(async (req, res) => {
+  if (clientName === 'postgres') return res.json(await tbPg.summary(req.user));
   const own = ownIssues(req.user);
   const out = {};
   for (const kind of KINDS) {
@@ -38,9 +41,10 @@ router.get('/summary', requireAuth, asyncHandler((req, res) => {
 }));
 
 // Distinct categories for the price editor — frequency-sorted, with the current price.
-router.get('/categories', requireAuth, asyncHandler((req, res) => {
+router.get('/categories', requireAuth, asyncHandler(async (req, res) => {
   const kind = reqKind(req.query.kind);
   if (!kind) return res.status(400).json({ error: 'kind must be tyre or battery' });
+  if (clientName === 'postgres') return res.json(await tbPg.categories(req.user, kind));
   const own = ownIssues(req.user);
   const rows = all(
     `SELECT i.category_norm, MAX(i.category) category, COUNT(*) issues, ROUND(COALESCE(SUM(i.qty),0),2) qty,
@@ -53,9 +57,17 @@ router.get('/categories', requireAuth, asyncHandler((req, res) => {
 }));
 
 // Printable category price list (review / fill in on paper). Frequency-sorted, with totals.
-router.get('/categories/print.html', requireAuth, asyncHandler((req, res) => {
+router.get('/categories/print.html', requireAuth, asyncHandler(async (req, res) => {
   const kind = reqKind(req.query.kind);
   if (!kind) return res.status(400).send('kind must be tyre or battery');
+  if (clientName === 'postgres') {
+    const data = await tbPg.categories(req.user, kind);
+    const rows = data.categories || [];
+    const esc = (s) => String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+    const body = rows.map((r, i) => `<tr><td>${i + 1}</td><td>${esc(r.category || r.category_norm)}</td><td>${r.issues}</td><td>${r.qty}</td><td>${r.unit_price ?? ''}</td></tr>`).join('');
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    return res.send(`<!doctype html><html><body><h2>${esc(kind)} categories</h2><table><tbody>${body}</tbody></table></body></html>`);
+  }
   const own = ownIssues(req.user);
   const rows = all(
     `SELECT i.category_norm, MAX(i.category) category, COUNT(*) issues, ROUND(COALESCE(SUM(i.qty),0),2) qty,
@@ -102,9 +114,15 @@ router.get('/categories/print.html', requireAuth, asyncHandler((req, res) => {
 }));
 
 // Issue list — filter by kind (required), optional month (YYYY-MM) and free-text query.
-router.get('/issues', requireAuth, asyncHandler((req, res) => {
+router.get('/issues', requireAuth, asyncHandler(async (req, res) => {
   const kind = reqKind(req.query.kind);
   if (!kind) return res.status(400).json({ error: 'kind must be tyre or battery' });
+  if (clientName === 'postgres') {
+    const data = await tbPg.issues(req.user, { ...req.query, kind });
+    const qty = data.issues.reduce((s, r) => s + (Number(r.qty) || 0), 0);
+    const cost = data.issues.reduce((s, r) => s + (Number(r.qty) || 0) * (Number(r.effective_price) || 0), 0);
+    return res.json({ kind, summary: { count: data.issues.length, qty: Math.round(qty * 100) / 100, cost: Math.round(cost * 100) / 100 }, issues: data.issues });
+  }
   const clauses = ['i.kind = ?'];
   const params = [kind];
   { const f = scope.storeFilter(req.user, 'i.store_id'); if (f.sql) { clauses.push(f.sql); params.push(...f.params); } }
@@ -135,7 +153,12 @@ router.get('/issues', requireAuth, asyncHandler((req, res) => {
 
 // Save category prices (bulk upsert). Body: { kind, prices: [{ category_norm, category?, unit_price }] }.
 // Changes the prices: needs edit on the ledger (a POST alone asks add).
-router.post('/prices', requireAuth, requireModule('tb_reports', 'edit'), asyncHandler((req, res) => {
+router.post('/prices', requireAuth, requireModule('tb_reports', 'edit'), asyncHandler(async (req, res) => {
+  if (clientName === 'postgres') {
+    const kind = reqKind(req.body && req.body.kind);
+    if (!kind) return res.status(400).json({ error: 'kind must be tyre or battery' });
+    return res.json(await tbPg.savePrices(req.user, kind, Array.isArray(req.body.prices) ? req.body.prices : []));
+  }
   const b = req.body || {};
   const kind = reqKind(b.kind);
   if (!kind) return res.status(400).json({ error: 'kind must be tyre or battery' });
@@ -168,7 +191,12 @@ router.post('/prices', requireAuth, requireModule('tb_reports', 'edit'), asyncHa
 }));
 
 // Per-issue price override. Body: { unit_price } — null/'' clears it (falls back to category price).
-router.patch('/issues/:id', requireAuth, requireModule('tb_reports', 'edit'), asyncHandler((req, res) => {
+router.patch('/issues/:id', requireAuth, requireModule('tb_reports', 'edit'), asyncHandler(async (req, res) => {
+  if (clientName === 'postgres') {
+    const updated = await tbPg.patchIssuePrice(req.user, toInt(req.params.id), req.body || {});
+    if (!updated) return res.status(404).json({ error: 'Issue not found' });
+    return res.json(updated);
+  }
   const id = toInt(req.params.id);
   const row = get('SELECT id, store_id, kind, unit_price FROM tyre_battery_issues WHERE id = ?', id);
   if (!row) return res.status(404).json({ error: 'Issue not found' });

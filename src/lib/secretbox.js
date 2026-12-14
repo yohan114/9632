@@ -27,6 +27,7 @@ const PREFIX = 'v1:';
 let cached = null;
 
 function keyFile() {
+  if (process.env.MFA_KEY_PATH) return path.resolve(process.env.MFA_KEY_PATH);
   return path.join(path.dirname(config.dbPath), 'mfa.key');
 }
 

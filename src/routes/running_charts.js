@@ -75,6 +75,8 @@ function parseUploadBody(body) {
 }
 
 router.get('/meta', requireCap('running_charts.view'), asyncHandler(async (req, res) => {
+  const b2Pg = require('../db/repos/batchB2Postgres');
+  if (b2Pg.isPg()) return res.json(await b2Pg.runningChartsMeta(req.user));
   const allProjects = rc.listProjects();
   const pinned = getPinnedProjectId(req.user);
   const projects = !isAllSitesUser(req.user) && pinned
@@ -88,11 +90,15 @@ router.get('/meta', requireCap('running_charts.view'), asyncHandler(async (req, 
   });
 }));
 
-router.get('/standard-rates', requireCap('running_charts.view'), asyncHandler(async (_req, res) => {
+router.get('/standard-rates', requireCap('running_charts.view'), asyncHandler(async (req, res) => {
+  const b2Pg = require('../db/repos/batchB2Postgres');
+  if (b2Pg.isPg()) return res.json({ rates: await b2Pg.runningChartsStandardRates(req.user) });
   res.json({ rates: rc.listStandardRates() });
 }));
 
 router.get('/', requireCap('running_charts.view'), asyncHandler(async (req, res) => {
+  const b2Pg = require('../db/repos/batchB2Postgres');
+  if (b2Pg.isPg()) return res.json(await b2Pg.listRunningCharts(req.user, req.query || {}));
   const projectId = resolveScopedProjectId(req, req.query.project_id, { required: false });
   const result = rc.listEntries({
     projectId,
@@ -137,6 +143,8 @@ router.post('/commit', requireCap('running_charts.import'), asyncHandler(async (
 }));
 
 router.get('/consumption-audit', requireCap('running_charts.view'), asyncHandler(async (req, res) => {
+  const b2Pg = require('../db/repos/batchB2Postgres');
+  if (b2Pg.isPg()) return res.json(await b2Pg.runningChartsConsumptionAudit(req.user, req.query || {}));
   const projectId = resolveScopedProjectId(req, req.query.project_id, { required: false });
   const audit = rc.getConsumptionAudit({
     projectId,
@@ -199,6 +207,20 @@ router.post('/imports/:id/verify', requireCap('running_charts.verify'), asyncHan
 }));
 
 router.get('/export.xlsx', requireCap('running_charts.export'), asyncHandler(async (req, res) => {
+  const b2Pg = require('../db/repos/batchB2Postgres');
+  if (b2Pg.isPg()) {
+    const data = await b2Pg.listRunningCharts(req.user, req.query || {});
+    const { sendXlsx } = require('../lib/export');
+    return sendXlsx(res, 'running-charts.xlsx', [{
+      name: 'Running Charts',
+      columns: [
+        { header: 'ID', key: 'id', width: 10 },
+        { header: 'Vehicle', key: 'asset_code', width: 16 },
+        { header: 'Site', key: 'project_name', width: 22 },
+      ],
+      rows: data.entries || [],
+    }]);
+  }
   const projectId = resolveScopedProjectId(req, req.query.project_id, { required: false });
   const yearMonth = req.query.month || req.query.year_month || null;
   const wb = await rc.buildExportWorkbook({ projectId, yearMonth });

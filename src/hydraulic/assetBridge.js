@@ -1343,10 +1343,31 @@ function getNavBadgeCounts(w1User) {
 // ---- Express Router mounted inside /api/hydraulic ---------------------------
 const router = express.Router();
 
-router.get('/api/w1-assets/search', (req, res) => {
+router.get('/api/w1-assets/search', async (req, res) => {
   try {
     const q = String(req.query.q || '').trim();
     const limit = Math.max(1, Math.min(200, parseInt(req.query.limit, 10) || 40));
+    if (hConn.client === 'postgres') {
+      const { coreDb } = require('../db/runtime');
+      const db = coreDb();
+      if (!q) {
+        const rows = await db.all(
+          `SELECT id, code, registration, ec_code, brand, type, status, NULL AS matched_alias
+             FROM core.assets ORDER BY in_register DESC, code ASC LIMIT ?`,
+          [limit]
+        );
+        return res.json(rows);
+      }
+      const like = `%${q}%`;
+      const rows = await db.all(
+        `SELECT id, code, registration, ec_code, brand, type, status, NULL AS matched_alias
+           FROM core.assets
+          WHERE code ILIKE ? OR registration ILIKE ? OR ec_code ILIKE ? OR brand ILIKE ? OR type ILIKE ?
+          ORDER BY in_register DESC, code ASC LIMIT ?`,
+        [like, like, like, like, like, limit]
+      );
+      return res.json(rows);
+    }
     if (!q) {
       const rows = w1Db.all(
         `SELECT id, code, registration, ec_code, brand, type, status, NULL AS matched_alias
@@ -1406,8 +1427,35 @@ router.get('/api/w1-assets/search', (req, res) => {
   }
 });
 
-router.get('/api/w1-jobcards/search', (req, res) => {
+router.get('/api/w1-jobcards/search', async (req, res) => {
   try {
+    if (hConn.client === 'postgres') {
+      const { workshopDb } = require('../db/runtime');
+      const db = await workshopDb(req.user);
+      const s = db.schema;
+      const limit = Math.max(1, Math.min(100, parseInt(req.query.limit, 10) || 30));
+      const assetId = parseInt(req.query.assetId, 10) || null;
+      const q = String(req.query.q || '').trim();
+      const clauses = [];
+      const params = [];
+      if (assetId) { clauses.push('j.asset_id = ?'); params.push(assetId); }
+      if (q) {
+        const like = `%${q}%`;
+        clauses.push('(j.job_no ILIKE ? OR a.code ILIKE ? OR a.registration ILIKE ?)');
+        params.push(like, like, like);
+      }
+      const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+      const rows = await db.all(
+        `SELECT j.id, j.job_no, j.status, j.asset_id, j.requested_at, j.completed_at,
+                a.code AS asset_code, a.registration AS asset_registration
+           FROM ${s}.job_cards j
+           LEFT JOIN core.assets a ON a.id = j.asset_id
+           ${where}
+          ORDER BY j.id DESC LIMIT ?`,
+        [...params, limit]
+      );
+      return res.json(rows);
+    }
     const hdb = hConn._db;
     let assetId = parseInt(req.query.assetId, 10) || null;
     if (!assetId && req.query.machineId && hasCol(hdb, 'Machines', 'W1AssetID')) {
@@ -1605,8 +1653,24 @@ router.get('/api/search', (req, res) => {
   }
 });
 
-router.get('/api/machines/w1-links', (_req, res) => {
+router.get('/api/machines/w1-links', async (_req, res) => {
   try {
+    if (hConn.client === 'postgres') {
+      const { coreDb } = require('../db/runtime');
+      const machines = await hConn.query('SELECT * FROM Machines ORDER BY MachineID DESC');
+      const assets = await coreDb().all('SELECT id, code, registration, ec_code, brand, type, status FROM core.assets');
+      const byId = new Map(assets.map((a) => [Number(a.id), a]));
+      const items = machines.map((m) => ({
+        ...m,
+        w1Asset: m.W1AssetID ? (byId.get(Number(m.W1AssetID)) || null) : null,
+      }));
+      return res.json({
+        total: items.length,
+        linked: items.filter((m) => m.w1Asset).length,
+        unlinked: items.filter((m) => !m.w1Asset).length,
+        items,
+      });
+    }
     res.json(getMachineLinksReport());
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -1733,8 +1797,19 @@ function syncWorkersFromW1Mechanics({ actor = 'system' } = {}) {
   };
 }
 
-router.get('/api/w1-mechanics', (_req, res) => {
+router.get('/api/w1-mechanics', async (req, res) => {
   try {
+    if (hConn.client === 'postgres') {
+      const { workshopDb } = require('../db/runtime');
+      const db = await workshopDb(req.user);
+      const rows = await db.all(`
+        SELECT id, name, status, active
+          FROM ${db.schema}.mechanics
+         WHERE COALESCE(active, TRUE) = TRUE
+         ORDER BY name ASC
+      `);
+      return res.json(rows);
+    }
     const rows = w1Db.all(`
       SELECT id, name, status, active
         FROM mechanics

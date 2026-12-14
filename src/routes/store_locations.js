@@ -16,6 +16,7 @@ const express = require('express');
 const storeLocs = require('../lib/store_locations');
 const { requireCap } = require('../lib/auth');
 const { asyncHandler, toInt } = require('../lib/http');
+const pgRepo = require('../db/repos/storeLocationsPostgres');
 
 const multidb = require('../db/multidb');
 
@@ -25,12 +26,16 @@ const router = express.Router();
  * GET /
  * List physical store locations.
  */
-router.get('/', requireCap('stores.locations.view'), asyncHandler((req, res) => {
+router.get('/', requireCap('stores.locations.view'), asyncHandler(async (req, res) => {
   const activeOnly = req.query.active_only === 'true' || req.query.activeOnly === 'true';
   const type = req.query.type ? String(req.query.type).trim() : undefined;
   const parentStoreId = req.query.parent_store_id !== undefined ? toInt(req.query.parent_store_id) : undefined;
   const siteId = req.query.site_id ? toInt(req.query.site_id) : undefined;
   const workshopId = req.query.workshop_id ? toInt(req.query.workshop_id) : undefined;
+
+  if (pgRepo.isPg()) {
+    return res.json(await pgRepo.listStoreLocations({ activeOnly, type, parentStoreId, siteId, workshopId }));
+  }
 
   const stores = storeLocs.listStoreLocations({
     activeOnly,
@@ -47,7 +52,8 @@ router.get('/', requireCap('stores.locations.view'), asyncHandler((req, res) => 
  * GET /tree
  * Get full visual store hierarchy tree.
  */
-router.get('/tree', requireCap('stores.locations.view'), asyncHandler((req, res) => {
+router.get('/tree', requireCap('stores.locations.view'), asyncHandler(async (req, res) => {
+  if (pgRepo.isPg()) return res.json(await pgRepo.getStoreHierarchyTree());
   const tree = storeLocs.getStoreHierarchyTree();
   res.json(tree);
 }));
@@ -56,7 +62,8 @@ router.get('/tree', requireCap('stores.locations.view'), asyncHandler((req, res)
  * GET /reconciliation
  * Shadow stock reconciliation report comparing legacy workshop balances and physical store balances.
  */
-router.get('/reconciliation', requireCap('stores.locations.view'), asyncHandler((req, res) => {
+router.get('/reconciliation', requireCap('stores.locations.view'), asyncHandler(async (req, res) => {
+  if (pgRepo.isPg()) return res.json(await pgRepo.reconcileLegacyAndPhysicalStores(req.user));
   const stock = require('../lib/stock');
   const report = stock.reconcileLegacyAndPhysicalStores();
   res.json(report);
@@ -66,9 +73,10 @@ router.get('/reconciliation', requireCap('stores.locations.view'), asyncHandler(
  * GET /in-transit
  * Goods currently in transit between physical store locations.
  */
-router.get('/in-transit', requireCap('stores.locations.view'), asyncHandler((req, res) => {
-  const stock = require('../lib/stock');
+router.get('/in-transit', requireCap('stores.locations.view'), asyncHandler(async (req, res) => {
   const section = req.query.section ? String(req.query.section).trim() : null;
+  if (pgRepo.isPg()) return res.json(await pgRepo.inTransit(req.user, section));
+  const stock = require('../lib/stock');
   const items = stock.inTransit(section);
   res.json(items);
 }));
@@ -77,8 +85,13 @@ router.get('/in-transit', requireCap('stores.locations.view'), asyncHandler((req
  * GET /:id
  * Get single store location details.
  */
-router.get('/:id', requireCap('stores.locations.view'), asyncHandler((req, res) => {
+router.get('/:id', requireCap('stores.locations.view'), asyncHandler(async (req, res) => {
   const id = toInt(req.params.id);
+  if (pgRepo.isPg()) {
+    const store = await pgRepo.getStoreLocationById(id);
+    if (!store) return res.status(404).json({ error: `Store location with ID ${id} not found.` });
+    return res.json(store);
+  }
   const store = storeLocs.getStoreLocationById(id);
   if (!store) {
     return res.status(404).json({ error: `Store location with ID ${id} not found.` });
@@ -90,8 +103,13 @@ router.get('/:id', requireCap('stores.locations.view'), asyncHandler((req, res) 
  * GET /:id/stock
  * Get stock summary across sections (and optional item list, in-transit MTNs, and recent moves) for a physical store location.
  */
-router.get('/:id/stock', requireCap('stores.locations.view'), asyncHandler((req, res) => {
+router.get('/:id/stock', requireCap('stores.locations.view'), asyncHandler(async (req, res) => {
   const id = toInt(req.params.id);
+  if (pgRepo.isPg()) {
+    const result = await pgRepo.getStoreLocationStock(req.user, id, req.query || {});
+    if (!result) return res.status(404).json({ error: `Store location with ID ${id} not found.` });
+    return res.json(result);
+  }
   const store = storeLocs.getStoreLocationById(id);
   if (!store) {
     return res.status(404).json({ error: `Store location with ID ${id} not found.` });
@@ -145,8 +163,17 @@ router.get('/:id/stock', requireCap('stores.locations.view'), asyncHandler((req,
  * POST /:id/quick-adjust
  * Set or adjust physical count / opening balance and/or reorder level for an item in a physical store location.
  */
-router.post('/:id/quick-adjust', requireCap('stores.stock.count', 'stores.locations.manage', 'stores.stock.levels', 'stores.items.txn'), asyncHandler((req, res) => {
+router.post('/:id/quick-adjust', requireCap('stores.stock.count', 'stores.locations.manage', 'stores.stock.levels', 'stores.items.txn'), asyncHandler(async (req, res) => {
   const id = toInt(req.params.id);
+  if (pgRepo.isPg()) {
+    try {
+      const out = await pgRepo.quickAdjust(req.user, id, req.body || {});
+      if (!out) return res.status(404).json({ error: `Store location ID ${id} not found.` });
+      return res.json(out);
+    } catch (err) {
+      return res.status(err.status || 400).json({ error: err.message });
+    }
+  }
   const store = storeLocs.getStoreLocationById(id);
   if (!store) return res.status(404).json({ error: `Store location ID ${id} not found.` });
 
@@ -242,8 +269,9 @@ router.post('/:id/quick-adjust', requireCap('stores.stock.count', 'stores.locati
  * POST /
  * Create a new physical store location.
  */
-router.post('/', requireCap('stores.locations.manage'), asyncHandler((req, res) => {
+router.post('/', requireCap('stores.locations.manage'), asyncHandler(async (req, res) => {
   try {
+    if (pgRepo.isPg()) return res.status(201).json(await pgRepo.createStoreLocation(req.body || {}));
     const created = storeLocs.createStoreLocation(req.body, req.user);
     res.status(201).json(created);
   } catch (err) {
@@ -255,9 +283,10 @@ router.post('/', requireCap('stores.locations.manage'), asyncHandler((req, res) 
  * PUT /:id
  * Update an existing physical store location.
  */
-router.put('/:id', requireCap('stores.locations.manage'), asyncHandler((req, res) => {
+router.put('/:id', requireCap('stores.locations.manage'), asyncHandler(async (req, res) => {
   const id = toInt(req.params.id);
   try {
+    if (pgRepo.isPg()) return res.json(await pgRepo.updateStoreLocation(id, req.body || {}));
     const updated = storeLocs.updateStoreLocation(id, req.body, req.user);
     res.json(updated);
   } catch (err) {
@@ -269,9 +298,10 @@ router.put('/:id', requireCap('stores.locations.manage'), asyncHandler((req, res
  * PUT /:id/retire
  * Retire a physical store location.
  */
-router.put('/:id/retire', requireCap('stores.locations.manage'), asyncHandler((req, res) => {
+router.put('/:id/retire', requireCap('stores.locations.manage'), asyncHandler(async (req, res) => {
   const id = toInt(req.params.id);
   try {
+    if (pgRepo.isPg()) return res.json(await pgRepo.retireStoreLocation(id));
     const retired = storeLocs.retireStoreLocation(id, req.user);
     res.json(retired);
   } catch (err) {
@@ -283,8 +313,9 @@ router.put('/:id/retire', requireCap('stores.locations.manage'), asyncHandler((r
  * GET /:id/access
  * List user access grants for this store location.
  */
-router.get('/:id/access', requireCap('stores.locations.access'), asyncHandler((req, res) => {
+router.get('/:id/access', requireCap('stores.locations.access'), asyncHandler(async (req, res) => {
   const id = toInt(req.params.id);
+  if (pgRepo.isPg()) return res.json(await pgRepo.getStoreLocationAccess(id));
   const access = storeLocs.getStoreLocationAccess(id);
   res.json(access);
 }));
@@ -293,7 +324,7 @@ router.get('/:id/access', requireCap('stores.locations.access'), asyncHandler((r
  * POST /:id/access
  * Set or update user access grants for this store location.
  */
-router.post('/:id/access', requireCap('stores.locations.access'), asyncHandler((req, res) => {
+router.post('/:id/access', requireCap('stores.locations.access'), asyncHandler(async (req, res) => {
   const id = toInt(req.params.id);
   const userId = toInt(req.body.user_id || req.body.userId);
   if (!userId) {
@@ -301,6 +332,7 @@ router.post('/:id/access', requireCap('stores.locations.access'), asyncHandler((
   }
 
   try {
+    if (pgRepo.isPg()) return res.json(await pgRepo.setUserStoreLocationAccess(userId, id, req.body || {}));
     const saved = storeLocs.setUserStoreLocationAccess(userId, id, req.body, req.user);
     res.json(saved);
   } catch (err) {
@@ -312,7 +344,7 @@ router.post('/:id/access', requireCap('stores.locations.access'), asyncHandler((
  * DELETE /:id/access/:userId
  * Revoke user access grants for this store location.
  */
-router.delete('/:id/access/:userId', requireCap('stores.locations.access'), asyncHandler((req, res) => {
+router.delete('/:id/access/:userId', requireCap('stores.locations.access'), asyncHandler(async (req, res) => {
   const id = toInt(req.params.id);
   const userId = toInt(req.params.userId);
   if (!userId) {
@@ -320,6 +352,7 @@ router.delete('/:id/access/:userId', requireCap('stores.locations.access'), asyn
   }
 
   try {
+    if (pgRepo.isPg()) return res.json(await pgRepo.revokeUserStoreLocationAccess(userId, id));
     const result = storeLocs.revokeUserStoreLocationAccess(userId, id, req.user);
     res.json(result);
   } catch (err) {
@@ -331,8 +364,9 @@ router.delete('/:id/access/:userId', requireCap('stores.locations.access'), asyn
  * GET /user/:userId
  * List all store locations assigned to a user.
  */
-router.get('/user/:userId', requireCap('stores.locations.access'), asyncHandler((req, res) => {
+router.get('/user/:userId', requireCap('stores.locations.access'), asyncHandler(async (req, res) => {
   const userId = toInt(req.params.userId);
+  if (pgRepo.isPg()) return res.json(await pgRepo.getUserStoreLocations(userId));
   const access = storeLocs.getUserStoreLocations(userId);
   res.json(access);
 }));

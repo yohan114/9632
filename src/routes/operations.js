@@ -22,6 +22,7 @@ const scope = require('../lib/scope');
 const ops = require('../lib/operations');
 const emitter = require('../lib/emitter');
 const audit = require('../lib/audit');
+const b2Pg = require('../db/repos/batchB2Postgres');
 
 const router = express.Router();
 
@@ -36,31 +37,50 @@ const sees = (section) => (req, res, next) => {
 const headOffice = (req, res, next) => (scope.headOffice(req.user) ? next()
   : res.status(403).json({ error: 'Only head office sees every workshop at a glance.' }));
 
-router.get('/fleet', sees('assets'), asyncHandler((req, res) => {
+router.get('/fleet', sees('assets'), asyncHandler(async (req, res) => {
+  if (b2Pg.isPg()) return res.json(await b2Pg.operationsFleet(req.user, req.query || {}));
   const ym = String(req.query.month || ops.today().slice(0, 7)).slice(0, 7);
   res.json(ops.fleet(req.user, ym));
 }));
 
-router.get('/places', sees('assets'), asyncHandler((_req, res) => res.json(require('../lib/places').list().filter((p) => p.kind !== 'workshop'))));
+router.get('/places', sees('assets'), asyncHandler(async (_req, res) => {
+  if (b2Pg.isPg()) return res.json(await b2Pg.operationsPlaces());
+  res.json(require('../lib/places').list().filter((p) => p.kind !== 'workshop'));
+}));
 
-router.get('/machines/:id/moves', sees('assets'), asyncHandler((req, res) => res.json(ops.history(toInt(req.params.id)))));
+router.get('/machines/:id/moves', sees('assets'), asyncHandler(async (req, res) => {
+  if (b2Pg.isPg()) return res.json(await b2Pg.operationsMachineMoves(req.user, toInt(req.params.id)));
+  res.json(ops.history(toInt(req.params.id)));
+}));
 
-router.post('/machines/:id/move', requireCap('assets.move'), asyncHandler((req, res) => {
+router.post('/machines/:id/move', requireCap('assets.move'), asyncHandler(async (req, res) => {
   const aid = toInt(req.params.id);
+  if (b2Pg.isPg()) {
+    const out = await b2Pg.operationsMoveMachine(req.user, aid, req.body || {});
+    if (!out) return res.status(404).json({ error: 'Machine not found' });
+    return res.status(201).json(out);
+  }
   const out = ops.moveMachine(req.user, aid, req.body || {});
   audit.record({ userId: req.user && req.user.id, entity: 'asset_move', entityId: aid, action: 'move', after: req.body || {} });
   emitter.emit('dashboard_refresh', { reason: 'machine_move' });
   res.status(201).json(out);
 }));
 
-router.get('/glance', headOffice, asyncHandler(async (_req, res) => res.json(await ops.glance())));
+router.get('/glance', headOffice, asyncHandler(async (_req, res) => {
+  if (b2Pg.isPg()) return res.json(await b2Pg.operationsGlance());
+  res.json(await ops.glance());
+}));
 
-router.get('/glance/:ws/:what', headOffice, asyncHandler((req, res) => {
+router.get('/glance/:ws/:what', headOffice, asyncHandler(async (req, res) => {
   const ws = toInt(req.params.ws);
+  if (b2Pg.isPg()) return res.json(await b2Pg.operationsGlanceDetail(ws, req.params.what));
   if (!require('../lib/workshops').byId(ws)) return res.status(404).json({ error: 'Workshop not found' });
   res.json(ops.glanceList(ws, req.params.what));
 }));
 
-router.get('/handovers', sees('jobs'), asyncHandler((req, res) => res.json(ops.handovers(req.user, req.query.days))));
+router.get('/handovers', sees('jobs'), asyncHandler(async (req, res) => {
+  if (b2Pg.isPg()) return res.json(await b2Pg.operationsHandovers(req.user, req.query.days));
+  res.json(ops.handovers(req.user, req.query.days));
+}));
 
 module.exports = router;

@@ -2,6 +2,8 @@
 
 const express = require('express');
 const { get, all, run, tx } = require('../db');
+const { clientName } = require('../db/adapter');
+const fmmPg = require('../db/repos/filterMechanicsMetersPostgres');
 const { requireCap } = require('../lib/auth');
 const { asyncHandler, require_, toInt, toNum } = require('../lib/http');
 const audit = require('../lib/audit');
@@ -12,7 +14,8 @@ const { requireModule } = require('../lib/permissions');
 const router = express.Router();
 
 // Canonical mechanics with their current rate and workshop (safe name dropdown for everyone, rates only for labour view).
-router.get('/', asyncHandler((req, res) => {
+router.get('/', asyncHandler(async (req, res) => {
+  if (clientName === 'postgres') return res.json(await fmmPg.listMechanics(req.user, req.query));
   const permissions = require('../lib/permissions');
   const canSeeLabour = req.user && (req.user.roles.includes('admin') || permissions.meets(permissions.effectiveLevel(req.user, 'labour'), 'view'));
   const ws = require('../lib/workshops');
@@ -76,16 +79,22 @@ router.get('/', asyncHandler((req, res) => {
 
 // Single mechanic details with transfer history and labour rate history
 
-router.post('/', requireCap('mechanics.create'), asyncHandler((req, res) => {
+router.post('/', requireCap('mechanics.create'), asyncHandler(async (req, res) => {
   require_(req.body, ['name']);
+  if (clientName === 'postgres') return res.status(201).json(await fmmPg.createMechanic(req.user, req.body));
   const m = mechanics.findOrCreateMechanic(req.body.name);
   audit.record({ userId: req.user.id, entity: 'mechanic', entityId: m.id, action: 'create' });
   res.status(201).json(m);
 }));
 
 // Mark a labourer as Resigned / Left (hides from future daily workdone & attendance)
-router.post('/:id/resign', requireCap('mechanics.create', 'mechanics.edit', 'labour.rates.edit', 'dailywork.edit'), asyncHandler((req, res) => {
+router.post('/:id/resign', requireCap('mechanics.create', 'mechanics.edit', 'labour.rates.edit', 'dailywork.edit'), asyncHandler(async (req, res) => {
   const id = toInt(req.params.id);
+  if (clientName === 'postgres') {
+    const out = await fmmPg.setMechanicActive(req.user, id, false);
+    if (!out) return res.status(404).json({ error: 'Mechanic not found' });
+    return res.json(out);
+  }
   const m = get('SELECT * FROM mechanics WHERE id = ?', id);
   if (!m) return res.status(404).json({ error: 'Mechanic not found' });
   const leftDate = req.body.left_date || new Date().toISOString().slice(0, 10);
@@ -100,8 +109,13 @@ router.post('/:id/resign', requireCap('mechanics.create', 'mechanics.edit', 'lab
 }));
 
 // Reinstate a previously departed labourer back to active status
-router.post('/:id/reinstate', requireCap('mechanics.create', 'mechanics.edit', 'labour.rates.edit', 'dailywork.edit'), asyncHandler((req, res) => {
+router.post('/:id/reinstate', requireCap('mechanics.create', 'mechanics.edit', 'labour.rates.edit', 'dailywork.edit'), asyncHandler(async (req, res) => {
   const id = toInt(req.params.id);
+  if (clientName === 'postgres') {
+    const out = await fmmPg.setMechanicActive(req.user, id, true);
+    if (!out) return res.status(404).json({ error: 'Mechanic not found' });
+    return res.json(out);
+  }
   const m = get('SELECT * FROM mechanics WHERE id = ?', id);
   if (!m) return res.status(404).json({ error: 'Mechanic not found' });
   run(
@@ -113,8 +127,9 @@ router.post('/:id/reinstate', requireCap('mechanics.create', 'mechanics.edit', '
 }));
 
 // Transfer labourer to another site / workshop from a date
-router.post('/:id/transfer', requireCap('mechanics.move', 'workshops.manage'), asyncHandler((req, res) => {
+router.post('/:id/transfer', requireCap('mechanics.move', 'workshops.manage'), asyncHandler(async (req, res) => {
   const id = toInt(req.params.id);
+  if (clientName === 'postgres') return res.json(await fmmPg.transferMechanic(req.user, id, req.body));
   const m = get('SELECT * FROM mechanics WHERE id = ?', id);
   if (!m) return res.status(404).json({ error: 'Mechanic not found' });
   require_(req.body, ['workshop_id']);
@@ -130,8 +145,13 @@ router.post('/:id/transfer', requireCap('mechanics.move', 'workshops.manage'), a
 }));
 
 // Update mechanic profile fields
-router.patch('/:id', requireCap('mechanics.create', 'mechanics.edit', 'labour.rates.edit'), asyncHandler((req, res) => {
+router.patch('/:id', requireCap('mechanics.create', 'mechanics.edit', 'labour.rates.edit'), asyncHandler(async (req, res) => {
   const id = toInt(req.params.id);
+  if (clientName === 'postgres') {
+    const out = await fmmPg.updateMechanic(req.user, id, req.body);
+    if (!out) return res.status(404).json({ error: 'Mechanic not found' });
+    return res.json(out);
+  }
   const m = get('SELECT * FROM mechanics WHERE id = ?', id);
   if (!m) return res.status(404).json({ error: 'Mechanic not found' });
   const b = req.body || {};
@@ -151,16 +171,20 @@ router.patch('/:id', requireCap('mechanics.create', 'mechanics.edit', 'labour.ra
 // Preview a resolution (read-only).
 router.post('/resolve', asyncHandler((req, res) => {
   require_(req.body, ['text']);
+  if (clientName === 'postgres') return res.json({ split: mechanics.splitMechanics(req.body.text), resolved: { resolved: false, name: req.body.text } });
   res.json({ split: mechanics.splitMechanics(req.body.text), resolved: mechanics.lookupMechanic(req.body.text) });
 }));
 
 // Labour rates (effective-dated). Gated on labour clearance.
-router.get('/rates', requireModule('labour'), asyncHandler((_req, res) =>
-  res.json(all('SELECT * FROM labour_rates ORDER BY mechanic, effective_from DESC'))));
+router.get('/rates', requireModule('labour'), asyncHandler(async (req, res) => {
+  if (clientName === 'postgres') return res.json(await fmmPg.listRates(req.user));
+  res.json(all('SELECT * FROM labour_rates ORDER BY mechanic, effective_from DESC'));
+}));
 
-router.post('/rates', requireCap('labour.rates.edit'), asyncHandler((req, res) => {
+router.post('/rates', requireCap('labour.rates.edit'), asyncHandler(async (req, res) => {
   const b = req.body;
   require_(b, ['mechanic', 'rate']);
+  if (clientName === 'postgres') return res.status(201).json(await fmmPg.upsertRate(req.user, { role: b.mechanic, rate: b.rate, effective_from: b.effective_from }));
   const m = mechanics.findOrCreateMechanic(b.mechanic); // keep the registry in step
   const info = run('INSERT INTO labour_rates (mechanic, rate, effective_from) VALUES (?, ?, ?)',
     m.name, toNum(b.rate), b.effective_from || new Date().toISOString().slice(0, 10));
@@ -169,7 +193,8 @@ router.post('/rates', requireCap('labour.rates.edit'), asyncHandler((req, res) =
 }));
 
 // Labour names that appear in the daily-work log but have NO hourly rate yet. Gated on labour clearance.
-router.get('/unassigned', requireModule('labour'), asyncHandler((req, res) => {
+router.get('/unassigned', requireModule('labour'), asyncHandler(async (req, res) => {
+  if (clientName === 'postgres') return res.json(await fmmPg.listUnassignedMechanics(req.user));
   const rated = new Set(
     all('SELECT DISTINCT mechanic FROM labour_rates').map((r) => mechanics.normalizeMechanic(r.mechanic))
   );
@@ -198,7 +223,8 @@ router.get('/unassigned', requireModule('labour'), asyncHandler((req, res) => {
 }));
 
 // The pending mechanic-name queue (mirrors the asset alias queue). Gated on aliases clearance.
-router.get('/aliases', requireModule('aliases'), asyncHandler((req, res) => {
+router.get('/aliases', requireModule('aliases'), asyncHandler(async (req, res) => {
+  if (clientName === 'postgres') return res.json(await fmmPg.listMechanicAliases(req.user));
   res.json(aliases.queryAliasQueue({
     table: 'mechanic_aliases',
     targetTable: 'mechanics',
@@ -216,8 +242,13 @@ router.get('/aliases', requireModule('aliases'), asyncHandler((req, res) => {
 // that matches, and those three never ran at all. Their handlers were dead code and the screens
 // that call them got a 404 for a mechanic named "rates". Anything added below this line will be
 // swallowed the same way, so add it above.
-router.get('/:id', requireModule('labour'), asyncHandler((req, res) => {
+router.get('/:id', requireModule('labour'), asyncHandler(async (req, res) => {
   const id = toInt(req.params.id);
+  if (clientName === 'postgres') {
+    const data = await fmmPg.getMechanicById(req.user, id);
+    if (!data) return res.status(404).json({ error: 'Mechanic not found' });
+    return res.json({ mechanic: data, transfers: data.history || [], rates: [] });
+  }
   const m = get('SELECT * FROM mechanics WHERE id = ?', id);
   if (!m) return res.status(404).json({ error: 'Mechanic not found' });
   const ws = require('../lib/workshops');
@@ -237,9 +268,10 @@ router.get('/:id', requireModule('labour'), asyncHandler((req, res) => {
   });
 }));
 
-router.post('/aliases/:id/link', requireCap('aliases.mechanic.resolve'), asyncHandler((req, res) => {
+router.post('/aliases/:id/link', requireCap('aliases.mechanic.resolve'), asyncHandler(async (req, res) => {
   require_(req.body, ['mechanic_id']);
   const id = toInt(req.params.id);
+  if (clientName === 'postgres') return res.json(await fmmPg.linkMechanicAlias(req.user, id, toInt(req.body.mechanic_id)));
   if (!get('SELECT id FROM mechanic_aliases WHERE id = ?', id)) return res.status(404).json({ error: 'Alias not found' });
   if (!get('SELECT id FROM mechanics WHERE id = ?', toInt(req.body.mechanic_id))) return res.status(400).json({ error: 'Unknown mechanic' });
   const updated = mechanics.linkMechanicAlias(id, toInt(req.body.mechanic_id));

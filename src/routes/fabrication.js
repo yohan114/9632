@@ -59,7 +59,9 @@ function parseDrawingUpload(body) {
  * GET /categories
  * List active fabrication categories (all if requested with settings cap).
  */
-router.get('/categories', asyncHandler((req, res) => {
+router.get('/categories', asyncHandler(async (req, res) => {
+  const b2Pg = require('../db/repos/batchB2Postgres');
+  if (b2Pg.isPg()) return res.json(await b2Pg.listFabricationCategories(req.user));
   const showAll = req.query.all === '1' && (isAdmin(req.user) || hasCap(req.user, 'fabrication.settings'));
   const sql = showAll
     ? 'SELECT * FROM fabrication_categories ORDER BY display_order ASC, label ASC'
@@ -229,7 +231,9 @@ router.get('/drawings/:filename', requireCap('fabrication.drawings', 'fabricatio
  * GET /settings
  * Get fabrication system settings (overhead percentage and status).
  */
-router.get('/settings', requireCap('fabrication.view', 'fabrication.settings'), asyncHandler((req, res) => {
+router.get('/settings', requireCap('fabrication.view', 'fabrication.settings'), asyncHandler(async (_req, res) => {
+  const b2Pg = require('../db/repos/batchB2Postgres');
+  if (b2Pg.isPg()) return res.json(await b2Pg.getFabricationSettings());
   const enabledRow = get("SELECT value FROM settings WHERE key = 'fabrication.enabled'");
   const overheadRow = get("SELECT value FROM settings WHERE key = 'fabrication.default_overhead_rate'");
   res.json({
@@ -242,7 +246,9 @@ router.get('/settings', requireCap('fabrication.view', 'fabrication.settings'), 
  * POST /settings
  * Update fabrication system settings.
  */
-router.post('/settings', requireCap('fabrication.settings'), asyncHandler((req, res) => {
+router.post('/settings', requireCap('fabrication.settings'), asyncHandler(async (req, res) => {
+  const b2Pg = require('../db/repos/batchB2Postgres');
+  if (b2Pg.isPg()) return res.json(await b2Pg.saveFabricationSettings(req.body || {}));
   const enabled = req.body.enabled != null ? (req.body.enabled ? '1' : '0') : null;
   const overheadRate = req.body.default_overhead_rate != null ? Number(req.body.default_overhead_rate) : null;
 
@@ -291,8 +297,14 @@ function loadJobAndCheckAccess(user, jobId) {
  * Retrieve the Costing Sheet for a fabrication job, combining live actuals from
  * computeJobCost with estimates, adjustments, and overhead.
  */
-router.get('/costing/:jobId', requireCap('fabrication.cost.view', 'fabrication.cost.edit', 'fabrication.view'), asyncHandler((req, res) => {
+router.get('/costing/:jobId', requireCap('fabrication.cost.view', 'fabrication.cost.edit', 'fabrication.view'), asyncHandler(async (req, res) => {
   const jobId = toInt(req.params.jobId);
+  const b2Pg = require('../db/repos/batchB2Postgres');
+  if (b2Pg.isPg()) {
+    const out = await b2Pg.getFabricationCosting(req.user, jobId);
+    if (!out) return res.status(404).json({ error: 'Fabrication job not found' });
+    return res.json(out);
+  }
   const job = loadJobAndCheckAccess(req.user, jobId);
 
   let sheet = get('SELECT * FROM fabrication_costing_sheets WHERE job_id = ?', jobId);
@@ -656,7 +668,9 @@ router.delete('/costing/adjustments/:adjustmentId', requireCap('fabrication.cost
  * GET /summary
  * High-level fabrication KPIs and distribution (General Works vs Vehicle Works).
  */
-router.get('/summary', requireCap('fabrication.view'), asyncHandler((req, res) => {
+router.get('/summary', requireCap('fabrication.view'), asyncHandler(async (req, res) => {
+  const b2Pg = require('../db/repos/batchB2Postgres');
+  if (b2Pg.isPg()) return res.json(await b2Pg.getFabricationSummary(req.user));
   const fabClause = scope.fabricationClause(req.user, 'j');
   const countRow = get(`
     SELECT
