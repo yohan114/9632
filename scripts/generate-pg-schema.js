@@ -164,6 +164,7 @@ function checks(sql, columns = []) {
 
 function isBoolean(name, column) {
   if (!/^(INTEGER|INT|BOOLEAN)$/i.test(column.type || '')) return false;
+  if (/_(by|at|reason|id|date|no|count|qty|amount|cents)$/i.test(name)) return false;
   return /^(active|enabled|disabled|deleted|voided|cancelled|is_|has_|can_|allow_|own_store$|auto_|posted_to_|field$|breakdown$|direct_|granted$|paid$|archived$|default$|primary$|verified$|reversed$|locked$|approved$|received$|completed$|external$|taxable$|billable$|is_current$)/i.test(name);
 }
 
