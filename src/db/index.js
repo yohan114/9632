@@ -1591,6 +1591,16 @@ function migrate() {
     console.warn('Migration 093 Workshop Overhead Vehicles skipped:', err.message);
   }
 
+  // Migration 094: Un-swap fuel consumption bands for HEX-27 (R230LM 23T) and HEX-39 (E55W 5.5T)
+  try {
+    if (!db.prepare("SELECT 1 FROM settings WHERE key = 'migration_094_done'").get()) {
+      require('../migrate/094_fix_hex27_hex39_consumption_bands').runMigration(db);
+      db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('migration_094_done', '1')").run();
+    }
+  } catch (err) {
+    console.warn('Migration 094 HEX-27/HEX-39 consumption bands skipped:', err.message);
+  }
+
   return db;
 }
 

@@ -205,7 +205,8 @@ router.post(
   fuelRepo.requireFuelAccess({ sections: 'fuel_tanks', level: 'add', caps: ['fuel.tanks.dip'] }),
   fuelRepo.write('post:/:id/dip', async (req, res, repo) => {
     (await repo.fuelScope.assertTankInScope(req.user, req.params.id, 'record a dip on this tank'));
-    const { dipLitres, note } = req.body;
+    const dipLitres = req.body.dipLitres ?? req.body.actual_litres;
+    const note = req.body.note ?? req.body.notes;
     const actorId = req.user ? req.user.id : 1;
 
     const result = (await repo.fuelStock.recordDip({

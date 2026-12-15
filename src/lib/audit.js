@@ -34,4 +34,36 @@ function record({ userId = null, entity, entityId = null, action, before = null,
   } catch (e) { /* notify is advisory */ }
 }
 
-module.exports = { record };
+async function recordAsync({ userId = null, entity, entityId = null, action, before = null, after = null, reason = null, notify = true }) {
+  const { clientName } = require('../db/adapter');
+  if (clientName === 'postgres') {
+    const { coreDb } = require('../db/runtime');
+    await coreDb().run(
+      `INSERT INTO core.audit_log (user_id, entity, entity_id, action, before_json, after_json, reason)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      [
+        userId,
+        entity,
+        entityId,
+        action,
+        before == null ? null : JSON.stringify(before),
+        after == null ? null : JSON.stringify(after),
+        reason,
+      ]
+    );
+    if (!notify) return;
+    try {
+      emitter.notify(entity, action, {
+        id: entityId,
+        reason: reason || null,
+        actor_id: userId || null,
+        asset_id: after && after.asset_id,
+        job_id: after && after.job_id,
+      });
+    } catch (e) { /* notify is advisory */ }
+    return;
+  }
+  return record({ userId, entity, entityId, action, before, after, reason, notify });
+}
+
+module.exports = { record, recordAsync };

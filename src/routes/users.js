@@ -229,13 +229,37 @@ router.get('/roles', requireAuth, asyncHandler(async (_req, res) => {
 
 router.get('/', requireCap('users.manage'), asyncHandler(async (_req, res) => {
   const db = coreDb();
-  const users = await db.all(`SELECT id, username, full_name, active, created_at, mfa_enabled, workshop_id,
-    access_until, project_id, bulk_tank_id, COALESCE(hide_stock, 0) AS hide_stock, fuel_role
-    FROM core.users ORDER BY username`);
+  const [users, roleRows, storeRows] = await Promise.all([
+    db.all(`SELECT id, username, full_name, active, created_at, mfa_enabled, workshop_id,
+      access_until, project_id, bulk_tank_id, COALESCE(hide_stock, 0) AS hide_stock, fuel_role
+      FROM core.users ORDER BY username`),
+    db.all(`SELECT ur.user_id, r.name FROM core.user_roles ur
+      JOIN core.roles r ON r.id = ur.role_id
+      WHERE COALESCE(r.active, TRUE) = TRUE ORDER BY r.id`),
+    db.all(`SELECT sla.*, sl.name AS store_name, sl.code AS store_code, sl.store_type,
+      sl.workshop_id, sl.project_id, sl.active AS store_active
+      FROM core.store_location_access sla JOIN core.store_locations sl ON sl.id = sla.store_location_id
+      ORDER BY ${storeOrder}`).catch(() => []),
+  ]);
+  const rolesByUser = new Map();
+  for (const r of roleRows) {
+    const uid = Number(r.user_id);
+    if (!rolesByUser.has(uid)) rolesByUser.set(uid, []);
+    rolesByUser.get(uid).push(r.name);
+  }
+  const storesByUser = new Map();
+  for (const row of storeRows) {
+    for (const key of ['id', 'user_id', 'store_location_id', 'workshop_id', 'project_id', 'store_active', ...storeFlags]) {
+      row[key] = asNumber(row[key]);
+    }
+    const uid = Number(row.user_id);
+    if (!storesByUser.has(uid)) storesByUser.set(uid, []);
+    storesByUser.get(uid).push(row);
+  }
   for (const u of users) {
     normalizeUser(u);
-    u.roles = await repo.rolesForUser(u.id);
-    await attachStoreLocations(db, u);
+    u.roles = rolesByUser.get(u.id) || [];
+    u.store_locations = storesByUser.get(u.id) || [];
   }
   res.json(users);
 }));

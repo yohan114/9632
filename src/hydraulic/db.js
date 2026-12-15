@@ -23,18 +23,34 @@ if (clientName === 'postgres') {
     if (!metaPromise) {
       metaPromise = (async () => {
         const db = runtimeDb();
-        const rows = await db.all(
-          `SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = 'hydraulic'`
-        );
+        const [rows, pkRows] = await Promise.all([
+          db.all(`SELECT table_name, column_name, data_type FROM information_schema.columns WHERE table_schema = 'hydraulic'`),
+          db.all(`
+            SELECT kcu.table_name, kcu.column_name
+              FROM information_schema.table_constraints tc
+              JOIN information_schema.key_column_usage kcu
+                ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema
+             WHERE tc.table_schema = 'hydraulic' AND tc.constraint_type = 'PRIMARY KEY' AND kcu.ordinal_position = 1
+          `),
+        ]);
         const tables = new Map();
         const columns = new Map();
         const exactColumns = new Set();
+        const numericColumns = new Set();
+        const pks = new Map();
+        const NUM_TYPES = new Set(['bigint', 'integer', 'smallint', 'numeric', 'real', 'double precision']);
         for (const r of rows) {
           tables.set(String(r.table_name).toLowerCase(), String(r.table_name));
           columns.set(String(r.column_name).toLowerCase(), String(r.column_name));
           exactColumns.add(String(r.column_name));
+          if (NUM_TYPES.has(String(r.data_type || '').toLowerCase())) {
+            numericColumns.add(String(r.column_name).toLowerCase());
+          }
         }
-        return { tables, columns, exactColumns };
+        for (const p of pkRows) {
+          pks.set(String(p.table_name).toLowerCase(), String(p.column_name));
+        }
+        return { tables, columns, exactColumns, numericColumns, pks };
       })().catch((err) => {
         metaPromise = null;
         throw err;
@@ -58,9 +74,18 @@ if (clientName === 'postgres') {
       'distinct', 'case', 'when', 'then', 'else', 'end', 'count', 'sum', 'avg', 'min', 'max', 'coalesce', 'round',
       'cast', 'like', 'ilike', 'between', 'exists', 'union', 'all', 'insert', 'into', 'values', 'update', 'set',
       'delete', 'create', 'table', 'if', 'returning', 'conflict', 'do', 'nothing', 'now', 'current_date',
-      'current_timestamp', 'to_char', 'timestamp', 'numeric', 'text', 'integer', 'bigint', 'double', 'precision',
+      'current_timestamp', 'to_char', 'timestamp', 'numeric', 'decimal', 'text', 'varchar', 'integer', 'int', 'bigint', 'real', 'float', 'boolean', 'double', 'precision',
       'date', 'substr', 'substring', 'upper', 'lower', 'trim', 'length', 'abs', 'replace', 'nullif', 'with',
     ]);
+
+    // Track mixed-case SQL aliases declared with `AS Alias` so later ORDER BY / GROUP BY references preserve case in PostgreSQL.
+    const mixedAliases = new Map();
+    const aliasScan = out.replace(/'(?:''|[^'])*'/g, "''");
+    for (const m of aliasScan.matchAll(/\bAS\s+"?([A-Za-z_][A-Za-z0-9_]*)"?/gi)) {
+      const a = m[1];
+      const al = a.toLowerCase();
+      if (/[A-Z]/.test(a) && !KEYWORDS.has(al)) mixedAliases.set(al, a);
+    }
 
     // Tokenize skipping single-quoted strings and double-quoted identifiers
     const tableCtx = new Set(['from', 'join', 'into', 'update']);
@@ -86,6 +111,19 @@ if (clientName === 'postgres') {
         i = j;
         continue;
       }
+      if (ch === '[') {
+        const end = out.indexOf(']', i + 1);
+        if (end > i + 1) {
+          const inner = out.slice(i + 1, end).trim();
+          const low = inner.toLowerCase();
+          const resolved = meta.exactColumns.has(inner) ? inner : (meta.columns.get(low) || meta.tables.get(low) || inner);
+          res += `"${resolved}"`;
+          prevWord = low;
+          afterDot = false;
+          i = end + 1;
+          continue;
+        }
+      }
       if (/[A-Za-z_]/.test(ch)) {
         let j = i + 1;
         while (j < out.length && /[A-Za-z0-9_]/.test(out[j])) j++;
@@ -94,12 +132,16 @@ if (clientName === 'postgres') {
         const nextCh = out[j];
         if (!afterDot && tableCtx.has(prevWord) && meta.tables.has(low)) {
           res += `"hydraulic"."${meta.tables.get(low)}"`;
+        } else if (!afterDot && prevWord === 'as' && /[A-Z]/.test(tok) && !KEYWORDS.has(low)) {
+          res += `"${tok}"`;
         } else if (!afterDot && nextCh === '.' && meta.tables.has(low)) {
           res += `"${meta.tables.get(low)}"`;
         } else if (afterDot && meta.columns.has(low)) {
           res += `"${meta.exactColumns.has(tok) ? tok : meta.columns.get(low)}"`;
-        } else if (!KEYWORDS.has(low) && nextCh !== '(' && nextCh !== '.' && meta.columns.has(low) && !meta.tables.has(low)) {
+        } else if (!afterDot && !KEYWORDS.has(low) && nextCh !== '(' && nextCh !== '.' && meta.columns.has(low) && !meta.tables.has(low)) {
           res += `"${meta.exactColumns.has(tok) ? tok : meta.columns.get(low)}"`;
+        } else if (!afterDot && !KEYWORDS.has(low) && nextCh !== '(' && nextCh !== '.' && mixedAliases.has(low) && !meta.tables.has(low)) {
+          res += `"${mixedAliases.get(low)}"`;
         } else {
           res += tok;
         }
@@ -125,11 +167,32 @@ if (clientName === 'postgres') {
     async query(sql, params = []) {
       const meta = await loadHydraulicMeta();
       const translated = translateHydraulicSql(sql, meta);
-      return runtimeDb().withSchema('hydraulic').all(translated, params);
+      const rows = await runtimeDb().withSchema('hydraulic').all(translated, params);
+      if (!Array.isArray(rows) || !rows.length) return rows;
+      const NUMERIC_ALIAS_RE = /(?:id|qty|quantity|rate|price|cost|amount|total|paid|balance|debit|credit|count|cnt|hours|length|margin|profit|gap|discount|tax|subtotal|vat|sscl|warranty|internal|labour|active|enabled|level|days|jobs|no_count|roundoff)$/i;
+      for (const row of rows) {
+        if (!row || typeof row !== 'object') continue;
+        for (const [k, v] of Object.entries(row)) {
+          if (typeof v !== 'string' || v === '') continue;
+          const kl = k.toLowerCase();
+          if (meta.numericColumns.has(kl) || (NUMERIC_ALIAS_RE.test(k) && /^-?\d+(?:\.\d+)?$/.test(v))) {
+            const n = Number(v);
+            if (Number.isFinite(n)) row[k] = n;
+          }
+        }
+      }
+      return rows;
     },
     async execute(sql, params = []) {
       const meta = await loadHydraulicMeta();
-      const translated = translateHydraulicSql(sql, meta);
+      let translated = translateHydraulicSql(sql, meta);
+      if (/^\s*INSERT\s+INTO\s+"hydraulic"\."([^"]+)"/i.test(translated) && !/\bRETURNING\b/i.test(translated)) {
+        const m = /^\s*INSERT\s+INTO\s+"hydraulic"\."([^"]+)"/i.exec(translated);
+        const pk = m && meta.pks.get(m[1].toLowerCase());
+        if (pk) {
+          translated = `${translated.replace(/;\s*$/, '')} RETURNING "${pk}" AS id`;
+        }
+      }
       return runtimeDb().withSchema('hydraulic').run(translated, params);
     },
     close: () => {},

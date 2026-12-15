@@ -73,7 +73,13 @@ router.get('/settings', asyncHandler(async (_req, res) => {
   res.json(attendance.settings());
 }));
 
-router.put('/settings', requireCap('attendance.settings'), asyncHandler((req, res) => {
+router.put('/settings', requireCap('attendance.settings'), asyncHandler(async (req, res) => {
+  if (operationsRepo.isPg()) {
+    const before = await operationsRepo.attendanceSettings();
+    const after = await operationsRepo.saveAttendanceSettings(req.body || {});
+    await audit.recordAsync({ userId: req.user.id, entity: 'settings', action: 'attendance_settings', before, after });
+    return res.json(after);
+  }
   const before = attendance.settings();
   const after = attendance.saveSettings(req.body || {});
   audit.record({ userId: req.user.id, entity: 'settings', action: 'attendance_settings', before, after });
@@ -104,10 +110,15 @@ router.get('/day', asyncHandler(async (req, res) => {
   res.json(dayFor(req, date, { queue: true }));
 }));
 
-router.post('/day', requireCap('attendance.record', 'attendance.unlock'), asyncHandler((req, res) => {
-  if (needOn(res)) return;
+router.post('/day', requireCap('attendance.record', 'attendance.unlock'), asyncHandler(async (req, res) => {
   const b = req.body || {};
   const date = String(b.date || '').slice(0, 10);
+  if (operationsRepo.isPg()) {
+    const out = await operationsRepo.saveAttendanceDay(req.user, date, b.rows);
+    await audit.recordAsync({ userId: req.user.id, entity: 'mechanic_attendance', action: 'save_day', after: { work_date: date, saved: out.saved } });
+    return res.json(out);
+  }
+  if (needOn(res)) return;
   const rule = attendance.editRule(date, capsOf(req.user));
   if (!rule.ok) return fail(res, rule.status, rule.error);
   const ws = wsFor(req);
@@ -135,11 +146,18 @@ router.post('/day', requireCap('attendance.record', 'attendance.unlock'), asyncH
 
 // "Unbooked" — at work, but not every hour is on a job. One click books the rest to the General
 // Workshop card, as ordinary daily work: it is costed like any other line (hours × rate).
-router.post('/day/book-rest', requireCap('dailywork.add'), asyncHandler((req, res) => {
-  if (needOn(res)) return;
-  if (!permissions.meets(dailyWorkLevel(req.user), 'edit')) return fail(res, 403, 'Your role has no edit access to dailywork');
+router.post('/day/book-rest', requireCap('dailywork.add'), asyncHandler(async (req, res) => {
   const date = String((req.body || {}).date || '').slice(0, 10);
   const mechanicId = toInt((req.body || {}).mechanic_id);
+  if (operationsRepo.isPg()) {
+    if (!permissions.meets(dailyWorkLevel(req.user), 'edit')) return fail(res, 403, 'Your role has no edit access to dailywork');
+    if (!attendance.isDate(date)) return fail(res, 400, 'A valid date (YYYY-MM-DD) is required');
+    const out = await operationsRepo.bookRestAttendanceDay(req.user, date, mechanicId, req.body && req.body.description);
+    await audit.recordAsync({ userId: req.user.id, entity: 'job_daily_work', entityId: out.id, action: 'create', after: { date, mechanic_id: mechanicId, hours: out.hours, from: 'attendance_book_rest' } });
+    return res.status(201).json(out);
+  }
+  if (needOn(res)) return;
+  if (!permissions.meets(dailyWorkLevel(req.user), 'edit')) return fail(res, 403, 'Your role has no edit access to dailywork');
   if (!attendance.isDate(date)) return fail(res, 400, 'A valid date (YYYY-MM-DD) is required');
   const ws = wsFor(req);
   const lock = attendance.checkDaysOpen([date], ws);
@@ -164,8 +182,13 @@ router.post('/day/book-rest', requireCap('dailywork.add'), asyncHandler((req, re
   res.status(201).json({ id: info.lastInsertRowid, job_no: job.job_no, hours: row.diff_hours, day: dayFor(req, date) });
 }));
 
-router.post('/day/signoff', requireCap('attendance.signoff'), asyncHandler((req, res) => {
+router.post('/day/signoff', requireCap('attendance.signoff'), asyncHandler(async (req, res) => {
   const date = String((req.body || {}).date || '').slice(0, 10);
+  if (operationsRepo.isPg()) {
+    const out = await operationsRepo.signoffAttendanceDay(req.user, date, toInt((req.body || {}).workshop_id) || 0);
+    await audit.recordAsync({ userId: req.user.id, entity: 'workday_signoff', action: 'signoff', after: { work_date: date } });
+    return res.json(out);
+  }
   const ws = wsFor(req);
   attendance.signOff(date, req.user.id, ws);
   const so = attendance.signoffFor(date, ws);
@@ -173,9 +196,14 @@ router.post('/day/signoff', requireCap('attendance.signoff'), asyncHandler((req,
   res.json(dayFor(req, date));
 }));
 
-router.post('/day/unlock', requireCap('attendance.unlock'), asyncHandler((req, res) => {
+router.post('/day/unlock', requireCap('attendance.unlock'), asyncHandler(async (req, res) => {
   const date = String((req.body || {}).date || '').slice(0, 10);
   const reason = String((req.body || {}).reason || '').trim();
+  if (operationsRepo.isPg()) {
+    const out = await operationsRepo.unlockAttendanceDay(req.user, date, reason, toInt((req.body || {}).workshop_id) || 0);
+    await audit.recordAsync({ userId: req.user.id, entity: 'workday_signoff', action: 'unlock', after: { work_date: date }, reason });
+    return res.json(out);
+  }
   const ws = wsFor(req);
   const before = attendance.signoffFor(date, ws);
   attendance.unlock(date, req.user.id, reason, ws);

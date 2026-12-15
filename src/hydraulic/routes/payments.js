@@ -123,31 +123,33 @@ router.post('/api/invoices/:id/payments', async (req, res) => {
             );
 
             // Post the receipt atomically: if GL posting fails, unwind the payment
-            try {
-                posting = glPosting.postPayment(paymentId, { postedBy: req.user && req.user.username });
-
-                // Transactional Business Audit (AUD-01, T26)
-                auditLog.recordBusinessAudit(connection._db, {
-                    actorId: (req.user && (req.user.sub || req.user.username)) || 'cashier',
-                    actorRole: req.user && req.user.role,
-                    action: 'payment_received',
-                    entityType: 'Payments',
-                    entityId: String(paymentId),
-                    payloadAfter: { paymentId, invoiceId: id, amount, method: body.method || 'Cash' },
-                    reason: body.notes || 'Customer invoice payment receipt',
-                });
-            } catch (postErr) {
+            if (connection._db) {
                 try {
-                    connection._db.prepare('DELETE FROM ReceiptAllocations WHERE PaymentID = ?').run(paymentId);
-                } catch (_) {}
-                await connection.execute(`DELETE FROM Payments WHERE PaymentID = ${paymentId}`);
-                const rollbackPaid = money.round2(money.num((await connection.query(
-                    `SELECT SUM(Amount) AS total FROM Payments WHERE InvoiceID = ${id} AND VoidedAt IS NULL`))[0]?.total));
-                const rollbackPay = billing.paymentStatus(invoice[0].GrandTotal, rollbackPaid);
-                await connection.execute(
-                    `UPDATE Invoices SET AmountPaid = ${rollbackPaid}, PaymentStatus = ${sql.q(rollbackPay.status)} WHERE InvoiceID = ${id}`
-                );
-                throw postErr;
+                    posting = glPosting.postPayment(paymentId, { postedBy: req.user && req.user.username });
+
+                    // Transactional Business Audit (AUD-01, T26)
+                    auditLog.recordBusinessAudit(connection._db, {
+                        actorId: (req.user && (req.user.sub || req.user.username)) || 'cashier',
+                        actorRole: req.user && req.user.role,
+                        action: 'payment_received',
+                        entityType: 'Payments',
+                        entityId: String(paymentId),
+                        payloadAfter: { paymentId, invoiceId: id, amount, method: body.method || 'Cash' },
+                        reason: body.notes || 'Customer invoice payment receipt',
+                    });
+                } catch (postErr) {
+                    try {
+                        connection._db.prepare('DELETE FROM ReceiptAllocations WHERE PaymentID = ?').run(paymentId);
+                    } catch (_) {}
+                    await connection.execute(`DELETE FROM Payments WHERE PaymentID = ${paymentId}`);
+                    const rollbackPaid = money.round2(money.num((await connection.query(
+                        `SELECT SUM(Amount) AS total FROM Payments WHERE InvoiceID = ${id} AND VoidedAt IS NULL`))[0]?.total));
+                    const rollbackPay = billing.paymentStatus(invoice[0].GrandTotal, rollbackPaid);
+                    await connection.execute(
+                        `UPDATE Invoices SET AmountPaid = ${rollbackPaid}, PaymentStatus = ${sql.q(rollbackPay.status)} WHERE InvoiceID = ${id}`
+                    );
+                    throw postErr;
+                }
             }
         });
 
@@ -251,10 +253,28 @@ router.post('/api/payments/:id/void', async (req, res) => {
         const reason = String((req.body && req.body.reason) || '').trim();
         if (!reason) return res.status(400).json({ error: 'Say why the payment is being voided — the reason is kept on the record.' });
 
-        const result = await invoiceMutex.runExclusive(() => revision.voidPayment(sql.n(req.params.id), {
-            reason,
-            actor: (req.user && req.user.username) || null,
-        }));
+        let result;
+        if (!connection._db) {
+            const payId = sql.n(req.params.id);
+            result = await invoiceMutex.runExclusive(async () => {
+                const rows = await connection.query(`SELECT * FROM Payments WHERE PaymentID = ${payId}`);
+                if (!rows.length) { const e = new Error('Payment not found'); e.httpStatus = 404; throw e; }
+                const p = rows[0];
+                if (p.VoidedAt) { const e = new Error('Payment is already voided.'); e.httpStatus = 400; throw e; }
+                await connection.execute(`UPDATE Payments SET VoidedAt = Now(), VoidReason = ${sql.q(reason)} WHERE PaymentID = ${payId}`);
+                const invRows = await connection.query(`SELECT GrandTotal FROM Invoices WHERE InvoiceID = ${sql.n(p.InvoiceID)}`);
+                const sumRows = await connection.query(`SELECT COALESCE(SUM(Amount), 0) AS total FROM Payments WHERE InvoiceID = ${sql.n(p.InvoiceID)} AND VoidedAt IS NULL`);
+                const newPaid = money.round2(money.num(sumRows[0] && sumRows[0].total));
+                const pay = billing.paymentStatus(invRows[0]?.GrandTotal || 0, newPaid);
+                await connection.execute(`UPDATE Invoices SET AmountPaid = ${newPaid}, PaymentStatus = ${sql.q(pay.status)} WHERE InvoiceID = ${sql.n(p.InvoiceID)}`);
+                return { paymentId: payId, invoiceId: Number(p.InvoiceID), amount: Number(p.Amount), amountPaid: newPaid, paymentStatus: pay.status };
+            });
+        } else {
+            result = await invoiceMutex.runExclusive(() => revision.voidPayment(sql.n(req.params.id), {
+                reason,
+                actor: (req.user && req.user.username) || null,
+            }));
+        }
         res.locals.audit = {
             entity: 'payment',
             entityId: result.paymentId,

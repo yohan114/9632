@@ -99,9 +99,27 @@ async function getNotifications(user) {
   }
 
   return {
-    unread_count: unread,
-    total_count: items.length,
+    items,
     notifications: items,
+    badge_count: unread,
+    unread_count: unread,
+    total_unread: unread,
+    total_count: items.length,
+    total_actionable: items.length,
+    actionable_unread: unread,
+    authorities: Array.isArray(user && user.roles) ? user.roles : [],
+    counts: {
+      all: items.length,
+      unread,
+      approvals: items.filter((i) => i.category === 'jobs').length,
+      approvals_unread: items.filter((i) => i.category === 'jobs' && !i.read).length,
+      certifications: 0,
+      certifications_unread: 0,
+      status_updates: items.filter((i) => i.category === 'fuel').length,
+      status_updates_unread: items.filter((i) => i.category === 'fuel' && !i.read).length,
+      transfers_ops: items.filter((i) => i.category === 'stores').length,
+      transfers_ops_unread: items.filter((i) => i.category === 'stores' && !i.read).length,
+    },
     counts_by_category,
     generated_at: new Date().toISOString(),
   };
@@ -129,7 +147,7 @@ async function getNavBadges(user) {
     access: 0,
   };
   badges.total = Object.values(badges).reduce((a, b) => a + b, 0);
-  return badges;
+  return { badges, ...badges };
 }
 
 async function markNotificationsRead(userId, keys) {
@@ -197,6 +215,8 @@ async function getDashboardOverview(user) {
       entity: r.entity,
       entity_id: r.entity_id,
       action: r.action,
+      username: r.username || null,
+      full_name: r.full_name || null,
       user: r.full_name || r.username || 'System',
       created_at: r.created_at,
     })),
@@ -207,6 +227,9 @@ async function getDashboardOverview(user) {
 
 async function getWorkflowMonitor(user) {
   const ov = await getDashboardOverview(user);
+  const roles = Array.isArray(user && user.roles) ? user.roles : [];
+  const isApprover = roles.includes('admin') || roles.some((r) => /manager|engineer|approv|certif/i.test(String(r)));
+  const statusMap = new Map((ov.job_status_breakdown || []).map((r) => [String(r.status || '').toUpperCase(), num(r.count)]));
   return {
     kpis: {
       active_jobs: ov.active_jobs,
@@ -217,17 +240,33 @@ async function getWorkflowMonitor(user) {
       on_hold_total: 0,
       field_down: 0,
     },
-    jobs_pipeline: [],
-    stores_pipeline: [],
+    jobs_pipeline: {
+      steps: [
+        { key: 'requested', label: 'Requested', count: ov.pending_requests },
+        { key: 'workshop', label: 'In Workshop', count: ov.active_jobs },
+        { key: 'done', label: 'Work Complete', count: statusMap.get('WORK_COMPLETE') || 0 },
+        { key: 'closed', label: 'Closed', count: statusMap.get('CLOSED') || 0 },
+      ],
+      workshop: { worked_today: 0, waiting_parts: 0, idle_3: 0, not_started: 0 },
+      finishing: { ready: statusMap.get('WORK_COMPLETE') || 0, partly_closed: statusMap.get('PARTIALLY_CLOSED') || 0 },
+    },
+    stores_pipeline: {
+      steps: [],
+      today: { received: 0, issued: 0, transfers_week: 0 },
+      shelf: { unpriced_receipts: 0, low_stock: 0, old_units_due: { tyre: 0, battery: 0 } },
+    },
     mechanics_pulse: null,
-    privilege_profile: { roles: user.roles || [] },
+    privilege_profile: { roles, approver_badges: [] },
     approvals_process: {
+      is_approver: isApprover,
       inflow: [],
       authorizations: [],
       warehouse: [],
       compliance: [],
       total_pending: ov.pending_requests,
     },
+    on_hold: null,
+    user_scope: null,
     generated_at: ov.generated_at,
   };
 }

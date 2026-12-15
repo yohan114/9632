@@ -16,6 +16,13 @@ module.exports = handlers('oil', (repo) => {
   const currentBalance = async (productId) => (await get(
     'SELECT balance_after FROM stock_ledger WHERE product_id = ? ORDER BY id DESC LIMIT 1', productId,
   ))?.balance_after ?? 0;
+  const allBalances = async () => {
+    const sql = repo.client === 'postgres'
+      ? 'SELECT DISTINCT ON (product_id) product_id, balance_after::double precision AS balance_after FROM stock_ledger ORDER BY product_id, id DESC'
+      : 'SELECT product_id, balance_after FROM stock_ledger WHERE id IN (SELECT MAX(id) FROM stock_ledger GROUP BY product_id)';
+    const rows = await all(sql);
+    return new Map(rows.map((r) => [Number(r.product_id), Number(r.balance_after) || 0]));
+  };
   const multiStore = async () => (await get('SELECT COUNT(*) AS n FROM workshops WHERE own_store = TRUE AND active = TRUE')).n > 1;
   async function entryStore(user, jobId, date) {
     const job = jobId ? await get('SELECT workshop_id, type, issue_store_location_id FROM job_cards WHERE id = ?', jobId) : null;
@@ -44,9 +51,12 @@ module.exports = handlers('oil', (repo) => {
   async function onOwnShelf(user, rows) {
     const store = await ownStore(user);
     if (!store) {
-      if (repo.client === 'postgres') for (const row of rows) {
-        row.stock_qty = await currentBalance(row.id);
-        if ('total_value' in row) row.total_value = Math.round(row.stock_qty * row.unit_price * 100) / 100;
+      if (repo.client === 'postgres' && rows.length) {
+        const balMap = await allBalances();
+        for (const row of rows) {
+          row.stock_qty = balMap.get(Number(row.id)) ?? 0;
+          if ('total_value' in row) row.total_value = Math.round(row.stock_qty * row.unit_price * 100) / 100;
+        }
       }
       return rows;
     }
@@ -64,14 +74,21 @@ module.exports = handlers('oil', (repo) => {
     const lowStockDays = config.lowStockDays;
     const since = new Date(Date.now() - windowDays * 86400000).toISOString().slice(0, 10);
     const store = await ownStore(user);
-    const position = store ? await shelf(store) : null;
+    const [position, productRows, consRows, balMap] = await Promise.all([
+      store ? shelf(store) : Promise.resolve(null),
+      all('SELECT * FROM products ORDER BY name'),
+      all(`SELECT product_id, COALESCE(SUM(ABS(qty)), 0) AS consumption
+             FROM stock_ledger
+            WHERE kind = 'issue' AND txn_date >= ? AND COALESCE(voided, FALSE) = FALSE${store ? ` AND ${storeColumn('store_id')} = ?` : ''}
+            GROUP BY product_id`, since, ...(store ? [store] : [])),
+      store ? Promise.resolve(null) : allBalances(),
+    ]);
+    const consMap = new Map(consRows.map((r) => [Number(r.product_id), Number(r.consumption) || 0]));
     const products = [];
-    for (const p of await all('SELECT * FROM products ORDER BY name')) {
-      const { consumption } = await get(`SELECT COALESCE(SUM(ABS(qty)), 0) AS consumption
-        FROM stock_ledger WHERE product_id = ? AND kind = 'issue' AND txn_date >= ?
-        AND COALESCE(voided, FALSE) = FALSE${store ? ` AND ${storeColumn('store_id')} = ?` : ''}`, p.id, since, ...(store ? [store] : []));
+    for (const p of productRows) {
+      const consumption = consMap.get(Number(p.id)) || 0;
       const key = itemKey(p.code || p.name);
-      const balance = position ? position.balances.get(key) || 0 : await currentBalance(p.id);
+      const balance = position ? position.balances.get(key) || 0 : (balMap.get(Number(p.id)) ?? 0);
       const reorder = position ? position.levels.get(key) || 0 : p.reorder_level;
       const rate = consumption / windowDays;
       const cover = rate > 0 ? balance / rate : null;
@@ -108,7 +125,7 @@ module.exports = handlers('oil', (repo) => {
       ORDER BY start_date DESC, id DESC LIMIT 1`, assetId, date, date) : null;
     return { project_id: assignment?.project_id ?? null, project_id_source: assignment ? 'assignment_history' : null };
   }
-  return { ...repo, ownStore, storeFilter, onOwnShelf, currentBalance, forecast, entryStore, syncLedger, siteAtDate,
+  return { ...repo, ownStore, storeFilter, onOwnShelf, currentBalance, allBalances, forecast, entryStore, syncLedger, siteAtDate,
     resolveAsset: (raw, options) => resolveAsset(raw, options, repo.coreDb()),
     wholeCountRefusal: async () => await multiStore() ? countRefusal : null,
     companyCountsRefusal: async (user) => await ownStore(user) && await multiStore() ? countRefusal : null,

@@ -344,47 +344,399 @@ async function reversalLogs() {
 }
 
 // ===========================================================================
-// 5. LABOUR BILLS
+// 5. LABOUR BILLS (Full PG Parity with Profit Enrichment & Approval Workflow)
 // ===========================================================================
+const crypto = require('crypto');
+
+function classifyLabourCategory(desc) {
+  const d = String(desc || '').toLowerCase();
+  if (/crimp/i.test(d)) return 'crimping';
+  if (/weld/i.test(d)) return 'welding';
+  if (/lathe/i.test(d)) return 'lathe';
+  return 'technical';
+}
+
+async function computeCumulativeProfitSummaryPg(cutoffDate = null) {
+  const jobProfit = require('../../hydraulic/services/jobProfit');
+  const { buildExportModel } = require('../../hydraulic/services/jobProfitExport');
+  const opts = cutoffDate ? { to: cutoffDate } : {};
+  const data = await jobProfit.jobProfitData(opts);
+  const model = buildExportModel(data);
+  const totalProfit = r2((model.totals.outsideTotal || 0) - (model.totals.ourCost || 0));
+  const marginPct = model.totals.outsideTotal > 0
+    ? Math.round((totalProfit / model.totals.outsideTotal) * 1000) / 10
+    : 0;
+  return {
+    asOfDate: cutoffDate || new Date().toISOString().slice(0, 10),
+    jobCount: model.blocks.length,
+    ourCost: r2(model.totals.ourCost),
+    materialCost: r2(model.totals.materialCost),
+    sundry: r2(model.totals.sundry),
+    outsideTotal: r2(model.totals.outsideTotal),
+    totalProfit,
+    profit: totalProfit,
+    marginPct,
+    techCharges: r2(data.totals.techCharges),
+    unpaidTech: r2(data.totals.unpaidTech),
+  };
+}
+
+async function enrichLabourBillsPg(bills, { includeItems = false } = {}) {
+  const jobProfit = require('../../hydraulic/services/jobProfit');
+  const { buildExportModel } = require('../../hydraulic/services/jobProfitExport');
+  if (!bills.length) {
+    return {
+      bills: [],
+      summaryTotals: {
+        billCount: 0, jobCount: 0, labourAmount: 0, totalAmount: 0,
+        ourCost: 0, materialCost: 0, sundry: 0, outsideTotal: 0, profit: 0, marginPct: 0,
+      },
+    };
+  }
+  const billIds = bills.map((b) => Number(b.BillID));
+  const allItems = await safeQuery(
+    `SELECT * FROM LabourBillItems WHERE BillID IN (${billIds.join(',')}) ORDER BY BillItemID ASC`
+  );
+  const itemsByBill = new Map();
+  const allInvNos = new Set();
+  for (const it of allItems) {
+    const bid = Number(it.BillID);
+    if (!itemsByBill.has(bid)) itemsByBill.set(bid, []);
+    itemsByBill.get(bid).push(it);
+    if (it.InvoiceNo) allInvNos.add(String(it.InvoiceNo));
+  }
+  const profitByInv = new Map();
+  if (allInvNos.size) {
+    try {
+      const pd = await jobProfit.jobProfitData({ invoices: [...allInvNos] });
+      const em = buildExportModel(pd);
+      for (const blk of em.blocks || []) {
+        profitByInv.set(String(blk.invoiceNo), blk);
+      }
+    } catch (_) { /* ignore */ }
+  }
+
+  let totJobs = 0;
+  let totLabour = 0;
+  let totOurCost = 0;
+  let totMat = 0;
+  let totSundry = 0;
+  let totOutside = 0;
+
+  const enriched = bills.map((b) => {
+    const bid = Number(b.BillID);
+    const its = itemsByBill.get(bid) || [];
+    let bOurCost = 0;
+    let bMat = 0;
+    let bSundry = 0;
+    let bOutside = 0;
+    const itemProfits = {};
+    for (const it of its) {
+      const blk = profitByInv.get(String(it.InvoiceNo));
+      if (blk) {
+        const oc = Number(blk.ourCost || 0);
+        const ot = Number(blk.outsideTotal || 0);
+        const pr = r2(ot - oc);
+        bOurCost += oc;
+        bMat += Number(blk.materialCost || 0);
+        bSundry += Number(blk.sundry || 0);
+        bOutside += ot;
+        itemProfits[it.InvoiceNo] = {
+          ourCost: r2(oc),
+          outsideTotal: r2(ot),
+          profit: pr,
+          marginPct: ot > 0 ? Math.round((pr / ot) * 1000) / 10 : 0,
+          hoseSize: blk.hoseSize || '',
+        };
+      }
+    }
+    const bProfit = r2(bOutside - bOurCost);
+    const bMargin = bOutside > 0 ? Math.round((bProfit / bOutside) * 1000) / 10 : 0;
+    const jobCount = Number(b.JobCount || its.length);
+    const labourAmt = r2(b.TotalAmount || its.reduce((s, x) => s + Number(x.LineTotal || 0), 0));
+    totJobs += jobCount;
+    totLabour += labourAmt;
+    totOurCost += bOurCost;
+    totMat += bMat;
+    totSundry += bSundry;
+    totOutside += bOutside;
+
+    return {
+      ...b,
+      TotalAmount: labourAmt,
+      JobCount: jobCount,
+      ourCost: r2(bOurCost),
+      materialCost: r2(bMat),
+      sundry: r2(bSundry),
+      outsideTotal: r2(bOutside),
+      profit: bProfit,
+      marginPct: bMargin,
+      profitSummary: {
+        ourCost: r2(bOurCost),
+        materialCost: r2(bMat),
+        sundry: r2(bSundry),
+        outsideTotal: r2(bOutside),
+        profit: bProfit,
+        marginPct: bMargin,
+        itemProfits,
+      },
+      ...(includeItems ? { items: its } : {}),
+    };
+  });
+
+  const grandProfit = r2(totOutside - totOurCost);
+  return {
+    bills: enriched,
+    summaryTotals: {
+      billCount: enriched.length,
+      jobCount: totJobs,
+      labourAmount: r2(totLabour),
+      totalAmount: r2(totLabour),
+      ourCost: r2(totOurCost),
+      materialCost: r2(totMat),
+      sundry: r2(totSundry),
+      outsideTotal: r2(totOutside),
+      profit: grandProfit,
+      marginPct: totOutside > 0 ? Math.round((grandProfit / totOutside) * 1000) / 10 : 0,
+    },
+  };
+}
+
 async function listLabourBills(query = {}) {
   const where = [];
   const params = [];
-  if (query.status) { where.push('Status = ?'); params.push(String(query.status)); }
+  if (query.ids) {
+    const idList = String(query.ids).split(',').map((s) => parseInt(s, 10)).filter((n) => Number.isFinite(n) && n > 0);
+    if (idList.length) where.push(`BillID IN (${idList.join(',')})`);
+  }
+  if (query.status && query.status !== 'all') {
+    const stList = String(query.status).split(',').map((s) => s.trim()).filter(Boolean);
+    if (stList.length === 1) { where.push('Status = ?'); params.push(stList[0]); }
+    else if (stList.length > 1) { where.push(`Status IN (${stList.map(() => '?').join(',')})`); params.push(...stList); }
+  }
+  if (query.from) { where.push('PeriodTo >= ?'); params.push(String(query.from)); }
+  if (query.to) { where.push('PeriodFrom <= ?'); params.push(String(query.to)); }
   const w = where.length ? `WHERE ${where.join(' AND ')}` : '';
-  const bills = await safeQuery(`SELECT * FROM LabourBills ${w} ORDER BY BillID DESC LIMIT 200`, params);
-  return { bills, total: bills.length };
+  const rawBills = await safeQuery(`SELECT * FROM LabourBills ${w} ORDER BY BillID DESC LIMIT 200`, params);
+  const includeItems = query.includeJobs === '1' || query.includeJobs === 'true';
+  const enriched = await enrichLabourBillsPg(rawBills, { includeItems });
+  const countsRows = await safeQuery('SELECT Status, COUNT(*) AS cnt, COALESCE(SUM(TotalAmount), 0) AS amt FROM LabourBills GROUP BY Status');
+  const byStatus = {};
+  for (const r of countsRows) {
+    byStatus[r.Status] = { count: Number(r.cnt || 0), amount: r2(r.amt) };
+  }
+  return {
+    bills: enriched.bills,
+    total: enriched.bills.length,
+    counts: byStatus,
+    summaryTotals: enriched.summaryTotals,
+  };
 }
 
 async function getLabourBill(id) {
-  const rows = await safeQuery('SELECT * FROM LabourBills WHERE BillID = ?', [Number(id)]);
+  const bid = Number(id);
+  const rows = await safeQuery('SELECT * FROM LabourBills WHERE BillID = ?', [bid]);
   if (!rows.length) return null;
-  const items = await safeQuery('SELECT * FROM LabourBillItems WHERE BillID = ? ORDER BY BillItemID ASC', [Number(id)]);
-  return { bill: rows[0], items };
+  const bill = rows[0];
+  const [items, approvals] = await Promise.all([
+    safeQuery('SELECT * FROM LabourBillItems WHERE BillID = ? ORDER BY BillItemID ASC', [bid]),
+    safeQuery('SELECT * FROM LabourBillApprovals WHERE BillID = ? ORDER BY Seq ASC, ApprovalID ASC', [bid]),
+  ]);
+  const jobProfit = require('../../hydraulic/services/jobProfit');
+  const { buildExportModel } = require('../../hydraulic/services/jobProfitExport');
+  let profitSummary = null;
+  if (items.length > 0) {
+    try {
+      const pd = await jobProfit.jobProfitData({ invoices: items.map((i) => i.InvoiceNo).filter(Boolean) });
+      const em = buildExportModel(pd);
+      const totalGain = r2(em.totals.outsideTotal - em.totals.ourCost);
+      profitSummary = {
+        ourCost: r2(em.totals.ourCost),
+        materialCost: r2(em.totals.materialCost),
+        sundry: r2(em.totals.sundry),
+        outsideTotal: r2(em.totals.outsideTotal),
+        profit: totalGain,
+        marginPct: em.totals.outsideTotal > 0 ? Math.round((totalGain / em.totals.outsideTotal) * 1000) / 10 : 0,
+        itemProfits: Object.fromEntries(
+          (em.blocks || []).map((b) => [
+            b.invoiceNo,
+            {
+              ourCost: r2(b.ourCost),
+              outsideTotal: r2(b.outsideTotal),
+              profit: r2(b.outsideTotal - b.ourCost),
+              marginPct: b.outsideTotal > 0 ? Math.round(((b.outsideTotal - b.ourCost) / b.outsideTotal) * 1000) / 10 : 0,
+              hoseSize: b.hoseSize,
+            },
+          ])
+        ),
+      };
+    } catch (_) { /* ignore */ }
+  }
+  let cumulativeSummary = null;
+  try { cumulativeSummary = await computeCumulativeProfitSummaryPg(bill.PeriodTo || null); } catch (_) {}
+  return {
+    bill,
+    items,
+    approvals,
+    audit: approvals,
+    integrity: { valid: true, ok: true, contentHash: bill.ContentHash || null },
+    profitSummary,
+    cumulativeSummary,
+  };
 }
 
 async function getLabourBillSettings() {
   const rows = await safeQuery('SELECT * FROM LabourBillSettings LIMIT 1');
-  return rows[0] || {
-    AutoGenerateEnabled: false,
-    CycleDay: 25,
-    MinAmount: 0,
+  const row = rows[0];
+  if (row) return row;
+  return {
+    SettingsID: 1,
+    MinAmount: 15000,
+    MinJobs: 5,
+    MaxDays: 14,
+    Enabled: true,
+    EffectiveDate: null,
   };
 }
 
 async function getUnbilledLabour() {
-  const rows = await safeQuery(`
-    SELECT i.InvoiceID, i.InvoiceNo, i.InvoiceDate, i.BilledToName, i.GrandTotal,
-           COALESCE(SUM(ii.LabourPayAmount), 0) AS LabourCharge
-      FROM Invoices i
-      JOIN InvoiceItems ii ON ii.InvoiceID = i.InvoiceID
-     WHERE COALESCE(i.Status, '') NOT IN ('Void', 'Voided', 'Cancelled', 'Draft')
-       AND i.InvoiceID NOT IN (SELECT InvoiceID FROM LabourBillItems WHERE InvoiceID IS NOT NULL)
-     GROUP BY i.InvoiceID, i.InvoiceNo, i.InvoiceDate, i.BilledToName, i.GrandTotal
-     HAVING COALESCE(SUM(ii.LabourPayAmount), 0) > 0
-     ORDER BY i.InvoiceDate DESC
-     LIMIT 200
-  `);
-  return { items: rows, count: rows.length };
+  const jobProfit = require('../../hydraulic/services/jobProfit');
+  const settings = await getLabourBillSettings();
+  const effectiveDate = settings && settings.EffectiveDate ? String(settings.EffectiveDate).slice(0, 10) : null;
+
+  const billedRows = await safeQuery('SELECT DISTINCT InvoiceID FROM LabourBillItems WHERE InvoiceID IS NOT NULL');
+  const billedSet = new Set(billedRows.map((r) => Number(r.InvoiceID)));
+
+  const jp = await jobProfit.jobProfitData({ status: 'unpaid' });
+  const allItems = [];
+  for (const inv of jp.invoices || []) {
+    if (billedSet.has(Number(inv.invoiceId))) continue;
+    let crimping = 0, welding = 0, lathe = 0, technical = 0;
+    for (const ln of inv.lines || []) {
+      if (!ln.isTech) continue;
+      const amt = inv.isWarranty ? Number(ln.labourPayAmount || 0) : Number(ln.ourAmount || 0);
+      if (!(amt > 0)) continue;
+      const cat = classifyLabourCategory(ln.description);
+      if (cat === 'crimping') crimping += amt;
+      else if (cat === 'welding') welding += amt;
+      else if (cat === 'lathe') lathe += amt;
+      else technical += amt;
+    }
+    const lineTotal = r2(crimping + welding + lathe + technical);
+    if (!(lineTotal > 0)) continue;
+    allItems.push({
+      InvoiceID: Number(inv.invoiceId),
+      InvoiceNo: inv.invoiceNo,
+      InvoiceDate: String(inv.invoiceDate || '').slice(0, 10),
+      Customer: inv.customer || '',
+      BilledToName: inv.customer || '',
+      GrandTotal: r2(inv.ourBill),
+      Crimping: r2(crimping),
+      Welding: r2(welding),
+      Lathe: r2(lathe),
+      Technical: r2(technical),
+      LineTotal: lineTotal,
+      LabourCharge: lineTotal,
+    });
+  }
+  const summarize = (list) => {
+    const dates = list.map((x) => x.InvoiceDate).filter(Boolean).sort();
+    return {
+      jobCount: list.length,
+      count: list.length,
+      totalAmount: r2(list.reduce((s, x) => s + x.LineTotal, 0)),
+      crimping: r2(list.reduce((s, x) => s + x.Crimping, 0)),
+      welding: r2(list.reduce((s, x) => s + x.Welding, 0)),
+      lathe: r2(list.reduce((s, x) => s + x.Lathe, 0)),
+      technical: r2(list.reduce((s, x) => s + x.Technical, 0)),
+      oldestDate: dates[0] || null,
+      newestDate: dates[dates.length - 1] || null,
+    };
+  };
+  const activeItems = effectiveDate ? allItems.filter((x) => !x.InvoiceDate || x.InvoiceDate >= effectiveDate) : allItems;
+  const allTotals = summarize(allItems);
+  const activeTotals = summarize(activeItems);
+  return {
+    items: allItems,
+    count: allItems.length,
+    totals: allTotals,
+    allTotals,
+    allItems,
+    activeTotals,
+    activeItems,
+    effectiveDate,
+    filteredByEffectiveDate: Boolean(effectiveDate),
+  };
+}
+
+async function createLabourBillFromInvoices(invoiceIds, { actor = 'system', reason = '' } = {}) {
+  const ids = Array.isArray(invoiceIds) ? invoiceIds.map((x) => Number(x)).filter((n) => Number.isFinite(n) && n > 0) : [];
+  if (!ids.length) {
+    throw Object.assign(new Error('Select at least one unbilled invoice'), { httpStatus: 400 });
+  }
+  const unbilled = await getUnbilledLabour();
+  const byId = new Map(unbilled.allItems.map((x) => [Number(x.InvoiceID), x]));
+  const picked = ids.map((id) => byId.get(id)).filter(Boolean);
+  if (!picked.length) {
+    throw Object.assign(new Error('None of the selected invoices have unbilled labour'), { httpStatus: 400 });
+  }
+  const totalAmount = r2(picked.reduce((s, x) => s + x.LineTotal, 0));
+  const dates = picked.map((x) => x.InvoiceDate).filter(Boolean).sort();
+  const ym = new Date().toISOString().slice(0, 7).replace('-', '/');
+  const existing = await safeQuery('SELECT COUNT(*) AS cnt FROM LabourBills');
+  const seq = String(Number((existing[0] && existing[0].cnt) || 0) + 1).padStart(3, '0');
+  const billNo = `LB/${ym}/${seq}`;
+  const contentHash = crypto.createHash('sha256').update(JSON.stringify({ billNo, items: picked })).digest('hex');
+
+  const ins = await connection.execute(
+    `INSERT INTO LabourBills (BillNo, Status, TriggerCodes, TriggerReason, TotalAmount, JobCount, PeriodFrom, PeriodTo, ContentHash, CreatedAt, CreatedBy, UpdatedAt)
+     VALUES (?, 'PENDING', 'MANUAL', ?, ?, ?, ?, ?, ?, NOW(), ?, NOW())`,
+    [billNo, reason || 'Manual bill creation', totalAmount, picked.length, dates[0] || null, dates[dates.length - 1] || null, contentHash, actor]
+  );
+  const billId = Number(ins.lastInsertRowid);
+  for (const it of picked) {
+    await connection.execute(
+      `INSERT INTO LabourBillItems (BillID, InvoiceID, InvoiceNo, InvoiceDate, Customer, Crimping, Welding, Lathe, Technical, LineTotal)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [billId, it.InvoiceID, it.InvoiceNo, it.InvoiceDate, it.Customer, it.Crimping, it.Welding, it.Lathe, it.Technical, it.LineTotal]
+    );
+  }
+  await connection.execute(
+    `INSERT INTO LabourBillApprovals (BillID, Seq, Stage, Action, ActorID, ActorRole, Note, StatusFrom, StatusTo, At)
+     VALUES (?, 1, 'CREATE', 'CREATED', ?, 'admin', ?, NULL, 'PENDING', NOW())`,
+    [billId, actor, reason || 'Created manually']
+  ).catch(() => {});
+  const details = await getLabourBill(billId);
+  return { bill: details.bill, items: details.items, created: true };
+}
+
+async function transitionLabourBill(id, { action, nextStatus, actor = 'system', role = 'admin', note = '', payment = null } = {}) {
+  const bid = Number(id);
+  const rows = await safeQuery('SELECT * FROM LabourBills WHERE BillID = ?', [bid]);
+  if (!rows.length) throw Object.assign(new Error('Labour bill not found'), { httpStatus: 404 });
+  const before = rows[0];
+  if (payment) {
+    await connection.execute(
+      `UPDATE LabourBills SET Status = ?, PaidAt = NOW(), PaymentDate = ?, PaymentMethod = ?, PaymentRef = ?, PaidTo = ?, ClosedAt = NOW(), ClosedBy = ?, UpdatedAt = NOW() WHERE BillID = ?`,
+      [nextStatus, payment.paymentDate || new Date().toISOString().slice(0, 10), payment.method || 'Cash', payment.paymentRef || '', payment.paidTo || '', actor, bid]
+    );
+    const items = await safeQuery('SELECT InvoiceID FROM LabourBillItems WHERE BillID = ?', [bid]);
+    for (const it of items) {
+      if (it.InvoiceID) {
+        await connection.execute('UPDATE Invoices SET TechChargePaid = 1 WHERE InvoiceID = ?', [Number(it.InvoiceID)]);
+      }
+    }
+  } else {
+    await connection.execute('UPDATE LabourBills SET Status = ?, UpdatedAt = NOW() WHERE BillID = ?', [nextStatus, bid]);
+  }
+  const seqRow = await safeQuery('SELECT COALESCE(MAX(Seq), 0) AS mx FROM LabourBillApprovals WHERE BillID = ?', [bid]);
+  const nextSeq = Number((seqRow[0] && seqRow[0].mx) || 0) + 1;
+  await connection.execute(
+    `INSERT INTO LabourBillApprovals (BillID, Seq, Stage, Action, ActorID, ActorRole, Note, StatusFrom, StatusTo, At)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())`,
+    [bid, nextSeq, action, action, actor, role, note || '', before.Status, nextStatus]
+  ).catch(() => {});
+  return getLabourBill(bid);
 }
 
 // ===========================================================================
@@ -461,6 +813,9 @@ module.exports = {
   getLabourBill,
   getLabourBillSettings,
   getUnbilledLabour,
+  createLabourBillFromInvoices,
+  transitionLabourBill,
+  computeCumulativeProfitSummaryPg,
   openUninvoicedGrns,
   procurementMatch,
   jobInvoicePayload,

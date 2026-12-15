@@ -4601,7 +4601,8 @@ routes.dailywork = async (c) => {
       if (qs('#dwm-stats')) {
         qs('#dwm-stats').innerHTML = `
           <div class="card stat"><span class="n">${num(data.total_line_hours)} hrs</span><span class="l">${esc(data.month_label)} Total Hours</span></div>
-          <div class="card stat"><span class="n">${moneyC(data.total_labour_cost)}</span><span class="l">Monthly Labour Cost</span></div>
+          <div class="card stat"><span class="n">${moneyC(data.total_labour_cost)}</span><span class="l">Our Labour Cost</span></div>
+          <div class="card stat" style="border-left:3px solid #7c3aed"><span class="n">${moneyC(data.total_outside_labour || 0)}</span><span class="l">Outside Labour Cost</span></div>
           <div class="card stat"><span class="n">${data.mechanics_count}</span><span class="l">Active Laborers</span></div>
           <div class="card stat"><span class="n">${data.entries_count}</span><span class="l">Total Work Entries</span></div>
         `;
@@ -4612,7 +4613,7 @@ routes.dailywork = async (c) => {
       const q = qs('#dw-month-search') ? qs('#dw-month-search').value.trim() : '';
       const mData = await api(`/daily-work/month?month=${encodeURIComponent(m)}${curMech ? '&mechanic=' + encodeURIComponent(curMech) : ''}${q ? '&q=' + encodeURIComponent(q) : ''}`);
       if (qs('#dw-month-sum')) {
-        qs('#dw-month-sum').textContent = `${mData.count} entr${mData.count === 1 ? 'y' : 'ies'} · ${mData.total_hours || 0} hrs · ${money(mData.total_labour || 0)} labour`;
+        qs('#dw-month-sum').textContent = `${mData.count} entr${mData.count === 1 ? 'y' : 'ies'} · ${mData.total_hours || 0} hrs · Our: ${money(mData.total_labour || 0)} · Outside: ${money(mData.total_outside_labour || 0)}`;
       }
     } catch (_) { }
   };
@@ -4655,7 +4656,7 @@ routes.dailywork = async (c) => {
         <td class="num">${outsideCell}</td></tr>`;
       });
 
-      qs('#dw-month-sum').textContent = `${data.count} entr${data.count === 1 ? 'y' : 'ies'} · ${data.total_hours || 0} hrs · ${money(data.total_labour || 0)} labour`;
+      qs('#dw-month-sum').textContent = `${data.count} entr${data.count === 1 ? 'y' : 'ies'} · ${data.total_hours || 0} hrs · Our: ${money(data.total_labour || 0)} · Outside: ${money(data.total_outside_labour || 0)}`;
       tableEl.innerHTML = data.entries.length
         ? tableWrap([
           { label: 'Date', width: '92px' },
@@ -4772,7 +4773,8 @@ routes.dailywork = async (c) => {
 
       qs('#dwm-stats').innerHTML = `
         <div class="card stat"><span class="n">${num(data.total_line_hours)} hrs</span><span class="l">${esc(data.month_label)} Total Hours</span></div>
-        <div class="card stat"><span class="n">${moneyC(data.total_labour_cost)}</span><span class="l">Monthly Labour Cost</span></div>
+        <div class="card stat"><span class="n">${moneyC(data.total_labour_cost)}</span><span class="l">Our Labour Cost</span></div>
+        <div class="card stat" style="border-left:3px solid #7c3aed"><span class="n">${moneyC(data.total_outside_labour || 0)}</span><span class="l">Outside Labour Cost</span></div>
         <div class="card stat"><span class="n">${data.mechanics_count}</span><span class="l">Active Laborers</span></div>
         <div class="card stat"><span class="n">${data.entries_count}</span><span class="l">Total Work Entries</span></div>
       `;
@@ -4830,10 +4832,12 @@ routes.dailywork = async (c) => {
       <td class="desc-col">${esc(e.description || '')}</td>
       <td class="num">${hoursCell}</td>
       <td class="num">${costCell}</td>
-      <td class="num">${e.outside_labour ? money(e.outside_labour) : '<span class="muted">—</span>'}</td>
+      <td class="num">${canEdit
+        ? `<input type="number" step="0.01" min="0" value="${e.outside_labour == null ? '' : e.outside_labour}" data-dout="${e.id}" placeholder="—" style="width:94px;text-align:right">`
+        : (e.outside_labour ? money(e.outside_labour) : '<span class="muted">—</span>')}</td>
       <td>${canEdit ? `<button class="sm" data-edit="${e.id}" title="Edit this entry">✎</button> <button class="sm danger" data-del="${e.id}" title="Delete this entry">✕</button>` : ''}${admMove}</td></tr>`;
     });
-    qs('#dsum').textContent = `${data.locked ? '🔒 Signed off — locked · ' : ''}${data.count} entr${data.count === 1 ? 'y' : 'ies'} · ${data.total_hours || 0} hrs · ${money(data.total_labour || 0)} labour`;
+    qs('#dsum').textContent = `${data.locked ? '🔒 Signed off — locked · ' : ''}${data.count} entr${data.count === 1 ? 'y' : 'ies'} · ${data.total_hours || 0} hrs · Our: ${money(data.total_labour || 0)} · Outside: ${money(data.total_outside_labour || 0)}`;
     qs('#dtable').innerHTML = data.entries.length
       ? tableWrap([{ label: 'Vehicle' }, { label: 'Job No' }, { label: 'Mechanic' }, { label: 'Description', cls: 'desc-col' }, { label: 'Hours', num: true }, { label: 'Labour (Rs)', num: true }, { label: 'Outside Labor', num: true }, { label: '', width: isAdmin() ? '108px' : '78px' }], rows, { scroll: true, fit: true, noHScroll: true })
       : '<div class="card"><p class="muted">No daily work logged on this day.</p></div>';
@@ -4851,6 +4855,16 @@ routes.dailywork = async (c) => {
         inp.onchange = async () => {
           try { await api('/daily-work/' + inp.dataset.hours, { method: 'PATCH', body: { hours: inp.value } }); toast('Hours updated'); refreshAll(); }
           catch (err) { toast(err.message, 'err'); }
+        };
+      });
+      qsa('[data-dout]').forEach((inp) => {
+        inp.onchange = async () => {
+          try {
+            const val = inp.value.trim() === '' ? null : parseFloat(inp.value);
+            await api('/daily-work/' + inp.dataset.dout + '/outside-cost', { method: 'PATCH', body: { outside_labour: val } });
+            toast('Outside labor updated');
+            refreshAll();
+          } catch (err) { toast(err.message, 'err'); }
         };
       });
       const byId = new Map(data.entries.map((e) => [String(e.id), e]));
@@ -11683,7 +11697,22 @@ function renderGrnAttachmentsListHtml(attachments = [], { canDelete = false } = 
   </div>`;
 }
 
+function attachImageErrorFallback(root, label = 'Image unavailable') {
+  if (!root) return;
+  qsa('img', root).forEach((img) => {
+    if (img.dataset.fallbackBound) return;
+    img.dataset.fallbackBound = '1';
+    img.addEventListener('error', () => {
+      const box = document.createElement('div');
+      box.style.cssText = 'display:flex;align-items:center;justify-content:center;padding:8px;min-width:56px;min-height:56px;background:var(--surface-2,#f1f5f9);border:1px dashed var(--border,#cbd5e1);border-radius:4px;color:var(--muted,#64748b);font-size:11px;text-align:center';
+      box.textContent = `🖼️ ${label}`;
+      img.replaceWith(box);
+    }, { once: true });
+  });
+}
+
 function bindGrnAttachmentsListEvents(container, grnId, onRefresh) {
+  attachImageErrorFallback(container, 'File missing');
   qsa('.grn-att-preview', container).forEach((el) => {
     el.onclick = () => openPhotoLightbox(el.dataset.imgUrl, el.dataset.title || 'Attached Document');
   });
@@ -11798,6 +11827,7 @@ function openPhotoLightbox(photoUrl, title = 'Photo Evidence') {
     </div>
   `;
   bg.onclick = (e) => { if (e.target === bg || e.target.id === 'lightbox-close') { bg.remove(); scheduleDeferredLiveRefresh(); } };
+  attachImageErrorFallback(bg, 'Image file unavailable on storage');
   document.body.appendChild(bg);
 }
 
@@ -11972,6 +12002,7 @@ function openSideBySidePhotoModal({ mrnLineId = null, grnId = null, description 
     }
 
     function bindPhotoEvents() {
+      attachImageErrorFallback(body, 'File missing');
       qsa('.photo-thumb-wrap', body).forEach((el) => {
         el.onclick = () => openPhotoLightbox(el.dataset.imgUrl, description);
       });
@@ -18102,7 +18133,8 @@ async function renderServiceRecords(c) {
       <div class="card stat"><span class="n" id="sk-cnt">—</span><span class="l">Services (Internal / Ext)</span></div>
       <div class="card stat"><span class="n" id="sk-oil">—</span><span class="l">Oils &amp; Lubricants</span></div>
       <div class="card stat"><span class="n" id="sk-fil">—</span><span class="l">Filters</span></div>
-      <div class="card stat"><span class="n" id="sk-lab">—</span><span class="l">Labour, External &amp; Sundry</span></div>
+      <div class="card stat"><span class="n" id="sk-lab">—</span><span class="l">Our Labour, Ext &amp; Sundry</span></div>
+      <div class="card stat" style="border-left:3px solid #7c3aed"><span class="n" id="sk-out">—</span><span class="l">Outside Labour Est.</span></div>
       <div class="card stat" style="border-left:3px solid var(--primary,#2563eb)"><span class="n" id="sk-tot">—</span><span class="l">Total Service Cost</span></div>
     </div>
 
@@ -18299,9 +18331,11 @@ async function renderServiceRecords(c) {
           <div style="background:#fafbfc;border:1px solid var(--border);border-radius:6px;padding:8px 10px">
             <div style="font-weight:700;font-size:12px;color:var(--text);margin-bottom:6px">💵 Labour, External &amp; Notes</div>
             <div style="font-size:12px;display:grid;grid-template-columns:1fr auto;gap:3px 10px;margin-bottom:6px">
-              <span class="muted">Labour (${svc.labour_mode === 'FIXED' ? 'Fixed' : `${num(svc.labour_rate)}%`}):</span><b>${money(svc.labour_charge)}</b>
+              <span class="muted">Our Labour (${svc.labour_mode === 'FIXED' ? 'Fixed' : `${num(svc.labour_rate)}%`}):</span><b>${money(svc.labour_charge)}</b>
               ${Number(svc.sundry_amount) > 0 ? `<span class="muted">Sundry:</span><b>${money(svc.sundry_amount)}</b>` : ''}
               ${Number(svc.external_service_charge) > 0 ? `<span class="muted">External Vendor Charge:</span><b>${money(svc.external_service_charge)}</b>` : ''}
+              <span class="muted">Outside Labour Est.:</span><b style="color:#5b21b6">${Number(svc.outside_estimate) > 0 ? money(svc.outside_estimate) : '—'}</b>
+              ${Number(svc.outside_estimate) > 0 ? `<span class="muted">Labour Saving vs Outside:</span><b style="color:${(Number(svc.outside_estimate) - Number(svc.labour_charge || 0)) >= 0 ? '#15803d' : '#b91c1c'}">${money(Number(svc.outside_estimate) - Number(svc.labour_charge || 0))}</b>` : ''}
             </div>
             ${svc.repair_details ? `<div style="font-size:12px;white-space:pre-wrap;background:#fff;border:1px solid var(--border);border-radius:4px;padding:6px 8px;margin-bottom:6px">${esc(svc.repair_details)}</div>` : ''}
             ${svc.notes ? `<div style="font-size:11.5px;color:var(--text-muted);background:#fff;border:1px dashed var(--border);border-radius:4px;padding:5px 8px">${esc(svc.notes)}</div>` : ''}
@@ -18417,6 +18451,12 @@ async function renderServiceRecords(c) {
     qs('#sk-oil', c).textContent = money(sum.oils_cost || 0);
     qs('#sk-fil', c).textContent = money(sum.filters_cost || 0);
     qs('#sk-lab', c).textContent = money((Number(sum.labour_cost) || 0) + (Number(sum.external_cost) || 0) + (Number(sum.sundry_cost) || 0));
+    if (qs('#sk-out', c)) {
+      const outTot = sum.outside_estimate_total != null
+        ? Number(sum.outside_estimate_total)
+        : list.reduce((acc, x) => acc + (Number(x.outside_estimate) || 0), 0);
+      qs('#sk-out', c).textContent = money(outTot);
+    }
     qs('#sk-tot', c).textContent = money(sum.total_service_cost || 0);
 
     window._lastServicesList = list;
@@ -18483,6 +18523,13 @@ async function renderServiceRecords(c) {
         e.stopPropagation();
         try {
           await api('/reports/service-outside', { method: 'POST', body: { items: [{ id: inp.dataset.id, outside: inp.value }] } });
+          const rowObj = (window._lastServicesList || []).find((x) => String(x.id) === String(inp.dataset.id));
+          if (rowObj) rowObj.outside_estimate = inp.value === '' ? null : (Number(inp.value) || 0);
+          svcCache.delete(inp.dataset.id);
+          if (qs('#sk-out', c)) {
+            const outTot = (window._lastServicesList || []).reduce((acc, x) => acc + (Number(x.outside_estimate) || 0), 0);
+            qs('#sk-out', c).textContent = money(outTot);
+          }
           toast('Outside labor value saved');
         } catch (err) { toast(err.message, 'err'); }
       };
@@ -19053,6 +19100,16 @@ async function renderNewServiceForm(c, existing) {
           <input type="number" id="extCharge" min="0" step="0.01" value="0" style="width:110px;text-align:right">
         </div>
         <div class="cost-line total" style="margin-top:6px"><span><b>Total Service Cost</b></span><span id="t_grand"><b>Rs 0.00</b></span></div>
+        <div style="margin-top:10px;padding-top:8px;border-top:1px dashed var(--border)">
+          <div class="cost-line">
+            <span title="Equivalent cost if this service labour were sent to an outside service centre (feeds Reports Make-or-Buy Profit/Loss)"><b>Outside Labour Cost (Rs)</b></span>
+            <input type="number" id="outsideEst" min="0" step="0.01" value="" placeholder="Optional" style="width:110px;text-align:right">
+          </div>
+          <div class="cost-line" style="font-size:11.5px;margin-top:2px">
+            <span class="muted">Labour Saving (Outside − Our Labour)</span>
+            <span id="t_lab_saving" class="muted">—</span>
+          </div>
+        </div>
         <div style="margin-top:12px;text-align:right"><a class="btn sm" href="${edit ? '#/services/' + edit.id : '#/services'}">Cancel</a> <button type="button" class="primary" id="saveService">${edit ? 'Save Changes' : 'Create Service'}</button></div>
       </div>
     </div>`;
@@ -19111,6 +19168,7 @@ async function renderNewServiceForm(c, existing) {
       qs('#fixedSundry', c).value = edit.sundry_amount || 0;
     }
     qs('#extCharge', c).value = edit.external_service_charge || 0;
+    if (qs('#outsideEst', c)) qs('#outsideEst', c).value = edit.outside_estimate != null && Number(edit.outside_estimate) > 0 ? edit.outside_estimate : '';
 
     const N = (s) => String(s || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
     const claim = (bodyId, matchCls, wantedName, buildRow) => {
@@ -19409,6 +19467,17 @@ async function renderNewServiceForm(c, existing) {
     qs('#t_labour', c).textContent = money0(lab);
     qs('#t_sundry', c).textContent = money0(sun);
     qs('#t_grand', c).innerHTML = '<b>' + money0(matSub + lab + sun + ext) + '</b>';
+    const outEl = qs('#outsideEst', c);
+    const savEl = qs('#t_lab_saving', c);
+    if (outEl && savEl) {
+      const rawOut = String(outEl.value || '').trim();
+      if (rawOut !== '' && !Number.isNaN(Number(rawOut))) {
+        const sav = Number(rawOut) - lab;
+        savEl.innerHTML = `<b style="color:${sav >= 0 ? '#15803d' : '#b91c1c'}">${sav >= 0 ? '+' : ''}${money0(sav)}</b>`;
+      } else {
+        savEl.innerHTML = '<span class="muted">—</span>';
+      }
+    }
   };
 
   qs('#svc_perf_by', c).onchange = () => {
@@ -19527,6 +19596,7 @@ async function renderNewServiceForm(c, existing) {
   qs('#fixedLabour', c).oninput = recalc;
   qs('#fixedSundry', c).oninput = recalc;
   qs('#extCharge', c).oninput = recalc;
+  if (qs('#outsideEst', c)) qs('#outsideEst', c).oninput = recalc;
 
   qs('#saveService', c).onclick = async () => {
     const assetInput = qs('.apick-input', c), assetId = qs('input[name=asset_id]', c).value;
@@ -19566,6 +19636,7 @@ async function renderNewServiceForm(c, existing) {
       labour_charge: labMode === 'FIXED' ? qs('#fixedLabour', c).value : undefined,
       sundry_amount: labMode === 'FIXED' ? qs('#fixedSundry', c).value : undefined,
       external_service_charge: qs('#extCharge', c).value,
+      outside_estimate: qs('#outsideEst', c) && qs('#outsideEst', c).value !== '' ? qs('#outsideEst', c).value : null,
       job_request_id: qs('input[name=job_request_id]', c) ? qs('input[name=job_request_id]', c).value : (edit ? edit.job_request_id : null),
       job_card_id: qs('input[name=job_card_id]', c) ? qs('input[name=job_card_id]', c).value : (edit ? edit.job_card_id : null),
       oils, filters, parts,
@@ -19660,15 +19731,43 @@ async function serviceDetail(c, id) {
         <div class="cost-line"><span>Oils &amp; Lubricants</span><span>${money(s.oils_cost || 0)}</span></div>
         <div class="cost-line"><span>Filters</span><span>${money(s.filters_cost || 0)}</span></div>
         ${Number(s.parts_cost) > 0 ? `<div class="cost-line"><span>Consumables / Parts</span><span>${money(s.parts_cost)}</span></div>` : ''}
-        <div class="cost-line"><span>Labour Charge ${s.labour_mode === 'FIXED' ? '(Fixed)' : `(${num(s.labour_rate)}%)`}</span><span>${money(s.labour_charge)}</span></div>
+        <div class="cost-line"><span>Our Labour Charge ${s.labour_mode === 'FIXED' ? '(Fixed)' : `(${num(s.labour_rate)}%)`}</span><span>${money(s.labour_charge)}</span></div>
         ${Number(s.sundry_amount) > 0 ? `<div class="cost-line"><span>Sundry ${s.labour_mode === 'FIXED' ? '(Fixed)' : `(${num(s.sundry_rate)}%)`}</span><span>${money(s.sundry_amount)}</span></div>` : ''}
         ${Number(s.external_service_charge) > 0 ? `<div class="cost-line"><span>External Vendor Charge</span><span>${money(s.external_service_charge)}</span></div>` : ''}
         <div class="cost-line total"><span><b>Total Service Cost</b></span><span><b>${money(s.total_service_cost || s.grand_total || s.computed_cost)}</b></span></div>
+        <div style="margin-top:8px;padding-top:8px;border-top:1px dashed var(--border)">
+          <div class="cost-line">
+            <span>Outside Labour Cost (Rs)</span>
+            <span>${editable && s.status !== 'VOIDED'
+              ? `<input type="number" id="svcDetailOutside" min="0" step="0.01" value="${s.outside_estimate != null && Number(s.outside_estimate) > 0 ? s.outside_estimate : ''}" placeholder="—" style="width:105px;text-align:right">`
+              : (Number(s.outside_estimate) > 0 ? `<b>${money(s.outside_estimate)}</b>` : '<span class="muted">—</span>')}</span>
+          </div>
+          <div class="cost-line" style="font-size:12px">
+            <span class="muted">Labour Saving vs Outside</span>
+            <span id="svcDetailSaving">${Number(s.outside_estimate) > 0 ? `<b style="color:${(Number(s.outside_estimate) - Number(s.labour_charge || 0)) >= 0 ? '#15803d' : '#b91c1c'}">${money(Number(s.outside_estimate) - Number(s.labour_charge || 0))}</b>` : '<span class="muted">—</span>'}</span>
+          </div>
+        </div>
       </div>
     </div>`;
   const delBtn = qs('#svcDetailDelete', c);
   if (delBtn) {
     delBtn.onclick = () => openVoidServiceModal(s.id, idLabel(s) || s.vehicle_label || ('#' + s.id), () => serviceDetail(c, id));
+  }
+  const detailOutInp = qs('#svcDetailOutside', c);
+  if (detailOutInp) {
+    detailOutInp.onchange = async () => {
+      try {
+        await api('/reports/service-outside', { method: 'POST', body: { items: [{ id: s.id, outside: detailOutInp.value }] } });
+        const v = detailOutInp.value === '' ? 0 : (Number(detailOutInp.value) || 0);
+        const savEl = qs('#svcDetailSaving', c);
+        if (savEl) {
+          savEl.innerHTML = v > 0
+            ? `<b style="color:${(v - Number(s.labour_charge || 0)) >= 0 ? '#15803d' : '#b91c1c'}">${money(v - Number(s.labour_charge || 0))}</b>`
+            : '<span class="muted">—</span>';
+        }
+        toast('Outside labour cost saved');
+      } catch (err) { toast(err.message, 'err'); }
+    };
   }
   wireOutsourcingSection(c, { serviceRecordId: s.id, asset: s, jobNo: s.job_no || s.jr_no, site: s.site_location, onRefresh: () => serviceDetail(c, id) });
   qsa('[data-price]', c).forEach((b) => b.onclick = () => filterPriceModal(b.dataset.price, b.dataset.cat, b.dataset.val, cats, () => serviceDetail(c, id)));
@@ -19981,16 +20080,68 @@ routes.projects = async (c, params) => {
 // ---- Monthly Cost Report — manual inputs editor (Tyre/Battery/Fuel/Other/Staff salaries)
 // Tyre & Battery are auto-sourced from the issue ledger (see routes.tyrebattery); only these
 // three sheets are entered by hand here.
-const MRI_SHEETS = [['fuel', 'Fuel'], ['other', 'Other (overhead)'], ['salary', 'Salaries (Staff)'], ['daily_outside', 'Daily Work Outside'], ['service_outside', 'Service Outside']];
+const MRI_SHEETS = [
+  ['fuel', 'Fuel & Rental'],
+  ['other', 'Other (Overheads)'],
+  ['salary', 'Salaries & Mechanics'],
+  ['daily_outside', 'Daily Work Outside'],
+  ['service_outside', 'Service Outside & Rates'],
+  ['pending', 'Pending Jobs'],
+  ['settings', 'Report Rates'],
+];
 const MRI_COLS = {
-  fuel: [['vehicle', 'Reg No', 'text'], ['label', 'Machine type', 'text'], ['qty', 'Qty (L)', 'num'], ['rate', 'Fuel rate', 'num'], ['amount2', 'Std rate', 'num']],
-  other: [['label', 'Cost type', 'text'], ['project', 'Project / Plant', 'text'], ['amount1', 'Amount', 'num']],
-  salary: [['label', 'Name', 'text'], ['qty', 'Qty', 'text'], ['project', 'Project / Plant', 'text'], ['amount1', 'Cost', 'num'], ['amount2', 'Other', 'num']],
-  daily_outside: [['vehicle', 'Vehicle', 'ro'], ['labour', 'Our labour (Rs)', 'money'], ['amount1', 'Outside labour price (Rs)', 'num']],
-  service_outside: [['job_no', 'Job Card No', 'ro'], ['vehicle', 'Vehicle', 'ro'], ['labour', 'Our labour (Rs)', 'money'], ['amount1', 'Outside labour price (Rs)', 'num']],
+  fuel: [
+    ['line_date', 'Date', 'date'],
+    ['vehicle', 'Reg No', 'text'],
+    ['label', 'Machine Type', 'text'],
+    ['qty', 'Fuel Qty (L)', 'num'],
+    ['rate', 'Fuel Rate (Rs)', 'num'],
+    ['fuel_calc', 'Fuel Cost', 'calc'],
+    ['amount1', 'L/Hr or Km/L', 'num'],
+    ['amount2', 'Rental Rate', 'num'],
+    ['amount3', 'Min Units', 'num'],
+    ['note', 'Manual Rental / Note', 'text'],
+    ['rental_calc', 'Rental Cost', 'calc'],
+  ],
+  other: [
+    ['line_date', 'Date', 'date'],
+    ['label', 'Cost Type / Description', 'text'],
+    ['project', 'Project / Plant', 'text'],
+    ['amount1', 'Amount (Rs)', 'num'],
+    ['note', 'Remarks', 'text'],
+  ],
+  salary: [
+    ['line_date', 'Date', 'date'],
+    ['label', 'Staff Name', 'text'],
+    ['project', 'Project / Plant', 'text'],
+    ['qty', 'Days', 'num'],
+    ['rate', 'Daily Rate (Rs)', 'num'],
+    ['amount1', 'Salary Cost (Rs)', 'num'],
+    ['amount2', 'Other / OT (Rs)', 'num'],
+    ['note', 'Remarks', 'text'],
+  ],
+  daily_outside: [
+    ['line_date', 'Date', 'date'],
+    ['vehicle', 'Vehicle', 'text'],
+    ['labour', 'Our Labour (Rs)', 'money'],
+    ['amount1', 'Outside Price (Rs)', 'num'],
+    ['note', 'Remarks', 'text'],
+  ],
+  service_outside: [
+    ['job_no', 'Job Card No', 'ro'],
+    ['service_date', 'Service Date', 'date'],
+    ['vehicle', 'Vehicle', 'ro'],
+    ['labour', 'Our Labour (Rs)', 'num'],
+    ['amount1', 'Outside Price (Rs)', 'num'],
+  ],
+  pending: [
+    ['line_date', 'Date', 'date'],
+    ['label', 'Job Card No', 'text'],
+    ['note', 'Note / Reason', 'text'],
+  ],
 };
-// The two "outside price" sheets are seeded from live lists (not free-form) and save differently.
-const MRI_SEEDED = new Set(['daily_outside', 'service_outside']);
+// Service outside is seeded from live service records; settings uses a dedicated parameter form.
+const MRI_SEEDED = new Set(['service_outside', 'settings']);
 // Stage 5: the workshop the Reports page is showing ('' = all workshops, or the only one). Kept
 // while the app is open; the server decides what each person may actually read.
 let REP_WS = '';
@@ -20697,23 +20848,93 @@ async function openWorkshopOverheadVehicles(year, month, onSaved) {
   });
 }
 
-async function openMonthlyInputs(year, month, onSaved) {
+async function openMonthlyInputs(year, month, onSaved, initialTab = 'fuel') {
   let data;
   try { data = await api(`/reports/monthly-inputs?year=${year}&month=${month}${repWsQ()}`); }
   catch (e) { return toast(e.message, 'err'); }
   // Stage 5: with more than one workshop, inputs are entered one workshop at a time.
   if (data.editable === false) return toast('Choose a workshop at the top of the page to enter its monthly inputs.', 'err');
-  const wsLabel = data.workshop_id && WS_CACHE ? ' — ' + wsName(WS_CACHE, data.workshop_id) : '';
+  const rawWs = data.workshop_id && WS_CACHE ? wsName(WS_CACHE, data.workshop_id) : '';
+  const wsLabel = rawWs && rawWs !== '—' ? ' — ' + rawWs : '';
   const state = {};
   for (const [k] of MRI_SHEETS) state[k] = (data.inputs[k] || []).map((r) => ({ ...r }));
-  // Seed the outside-price editors from the month's live daily-work vehicles and service jobs, with
-  // any already-saved price merged in (the report reads these same values back).
-  state.daily_outside = (data.daily_work || []).map((d) => ({ vehicle: d.vehicle, labour: d.labour, amount1: (d.outside ? d.outside : '') }));
-  state.service_outside = (data.service_jobs || []).map((s) => ({ id: s.id, job_no: s.job_no, vehicle: s.vehicle, labour: s.labour, amount1: (s.outside ? s.outside : '') }));
-  let active = 'fuel';
+  let mechRows = (data.mechanics || []).map((m) => ({
+    mechanic: m.mechanic || '',
+    hours: Number(m.hours || 0),
+    rate: Number(m.rate || 0),
+    calc_amount: Number(m.calc_amount != null ? m.calc_amount : m.amount || 0),
+    override_amount: m.override_amount != null ? m.override_amount : '',
+    amount: Number(m.amount || 0),
+    note: m.note || '',
+  }));
+  // Seed Daily Work Outside from live daily-work vehicles + preserve line_date/note & any manual-only rows.
+  const dwByVeh = new Map();
+  for (const r of (data.inputs.daily_outside || [])) {
+    if (r.vehicle) dwByVeh.set(String(r.vehicle).trim().toUpperCase(), r);
+  }
+  const seenDwVeh = new Set();
+  state.daily_outside = (data.daily_work || []).map((d) => {
+    const key = String(d.vehicle || '').trim().toUpperCase();
+    seenDwVeh.add(key);
+    const saved = dwByVeh.get(key) || {};
+    return {
+      line_date: d.line_date || saved.line_date || '',
+      vehicle: d.vehicle || '',
+      labour: d.labour || 0,
+      amount1: (d.outside ? d.outside : (saved.amount1 != null ? saved.amount1 : '')),
+      note: d.note || saved.note || '',
+    };
+  });
+  for (const r of (data.inputs.daily_outside || [])) {
+    const key = String(r.vehicle || '').trim().toUpperCase();
+    if (key && !seenDwVeh.has(key)) {
+      state.daily_outside.push({
+        line_date: r.line_date || '',
+        vehicle: r.vehicle || '',
+        labour: 0,
+        amount1: r.amount1 != null ? r.amount1 : '',
+        note: r.note || '',
+      });
+    }
+  }
+  // Seed Service Outside & Rates with editable Service Date, Our Labour, and Outside Price.
+  state.service_outside = (data.service_jobs || []).map((s) => ({
+    id: s.id,
+    job_no: s.job_no,
+    service_date: String(s.service_date || '').slice(0, 10),
+    vehicle: s.vehicle,
+    labour: s.labour != null ? s.labour : 0,
+    amount1: (s.outside ? s.outside : ''),
+  }));
+  // Seed per-month Report Rates settings.
+  const rs = data.report_settings || {};
+  const settingsState = {
+    transport_pool_rs: rs.transport_pool_rs != null ? Number(rs.transport_pool_rs) : 482300,
+    outside_uplift_factor: rs.outside_uplift_factor != null ? Number(rs.outside_uplift_factor) : 1.67,
+    default_mechanic_rate: rs.default_mechanic_rate != null ? Number(rs.default_mechanic_rate) : 250,
+  };
+  let active = MRI_SHEETS.some(([k]) => k === initialTab) ? initialTab : 'fuel';
+
+  const calcFuelRow = (r) => {
+    const litres = Number(r.qty) || 0;
+    const rate = Number(r.rate) || 0;
+    const fuelCost = Math.round(litres * rate * 100) / 100;
+    const ratio = Number(r.amount1) || 0;
+    const rRate = Number(r.amount2) || 0;
+    const minRate = Number(r.amount3) || 0;
+    const rentalCost = Math.round((ratio > 0
+      ? (ratio > 5 ? Math.max(litres * ratio * rRate, minRate * rRate) : Math.max((litres / ratio) * rRate, minRate * rRate))
+      : (Number(r.note) || 0)) * 100) / 100;
+    return { fuelCost, rentalCost };
+  };
+
   const bg = modal(`Monthly inputs — ${MONTH_NAMES[month]} ${year}${wsLabel}`, `
-    <p class="muted" style="margin-top:0;font-size:12px">Fuel, Other &amp; Salaries are entered by hand. <b>Daily Work Outside</b> &amp; <b>Service Outside</b> let you type what each job would cost sent outside — those roll into the make-or-buy Profit/Loss. Repair, Service &amp; mechanic hours are pulled from live data.</p>
-    <div class="toolbar" id="mri-tabs" style="margin-top:0">${MRI_SHEETS.map(([k, l]) => `<button class="sm" data-k="${k}">${l}</button>`).join('')}</div>
+    <p class="muted" style="margin-top:0;font-size:12px">Edit monthly dates, rates, quantities, overheads, salaries, outside labour estimates, pending job overrides, and report parameters. Changes apply immediately to the preview and 14-sheet Master Excel.</p>
+    <div class="toolbar" id="mri-tabs" style="margin-top:0;flex-wrap:wrap;gap:6px">
+      ${MRI_SHEETS.map(([k, l]) => `<button class="sm" data-k="${k}">${l}</button>`).join('')}
+      <div class="spacer"></div>
+      <button class="sm" id="mri-copy-prev" title="Copy Fuel, Other, Salaries, and Report Rates from the most recent earlier month">📋 Copy from Previous Month</button>
+    </div>
     <div id="mri-grid"></div>
     <div class="toolbar" style="margin-top:12px">
       <span class="muted" id="mri-note"></span><div class="spacer"></div>
@@ -20722,43 +20943,325 @@ async function openMonthlyInputs(year, month, onSaved) {
     </div>`, (body) => {
     const grid = qs('#mri-grid', body);
     const close = () => { bg.remove(); scheduleDeferredLiveRefresh(); };
-    const paintTabs = () => qsa('#mri-tabs button', body).forEach((b) => b.classList.toggle('primary', b.dataset.k === active));
+    const paintTabs = () => qsa('#mri-tabs button[data-k]', body).forEach((b) => b.classList.toggle('primary', b.dataset.k === active));
+    const colWidth = (cd) => {
+      if (cd[2] === 'date') return '132px';
+      if (cd[0] === 'qty' || cd[0] === 'amount1' || cd[0] === 'amount2' || cd[0] === 'amount3' || cd[0] === 'rate' || cd[0] === 'labour') return '105px';
+      if (cd[0] === 'note' || cd[0] === 'label') return '155px';
+      return '115px';
+    };
     const cellHtml = (r, cd) => {
       if (cd[2] === 'ro') return `<td style="padding:3px 6px;color:#555;white-space:nowrap">${esc(r[cd[0]] ?? '')}</td>`;
       if (cd[2] === 'money') return `<td style="padding:3px 6px;text-align:right;color:#555;white-space:nowrap">${money(r[cd[0]] || 0)}</td>`;
-      return `<td style="padding:2px 4px"><input data-f="${cd[0]}" type="${cd[2] === 'num' ? 'number' : (cd[2] === 'date' ? 'date' : 'text')}" value="${esc(r[cd[0]] ?? '')}" style="width:${cd[2] === 'num' ? '120px' : (cd[2] === 'date' ? '132px' : '120px')}"></td>`;
+      if (cd[2] === 'calc') {
+        const fc = calcFuelRow(r);
+        const val = cd[0] === 'fuel_calc' ? fc.fuelCost : fc.rentalCost;
+        return `<td data-calc="${cd[0]}" style="padding:3px 6px;text-align:right;font-weight:600;color:#1e3a8a;white-space:nowrap">${money(val)}</td>`;
+      }
+      const val = cd[2] === 'date' ? String(r[cd[0]] ?? '').slice(0, 10) : (r[cd[0]] ?? '');
+      const stepAttr = cd[2] === 'num' ? ' step="any"' : '';
+      return `<td style="padding:2px 4px"><input data-f="${cd[0]}" type="${cd[2] === 'num' ? 'number' : (cd[2] === 'date' ? 'date' : 'text')}"${stepAttr} value="${esc(val)}" style="width:${colWidth(cd)};font-size:12px"></td>`;
+    };
+    const updateNote = () => {
+      if (active === 'settings') {
+        qs('#mri-note', body).textContent = 'Per-month report rates (defaults: Transport Rs 482,300 · Uplift 1.67 · Fallback Mechanic Rs 250/hr)';
+        return;
+      }
+      const rows = state[active] || [];
+      if (active === 'fuel') {
+        let fSum = 0, rSum = 0;
+        for (const r of rows) { const c = calcFuelRow(r); fSum += c.fuelCost; rSum += c.rentalCost; }
+        qs('#mri-note', body).textContent = `${rows.length} row(s) · Fuel ${money(fSum)} · Rental ${money(rSum)} · Combined ${money(fSum + rSum)}`;
+      } else if (active === 'other') {
+        const tot = rows.reduce((a, r) => a + (Number(r.amount1) || 0), 0);
+        qs('#mri-note', body).textContent = `${rows.length} row(s) · Total ${money(tot)}`;
+      } else if (active === 'salary') {
+        const sal = rows.reduce((a, r) => a + (Number(r.amount1) || 0), 0);
+        const oth = rows.reduce((a, r) => a + (Number(r.amount2) || 0), 0);
+        const mechTot = mechRows.reduce((a, m) => a + (m.override_amount !== '' && m.override_amount != null ? (Number(m.override_amount) || 0) : (Number(m.calc_amount) || 0)), 0);
+        qs('#mri-note', body).textContent = `${rows.length} staff (${money(sal + oth)}) · ${mechRows.length} mechanic(s) (${money(mechTot)}) · Combined Sheet 9: ${money(sal + mechTot)}`;
+      } else if (active === 'daily_outside' || active === 'service_outside') {
+        const lab = rows.reduce((a, r) => a + (Number(r.labour) || 0), 0);
+        const out = rows.reduce((a, r) => a + (Number(r.amount1) || 0), 0);
+        qs('#mri-note', body).textContent = `${rows.length} line(s) · Our labour ${money(lab)} · Outside total ${money(out)}`;
+      } else {
+        qs('#mri-note', body).textContent = `${rows.length} row(s) on “${active}”`;
+      }
     };
     const paintGrid = () => {
+      qs('#mri-add', body).style.display = MRI_SEEDED.has(active) ? 'none' : '';
+      if (active === 'settings') {
+        grid.innerHTML = `
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:12px;padding:8px 0">
+            <div class="card" style="padding:12px;margin:0">
+              <label style="font-weight:600;display:block;margin-bottom:4px">Service Transport Pool (Rs / month)</label>
+              <input type="number" step="any" id="mri-set-transport" value="${esc(settingsState.transport_pool_rs)}" style="width:100%">
+              <p class="muted" style="font-size:11.5px;margin:6px 0 0">Shared across all company service jobs proportionally in Sheet 3 (default Rs 482,300).</p>
+            </div>
+            <div class="card" style="padding:12px;margin:0">
+              <label style="font-weight:600;display:block;margin-bottom:4px">Outside Uplift Factor (Multiplier)</label>
+              <input type="number" step="0.01" id="mri-set-uplift" value="${esc(settingsState.outside_uplift_factor)}" style="width:100%">
+              <p class="muted" style="font-size:11.5px;margin:6px 0 0">Benchmark multiplier applied on Sheet 3 / Cost Comparison when outside uplift is used (default 1.67).</p>
+            </div>
+            <div class="card" style="padding:12px;margin:0">
+              <label style="font-weight:600;display:block;margin-bottom:4px">Fallback Mechanic Hourly Rate (Rs / hr)</label>
+              <input type="number" step="any" id="mri-set-mechrate" value="${esc(settingsState.default_mechanic_rate)}" style="width:100%">
+              <p class="muted" style="font-size:11.5px;margin:6px 0 0">Used in the monthly labour tally only when a mechanic has no rate in Mechanic Rates (default Rs 250/hr).</p>
+            </div>
+          </div>
+          <div style="margin-top:6px"><button class="sm" id="mri-set-reset" type="button">↺ Reset to defaults</button></div>`;
+        qs('#mri-set-transport', grid).oninput = (e) => { settingsState.transport_pool_rs = Number(e.target.value) || 0; };
+        qs('#mri-set-uplift', grid).oninput = (e) => { settingsState.outside_uplift_factor = Number(e.target.value) || 1.67; };
+        qs('#mri-set-mechrate', grid).oninput = (e) => { settingsState.default_mechanic_rate = Number(e.target.value) || 250; };
+        qs('#mri-set-reset', grid).onclick = () => {
+          settingsState.transport_pool_rs = 482300;
+          settingsState.outside_uplift_factor = 1.67;
+          settingsState.default_mechanic_rate = 250;
+          paintGrid();
+        };
+        updateNote();
+        return;
+      }
       const cols = MRI_COLS[active], rows = state[active], seeded = MRI_SEEDED.has(active);
-      grid.innerHTML = `<div style="overflow-x:auto"><table style="border-collapse:collapse;font-size:12px;width:100%">
-        <thead><tr>${cols.map((cd) => `<th style="text-align:${cd[2] === 'money' ? 'right' : 'left'};padding:4px 6px;border-bottom:2px solid var(--line,#ccc);white-space:nowrap">${esc(cd[1])}</th>`).join('')}<th></th></tr></thead>
-        <tbody>${rows.length ? rows.map((r, i) => `<tr data-i="${i}">${cols.map((cd) => cellHtml(r, cd)).join('')}<td style="padding:2px 4px">${seeded ? '' : `<button class="sm mri-del" data-i="${i}" title="Remove row">✕</button>`}</td></tr>`).join('') : `<tr><td colspan="${cols.length + 1}" class="muted" style="padding:8px">${seeded ? 'No daily-work / service rows this month.' : 'No rows — click “Add row”.'}</td></tr>`}</tbody></table></div>`;
-      qsa('tr[data-i] input', grid).forEach((inp) => { inp.oninput = () => { state[active][+inp.closest('tr').dataset.i][inp.dataset.f] = inp.value; }; });
+      let mechSectionHtml = '';
+      if (active === 'salary') {
+        const mechSum = mechRows.reduce((a, m) => a + (m.override_amount !== '' && m.override_amount != null ? (Number(m.override_amount) || 0) : (Number(m.calc_amount) || 0)), 0);
+        mechSectionHtml = `
+          <div style="margin-top:16px;padding-top:12px;border-top:2px solid var(--line,#e2e8f0)">
+            <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:6px">
+              <div>
+                <b style="font-size:13px;color:#1e3a8a">Mechanics Labour Already Included (${mechRows.length} mechanic${mechRows.length === 1 ? '' : 's'} · <span id="mri-mech-total">${money(mechSum)}</span>)</b>
+                <div class="muted" style="font-size:11.5px">Pulled live from this month's job labour. Edit a mechanic's hourly rate (and click Sync) OR type a Manual Override (Rs) to directly override their Sheet 9 total.</div>
+              </div>
+              <div style="display:flex;gap:6px">
+                <button type="button" class="sm" id="mri-mech-sync">⚡ Sync Month Labour</button>
+              </div>
+            </div>
+            <div style="overflow-x:auto;max-height:30vh;overflow-y:auto">
+              <table style="border-collapse:collapse;font-size:12px;width:100%">
+                <thead>
+                  <tr>
+                    <th style="text-align:left;padding:4px 6px;border-bottom:2px solid var(--line,#ccc)">Mechanic</th>
+                    <th style="text-align:right;padding:4px 6px;border-bottom:2px solid var(--line,#ccc)">Hours</th>
+                    <th style="text-align:right;padding:4px 6px;border-bottom:2px solid var(--line,#ccc)">Hourly Rate (Rs/hr)</th>
+                    <th style="text-align:right;padding:4px 6px;border-bottom:2px solid var(--line,#ccc)">Calculated (Rs)</th>
+                    <th style="text-align:right;padding:4px 6px;border-bottom:2px solid var(--line,#ccc)">Manual Override (Rs)</th>
+                    <th style="text-align:left;padding:4px 6px;border-bottom:2px solid var(--line,#ccc)">Note</th>
+                    <th style="text-align:right;padding:4px 6px;border-bottom:2px solid var(--line,#ccc)">Final Sheet 9 (Rs)</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${mechRows.length ? mechRows.map((m, mi) => {
+                    const effAmt = m.override_amount !== '' && m.override_amount != null ? (Number(m.override_amount) || 0) : (Number(m.calc_amount) || 0);
+                    return `<tr data-mi="${mi}">
+                      <td style="padding:3px 6px;white-space:nowrap"><b>${esc(m.mechanic)}</b></td>
+                      <td style="padding:3px 6px;text-align:right;white-space:nowrap">${num(m.hours)}</td>
+                      <td style="padding:2px 4px;text-align:right;white-space:nowrap">
+                        <input type="number" step="any" class="mri-mech-rate" data-mi="${mi}" value="${esc(m.rate)}" style="width:82px;text-align:right;font-size:12px">
+                        <button type="button" class="sm mri-mech-rate-save" data-mi="${mi}" title="Save new hourly rate for ${esc(m.mechanic)}" style="padding:2px 6px;font-size:11px">Save</button>
+                      </td>
+                      <td style="padding:3px 6px;text-align:right;color:#555;white-space:nowrap">${money(m.calc_amount)}</td>
+                      <td style="padding:2px 4px;text-align:right">
+                        <input type="number" step="any" class="mri-mech-ov" data-mi="${mi}" value="${m.override_amount !== '' && m.override_amount != null ? esc(m.override_amount) : ''}" placeholder="auto" style="width:108px;text-align:right;font-size:12px">
+                      </td>
+                      <td style="padding:2px 4px">
+                        <input type="text" class="mri-mech-note" data-mi="${mi}" value="${esc(m.note || '')}" placeholder="optional note" style="width:130px;font-size:12px">
+                      </td>
+                      <td class="mri-mech-final" style="padding:3px 6px;text-align:right;font-weight:700;color:#1e3a8a;white-space:nowrap">${money(effAmt)}</td>
+                    </tr>`;
+                  }).join('') : '<tr><td colspan="7" class="muted" style="padding:8px">No live mechanic hours logged for this month yet.</td></tr>'}
+                </tbody>
+              </table>
+            </div>
+          </div>`;
+      }
+      grid.innerHTML = `<div style="overflow-x:auto;max-height:${active === 'salary' ? '28vh' : '54vh'};overflow-y:auto"><table style="border-collapse:collapse;font-size:12px;width:100%">
+        <thead><tr>${cols.map((cd) => `<th style="text-align:${cd[2] === 'money' || cd[2] === 'calc' ? 'right' : 'left'};padding:4px 6px;border-bottom:2px solid var(--line,#ccc);white-space:nowrap">${esc(cd[1])}</th>`).join('')}<th></th></tr></thead>
+        <tbody>${rows.length ? rows.map((r, i) => `<tr data-i="${i}">${cols.map((cd) => cellHtml(r, cd)).join('')}<td style="padding:2px 4px">${seeded ? '' : `<button class="sm mri-del" data-i="${i}" title="Remove row">✕</button>`}</td></tr>`).join('') : `<tr><td colspan="${cols.length + 1}" class="muted" style="padding:8px">${seeded ? 'No service rows this month.' : 'No staff rows yet — click “+ Add row” or “Copy from Previous Month”.'}</td></tr>`}</tbody></table></div>${mechSectionHtml}`;
+      qsa('tr[data-i] input', grid).forEach((inp) => {
+        inp.oninput = () => {
+          const tr = inp.closest('tr');
+          const row = state[active][+tr.dataset.i];
+          row[inp.dataset.f] = inp.value;
+          if (active === 'fuel') {
+            const fc = calcFuelRow(row);
+            const fCell = qs('td[data-calc="fuel_calc"]', tr);
+            const rCell = qs('td[data-calc="rental_calc"]', tr);
+            if (fCell) fCell.textContent = money(fc.fuelCost);
+            if (rCell) rCell.textContent = money(fc.rentalCost);
+          } else if (active === 'salary' && (inp.dataset.f === 'qty' || inp.dataset.f === 'rate')) {
+            const qv = Number(row.qty), rv = Number(row.rate);
+            if (qv > 0 && rv > 0) {
+              row.amount1 = Math.round(qv * rv * 100) / 100;
+              const amtInp = qs('input[data-f="amount1"]', tr);
+              if (amtInp) amtInp.value = row.amount1;
+            }
+          }
+          updateNote();
+        };
+      });
       qsa('.mri-del', grid).forEach((b) => { b.onclick = () => { state[active].splice(+b.dataset.i, 1); paintGrid(); }; });
-      qs('#mri-add', body).style.display = seeded ? 'none' : '';
-      const total = seeded ? rows.reduce((a, r) => a + (Number(r.amount1) || 0), 0) : 0;
-      qs('#mri-note', body).textContent = seeded ? `${rows.length} line(s) · outside total ${money(total)}` : `${rows.length} row(s) on “${active}”`;
+      if (active === 'salary') {
+        const refreshMechTotal = () => {
+          const sum = mechRows.reduce((a, m) => a + (m.override_amount !== '' && m.override_amount != null ? (Number(m.override_amount) || 0) : (Number(m.calc_amount) || 0)), 0);
+          const totEl = qs('#mri-mech-total', grid);
+          if (totEl) totEl.textContent = money(sum);
+          updateNote();
+        };
+        qsa('.mri-mech-ov', grid).forEach((inp) => {
+          inp.oninput = () => {
+            const mi = +inp.dataset.mi;
+            mechRows[mi].override_amount = inp.value;
+            const effAmt = inp.value !== '' ? (Number(inp.value) || 0) : (Number(mechRows[mi].calc_amount) || 0);
+            const fCell = qs('.mri-mech-final', inp.closest('tr'));
+            if (fCell) fCell.textContent = money(effAmt);
+            refreshMechTotal();
+          };
+        });
+        qsa('.mri-mech-note', grid).forEach((inp) => {
+          inp.oninput = () => { mechRows[+inp.dataset.mi].note = inp.value; };
+        });
+        qsa('.mri-mech-rate-save', grid).forEach((btn) => {
+          btn.onclick = async () => {
+            const mi = +btn.dataset.mi;
+            const tr = btn.closest('tr');
+            const newRate = Number(qs('.mri-mech-rate', tr).value);
+            if (!(newRate > 0)) return toast('Enter a positive hourly rate', 'err');
+            const effDate = `${year}-${String(month).padStart(2, '0')}-01`;
+            btn.disabled = true;
+            try {
+              await api('/mechanics/rates', { method: 'POST', body: { mechanic: mechRows[mi].mechanic, rate: newRate, effective_from: effDate } });
+              mechRows[mi].rate = newRate;
+              toast(`Saved ${mechRows[mi].mechanic}: Rs ${newRate}/hr — click ⚡ Sync Month Labour to recalculate`);
+            } catch (e) { toast(e.message, 'err'); }
+            finally { btn.disabled = false; }
+          };
+        });
+        const syncBtn = qs('#mri-mech-sync', grid);
+        if (syncBtn) {
+          syncBtn.onclick = async () => {
+            syncBtn.disabled = true;
+            syncBtn.textContent = 'Syncing…';
+            try {
+              const r = await api('/reports/repair-sections/sync-labour', { method: 'POST', body: { year, month } });
+              toast(r.message || 'Month labour synced');
+              const fresh = await api(`/reports/monthly-inputs?year=${year}&month=${month}${repWsQ()}`);
+              const prevOv = new Map(mechRows.map((m) => [m.mechanic.toLowerCase(), { override_amount: m.override_amount, note: m.note }]));
+              mechRows = (fresh.mechanics || []).map((m) => {
+                const kept = prevOv.get(String(m.mechanic || '').toLowerCase());
+                return {
+                  mechanic: m.mechanic || '',
+                  hours: Number(m.hours || 0),
+                  rate: Number(m.rate || 0),
+                  calc_amount: Number(m.calc_amount != null ? m.calc_amount : m.amount || 0),
+                  override_amount: kept ? kept.override_amount : (m.override_amount != null ? m.override_amount : ''),
+                  amount: Number(m.amount || 0),
+                  note: kept ? kept.note : (m.note || ''),
+                };
+              });
+              paintGrid();
+              if (onSaved) onSaved();
+            } catch (e) {
+              toast(e.message, 'err');
+              syncBtn.disabled = false;
+              syncBtn.textContent = '⚡ Sync Month Labour';
+            }
+          };
+        }
+      }
+      updateNote();
     };
-    qsa('#mri-tabs button', body).forEach((b) => { b.onclick = () => { active = b.dataset.k; paintTabs(); paintGrid(); }; });
-    qs('#mri-add', body).onclick = () => { state[active].push({}); paintGrid(); };
+    qsa('#mri-tabs button[data-k]', body).forEach((b) => { b.onclick = () => { active = b.dataset.k; paintTabs(); paintGrid(); }; });
+    qs('#mri-add', body).onclick = () => {
+      const defDate = `${year}-${String(month).padStart(2, '0')}-01`;
+      state[active].push({ line_date: defDate });
+      paintGrid();
+    };
+    qs('#mri-copy-prev', body).onclick = async () => {
+      const btn = qs('#mri-copy-prev', body);
+      btn.disabled = true;
+      btn.textContent = 'Copying…';
+      try {
+        const res = await api('/reports/monthly-inputs/copy-prev', {
+          method: 'POST',
+          body: { year, month, workshop_id: data.workshop_id },
+        });
+        if (!res.source) {
+          toast('No earlier month found with Fuel, Other, or Salary inputs', 'err');
+        } else {
+          for (const sh of ['fuel', 'other', 'salary']) {
+            if (Array.isArray(res.inputs[sh]) && res.inputs[sh].length) {
+              state[sh] = res.inputs[sh].map((r) => ({ ...r }));
+            }
+          }
+          if (Array.isArray(res.inputs.settings)) {
+            for (const r of res.inputs.settings) {
+              if (r.label && Object.prototype.hasOwnProperty.call(settingsState, r.label)) {
+                settingsState[r.label] = Number(r.amount1) || settingsState[r.label];
+              }
+            }
+          }
+          toast(`Copied ${res.copied} row(s) from ${MONTH_NAMES[res.source.month]} ${res.source.year} — review and click Save all`);
+          paintGrid();
+        }
+      } catch (e) {
+        toast(e.message, 'err');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '📋 Copy from Previous Month';
+      }
+    };
     qs('#mri-save', body).onclick = async () => {
       try {
         for (const [k] of MRI_SHEETS) {
           if (k === 'service_outside') {
-            await api('/reports/service-outside', { method: 'POST', body: { items: state[k].map((r) => ({ id: r.id, outside: r.amount1 })) } });
+            if (state[k].length) {
+              await api('/reports/service-outside', {
+                method: 'POST',
+                body: {
+                  items: state[k].map((r) => ({
+                    id: r.id,
+                    service_date: r.service_date || undefined,
+                    labour_charge: r.labour === '' || r.labour == null ? undefined : Number(r.labour),
+                    outside: r.amount1,
+                  })),
+                },
+              });
+            }
           } else if (k === 'daily_outside') {
-            const lines = state[k].filter((r) => r.amount1 !== '' && r.amount1 != null).map((r) => ({ vehicle: r.vehicle, amount1: r.amount1 }));
+            const lines = state[k]
+              .filter((r) => String(r.vehicle || '').trim() && (r.amount1 !== '' && r.amount1 != null || String(r.note || '').trim()))
+              .map((r) => ({
+                line_date: r.line_date || null,
+                vehicle: String(r.vehicle || '').trim(),
+                amount1: r.amount1 === '' || r.amount1 == null ? 0 : Number(r.amount1),
+                note: r.note || null,
+              }));
+            await api('/reports/monthly-inputs', { method: 'POST', body: { year, month, sheet: k, lines, workshop_id: data.workshop_id } });
+          } else if (k === 'settings') {
+            const lines = [
+              { label: 'transport_pool_rs', amount1: Number(settingsState.transport_pool_rs) || 482300 },
+              { label: 'outside_uplift_factor', amount1: Number(settingsState.outside_uplift_factor) || 1.67 },
+              { label: 'default_mechanic_rate', amount1: Number(settingsState.default_mechanic_rate) || 250 },
+            ];
             await api('/reports/monthly-inputs', { method: 'POST', body: { year, month, sheet: k, lines, workshop_id: data.workshop_id } });
           } else {
             await api('/reports/monthly-inputs', { method: 'POST', body: { year, month, sheet: k, lines: state[k], workshop_id: data.workshop_id } });
           }
         }
+        const mechOvLines = mechRows
+          .filter((m) => m.override_amount !== '' && m.override_amount != null)
+          .map((m) => ({ label: m.mechanic, amount1: Number(m.override_amount) || 0, note: m.note || null }));
+        await api('/reports/monthly-inputs', {
+          method: 'POST',
+          body: { year, month, sheet: 'mechanic_override', lines: mechOvLines, workshop_id: data.workshop_id },
+        });
         toast('Monthly inputs saved'); close(); if (onSaved) onSaved();
       } catch (e) { toast(e.message, 'err'); }
     };
     paintTabs(); paintGrid();
   }, { persistent: true });
-  const box = qs('.modal', bg); if (box) { box.style.width = 'min(940px, 95vw)'; box.style.maxWidth = 'none'; }
+  const box = qs('.modal', bg); if (box) { box.style.width = 'min(1180px, 96vw)'; box.style.maxWidth = 'none'; }
 }
 
 // ---- Repair Cost Sections Reconciler (Closed, Pending, Other Labour, Spares Supply + Labour Tally)
@@ -20902,6 +21405,7 @@ async function openRepairSectionsReconciler(year, month, onSync) {
     const renderTable = () => {
       updateTabButtons();
       const q = searchQuery;
+      const canEditRep = canEdit('reports') || canDo('reports.monthly_cost.edit');
 
       if (activeTab === 'closed') {
         const rows = (repData.closed_jobs || []).filter(r => !q ||
@@ -20911,23 +21415,25 @@ async function openRepairSectionsReconciler(year, month, onSync) {
         );
         tableEl.innerHTML = tableWrap([
           { label: 'Job No', width: '80px' },
-          { label: 'Vehicle', width: '110px' },
-          { label: 'Closed Date', width: '95px' },
+          { label: 'Vehicle', width: '105px' },
+          { label: 'Closed Date', width: '132px' },
           { label: 'Description', cls: 'desc-col' },
-          { label: 'Labour (Rs)', num: true, width: '100px' },
-          { label: 'Spares (Rs)', num: true, width: '100px' },
-          { label: 'Oil (Rs)', num: true, width: '90px' },
-          { label: 'External (Rs)', num: true, width: '95px' },
-          { label: 'Total (Rs)', num: true, width: '110px' }
+          { label: 'Labour (Rs)', num: true, width: '95px' },
+          { label: 'Flat Labour', num: true, width: '105px' },
+          { label: 'Spares (Rs)', num: true, width: '95px' },
+          { label: 'Oil (Rs)', num: true, width: '85px' },
+          { label: 'Outside Est.', num: true, width: '105px' },
+          { label: 'Total (Rs)', num: true, width: '105px' }
         ], rows.map(r => `<tr>
           <td><a href="#/jobs/${esc(r.id || '')}" style="font-weight:600">Job ${esc(r.job_no || '')}</a></td>
           <td><b>${esc(r.vehicle || '')}</b></td>
-          <td>${esc(String(r.completed_at || '').slice(0, 10))}</td>
+          <td>${canEditRep && r.id ? `<input type="date" class="rj-edit" data-id="${r.id}" data-f="completed_at" value="${esc(String(r.completed_at || '').slice(0, 10))}" style="width:124px;font-size:11.5px;padding:2px 4px">` : esc(String(r.completed_at || '').slice(0, 10))}</td>
           <td class="desc-col">${esc(r.description || '')}</td>
           <td class="num">${money(r.labour || 0)}</td>
+          <td class="num">${canEditRep && r.id ? `<input type="number" step="any" class="rj-edit" data-id="${r.id}" data-f="flat_labour" value="${r.flat_labour != null ? esc(r.flat_labour) : ''}" placeholder="auto" style="width:92px;text-align:right;font-size:11.5px;padding:2px 4px">` : (r.flat_labour != null ? money(r.flat_labour) : '—')}</td>
           <td class="num">${money(Number(r.material || 0) + Number(r.general || 0))}</td>
           <td class="num">${money(r.oil || 0)}</td>
-          <td class="num">${money(r.external || 0)}</td>
+          <td class="num">${canEditRep && r.id ? `<input type="number" step="any" class="rj-edit" data-id="${r.id}" data-f="outside_estimate" value="${r.outside_estimate ? esc(r.outside_estimate) : ''}" placeholder="0" style="width:92px;text-align:right;font-size:11.5px;padding:2px 4px">` : money(r.outside_estimate || 0)}</td>
           <td class="num"><b>${money(r.total || 0)}</b></td>
         </tr>`), { scroll: true });
       } else if (activeTab === 'pending') {
@@ -20938,21 +21444,25 @@ async function openRepairSectionsReconciler(year, month, onSync) {
         );
         tableEl.innerHTML = tableWrap([
           { label: 'Job No', width: '80px' },
-          { label: 'Vehicle', width: '110px' },
-          { label: 'Status', width: '95px' },
+          { label: 'Vehicle', width: '105px' },
+          { label: 'Start Date', width: '132px' },
+          { label: 'Status', width: '90px' },
           { label: 'Description', cls: 'desc-col' },
-          { label: 'Month Labour (Rs)', num: true, width: '120px' },
-          { label: 'Month Spares (Rs)', num: true, width: '120px' },
-          { label: 'Month Oil (Rs)', num: true, width: '100px' },
-          { label: 'Month Total (Rs)', num: true, width: '120px' }
+          { label: 'Month Labour', num: true, width: '100px' },
+          { label: 'Flat Labour', num: true, width: '105px' },
+          { label: 'Month Spares', num: true, width: '100px' },
+          { label: 'Outside Est.', num: true, width: '105px' },
+          { label: 'Month Total', num: true, width: '105px' }
         ], rows.map(r => `<tr>
           <td><a href="#/jobs/${esc(r.id || '')}" style="font-weight:600">Job ${esc(r.job_no || '')}</a></td>
           <td><b>${esc(r.vehicle || '')}</b></td>
+          <td>${canEditRep && r.id ? `<input type="date" class="rj-edit" data-id="${r.id}" data-f="requested_at" value="${esc(String(r.requested_at || '').slice(0, 10))}" style="width:124px;font-size:11.5px;padding:2px 4px">` : esc(String(r.requested_at || '').slice(0, 10))}</td>
           <td><span class="badge ${r.status === 'in_progress' ? 'amber' : 'gray'}">${esc(r.status || '')}</span></td>
           <td class="desc-col">${esc(r.description || '')}</td>
           <td class="num">${money(r.labour || 0)}</td>
+          <td class="num">${canEditRep && r.id ? `<input type="number" step="any" class="rj-edit" data-id="${r.id}" data-f="flat_labour" value="${r.flat_labour != null ? esc(r.flat_labour) : ''}" placeholder="auto" style="width:92px;text-align:right;font-size:11.5px;padding:2px 4px">` : (r.flat_labour != null ? money(r.flat_labour) : '—')}</td>
           <td class="num">${money(Number(r.material || 0) + Number(r.general || 0))}</td>
-          <td class="num">${money(r.oil || 0)}</td>
+          <td class="num">${canEditRep && r.id ? `<input type="number" step="any" class="rj-edit" data-id="${r.id}" data-f="outside_estimate" value="${r.outside_estimate ? esc(r.outside_estimate) : ''}" placeholder="0" style="width:92px;text-align:right;font-size:11.5px;padding:2px 4px">` : money(r.outside_estimate || 0)}</td>
           <td class="num"><b>${money(r.total || 0)}</b></td>
         </tr>`), { scroll: true });
       } else if (activeTab === 'other') {
@@ -20964,12 +21474,12 @@ async function openRepairSectionsReconciler(year, month, onSync) {
           { label: 'Vehicle / Work Area', width: '150px' },
           { label: 'Description / Nature of Work', cls: 'desc-col' },
           { label: 'Labour Cost (Rs)', num: true, width: '130px' },
-          { label: 'Outside Estimate (Rs)', num: true, width: '140px' }
+          { label: 'Outside Estimate (Rs)', num: true, width: '145px' }
         ], rows.map(r => `<tr>
           <td><b>${esc(r.vehicle || '')}</b></td>
           <td class="desc-col">${esc(r.description || '')}</td>
           <td class="num"><b>${money(r.labour || 0)}</b></td>
-          <td class="num">${money(r.outside || 0)}</td>
+          <td class="num">${canEditRep && r.vehicle ? `<input type="number" step="any" class="ro-edit" data-veh="${esc(r.vehicle || '')}" value="${r.outside ? esc(r.outside) : ''}" placeholder="0" style="width:115px;text-align:right;font-size:11.5px;padding:2px 4px">` : money(r.outside || 0)}</td>
         </tr>`), { scroll: true });
       } else if (activeTab === 'spares') {
         const rows = (repData.spares_supply || []).filter(r => !q ||
@@ -20985,6 +21495,48 @@ async function openRepairSectionsReconciler(year, month, onSync) {
           <td class="desc-col">${esc(r.items || '')}</td>
           <td class="num"><b>${money(r.total_spares || 0)}</b></td>
         </tr>`), { scroll: true });
+      }
+
+      if (canEditRep) {
+        qsa('.rj-edit', tableEl).forEach((inp) => {
+          inp.onchange = async () => {
+            const id = inp.dataset.id;
+            const field = inp.dataset.f;
+            const raw = inp.value;
+            const val = (field === 'flat_labour' || field === 'outside_estimate') ? (raw === '' ? null : Number(raw)) : (raw || null);
+            inp.disabled = true;
+            try {
+              await api(`/reports/repair-job/${id}`, { method: 'PATCH', body: { [field]: val } });
+              toast('Repair job updated');
+              await loadData();
+              renderAll();
+              if (onSync) onSync();
+            } catch (e) {
+              toast(e.message, 'err');
+              inp.disabled = false;
+            }
+          };
+        });
+        qsa('.ro-edit', tableEl).forEach((inp) => {
+          inp.onchange = async () => {
+            const vehicle = inp.dataset.veh;
+            const val = inp.value === '' ? null : Number(inp.value);
+            inp.disabled = true;
+            try {
+              await api('/reports/daily-outside', {
+                method: 'PATCH',
+                body: { year, month, vehicle, outside: val, workshop_id: repData.workshop_id },
+              });
+              toast(`Updated outside estimate for ${vehicle}`);
+              await loadData();
+              renderAll();
+              if (onSync) onSync();
+            } catch (e) {
+              toast(e.message, 'err');
+              inp.disabled = false;
+            }
+          };
+        });
       }
     };
 
@@ -21006,9 +21558,424 @@ async function openRepairSectionsReconciler(year, month, onSync) {
 
   const box = qs('.modal', bg);
   if (box) {
-    box.style.width = 'min(1100px, 96vw)';
+    box.style.width = 'min(1220px, 96vw)';
     box.style.maxWidth = 'none';
   }
+}
+
+// ---- Mechanic Hourly Rates quick editor (directly from Reports toolbar or Daily Cost)
+async function openMechanicRatesModal(year, month, onDone, filterMechanic = '') {
+  let rawRates = [];
+  const loadRates = async () => {
+    rawRates = await api('/mechanics/rates');
+  };
+  try { await loadRates(); } catch (e) { return toast(e.message, 'err'); }
+
+  const defDate = `${year}-${String(month).padStart(2, '0')}-01`;
+  let searchQ = String(filterMechanic || '').trim().toLowerCase();
+
+  const bg = modal(`Mechanic Hourly Rates — ${MONTH_NAMES[month]} ${year}`, `
+    <p class="muted" style="margin-top:0;font-size:12px">Edit any mechanic's hourly labour rate and effective date. Click <b>⚡ Sync Month Labour</b> afterwards to immediately recalculate ${MONTH_NAMES[month]} ${year} job labour costs.</p>
+    <div class="toolbar" style="margin:0 0 10px;flex-wrap:wrap;gap:6px;background:var(--surface-2,#f8fafc);padding:8px;border-radius:6px;border:1px solid var(--border,#e2e8f0)">
+      <input id="mr-new-name" placeholder="Mechanic name" style="width:170px;font-size:12px">
+      <input id="mr-new-rate" type="number" step="any" placeholder="Rate (Rs/hr)" style="width:110px;font-size:12px">
+      <input id="mr-new-date" type="date" value="${esc(defDate)}" style="width:132px;font-size:12px">
+      <button class="sm primary" id="mr-new-add">+ Add / Update Rate</button>
+      <div class="spacer"></div>
+      <input type="search" id="mr-search" value="${esc(filterMechanic || '')}" placeholder="Filter mechanic…" style="width:180px;font-size:12px">
+    </div>
+    <div id="mr-table" style="max-height:52vh;overflow-y:auto"></div>
+    <div class="toolbar" style="margin-top:12px;border-top:1px solid var(--line,#eee);padding-top:10px">
+      <button class="sm primary" id="mr-sync">⚡ Sync ${MONTH_NAMES[month]} ${year} Labour</button>
+      <div class="spacer"></div>
+      <button class="sm" id="mr-close">Close</button>
+    </div>`, (body, close) => {
+    const tbl = qs('#mr-table', body);
+    const searchInp = qs('#mr-search', body);
+
+    const buildLatestList = () => {
+      const byMech = new Map();
+      for (const r of (rawRates || [])) {
+        const name = String(r.mechanic || '').trim();
+        if (!name) continue;
+        const k = name.toLowerCase();
+        if (!byMech.has(k)) byMech.set(k, { mechanic: name, rate: Number(r.rate || 0), effective_from: String(r.effective_from || '').slice(0, 10), history_count: 1 });
+        else byMech.get(k).history_count += 1;
+      }
+      return [...byMech.values()].sort((a, b) => a.mechanic.localeCompare(b.mechanic));
+    };
+
+    const renderList = () => {
+      const list = buildLatestList().filter((m) => !searchQ || m.mechanic.toLowerCase().includes(searchQ));
+      if (!list.length) {
+        tbl.innerHTML = '<p class="muted" style="padding:8px">No mechanic rates match this filter.</p>';
+        return;
+      }
+      tbl.innerHTML = tableWrap([
+        { label: 'Mechanic' },
+        { label: 'Current Rate (Rs/hr)', num: true, width: '140px' },
+        { label: 'Effective From', width: '145px' },
+        { label: 'History', num: true, width: '75px' },
+        { label: '', width: '80px' },
+      ], list.map((m) => `<tr>
+        <td><b>${esc(m.mechanic)}</b></td>
+        <td class="num"><input type="number" step="any" class="mr-rate" value="${esc(m.rate)}" style="width:110px;text-align:right;font-size:12px;padding:2px 5px"></td>
+        <td><input type="date" class="mr-date" value="${esc(m.effective_from || defDate)}" style="width:132px;font-size:12px;padding:2px 5px"></td>
+        <td class="num muted">${m.history_count}</td>
+        <td><button class="sm mr-save" data-mech="${esc(m.mechanic)}">Save</button></td>
+      </tr>`), { scroll: true });
+
+      qsa('.mr-save', tbl).forEach((btn) => {
+        btn.onclick = async () => {
+          const tr = btn.closest('tr');
+          const mechanic = btn.dataset.mech;
+          const rate = Number(qs('.mr-rate', tr).value);
+          const effective_from = qs('.mr-date', tr).value || defDate;
+          if (!(rate > 0)) return toast('Enter a rate greater than 0', 'err');
+          btn.disabled = true;
+          try {
+            await api('/mechanics/rates', { method: 'POST', body: { mechanic, rate, effective_from } });
+            toast(`Saved ${mechanic}: Rs ${rate}/hr from ${effective_from}`);
+            await loadRates();
+            renderList();
+            if (onDone) onDone();
+          } catch (e) {
+            toast(e.message, 'err');
+            btn.disabled = false;
+          }
+        };
+      });
+    };
+
+    searchInp.oninput = () => {
+      searchQ = searchInp.value.trim().toLowerCase();
+      renderList();
+    };
+    qs('#mr-new-add', body).onclick = async () => {
+      const mechanic = qs('#mr-new-name', body).value.trim();
+      const rate = Number(qs('#mr-new-rate', body).value);
+      const effective_from = qs('#mr-new-date', body).value || defDate;
+      if (!mechanic) return toast('Enter mechanic name', 'err');
+      if (!(rate > 0)) return toast('Enter a positive hourly rate', 'err');
+      try {
+        await api('/mechanics/rates', { method: 'POST', body: { mechanic, rate, effective_from } });
+        toast(`Saved ${mechanic}: Rs ${rate}/hr from ${effective_from}`);
+        qs('#mr-new-name', body).value = '';
+        qs('#mr-new-rate', body).value = '';
+        await loadRates();
+        renderList();
+        if (onDone) onDone();
+      } catch (e) { toast(e.message, 'err'); }
+    };
+    qs('#mr-sync', body).onclick = async () => {
+      const btn = qs('#mr-sync', body);
+      btn.disabled = true;
+      btn.textContent = 'Syncing…';
+      try {
+        const r = await api('/reports/repair-sections/sync-labour', { method: 'POST', body: { year, month } });
+        toast(r.message || 'Month labour synced');
+        if (onDone) onDone();
+      } catch (e) { toast(e.message, 'err'); }
+      finally {
+        btn.disabled = false;
+        btn.textContent = `⚡ Sync ${MONTH_NAMES[month]} ${year} Labour`;
+      }
+    };
+    qs('#mr-close', body).onclick = close;
+    renderList();
+  }, { persistent: true });
+
+  const box = qs('.modal', bg);
+  if (box) { box.style.width = 'min(780px, 95vw)'; box.style.maxWidth = 'none'; }
+}
+
+// ---- Unified Live Sheet Line Editor (Service, Battery, Tyre, Oils & Lubrication, General Items)
+async function openReportSheetEditor(year, month, sheetKey, onSaved) {
+  const TITLES = {
+    service: 'Sheet 3 · Service Cost',
+    battery: 'Sheet 4 · Battery Cost',
+    tyre: 'Sheet 5 · Tyre Work Cost',
+    oils: 'Sheet 6 · Oils & Lubrication',
+    general: 'Sheet 7 · General Items',
+  };
+  const title = TITLES[sheetKey] || sheetKey;
+  let data;
+  const fetchSheet = async () => {
+    data = await api(`/reports/sheet-lines?year=${year}&month=${month}&sheet=${encodeURIComponent(sheetKey)}${repWsQ()}`);
+  };
+  try { await fetchSheet(); } catch (e) { return toast(e.message, 'err'); }
+
+  const canEditRep = canEdit('reports') || canDo('reports.monthly_cost.edit');
+  let searchQ = '';
+  let manualRows = (data.manual_rows || []).map((r) => ({ ...r }));
+
+  const bg = modal(`${title} — ${MONTH_NAMES[month]} ${year}`, `
+    <div id="rse-root">
+      <div class="toolbar" style="margin:0 0 10px;flex-wrap:wrap;gap:8px;align-items:center">
+        <div>
+          <span style="font-weight:700;font-size:14px;color:#1e3a8a">Total: <span id="rse-total">${money(data.total || 0)}</span></span>
+          <span class="muted" id="rse-count" style="margin-left:8px;font-size:12px"></span>
+        </div>
+        <div class="spacer"></div>
+        <input type="search" id="rse-search" placeholder="Search vehicle, job, item…" style="width:230px;font-size:12px;padding:4px 8px">
+      </div>
+      <div id="rse-live-table" style="max-height:42vh;overflow-y:auto"></div>
+      <div style="margin-top:14px;padding-top:10px;border-top:2px solid var(--line,#e2e8f0)">
+        <div class="toolbar" style="margin:0 0 6px">
+          <div>
+            <b style="font-size:13px">Manual Adjustment Lines</b>
+            <span class="muted" style="font-size:11.5px;margin-left:6px">Add custom dated/rated entries to this sheet even when there are no live transactions.</span>
+          </div>
+          <div class="spacer"></div>
+          ${canEditRep ? '<button type="button" class="sm" id="rse-add-manual">+ Add Manual Line</button><button type="button" class="sm primary" id="rse-save-manual">💾 Save Manual Lines</button>' : ''}
+        </div>
+        <div id="rse-manual-table" style="max-height:24vh;overflow-y:auto"></div>
+      </div>
+      <div class="toolbar" style="margin-top:12px;border-top:1px solid var(--line,#eee);padding-top:10px">
+        <span class="muted" style="font-size:11.5px">Live row edits save immediately to PostgreSQL and refresh the 14-sheet preview &amp; Excel.</span>
+        <div class="spacer"></div>
+        <button type="button" class="sm" id="rse-close">Close</button>
+      </div>
+    </div>`, (body, close) => {
+    const totalEl = qs('#rse-total', body);
+    const countEl = qs('#rse-count', body);
+    const liveEl = qs('#rse-live-table', body);
+    const manualEl = qs('#rse-manual-table', body);
+    const searchInp = qs('#rse-search', body);
+
+    qs('#rse-close', body).onclick = close;
+    searchInp.oninput = () => { searchQ = searchInp.value.trim().toLowerCase(); renderLive(); };
+
+    const reloadAll = async () => {
+      await fetchSheet();
+      manualRows = (data.manual_rows || []).map((r) => ({ ...r }));
+      renderLive();
+      renderManual();
+      if (onSaved) onSaved();
+    };
+
+    const renderLive = () => {
+      const liveRows = (data.rows || []).filter((r) => !r.is_manual);
+      totalEl.textContent = money(data.total || 0);
+      countEl.textContent = `${liveRows.length} live row(s) · ${manualRows.length} manual adjustment(s)`;
+      const q = searchQ;
+      const filtered = liveRows.filter((r) => !q ||
+        String(r.vehicle || r.reg || r.code || '').toLowerCase().includes(q) ||
+        String(r.job_no || '').toLowerCase().includes(q) ||
+        String(r.product || r.item || r.category || r.repair_details || '').toLowerCase().includes(q)
+      );
+
+      if (!filtered.length) {
+        liveEl.innerHTML = `<p class="muted" style="padding:10px;margin:0">${liveRows.length ? 'No live rows match your search.' : 'No live transactions recorded for this sheet this month — you can add manual entries below.'}</p>`;
+        return;
+      }
+
+      if (sheetKey === 'service') {
+        liveEl.innerHTML = tableWrap([
+          { label: 'Job No', width: '95px' },
+          { label: 'Service Date', width: '132px' },
+          { label: 'Vehicle', width: '105px' },
+          { label: 'Our Labour (Rs)', num: true, width: '105px' },
+          { label: 'Filters / Oil / Parts', num: true, width: '140px' },
+          { label: 'Sundry (Rs)', num: true, width: '95px' },
+          { label: 'External (Rs)', num: true, width: '95px' },
+          { label: 'Outside Est.', num: true, width: '105px' },
+          { label: 'Total (Rs)', num: true, width: '105px' },
+        ], filtered.map((r) => `<tr>
+          <td><a href="#/services/${esc(r.id)}" style="font-weight:600">${esc(r.job_no || ('SVC-' + r.id))}</a></td>
+          <td>${canEditRep ? `<input type="date" class="rse-edit" data-id="${r.id}" data-f="service_date" value="${esc(String(r.service_date || '').slice(0, 10))}" style="width:124px;font-size:11.5px;padding:2px 4px">` : esc(String(r.service_date || '').slice(0, 10))}</td>
+          <td><b>${esc(r.vehicle || '')}</b></td>
+          <td class="num">${canEditRep ? `<input type="number" step="any" class="rse-edit" data-id="${r.id}" data-f="labour_charge" value="${esc(r.labour || 0)}" style="width:94px;text-align:right;font-size:11.5px;padding:2px 4px">` : money(r.labour || 0)}</td>
+          <td class="num muted" title="Filters ${money(r.filter || 0)} · Oil ${money(r.oil || 0)} · Other ${money(r.other || 0)}">${money(r.parts || 0)}</td>
+          <td class="num">${canEditRep ? `<input type="number" step="any" class="rse-edit" data-id="${r.id}" data-f="sundry_amount" value="${esc(r.sundry || 0)}" style="width:82px;text-align:right;font-size:11.5px;padding:2px 4px">` : money(r.sundry || 0)}</td>
+          <td class="num">${canEditRep ? `<input type="number" step="any" class="rse-edit" data-id="${r.id}" data-f="external_service_charge" value="${esc(r.external_service_charge || 0)}" style="width:84px;text-align:right;font-size:11.5px;padding:2px 4px">` : money(r.external_service_charge || 0)}</td>
+          <td class="num">${canEditRep ? `<input type="number" step="any" class="rse-edit" data-id="${r.id}" data-f="outside_estimate" value="${r.outside_estimate ? esc(r.outside_estimate) : ''}" placeholder="0" style="width:94px;text-align:right;font-size:11.5px;padding:2px 4px">` : money(r.outside_estimate || 0)}</td>
+          <td class="num"><b>${money(r.total || 0)}</b></td>
+        </tr>`), { scroll: true });
+      } else if (sheetKey === 'battery' || sheetKey === 'tyre') {
+        liveEl.innerHTML = tableWrap([
+          { label: 'Issue Date', width: '132px' },
+          { label: 'Vehicle', width: '115px' },
+          { label: 'Category / Size', cls: 'desc-col' },
+          { label: 'Site', width: '120px' },
+          { label: 'Qty', num: true, width: '85px' },
+          { label: 'Unit Price (Rs)', num: true, width: '115px' },
+          { label: 'Total (Rs)', num: true, width: '110px' },
+        ], filtered.map((r) => `<tr>
+          <td>${canEditRep ? `<input type="date" class="rse-edit" data-id="${r.id}" data-f="issue_date" value="${esc(String(r.issue_date || '').slice(0, 10))}" style="width:124px;font-size:11.5px;padding:2px 4px">` : esc(String(r.issue_date || '').slice(0, 10))}</td>
+          <td><b>${esc(r.vehicle || '')}</b></td>
+          <td class="desc-col">${esc(r.category || '')}</td>
+          <td>${esc(r.site || '—')}</td>
+          <td class="num">${canEditRep ? `<input type="number" step="any" class="rse-edit" data-id="${r.id}" data-f="qty" value="${esc(r.qty || 0)}" style="width:74px;text-align:right;font-size:11.5px;padding:2px 4px">` : num(r.qty)}</td>
+          <td class="num">${canEditRep ? `<input type="number" step="any" class="rse-edit" data-id="${r.id}" data-f="unit_price" value="${esc(r.unit_price || 0)}" style="width:102px;text-align:right;font-size:11.5px;padding:2px 4px">` : money(r.unit_price || 0)}</td>
+          <td class="num"><b>${money(r.cost || 0)}</b></td>
+        </tr>`), { scroll: true });
+      } else if (sheetKey === 'oils') {
+        liveEl.innerHTML = tableWrap([
+          { label: 'Date', width: '132px' },
+          { label: 'Vehicle', width: '110px' },
+          { label: 'Oil / Lubricant', cls: 'desc-col' },
+          { label: 'Project / Consumer', width: '140px' },
+          { label: 'Qty', num: true, width: '85px' },
+          { label: 'Unit Price (Rs)', num: true, width: '115px' },
+          { label: 'Total (Rs)', num: true, width: '110px' },
+        ], filtered.map((r) => `<tr>
+          <td>${canEditRep ? `<input type="date" class="rse-edit" data-id="${r.id}" data-f="txn_date" value="${esc(String(r.txn_date || '').slice(0, 10))}" style="width:124px;font-size:11.5px;padding:2px 4px">` : esc(String(r.txn_date || '').slice(0, 10))}</td>
+          <td><b>${esc(r.reg || r.code || '—')}</b></td>
+          <td class="desc-col">${esc(r.product || '')}</td>
+          <td>${esc(r.project || r.consumer || '—')}</td>
+          <td class="num">${canEditRep ? `<input type="number" step="any" class="rse-edit" data-id="${r.id}" data-f="qty" value="${esc(r.qty || 0)}" style="width:74px;text-align:right;font-size:11.5px;padding:2px 4px">` : num(r.qty)}</td>
+          <td class="num">${canEditRep ? `<input type="number" step="any" class="rse-edit" data-id="${r.id}" data-f="unit_price" value="${esc(r.unit_price || 0)}" style="width:102px;text-align:right;font-size:11.5px;padding:2px 4px">` : money(r.unit_price || 0)}</td>
+          <td class="num"><b>${money(r.cost || 0)}</b></td>
+        </tr>`), { scroll: true });
+      } else {
+        liveEl.innerHTML = tableWrap([
+          { label: 'Date', width: '132px' },
+          { label: 'Vehicle', width: '110px' },
+          { label: 'Item Description', cls: 'desc-col' },
+          { label: 'Ref', width: '110px' },
+          { label: 'Qty', num: true, width: '85px' },
+          { label: 'Unit Price (Rs)', num: true, width: '115px' },
+          { label: 'Total (Rs)', num: true, width: '110px' },
+        ], filtered.map((r) => `<tr>
+          <td>${canEditRep ? `<input type="date" class="rse-edit" data-id="${r.id}" data-sk="${esc(r.source_kind || 'git')}" data-f="txn_date" value="${esc(String(r.txn_date || '').slice(0, 10))}" style="width:124px;font-size:11.5px;padding:2px 4px">` : esc(String(r.txn_date || '').slice(0, 10))}</td>
+          <td><b>${esc(r.reg || r.code || '—')}</b></td>
+          <td class="desc-col">${esc(r.item || '')}</td>
+          <td>${esc(r.ref || '—')}</td>
+          <td class="num">${canEditRep ? `<input type="number" step="any" class="rse-edit" data-id="${r.id}" data-sk="${esc(r.source_kind || 'git')}" data-f="qty" value="${esc(r.qty || 0)}" style="width:74px;text-align:right;font-size:11.5px;padding:2px 4px">` : num(r.qty)}</td>
+          <td class="num">${canEditRep ? `<input type="number" step="any" class="rse-edit" data-id="${r.id}" data-sk="${esc(r.source_kind || 'git')}" data-f="unit_price" value="${esc(r.unit_price || 0)}" style="width:102px;text-align:right;font-size:11.5px;padding:2px 4px">` : money(r.unit_price || 0)}</td>
+          <td class="num"><b>${money(r.cost || 0)}</b></td>
+        </tr>`), { scroll: true });
+      }
+
+      if (canEditRep) {
+        qsa('.rse-edit', liveEl).forEach((inp) => {
+          inp.onchange = async () => {
+            const field = inp.dataset.f;
+            const val = (field.includes('date')) ? (inp.value || null) : (inp.value === '' ? null : Number(inp.value));
+            const payload = { sheet: sheetKey, id: Number(inp.dataset.id), [field]: val };
+            if (inp.dataset.sk) payload.source_kind = inp.dataset.sk;
+            inp.disabled = true;
+            try {
+              await api('/reports/sheet-line', { method: 'PATCH', body: payload });
+              toast('Row updated');
+              await reloadAll();
+            } catch (e) {
+              toast(e.message, 'err');
+              inp.disabled = false;
+            }
+          };
+        });
+      }
+    };
+
+    const renderManual = () => {
+      const isSvc = sheetKey === 'service';
+      if (!manualRows.length) {
+        manualEl.innerHTML = '<p class="muted" style="padding:6px;margin:0;font-size:12px">No manual adjustment lines. Click “+ Add Manual Line” to enter a custom value directly into this sheet.</p>';
+        return;
+      }
+      if (isSvc) {
+        manualEl.innerHTML = `<table style="border-collapse:collapse;font-size:12px;width:100%">
+          <thead><tr>
+            <th style="text-align:left;padding:4px 6px;border-bottom:2px solid var(--line,#ccc)">Date</th>
+            <th style="text-align:left;padding:4px 6px;border-bottom:2px solid var(--line,#ccc)">Vehicle</th>
+            <th style="text-align:left;padding:4px 6px;border-bottom:2px solid var(--line,#ccc)">Description</th>
+            <th style="text-align:right;padding:4px 6px;border-bottom:2px solid var(--line,#ccc)">Labour (Rs)</th>
+            <th style="text-align:right;padding:4px 6px;border-bottom:2px solid var(--line,#ccc)">Parts/Other (Rs)</th>
+            <th style="text-align:right;padding:4px 6px;border-bottom:2px solid var(--line,#ccc)">Outside Est. (Rs)</th>
+            <th style="text-align:left;padding:4px 6px;border-bottom:2px solid var(--line,#ccc)">Note</th>
+            <th></th>
+          </tr></thead>
+          <tbody>${manualRows.map((r, i) => `<tr data-mi="${i}">
+            <td style="padding:2px 4px"><input type="date" data-f="line_date" value="${esc(String(r.line_date || '').slice(0, 10))}" style="width:128px;font-size:12px"></td>
+            <td style="padding:2px 4px"><input type="text" data-f="vehicle" value="${esc(r.vehicle || '')}" style="width:105px;font-size:12px"></td>
+            <td style="padding:2px 4px"><input type="text" data-f="label" value="${esc(r.label || '')}" style="width:155px;font-size:12px"></td>
+            <td style="padding:2px 4px"><input type="number" step="any" data-f="amount1" value="${esc(r.amount1 ?? '')}" style="width:95px;text-align:right;font-size:12px"></td>
+            <td style="padding:2px 4px"><input type="number" step="any" data-f="amount2" value="${esc(r.amount2 ?? '')}" style="width:95px;text-align:right;font-size:12px"></td>
+            <td style="padding:2px 4px"><input type="number" step="any" data-f="amount3" value="${esc(r.amount3 ?? '')}" style="width:95px;text-align:right;font-size:12px"></td>
+            <td style="padding:2px 4px"><input type="text" data-f="note" value="${esc(r.note || '')}" style="width:120px;font-size:12px"></td>
+            <td style="padding:2px 4px"><button type="button" class="sm rse-mdel" data-mi="${i}">✕</button></td>
+          </tr>`).join('')}</tbody></table>`;
+      } else {
+        manualEl.innerHTML = `<table style="border-collapse:collapse;font-size:12px;width:100%">
+          <thead><tr>
+            <th style="text-align:left;padding:4px 6px;border-bottom:2px solid var(--line,#ccc)">Date</th>
+            <th style="text-align:left;padding:4px 6px;border-bottom:2px solid var(--line,#ccc)">Vehicle</th>
+            <th style="text-align:left;padding:4px 6px;border-bottom:2px solid var(--line,#ccc)">Item / Description</th>
+            <th style="text-align:left;padding:4px 6px;border-bottom:2px solid var(--line,#ccc)">Site / Project</th>
+            <th style="text-align:right;padding:4px 6px;border-bottom:2px solid var(--line,#ccc)">Qty</th>
+            <th style="text-align:right;padding:4px 6px;border-bottom:2px solid var(--line,#ccc)">Unit Price (Rs)</th>
+            <th style="text-align:right;padding:4px 6px;border-bottom:2px solid var(--line,#ccc)">Total (Rs)</th>
+            <th style="text-align:left;padding:4px 6px;border-bottom:2px solid var(--line,#ccc)">Note</th>
+            <th></th>
+          </tr></thead>
+          <tbody>${manualRows.map((r, i) => {
+            const q = Number(r.qty) || 1;
+            const up = Number(r.rate != null && r.rate !== '' ? r.rate : r.amount1) || 0;
+            return `<tr data-mi="${i}">
+              <td style="padding:2px 4px"><input type="date" data-f="line_date" value="${esc(String(r.line_date || '').slice(0, 10))}" style="width:128px;font-size:12px"></td>
+              <td style="padding:2px 4px"><input type="text" data-f="vehicle" value="${esc(r.vehicle || '')}" style="width:105px;font-size:12px"></td>
+              <td style="padding:2px 4px"><input type="text" data-f="label" value="${esc(r.label || '')}" style="width:155px;font-size:12px"></td>
+              <td style="padding:2px 4px"><input type="text" data-f="project" value="${esc(r.project || '')}" style="width:110px;font-size:12px"></td>
+              <td style="padding:2px 4px"><input type="number" step="any" data-f="qty" value="${esc(r.qty ?? 1)}" style="width:70px;text-align:right;font-size:12px"></td>
+              <td style="padding:2px 4px"><input type="number" step="any" data-f="rate" value="${esc(r.rate != null && r.rate !== '' ? r.rate : (r.amount1 ?? ''))}" style="width:100px;text-align:right;font-size:12px"></td>
+              <td class="rse-mtot" style="padding:3px 6px;text-align:right;font-weight:600;color:#1e3a8a;white-space:nowrap">${money(q * up)}</td>
+              <td style="padding:2px 4px"><input type="text" data-f="note" value="${esc(r.note || '')}" style="width:110px;font-size:12px"></td>
+              <td style="padding:2px 4px"><button type="button" class="sm rse-mdel" data-mi="${i}">✕</button></td>
+            </tr>`;
+          }).join('')}</tbody></table>`;
+      }
+      qsa('tr[data-mi] input', manualEl).forEach((inp) => {
+        inp.oninput = () => {
+          const tr = inp.closest('tr');
+          const row = manualRows[+tr.dataset.mi];
+          row[inp.dataset.f] = inp.value;
+          if (!isSvc) {
+            const q = Number(row.qty) || 1;
+            const up = Number(row.rate != null && row.rate !== '' ? row.rate : row.amount1) || 0;
+            const totCell = qs('.rse-mtot', tr);
+            if (totCell) totCell.textContent = money(q * up);
+          }
+        };
+      });
+      qsa('.rse-mdel', manualEl).forEach((b) => { b.onclick = () => { manualRows.splice(+b.dataset.mi, 1); renderManual(); }; });
+    };
+
+    if (qs('#rse-add-manual', body)) {
+      qs('#rse-add-manual', body).onclick = () => {
+        const defDate = `${year}-${String(month).padStart(2, '0')}-01`;
+        manualRows.push(sheetKey === 'service'
+          ? { line_date: defDate, vehicle: '', label: '', amount1: 0, amount2: 0, amount3: 0, note: '' }
+          : { line_date: defDate, vehicle: '', label: '', project: '', qty: 1, rate: 0, note: '' });
+        renderManual();
+      };
+    }
+    if (qs('#rse-save-manual', body)) {
+      qs('#rse-save-manual', body).onclick = async () => {
+        const btn = qs('#rse-save-manual', body);
+        btn.disabled = true;
+        try {
+          const lines = manualRows.map((r) => (sheetKey === 'service'
+            ? { line_date: r.line_date || null, vehicle: r.vehicle || null, label: r.label || null, amount1: Number(r.amount1) || 0, amount2: Number(r.amount2) || 0, amount3: Number(r.amount3) || 0, note: r.note || null }
+            : { line_date: r.line_date || null, vehicle: r.vehicle || null, label: r.label || null, project: r.project || null, qty: r.qty === '' ? 1 : Number(r.qty), rate: Number(r.rate != null && r.rate !== '' ? r.rate : r.amount1) || 0, amount1: (Number(r.qty) || 1) * (Number(r.rate != null && r.rate !== '' ? r.rate : r.amount1) || 0), note: r.note || null }));
+          await api('/reports/monthly-inputs', {
+            method: 'POST',
+            body: { year, month, sheet: data.adj_sheet, lines, workshop_id: data.workshop_id },
+          });
+          toast('Manual lines saved');
+          await reloadAll();
+        } catch (e) { toast(e.message, 'err'); }
+        finally { btn.disabled = false; }
+      };
+    }
+
+    renderLive();
+    renderManual();
+  }, { persistent: true });
+
+  const box = qs('.modal', bg);
+  if (box) { box.style.width = 'min(1220px, 96vw)'; box.style.maxWidth = 'none'; }
 }
 
 // ---- Tyre & Battery Issues — imported ledger + category price book (feeds the Monthly Cost Report)
@@ -21985,7 +22952,7 @@ routes.reports = async (c) => {
         <div class="spacer"></div>
         <div><label>Year</label><select id="mcr-year"></select></div>
         <div><label>Month</label><select id="mcr-month"></select></div>
-        ${canEdit('reports') || canDo('reports.monthly_cost.edit') ? '<button class="sm" id="mcr-edit">✎ Edit monthly inputs</button>' : ''}
+        ${canEdit('reports') || canDo('reports.monthly_cost.edit') ? '<button class="sm" id="mcr-edit">✎ Edit monthly inputs</button><button class="sm" id="mcr-mech-rates" title="Edit mechanic hourly rates & effective dates">👷 Mechanic Rates</button>' : ''}
         <button class="sm" id="mcr-ws-veh" title="Manage Fixed Workshop Vehicles (LO-9810, FL-03, 28-4314) & Date-Range Rotating Vehicles">🚗 Workshop Vehicles</button>
         <button class="sm secondary" id="mcr-reconcile" title="Reconcile Closed, Pending, Other Labour and Spares Supply with live daily work tally">⚖️ Repair Sections Reconciler</button>
         <a class="btn sm" id="mcr-rd" href="#" target="_blank">🖨 Repair Detail</a>
@@ -22161,26 +23128,35 @@ routes.reports = async (c) => {
         <div style="margin-bottom:20px">
           <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px">
             <h4 style="margin:0;font-size:14px;color:#1e3a8a">1. Our Labour Actual Work Value (${money(s.internal_labour_value)} · ${num(s.internal_labour_hours)} hrs)</h4>
+            ${(canEdit('reports') || canDo('reports.monthly_cost.edit')) ? '<button class="sm" id="dc-btn-rates" style="font-size:11px">👷 Edit Mechanic Rates</button>' : ''}
           </div>
-          ${!(d.labour && d.labour.lines && d.labour.lines.length) ? '<p class="muted" style="font-size:12px">No internal mechanics labour recorded on this date.</p>' :
-            tableWrap([
+          ${!(d.labour && d.labour.lines && d.labour.lines.length) ? '<p class="muted" style="font-size:12px">No internal mechanics labour recorded on this date.</p>' : (() => {
+            const canEditRepDc = canEdit('reports') || canDo('reports.monthly_cost.edit');
+            const canEditDwDc = canDo('dailywork.edit') || canEdit('reports');
+            return tableWrap([
               { label: 'Mechanic', width: '150px' },
               { label: 'Vehicle', width: '110px' },
               { label: 'Job No', width: '100px' },
               { label: 'Work Description', cls: 'desc-col' },
-              { label: 'Hours', num: true, width: '70px' },
-              { label: 'Rate (Rs)', num: true, width: '100px' },
-              { label: 'Amount (Rs)', num: true, width: '120px' }
+              { label: 'Hours', num: true, width: '85px' },
+              { label: 'Rate (Rs)', num: true, width: '125px' },
+              { label: 'Amount (Rs)', num: true, width: '130px' }
             ],
             d.labour.lines.map(l => `<tr>
-              <td><b>${esc(l.mechanic)}</b>${l.travel ? ' <span class="badge blue">travel</span>' : ''}</td>
+              <td><b>${esc(l.mechanic)}</b>${l.travel ? ' <span class="badge blue">travel</span>' : ''}${l.source === 'service' ? ' <span class="badge green">service</span>' : ''}</td>
               <td>${esc(l.vehicle)}</td>
               <td>${l.job_id ? `<a href="#/jobs/${l.job_id}"><b>${esc(l.job_no)}</b></a>` : esc(l.job_no)}</td>
               <td class="desc-col">${esc(l.description || '—')}</td>
-              <td class="num">${num(l.hours)}</td>
-              <td class="num">${l.rate ? money(l.rate) : '<span class="badge amber">no rate</span>'}</td>
-              <td class="num"><b>${money(l.amount)}</b></td>
-            </tr>`), { scroll: true })}
+              <td class="num">${(l.source !== 'service' && l.id && canEditDwDc)
+                ? `<input type="number" step="any" class="dc-dw-hrs" data-id="${l.id}" value="${esc(l.hours)}" style="width:68px;text-align:right;font-size:11.5px;padding:2px 4px">`
+                : num(l.hours)}</td>
+              <td class="num">${l.rate ? money(l.rate) : '<span class="badge amber">no rate</span>'}${(l.source !== 'service' && canEditRepDc && l.mechanic && l.mechanic !== '(unassigned)')
+                ? ` <button class="sm dc-rate-btn" data-mech="${esc(l.mechanic)}" title="Edit hourly rate for ${esc(l.mechanic)}" style="padding:1px 5px;font-size:10.5px">✎</button>` : ''}</td>
+              <td class="num">${(l.source === 'service' && l.id && canEditRepDc)
+                ? `<input type="number" step="any" class="dc-svc-lab" data-id="${l.id}" value="${esc(l.amount)}" style="width:105px;text-align:right;font-size:11.5px;padding:2px 4px">`
+                : `<b>${money(l.amount)}</b>`}</td>
+            </tr>`), { scroll: true });
+          })()}
         </div>
 
         <!-- 2. OUTSIDE VALUE DETAIL -->
@@ -22188,23 +23164,30 @@ routes.reports = async (c) => {
           <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px">
             <h4 style="margin:0;font-size:14px;color:#5b21b6">2. Outside Labour &amp; External Repairs (${money(s.outside_value)})</h4>
           </div>
-          ${!(d.outside && d.outside.lines && d.outside.lines.length) ? '<p class="muted" style="font-size:12px">No outside labour or repair charges on this date.</p>' :
-            tableWrap([
+          ${!(d.outside && d.outside.lines && d.outside.lines.length) ? '<p class="muted" style="font-size:12px">No outside labour or repair charges on this date.</p>' : (() => {
+            const canEditRepDc = canEdit('reports') || canDo('reports.monthly_cost.edit');
+            const canEditDwDc = canDo('dailywork.edit') || canEdit('reports');
+            return tableWrap([
               { label: 'Provider / Mechanic', width: '160px' },
               { label: 'Vehicle', width: '110px' },
               { label: 'Job No', width: '100px' },
               { label: 'Work / Charge Description', cls: 'desc-col' },
               { label: 'Source', width: '110px' },
-              { label: 'Value (Rs)', num: true, width: '120px' }
+              { label: 'Value (Rs)', num: true, width: '130px' }
             ],
             d.outside.lines.map(o => `<tr>
               <td><b>${esc(o.mechanic)}</b></td>
               <td>${esc(o.vehicle)}</td>
               <td>${o.job_id ? `<a href="#/jobs/${o.job_id}"><b>${esc(o.job_no)}</b></a>` : esc(o.job_no)}</td>
               <td class="desc-col">${esc(o.description || '—')}</td>
-              <td><span class="badge ${o.source === 'external_repair' ? 'violet' : ''}">${esc(o.source === 'external_repair' ? 'Job Part' : 'Daily Work')}</span></td>
-              <td class="num"><b>${money(o.amount)}</b></td>
-            </tr>`), { scroll: true })}
+              <td><span class="badge ${o.source === 'external_repair' ? 'violet' : (o.source === 'service' ? 'green' : '')}">${esc(o.source === 'external_repair' ? 'Job Part' : (o.source === 'service' ? 'Service' : 'Daily Work'))}</span></td>
+              <td class="num">${(o.source === 'daily_work' && o.id && canEditDwDc)
+                ? `<input type="number" step="any" class="dc-dw-out" data-id="${o.id}" value="${esc(o.amount)}" style="width:105px;text-align:right;font-size:11.5px;padding:2px 4px">`
+                : (o.source === 'service' && o.id && canEditRepDc)
+                  ? `<input type="number" step="any" class="dc-svc-out" data-id="${o.id}" value="${esc(o.amount)}" style="width:105px;text-align:right;font-size:11.5px;padding:2px 4px">`
+                  : `<b>${money(o.amount)}</b>`}</td>
+            </tr>`), { scroll: true });
+          })()}
         </div>
 
         <!-- 3. SPARES COST DETAIL -->
@@ -22262,15 +23245,82 @@ routes.reports = async (c) => {
           ])}
         </div>
 
-        <!-- 5. DEFERRED MODULES -->
-        <div style="background:#f8fafc;border:1px dashed #cbd5e1;border-radius:6px;padding:12px;margin-bottom:10px">
-          <div style="font-weight:600;font-size:12px;color:#475569;margin-bottom:4px">⏸️ Deferred Future Modules (Under Development)</div>
-          <div class="muted" style="font-size:11.5px">
-            <b>Fuel Cost:</b> Complex module scheduled for future implementation (Current: Rs 0.00)<br>
-            <b>Vehicle Rental Cost:</b> Complex module scheduled for future implementation (Current: Rs 0.00)
+        <!-- 5. MONTHLY FUEL, RENTAL & WORKSHOP VEHICLES SHORTCUTS -->
+        <div style="background:#f8fafc;border:1px dashed #cbd5e1;border-radius:6px;padding:12px;margin-bottom:10px;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px">
+          <div>
+            <div style="font-weight:600;font-size:12px;color:#334155;margin-bottom:2px">⛽ Fuel, Rental &amp; Workshop Overhead Vehicles (${esc(d.year_month)})</div>
+            <div class="muted" style="font-size:11.5px">Fuel rates, vehicle rentals, staff salaries, and workshop overhead vehicles are tracked monthly in the 14-sheet Job Cost Report.</div>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            ${(canEdit('reports') || canDo('reports.monthly_cost.edit')) ? '<button class="sm" id="dc-open-fuel">✎ Edit Monthly Fuel &amp; Rates</button>' : ''}
+            <button class="sm" id="dc-open-wsveh">🚗 Workshop Vehicles</button>
           </div>
         </div>
       `;
+
+      const dcYear = Number(String(d.year_month || '').slice(0, 4)) || new Date().getFullYear();
+      const dcMonth = Number(String(d.year_month || '').slice(5, 7)) || (new Date().getMonth() + 1);
+
+      // Wire inline Daily Cost edits
+      qsa('.dc-dw-hrs', drBody).forEach((inp) => {
+        inp.onchange = async () => {
+          const hrs = Number(inp.value);
+          if (!(hrs >= 0)) return toast('Enter valid hours', 'err');
+          inp.disabled = true;
+          try {
+            await api(`/daily-work/${inp.dataset.id}`, { method: 'PATCH', body: { hours: hrs } });
+            toast('Daily work hours updated');
+            drLoad(true);
+          } catch (e) { toast(e.message, 'err'); inp.disabled = false; }
+        };
+      });
+      qsa('.dc-svc-lab', drBody).forEach((inp) => {
+        inp.onchange = async () => {
+          const val = Number(inp.value);
+          if (!(val >= 0)) return toast('Enter valid labour amount', 'err');
+          inp.disabled = true;
+          try {
+            await api('/reports/service-outside', { method: 'POST', body: { items: [{ id: Number(inp.dataset.id), labour_charge: val }] } });
+            toast('Service labour updated');
+            drLoad(true);
+          } catch (e) { toast(e.message, 'err'); inp.disabled = false; }
+        };
+      });
+      qsa('.dc-dw-out', drBody).forEach((inp) => {
+        inp.onchange = async () => {
+          const val = inp.value === '' ? null : Number(inp.value);
+          if (val != null && val < 0) return toast('Outside cost cannot be negative', 'err');
+          inp.disabled = true;
+          try {
+            await api(`/daily-work/${inp.dataset.id}/outside-cost`, { method: 'PATCH', body: { outside_labour: val } });
+            toast('Outside labour updated');
+            drLoad(true);
+          } catch (e) { toast(e.message, 'err'); inp.disabled = false; }
+        };
+      });
+      qsa('.dc-svc-out', drBody).forEach((inp) => {
+        inp.onchange = async () => {
+          const val = inp.value === '' ? '' : Number(inp.value);
+          inp.disabled = true;
+          try {
+            await api('/reports/service-outside', { method: 'POST', body: { items: [{ id: Number(inp.dataset.id), outside: val }] } });
+            toast('Service outside estimate updated');
+            drLoad(true);
+          } catch (e) { toast(e.message, 'err'); inp.disabled = false; }
+        };
+      });
+      qsa('.dc-rate-btn', drBody).forEach((btn) => {
+        btn.onclick = () => openMechanicRatesModal(dcYear, dcMonth, () => drLoad(true), btn.dataset.mech || '');
+      });
+      if (qs('#dc-btn-rates', drBody)) {
+        qs('#dc-btn-rates', drBody).onclick = () => openMechanicRatesModal(dcYear, dcMonth, () => drLoad(true));
+      }
+      if (qs('#dc-open-fuel', drBody)) {
+        qs('#dc-open-fuel', drBody).onclick = () => openMonthlyInputs(dcYear, dcMonth, loadMcr, 'fuel');
+      }
+      if (qs('#dc-open-wsveh', drBody)) {
+        qs('#dc-open-wsveh', drBody).onclick = () => openWorkshopOverheadVehicles(dcYear, dcMonth, loadMcr);
+      }
 
       // Wire Edit Overheads button
       const openOverheadsModal = () => {
@@ -22396,7 +23446,7 @@ routes.reports = async (c) => {
     });
   };
 
-  const drLoad = async () => {
+  const drLoad = async (forceLive = false) => {
     drShowAll = false;
     const date = drDate.value;
     qs('#dr-dl', c).href = `/api/reports/daily/${drKind}/export.xlsx?date=${date}${repWsQ()}`;
@@ -22406,7 +23456,7 @@ routes.reports = async (c) => {
     if (qs('#dr-t-cost', c)) qs('#dr-t-cost', c).classList.toggle('primary', drKind === 'daily_cost');
     qs('#dr-t-tally', c).classList.toggle('primary', drKind === 'day_tally');
     drBody.innerHTML = '<div class="muted">Loading…</div>';
-    try { drRender(await api(`/reports/daily/${drKind}?date=${date}${repWsQ()}`)); }
+    try { drRender(await api(`/reports/daily/${drKind}?date=${date}${forceLive === true ? '&live=1' : ''}${repWsQ()}`)); }
     catch (e) { drBody.innerHTML = `<p class="err">${esc(e.message)}</p>`; }
     try {
       const h = await api(`/reports/daily/${drKind}/history?limit=30${repWsQ()}`);
@@ -22482,34 +23532,55 @@ routes.reports = async (c) => {
       <a class="btn primary sm" href="/api/reports/monthly-cost.xlsx?year=${y}&month=${mo}${repWsQ()}">⬇ Download 14-Sheet Bill</a>
     </div>`) : '';
 
-    const line = (label, count, total, warn) => `<tr><td>${esc(label)}</td><td class="num">${count}</td><td class="num">${money(total)}</td><td>${warn ? '<span class="badge amber">enter inputs</span>' : ''}</td></tr>`;
+    const canEditMcr = canEdit('reports') || canDo('reports.monthly_cost.edit');
+    const editBtn = (id, label, amber = false) => canEditMcr
+      ? `<button type="button" class="sm" id="${id}" style="padding:2px 8px;font-size:11px${amber ? ';background:#fef3c7;border-color:#f59e0b;color:#92400e' : ''}">${label}</button>`
+      : '';
+    const line = (label, count, total, actionHtml = '', subHtml = '') =>
+      `<tr><td>${label}${subHtml}</td><td class="num">${count}</td><td class="num">${money(total)}</td><td style="white-space:nowrap">${actionHtml}</td></tr>`;
     const rows = [
-      line('1. PROFIT OR LOSS', 'Headline', pl ? (isZero ? 0 : (pl.is_profit ? pl.saving_amount : -pl.saving_amount)) : 0),
-      `<tr><td><a href="#" data-nolink id="mcr-row-repsec" style="font-weight:600;color:inherit;text-decoration:underline" title="Click to view Repair Cost Sections Reconciler">2. Repair cost (Closed + Pending + Other Labour + Spares)</a> <button class="sm" style="padding:1px 6px;margin-left:6px;font-size:11px" data-click-target="mcr-reconcile">Reconcile ⚖️</button></td><td class="num">${(p.repair.closed_count + p.repair.pending_count)} jobs</td><td class="num">${money(p.repair.closed_total + p.repair.pending_total + p.repair.other_labour_total + p.repair.spares_supply_total)}</td><td></td></tr>`,
-      line('3. Service cost', p.service.count, p.service.total),
-      line('4. Battery cost', p.battery.count, p.battery.total),
-      line('5. Tyre work cost', p.tyre.count, p.tyre.total),
-      line('6. Oils & Lubrication', p.oils.count, p.oils.total),
-      line('7. General Items', p.general.count, p.general.total),
-      line('8. Fuel & Rental Cost', p.fuel.count, p.fuel.total, p.fuel.count === 0),
-      line('9. Salaries Cost (Staff & Mechanics)', p.salary.count + ' staff', p.salary.staff_total + p.salary.mechanic_total, p.salary.count === 0),
-      `<tr><td><a href="#" data-nolink id="mcr-row-wsveh" style="font-weight:600;color:inherit;text-decoration:underline" title="Manage Fixed & Date-Range Workshop Vehicles">10. Other Cost (Overheads)</a> <button class="sm" style="padding:1px 6px;margin-left:6px;font-size:11px" data-click-target="mcr-ws-veh">🚗 Vehicles (${p.other.vehicle_fixed_count || 0} Fixed + ${p.other.vehicle_stays_count || 0} Temp)</button>${(p.other.vehicle_total > 0) ? `<div class="muted" style="font-size:11px">Manual: ${money(p.other.manual_total || 0)} · Vehicles Fuel: ${money(p.other.vehicle_fuel_total || 0)} · Vehicles Hire: ${money(p.other.vehicle_hire_total || 0)}</div>` : ''}</td><td class="num">${p.other.count}</td><td class="num">${money(p.other.total)}</td><td>${(p.other.overlap_warnings && p.other.overlap_warnings.length) ? `<span class="badge amber" title="Also in Sheet 8: ${esc(p.other.overlap_warnings.map((w) => w.vehicle).join(', '))}">⚠ Sheet 8 overlap</span>` : (p.other.count === 0 ? '<span class="badge amber">enter inputs</span>' : '')}</td></tr>`,
+      line('1. PROFIT OR LOSS', 'Headline', pl ? (isZero ? 0 : (pl.is_profit ? pl.saving_amount : -pl.saving_amount)) : 0, editBtn('mcr-row-rates', '⚙ Rates & Uplift')),
+      `<tr><td><a href="#" data-nolink id="mcr-row-repsec" style="font-weight:600;color:inherit;text-decoration:underline" title="Click to view &amp; edit Repair Cost Sections">2. Repair cost (Closed + Pending + Other Labour + Spares)</a></td><td class="num">${(p.repair.closed_count + p.repair.pending_count)} jobs</td><td class="num">${money(p.repair.closed_total + p.repair.pending_total + p.repair.other_labour_total + p.repair.spares_supply_total)}</td><td style="white-space:nowrap"><button type="button" class="sm" style="padding:2px 8px;font-size:11px" data-click-target="mcr-reconcile">⚖️ Reconcile &amp; Edit</button></td></tr>`,
+      line(`<a href="#" data-nolink class="mcr-open-sheet" data-sh="service" style="font-weight:600;color:inherit;text-decoration:underline">3. Service cost</a>`, p.service.count, p.service.total, editBtn('mcr-row-svc', `✎ Edit (${p.service.count})`)),
+      line(`<a href="#" data-nolink class="mcr-open-sheet" data-sh="battery" style="font-weight:600;color:inherit;text-decoration:underline">4. Battery cost</a>`, p.battery.count, p.battery.total, editBtn('mcr-row-bat', `✎ Edit (${p.battery.count})`)),
+      line(`<a href="#" data-nolink class="mcr-open-sheet" data-sh="tyre" style="font-weight:600;color:inherit;text-decoration:underline">5. Tyre work cost</a>`, p.tyre.count, p.tyre.total, editBtn('mcr-row-tyre', `✎ Edit (${p.tyre.count})`)),
+      line(`<a href="#" data-nolink class="mcr-open-sheet" data-sh="oils" style="font-weight:600;color:inherit;text-decoration:underline">6. Oils &amp; Lubrication</a>`, p.oils.count, p.oils.total, editBtn('mcr-row-oils', `✎ Edit (${p.oils.count})`)),
+      line(`<a href="#" data-nolink class="mcr-open-sheet" data-sh="general" style="font-weight:600;color:inherit;text-decoration:underline">7. General Items</a>`, p.general.count, p.general.total, editBtn('mcr-row-gen', `✎ Edit (${p.general.count})`)),
+      line(`<a href="#" data-nolink class="mcr-open-mri" data-tab="fuel" style="font-weight:600;color:inherit;text-decoration:underline">8. Fuel &amp; Rental Cost</a>`, p.fuel.count, p.fuel.total, editBtn('mcr-row-fuel', p.fuel.count === 0 ? '✎ Enter Fuel & Rental' : '✎ Edit Fuel & Rental', p.fuel.count === 0)),
+      line(`<a href="#" data-nolink class="mcr-open-mri" data-tab="salary" style="font-weight:600;color:inherit;text-decoration:underline">9. Salaries Cost (Staff &amp; Mechanics)</a>`, p.salary.count + ' staff', p.salary.staff_total + p.salary.mechanic_total, editBtn('mcr-row-sal', '✎ Edit Salaries & Mechanics', p.salary.count === 0), `<div class="muted" style="font-size:11px">Staff: ${money(p.salary.staff_total || 0)} · Mechanics Labour: ${money(p.salary.mechanic_total || 0)}</div>`),
+      `<tr><td><a href="#" data-nolink id="mcr-row-wsveh" style="font-weight:600;color:inherit;text-decoration:underline" title="Manage Fixed &amp; Date-Range Workshop Vehicles">10. Other Cost (Overheads)</a>${(p.other.vehicle_total > 0 || p.other.manual_total > 0) ? `<div class="muted" style="font-size:11px">Manual: ${money(p.other.manual_total || 0)} · Vehicles Fuel: ${money(p.other.vehicle_fuel_total || 0)} · Vehicles Hire: ${money(p.other.vehicle_hire_total || 0)}</div>` : ''}</td><td class="num">${p.other.count}</td><td class="num">${money(p.other.total)}</td><td style="white-space:nowrap">${editBtn('mcr-row-other', '✎ Manual Overheads')} <button type="button" class="sm" style="padding:2px 8px;font-size:11px" data-click-target="mcr-ws-veh">🚗 Vehicles (${p.other.vehicle_fixed_count || 0}F+${p.other.vehicle_stays_count || 0}T)</button>${(p.other.overlap_warnings && p.other.overlap_warnings.length) ? ` <span class="badge amber" title="Also in Sheet 8: ${esc(p.other.overlap_warnings.map((w) => w.vehicle).join(', '))}">⚠ overlap</span>` : ''}</td></tr>`,
       line('11. Total cost (Consolidated)', 'Summary', p.total_cost ? p.total_cost.grand_total : p.grand_total),
       line('12. Material Summary (Consolidated materials)', 'Summary', p.material_summary ? p.material_summary.total_material : 0),
-      line('13. Cost Comparison (Make-or-buy pricing)', 'Summary', p.cost_comparison ? p.cost_comparison.saving : 0),
+      line('13. Cost Comparison (Make-or-buy pricing)', 'Summary', p.cost_comparison ? p.cost_comparison.saving : 0, editBtn('mcr-row-cmp', '⚙ Rates')),
       line('14. Job-wise Comparison (Job savings)', p.job_wise_comparison ? p.job_wise_comparison.total_jobs + ' jobs' : 'Summary', p.job_wise_comparison ? p.job_wise_comparison.saving : 0),
       `<tr><td><b>Grand Total Workshop Cost</b></td><td></td><td class="num"><b>${money(p.grand_total)}</b></td><td></td></tr>`
     ];
 
     mcrPrev.innerHTML = plBanner + tableWrap(
-      [{ label: 'Sheet' }, { label: 'Rows / Scope', num: true }, { label: 'Total Amount / Saving (Rs)', num: true }, { label: '' }],
+      [{ label: 'Sheet' }, { label: 'Rows / Scope', num: true }, { label: 'Total Amount / Saving (Rs)', num: true }, { label: 'Action' }],
       rows) +
-      `<p class="muted" style="font-size:12px;margin:6px 0 0">Repair, Service &amp; mechanic labour hours are pulled live from transactions. Tyre &amp; Battery come from the <a href="#/tyrebattery">Tyre &amp; Battery</a> ledger. Fuel, Overhead &amp; Staff salaries come from <b>Edit monthly inputs</b>.</p>`;
-    if (qs('#mcr-row-repsec', c)) qs('#mcr-row-repsec', c).onclick = () => openRepairSectionsReconciler(+mcrYear.value, +mcrMonth.value, loadMcr);
+      `<p class="muted" style="font-size:12px;margin:6px 0 0">Click any sheet name or <b>Edit</b> button above to inspect and edit live dates, rates, quantities, prices, mechanic overrides, or manual adjustments.</p>`;
+    if (qs('#mcr-row-repsec', c)) qs('#mcr-row-repsec', c).onclick = (ev) => { ev.preventDefault(); openRepairSectionsReconciler(+mcrYear.value, +mcrMonth.value, loadMcr); };
     if (qs('#mcr-row-wsveh', c)) qs('#mcr-row-wsveh', c).onclick = (ev) => { ev.preventDefault(); openWorkshopOverheadVehicles(+mcrYear.value, +mcrMonth.value, loadMcr); };
+    if (qs('#mcr-row-rates', c)) qs('#mcr-row-rates', c).onclick = () => openMonthlyInputs(+mcrYear.value, +mcrMonth.value, loadMcr, 'settings');
+    if (qs('#mcr-row-cmp', c)) qs('#mcr-row-cmp', c).onclick = () => openMonthlyInputs(+mcrYear.value, +mcrMonth.value, loadMcr, 'settings');
+    if (qs('#mcr-row-fuel', c)) qs('#mcr-row-fuel', c).onclick = () => openMonthlyInputs(+mcrYear.value, +mcrMonth.value, loadMcr, 'fuel');
+    if (qs('#mcr-row-sal', c)) qs('#mcr-row-sal', c).onclick = () => openMonthlyInputs(+mcrYear.value, +mcrMonth.value, loadMcr, 'salary');
+    if (qs('#mcr-row-other', c)) qs('#mcr-row-other', c).onclick = () => openMonthlyInputs(+mcrYear.value, +mcrMonth.value, loadMcr, 'other');
+    const sheetBtnMap = { '#mcr-row-svc': 'service', '#mcr-row-bat': 'battery', '#mcr-row-tyre': 'tyre', '#mcr-row-oils': 'oils', '#mcr-row-gen': 'general' };
+    for (const [sel, sh] of Object.entries(sheetBtnMap)) {
+      if (qs(sel, c)) qs(sel, c).onclick = () => openReportSheetEditor(+mcrYear.value, +mcrMonth.value, sh, loadMcr);
+    }
+    qsa('.mcr-open-sheet', mcrPrev).forEach((a) => {
+      a.onclick = (ev) => { ev.preventDefault(); openReportSheetEditor(+mcrYear.value, +mcrMonth.value, a.dataset.sh, loadMcr); };
+    });
+    qsa('.mcr-open-mri', mcrPrev).forEach((a) => {
+      a.onclick = (ev) => { ev.preventDefault(); openMonthlyInputs(+mcrYear.value, +mcrMonth.value, loadMcr, a.dataset.tab); };
+    });
   };
   mcrYear.onchange = loadMcr; mcrMonth.onchange = loadMcr;
   if (qs('#mcr-edit', c)) qs('#mcr-edit', c).onclick = () => openMonthlyInputs(+mcrYear.value, +mcrMonth.value, loadMcr);
+  if (qs('#mcr-mech-rates', c)) qs('#mcr-mech-rates', c).onclick = () => openMechanicRatesModal(+mcrYear.value, +mcrMonth.value, loadMcr);
   if (qs('#mcr-ws-veh', c)) qs('#mcr-ws-veh', c).onclick = () => openWorkshopOverheadVehicles(+mcrYear.value, +mcrMonth.value, loadMcr);
   qs('#mcr-reconcile', c).onclick = () => openRepairSectionsReconciler(+mcrYear.value, +mcrMonth.value, loadMcr);
   loadMcr();

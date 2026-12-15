@@ -215,10 +215,10 @@ const clean = (v) => (v == null ? null : (String(v).trim() || null));
 const { validate, z } = require('../middleware/validate');
 const storeIdValidation = validate({ params: z.object({ id: z.coerce.number().int().positive() }) });
 const positiveId = z.coerce.number().int().positive();
-const mrnCreateValidation = validate({ body: z.object({ req_date: z.string().optional(), asset_id: positiveId.optional(), job_id: positiveId.optional() }).passthrough() });
-const grnCreateValidation = validate({ body: z.object({ mrn_id: positiveId.optional(), mrn_line_id: positiveId.optional(), qty: z.coerce.number().positive().optional(), received_date: z.string().optional(), purchase_date: z.string().optional() }).passthrough() });
-const issueCreateValidation = validate({ body: z.object({ asset_id: positiveId.optional(), job_id: positiveId.optional() }).passthrough() });
-const mtnCreateValidation = validate({ body: z.object({ from_store_location_id: positiveId.optional(), to_store_location_id: positiveId.optional(), items: z.array(z.object({ qty: z.any().optional() }).passthrough()).optional(), lines: z.array(z.object({ qty: z.any().optional() }).passthrough()).optional() }).passthrough() });
+const mrnCreateValidation = validate({ body: z.object({ req_date: z.string().nullable().optional(), asset_id: positiveId.nullable().optional(), job_id: positiveId.nullable().optional() }).passthrough() });
+const grnCreateValidation = validate({ body: z.object({ mrn_id: positiveId.nullable().optional(), mrn_line_id: positiveId.nullable().optional(), qty: z.coerce.number().positive().nullable().optional(), received_date: z.string().nullable().optional(), purchase_date: z.string().nullable().optional() }).passthrough() });
+const issueCreateValidation = validate({ body: z.object({ asset_id: positiveId.nullable().optional(), job_id: positiveId.nullable().optional() }).passthrough() });
+const mtnCreateValidation = validate({ body: z.object({ from_store_location_id: positiveId.nullable().optional(), to_store_location_id: positiveId.nullable().optional(), items: z.array(z.object({ qty: z.any().optional() }).passthrough()).nullable().optional(), lines: z.array(z.object({ qty: z.any().optional() }).passthrough()).nullable().optional() }).passthrough() });
 
 const router = express.Router();
 
@@ -2942,7 +2942,12 @@ router.get('/evidence-photos/:photoId/raw', requireAuth, asyncHandler((req, res)
   res.setHeader('Content-Disposition', `${disp}; filename="${safeName}"`);
   res.setHeader('Content-Length', stat.size);
   res.setHeader('Cache-Control', 'private, max-age=86400');
-  fs.createReadStream(photo.absPath).pipe(res);
+  const stream = fs.createReadStream(photo.absPath);
+  stream.on('error', () => {
+    if (!res.headersSent) res.status(404).json({ error: 'Evidence photo could not be read from storage' });
+    else res.end();
+  });
+  stream.pipe(res);
 }));
 
 // ---- GRN Vouchers (Grouping Delivery Items) ------------------------------

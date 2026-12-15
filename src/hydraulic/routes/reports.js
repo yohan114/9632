@@ -176,7 +176,7 @@ async function priceAnalysis() {
               LEFT JOIN Inventory i ON ii.InventoryID = i.InventoryID)
         WHERE inv.Status = 'Finalized' AND COALESCE(inv.IsInternal, 0) = 0 AND COALESCE(inv.IsWarranty, 0) = 0
         GROUP BY substr(inv.InvoiceDate, 1, 7)
-        ORDER BY Month ASC
+        ORDER BY "Month" ASC
     `);
 
     const monthly = monthRows

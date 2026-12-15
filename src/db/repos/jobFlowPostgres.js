@@ -59,16 +59,31 @@ async function requests(user, query = {}) {
      LIMIT ?
   `, [...params, limit]);
 
+  const { isAdmin } = require('../../lib/access_rules');
+  const { hasCap } = require('../../lib/auth');
+  const adm = isAdmin(user);
+  const canCert = adm || hasCap(user, 'jobrequests.certify');
+  const canApp = adm || hasCap(user, 'jobrequests.approve');
+  const canOpen = adm || hasCap(user, 'jobs.create');
+  const canSvc = adm || hasCap(user, 'services.edit');
   return rows.map((r) => {
     const st = String(r.approval_status || 'requested').toLowerCase();
     const rowStep = st === 'certified' ? 'to_approve'
       : st === 'approved' ? (r.job_id ? 'approved' : 'to_open')
       : st === 'rejected' ? 'rejected'
       : 'to_certify';
+    const isSvc = String(r.type || '').toLowerCase() === 'service';
+    const road = [
+      { label: 'Requested', state: 'done' },
+      { label: 'Certified', state: rowStep === 'to_certify' ? 'now' : (rowStep === 'rejected' ? 'bad' : 'done') },
+      { label: 'Approved', state: rowStep === 'to_approve' ? 'now' : (['to_open', 'approved'].includes(rowStep) ? 'done' : 'todo') },
+      { label: isSvc ? 'Service' : 'Job card', state: rowStep === 'to_open' ? 'now' : (rowStep === 'approved' ? 'done' : 'todo') },
+    ];
     return {
       kind: 'jr',
       id: num(r.id),
       no: r.no || `JR-${r.id}`,
+      link: `#/jobrequests/${num(r.id)}`,
       date: r.date ? String(r.date).slice(0, 10) : null,
       type: r.type || 'repair',
       description: r.description || '',
@@ -89,6 +104,18 @@ async function requests(user, query = {}) {
       job_id: r.job_id ? num(r.job_id) : null,
       job_no: r.job_no || null,
       workshop_id: r.workshop_id ? num(r.workshop_id) : null,
+      road,
+      can: {
+        certify: canCert && rowStep === 'to_certify',
+        approve: canApp && rowStep === 'to_approve',
+        transport: false,
+        operations: false,
+        reopen: false,
+        reject: (canCert && rowStep === 'to_certify') || (canApp && rowStep === 'to_approve'),
+        review: false,
+        open_card: canOpen && rowStep === 'to_open' && !isSvc,
+        create_service: canSvc && rowStep === 'to_open' && isSvc,
+      },
     };
   });
 }
@@ -151,25 +178,46 @@ async function ongoing(user, query = {}) {
      LIMIT 300
   `, params);
 
-  const mapped = rows.map((r) => ({
-    ...r,
-    id: num(r.id),
-    asset_id: r.asset_id ? num(r.asset_id) : null,
-    workshop_id: r.workshop_id ? num(r.workshop_id) : null,
-    state: 'today',
-    idle_days: 0,
-    hold_reason: null,
-  }));
+  const { isAdmin } = require('../../lib/access_rules');
+  const { hasCap } = require('../../lib/auth');
+  const canReason = isAdmin(user) || hasCap(user, 'jobs.edit', 'dailywork.edit');
+  const nowMs = Date.now();
+  const mapped = rows.map((r) => {
+    const openMs = r.requested_at ? Date.parse(String(r.requested_at)) : NaN;
+    const daysOpen = Number.isFinite(openMs) ? Math.max(0, Math.floor((nowMs - openMs) / 86400000)) : 0;
+    return {
+      ...r,
+      id: num(r.id),
+      link: `#/jobs/${num(r.id)}`,
+      asset_id: r.asset_id ? num(r.asset_id) : null,
+      workshop_id: r.workshop_id ? num(r.workshop_id) : null,
+      state: 'today',
+      idle: 0,
+      idle_days: 0,
+      days_open: daysOpen,
+      hours: 0,
+      last_worked: null,
+      last_mechanics: '',
+      today_mechanics: '',
+      parts: { waiting: 0, lines: [] },
+      reason: null,
+      hold_reason: null,
+      needs_reason: false,
+      can: { reason: canReason },
+    };
+  });
   return {
     rows: mapped,
     counts: {
       all: mapped.length,
       not_started: 0,
       today: mapped.length,
+      idle: 0,
       amber: 0,
       red: 0,
       parts: 0,
       no_reason: 0,
+      field: 0,
     },
     reasons: flow.REASONS,
   };
@@ -179,14 +227,15 @@ async function finishing(user, query = {}) {
   const ws = await workshopDb(user);
   const s = ws.schema;
   const own = await scope.filterAsync(user, 'j.workshop_id');
-  const conds = ["(LOWER(COALESCE(j.status,'')) IN ('work_done','ready_to_close','completed') OR j.partial_closed_at IS NOT NULL)", "LOWER(COALESCE(j.status,'')) NOT IN ('closed','cancelled')"];
+  const conds = ["(LOWER(COALESCE(j.status,'')) IN ('work_done','work_complete','ready_to_close','completed') OR j.partial_closed_at IS NOT NULL)", "LOWER(COALESCE(j.status,'')) NOT IN ('closed','cancelled')"];
   const params = [];
   if (own.sql) { conds.push(own.sql); params.push(...own.params); }
   const fab = scope.fabricationClause(user, 'j');
   if (fab) conds.push(fab);
   const rows = await safeAll(ws, `
     SELECT j.id, j.job_no, j.type, j.status, j.description, j.requested_at AS open_date, j.requested_at, j.partial_closed_at,
-           j.total_cost, j.workshop_id, j.asset_id,
+           j.labour_cost, j.material_cost, j.oil_cost, j.general_cost, j.external_cost, j.other_cost, j.total_cost,
+           j.workshop_id, j.asset_id,
            a.code AS asset_code, a.registration AS asset_reg
       FROM ${s}.job_cards j
       LEFT JOIN core.assets a ON a.id = j.asset_id
@@ -195,13 +244,31 @@ async function finishing(user, query = {}) {
      LIMIT 300
   `, params);
 
-  const mapped = rows.map((r) => ({
-    ...r,
-    id: num(r.id),
-    total_cost: num(r.total_cost),
-    missing: [],
-    ready: true,
-  }));
+  const { isAdmin } = require('../../lib/access_rules');
+  const { hasCap } = require('../../lib/auth');
+  const canClose = isAdmin(user) || hasCap(user, 'jobs.close', 'jobs.edit');
+  const mapped = rows.map((r) => {
+    const labour = num(r.labour_cost);
+    const parts = num(r.material_cost);
+    const outside = num(r.external_cost);
+    const oil = num(r.oil_cost);
+    const general = num(r.general_cost);
+    const other = num(r.other_cost);
+    const total = num(r.total_cost) || Math.round((labour + parts + outside + oil + general + other) * 100) / 100;
+    return {
+      ...r,
+      id: num(r.id),
+      link: `#/jobs/${num(r.id)}`,
+      total_cost: total,
+      since: r.partial_closed_at ? String(r.partial_closed_at).slice(0, 10) : (r.requested_at ? String(r.requested_at).slice(0, 10) : null),
+      days: 0,
+      missing: { groups: [], count: 0 },
+      cost: { labour, parts, outside, oil, general, other, total },
+      can: { close: canClose },
+      over_limit: null,
+      ready: true,
+    };
+  });
   const partly_closed = mapped.filter((r) => r.partial_closed_at).length;
   const work_done = mapped.length - partly_closed;
   return {
@@ -212,11 +279,37 @@ async function finishing(user, query = {}) {
 
 async function ready(user, query = {}) {
   const fin = await finishing(user, query);
-  return { rows: fin.rows, count: fin.rows.length };
+  const totalCost = Math.round(fin.rows.reduce((s, r) => s + num(r.cost && r.cost.total), 0) * 100) / 100;
+  return { rows: fin.rows, total: totalCost, count: fin.rows.length };
 }
 
 async function blockers(user) {
-  return { rows: [], summary: { total: 0, waiting_parts: 0, waiting_approval: 0, on_hold: 0 } };
+  const ws = await workshopDb(user);
+  const s = ws.schema;
+  const [openRow, jrRow] = await Promise.all([
+    safeGet(ws, `SELECT COUNT(*)::int AS n FROM ${s}.job_cards WHERE status NOT IN ('CLOSED','REJECTED','CANCELLED')`, [], { n: 0 }),
+    safeGet(ws, `SELECT COUNT(*)::int AS n FROM ${s}.job_requests WHERE LOWER(COALESCE(approval_status,'')) IN ('requested','pending','submitted','certified')`, [], { n: 0 }),
+  ]);
+  const totalOpen = num(openRow.n);
+  return {
+    rows: [],
+    total_open: totalOpen,
+    total_blocked: 0,
+    total_ready: 0,
+    pending_job_requests: num(jrRow.n),
+    by_status: {},
+    counts: {
+      all: 0,
+      awaiting_signoff: 0,
+      missing_labour_rate: 0,
+      missing_part_price: 0,
+      no_daily_work: 0,
+      pending_grn: 0,
+      ready_to_close: 0,
+      unissued_shelf: 0,
+    },
+    summary: { total: 0, waiting_parts: 0, waiting_approval: 0, on_hold: 0 },
+  };
 }
 
 async function setReason(user, jobId, body = {}) {

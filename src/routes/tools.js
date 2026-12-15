@@ -427,9 +427,58 @@ router.get('/logs', requireCap('tools.view', 'tools.issue'), asyncHandler(async 
 }));
 
 // Issue a tool from stores (Check out)
-router.post('/logs/issue', requireCap('tools.issue', 'stores.issue', 'tools.manage'), asyncHandler((req, res) => {
+router.post('/logs/issue', requireCap('tools.issue', 'stores.issue', 'tools.manage'), asyncHandler(async (req, res) => {
   const b = req.body || {};
   require_(b, ['tool_id', 'issued_to_name']);
+  if (b2Pg.isPg()) {
+    const { workshopDb } = require('../db/runtime');
+    const authRepo = require('../db/repos/authRepo');
+    const ws = await workshopDb(req.user);
+    const s = ws.schema;
+    const toolId = toInt(b.tool_id);
+    const tool = await ws.get(`SELECT * FROM ${s}.workshop_tools WHERE id = ?`, [toolId]);
+    if (!tool) return res.status(404).json({ error: 'Tool not found' });
+    if (!tool.active || tool.status === 'scrapped') return res.status(409).json({ error: 'Cannot issue a scrapped or inactive tool' });
+    const activeIssue = await ws.get(`SELECT id, issued_to_name FROM ${s}.tool_issue_logs WHERE tool_id = ? AND return_date IS NULL`, [toolId]);
+    if (activeIssue) return res.status(409).json({ error: `Tool ${tool.tool_code} is already checked out to ${activeIssue.issued_to_name}` });
+    const year = new Date().getFullYear();
+    const last = await ws.get(`SELECT log_no FROM ${s}.tool_issue_logs WHERE log_no LIKE ? ORDER BY id DESC LIMIT 1`, [`TIL-${year}-%`]);
+    let seq = 1;
+    if (last && last.log_no) {
+      const n = parseInt(String(last.log_no).split('-').pop(), 10);
+      if (!isNaN(n)) seq = n + 1;
+    }
+    const logNo = `TIL-${year}-${String(seq).padStart(4, '0')}`;
+    const now = new Date();
+    const issueDate = clean(b.issue_date, 10) || now.toISOString().slice(0, 10);
+    const issueTime = clean(b.issue_time, 8) || now.toTimeString().slice(0, 5);
+    let jobNo = null;
+    const jobId = toInt(b.job_id);
+    if (jobId) {
+      const j = await ws.get(`SELECT job_no FROM ${s}.job_cards WHERE id = ?`, [jobId]);
+      if (j) jobNo = j.job_no;
+    }
+    const ins = await ws.run(
+      `INSERT INTO ${s}.tool_issue_logs (
+         log_no, tool_id, mechanic_id, issued_to_name, job_id, job_no,
+         issue_date, issue_time, condition_out, issued_by, issued_by_name,
+         purpose, expected_return_date, status
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'issued')`,
+      [
+        logNo, toolId, toInt(b.mechanic_id) || null, clean(b.issued_to_name, 100),
+        jobId || null, jobNo, issueDate, issueTime, clean(b.condition_out, 20) || 'good',
+        req.user.id, req.user.username, clean(b.purpose, 255) || null, clean(b.expected_return_date, 10) || null,
+      ],
+      { returning: 'id' }
+    );
+    const logId = Number(ins.lastInsertRowid);
+    await ws.run(`UPDATE ${s}.workshop_tools SET status = 'issued' WHERE id = ?`, [toolId]);
+    await authRepo.auditAsync({
+      userId: req.user.id, entity: 'tool_issue_logs', entityId: logId, action: 'issue',
+      after: { logNo, toolCode: tool.tool_code, issuedTo: b.issued_to_name },
+    }).catch(() => {});
+    return res.status(201).json(await ws.get(`SELECT * FROM ${s}.tool_issue_logs WHERE id = ?`, [logId]));
+  }
 
   const toolId = toInt(b.tool_id);
   const tool = get('SELECT * FROM workshop_tools WHERE id = ?', toolId);
@@ -482,8 +531,41 @@ router.post('/logs/issue', requireCap('tools.issue', 'stores.issue', 'tools.mana
 }));
 
 // Return a borrowed tool to stores (Check in & inspect condition)
-router.post('/logs/:id/return', requireCap('tools.issue', 'stores.issue', 'tools.manage'), reachLog, asyncHandler((req, res) => {
+router.post('/logs/:id/return', requireCap('tools.issue', 'stores.issue', 'tools.manage'), reachLog, asyncHandler(async (req, res) => {
   const id = toInt(req.params.id);
+  if (b2Pg.isPg()) {
+    const { workshopDb } = require('../db/runtime');
+    const authRepo = require('../db/repos/authRepo');
+    const ws = await workshopDb(req.user);
+    const s = ws.schema;
+    const log = await ws.get(`SELECT * FROM ${s}.tool_issue_logs WHERE id = ?`, [id]);
+    if (!log) return res.status(404).json({ error: 'Issue log entry not found' });
+    if (log.return_date) return res.status(409).json({ error: 'This tool has already been recorded as returned' });
+    const b = req.body || {};
+    const conditionIn = clean(b.condition_in || b.condition, 20) || 'good';
+    const returnNotes = clean(b.return_notes || b.notes, 255) || null;
+    const now = new Date();
+    const returnDate = clean(b.return_date, 10) || now.toISOString().slice(0, 10);
+    const returnTime = clean(b.return_time, 8) || now.toTimeString().slice(0, 5);
+    const isDamaged = conditionIn === 'damaged' || conditionIn === 'broken';
+    const logStatus = isDamaged ? 'damaged_on_return' : 'returned';
+    await ws.withTransaction(async (txDb) => {
+      await txDb.run(
+        `UPDATE ${s}.tool_issue_logs
+            SET return_date = ?, return_time = ?, condition_in = ?,
+                received_by = ?, received_by_name = ?, return_notes = ?, status = ?
+          WHERE id = ?`,
+        [returnDate, returnTime, conditionIn, req.user.id, req.user.username, returnNotes, logStatus, id]
+      );
+      const tool = await txDb.get(`SELECT * FROM ${s}.workshop_tools WHERE id = ?`, [log.tool_id]);
+      if (tool) {
+        const nextStatus = isDamaged ? 'damaged' : (tool.type === 'mechanic' ? 'in_use' : 'in_store');
+        await txDb.run(`UPDATE ${s}.workshop_tools SET status = ?, condition = ? WHERE id = ?`, [nextStatus, conditionIn, tool.id]);
+      }
+    });
+    await authRepo.auditAsync({ userId: req.user.id, entity: 'tool_issue_logs', entityId: id, action: 'return', after: { conditionIn, isDamaged } }).catch(() => {});
+    return res.json(await ws.get(`SELECT * FROM ${s}.tool_issue_logs WHERE id = ?`, [id]));
+  }
   const log = get('SELECT * FROM tool_issue_logs WHERE id = ?', id);
   if (!log) return res.status(404).json({ error: 'Issue log entry not found' });
   if (log.return_date) return res.status(409).json({ error: 'This tool has already been recorded as returned' });
@@ -597,9 +679,51 @@ router.get('/scrap-requests/:id', requireCap('tools.view', 'tools.scrap.approve'
 }));
 
 // Raise a broken/damaged tool scrap request
-router.post('/scrap-requests', requireCap('tools.damage.report', 'stores.items.edit', 'dailywork.edit'), asyncHandler((req, res) => {
+router.post('/scrap-requests', requireCap('tools.damage.report', 'stores.items.edit', 'dailywork.edit'), asyncHandler(async (req, res) => {
   const b = req.body || {};
   require_(b, ['tool_id', 'damage_reason']);
+  if (b2Pg.isPg()) {
+    const { workshopDb } = require('../db/runtime');
+    const authRepo = require('../db/repos/authRepo');
+    const ws = await workshopDb(req.user);
+    const s = ws.schema;
+    const toolId = toInt(b.tool_id);
+    const tool = await ws.get(`SELECT * FROM ${s}.workshop_tools WHERE id = ?`, [toolId]);
+    if (!tool) return res.status(404).json({ error: 'Tool not found' });
+    const year = new Date().getFullYear();
+    const last = await ws.get(`SELECT request_no FROM ${s}.tool_scrap_requests WHERE request_no LIKE ? ORDER BY id DESC LIMIT 1`, [`TSR-${year}-%`]);
+    let seq = 1;
+    if (last && last.request_no) {
+      const n = parseInt(String(last.request_no).split('-').pop(), 10);
+      if (!isNaN(n)) seq = n + 1;
+    }
+    const requestNo = `TSR-${year}-${String(seq).padStart(4, '0')}`;
+    const damageDate = clean(b.damage_date, 10) || new Date().toISOString().slice(0, 10);
+    const damageReason = clean(b.damage_reason, 255);
+    const incidentDesc = clean(b.incident_description, 500) || null;
+    const replacementReq = b.replacement_requested ? 1 : 0;
+    const ins = await ws.run(
+      `INSERT INTO ${s}.tool_scrap_requests (
+         request_no, tool_id, tool_code, tool_name, type, mechanic_id, mechanic_name,
+         damage_date, damage_reason, incident_description,
+         reported_by, reported_by_name, status, replacement_requested
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_approval', ?)`,
+      [
+        requestNo, toolId, tool.tool_code, tool.name, tool.type || 'common',
+        tool.mechanic_id || null, tool.mechanic_name || null,
+        damageDate, damageReason, incidentDesc,
+        req.user.id, req.user.username, replacementReq,
+      ],
+      { returning: 'id' }
+    );
+    const srId = Number(ins.lastInsertRowid);
+    await ws.run(`UPDATE ${s}.workshop_tools SET status = 'pending_scrap', condition = 'damaged' WHERE id = ?`, [toolId]);
+    await authRepo.auditAsync({
+      userId: req.user.id, entity: 'tool_scrap_requests', entityId: srId, action: 'report_damage',
+      after: { requestNo, toolCode: tool.tool_code, damageReason },
+    }).catch(() => {});
+    return res.status(201).json(await ws.get(`SELECT * FROM ${s}.tool_scrap_requests WHERE id = ?`, [srId]));
+  }
 
   const toolId = toInt(b.tool_id);
   const tool = get('SELECT * FROM workshop_tools WHERE id = ?', toolId);
@@ -641,8 +765,71 @@ router.post('/scrap-requests', requireCap('tools.damage.report', 'stores.items.e
 }));
 
 // Engineer / Assistant Engineer Approval to remove tool to Scrap
-router.post('/scrap-requests/:id/approve', requireCap('tools.scrap.approve'), reachScrap, asyncHandler((req, res) => {
+router.post('/scrap-requests/:id/approve', requireCap('tools.scrap.approve'), reachScrap, asyncHandler(async (req, res) => {
   const id = toInt(req.params.id);
+  if (b2Pg.isPg()) {
+    const { workshopDb } = require('../db/runtime');
+    const authRepo = require('../db/repos/authRepo');
+    const ws = await workshopDb(req.user);
+    const s = ws.schema;
+    const sr = await ws.get(`SELECT * FROM ${s}.tool_scrap_requests WHERE id = ?`, [id]);
+    if (!sr) return res.status(404).json({ error: 'Scrap request not found' });
+    if (sr.status === 'approved') return res.status(409).json({ error: 'This scrap request has already been approved' });
+    const b = req.body || {};
+    const decision = clean(b.decision) === 'send_for_repair' ? 'send_for_repair' : 'approved';
+    const remarks = clean(b.remarks, 255) || (decision === 'send_for_repair' ? 'Assigned for workshop repair' : 'Approved for scrap disposal');
+    const scrapBin = clean(b.scrap_bin_ref, 80) || 'Workshop Metal Scrap Bin';
+    const signature = clean(b.signature, 50000) || null;
+    const engineerName = req.user.fullName || req.user.full_name || req.user.username;
+    const userRoles = req.user.roles || [];
+    let roleTitle = 'Mechanical Engineer';
+    if (userRoles.includes('assistant_engineer')) roleTitle = 'Assistant Engineer';
+    else if (userRoles.includes('engineer')) roleTitle = 'Mechanical Engineer';
+    else if (userRoles.includes('operational_manager')) roleTitle = 'Operational Manager';
+    else if (userRoles.includes('manager')) roleTitle = 'Workshop Manager';
+    else if (userRoles.includes('admin')) roleTitle = 'Chief Engineer / Administrator';
+    const nowIso = new Date().toISOString();
+    const todayStr = nowIso.slice(0, 10);
+    await ws.withTransaction(async (txDb) => {
+      if (decision === 'send_for_repair') {
+        await txDb.run(
+          `UPDATE ${s}.tool_scrap_requests
+              SET status = 'under_repair', engineer_id = ?, engineer_name = ?, engineer_role = ?,
+                  engineer_decision = 'send_for_repair', engineer_remarks = ?, engineer_signature = ?, decided_at = ?
+            WHERE id = ?`,
+          [req.user.id, engineerName, roleTitle, remarks, signature, nowIso, id]
+        );
+        await txDb.run(
+          `UPDATE ${s}.workshop_tools
+              SET status = 'damaged', condition = 'damaged',
+                  notes = COALESCE(notes || ' · ', '') || 'Sent for repair via ' || ? || ' on ' || ?
+            WHERE id = ?`,
+          [sr.request_no, todayStr, sr.tool_id]
+        );
+      } else {
+        await txDb.run(
+          `UPDATE ${s}.tool_scrap_requests
+              SET status = 'approved', engineer_id = ?, engineer_name = ?, engineer_role = ?,
+                  engineer_decision = 'approved', engineer_remarks = ?, engineer_signature = ?,
+                  decided_at = ?, scrap_date = ?, scrap_bin_ref = ?
+            WHERE id = ?`,
+          [req.user.id, engineerName, roleTitle, remarks, signature, nowIso, todayStr, scrapBin, id]
+        );
+        await txDb.run(
+          `UPDATE ${s}.workshop_tools
+              SET status = 'scrapped', condition = 'scrapped', active = FALSE,
+                  notes = COALESCE(notes || ' · ', '') || 'Scrapped via ' || ? || ' on ' || ?
+            WHERE id = ?`,
+          [sr.request_no, todayStr, sr.tool_id]
+        );
+      }
+    });
+    await authRepo.auditAsync({
+      userId: req.user.id, entity: 'tool_scrap_requests', entityId: id, action: 'approve_scrap',
+      after: { requestNo: sr.request_no, roleTitle, remarks },
+    }).catch(() => {});
+    return res.json(await ws.get(`SELECT * FROM ${s}.tool_scrap_requests WHERE id = ?`, [id]));
+  }
   const sr = get('SELECT * FROM tool_scrap_requests WHERE id = ?', id);
   if (!sr) return res.status(404).json({ error: 'Scrap request not found' });
   if (sr.status === 'approved') return res.status(409).json({ error: 'This scrap request has already been approved' });
@@ -725,8 +912,39 @@ router.post('/scrap-requests/:id/approve', requireCap('tools.scrap.approve'), re
 }));
 
 // Engineer / Assistant Engineer Rejection or Send for Repair
-router.post('/scrap-requests/:id/reject', requireCap('tools.scrap.approve'), reachScrap, asyncHandler((req, res) => {
+router.post('/scrap-requests/:id/reject', requireCap('tools.scrap.approve'), reachScrap, asyncHandler(async (req, res) => {
   const id = toInt(req.params.id);
+  if (b2Pg.isPg()) {
+    const { workshopDb } = require('../db/runtime');
+    const authRepo = require('../db/repos/authRepo');
+    const ws = await workshopDb(req.user);
+    const s = ws.schema;
+    const sr = await ws.get(`SELECT * FROM ${s}.tool_scrap_requests WHERE id = ?`, [id]);
+    if (!sr) return res.status(404).json({ error: 'Scrap request not found' });
+    const b = req.body || {};
+    const decision = b.decision === 'repair' ? 'repair' : 'rejected';
+    const remarks = clean(b.remarks || b.note, 255) || (decision === 'repair' ? 'Returned for workshop local repair' : 'Scrap request rejected by engineer');
+    const userRoles = req.user.roles || [];
+    const roleTitle = userRoles.includes('assistant_engineer') ? 'Assistant Engineer' : 'Mechanical Engineer';
+    const nowIso = new Date().toISOString();
+    await ws.withTransaction(async (txDb) => {
+      await txDb.run(
+        `UPDATE ${s}.tool_scrap_requests
+            SET status = ?, engineer_id = ?, engineer_name = ?, engineer_role = ?,
+                engineer_decision = ?, engineer_remarks = ?, decided_at = ?
+          WHERE id = ?`,
+        [decision === 'repair' ? 'under_repair' : 'rejected', req.user.id, req.user.username, roleTitle, decision, remarks, nowIso, id]
+      );
+      const nextStatus = decision === 'repair' ? 'under_repair' : (sr.type === 'mechanic' ? 'in_use' : 'in_store');
+      const nextCondition = decision === 'repair' ? 'damaged' : 'fair';
+      await txDb.run(`UPDATE ${s}.workshop_tools SET status = ?, condition = ? WHERE id = ?`, [nextStatus, nextCondition, sr.tool_id]);
+    });
+    await authRepo.auditAsync({
+      userId: req.user.id, entity: 'tool_scrap_requests', entityId: id, action: 'reject_scrap',
+      after: { decision, remarks },
+    }).catch(() => {});
+    return res.json(await ws.get(`SELECT * FROM ${s}.tool_scrap_requests WHERE id = ?`, [id]));
+  }
   const sr = get('SELECT * FROM tool_scrap_requests WHERE id = ?', id);
   if (!sr) return res.status(404).json({ error: 'Scrap request not found' });
 

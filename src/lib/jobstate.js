@@ -377,12 +377,22 @@ async function duplicateOpenJobsAsync(repo, { workshopId = null } = {}) {
       WHERE j.asset_id IS NOT NULL AND ${openSql('j')}
       GROUP BY j.asset_id, a.code, a.registration, a.ec_code HAVING COUNT(*) > 1
       ORDER BY open_count DESC, a.code`);
+  if (!rows.length) return [];
+  const assetIds = rows.map((r) => Number(r.asset_id));
+  const marks = assetIds.map(() => '?').join(',');
+  const allJobs = await repo.all(`SELECT j.id, j.asset_id, j.job_no, j.status, j.type, j.description, j.requested_at,
+        j.total_cost, ${age} AS age_days
+      FROM job_cards j WHERE j.asset_id IN (${marks}) AND ${openSql('j')} ${inWs.sql}
+      ORDER BY j.requested_at, j.id`, ...assetIds, ...inWs.params);
+  const byAsset = new Map();
+  for (const j of allJobs) {
+    const aid = Number(j.asset_id);
+    if (!byAsset.has(aid)) byAsset.set(aid, []);
+    byAsset.get(aid).push(j);
+  }
   for (const r of rows) {
     r.open_count = Number(r.open_count);
-    r.jobs = await repo.all(`SELECT j.id, j.job_no, j.status, j.type, j.description, j.requested_at,
-          j.total_cost, ${age} AS age_days
-        FROM job_cards j WHERE j.asset_id = ? AND ${openSql('j')} ${inWs.sql}
-        ORDER BY j.requested_at, j.id`, r.asset_id, ...inWs.params);
+    r.jobs = byAsset.get(Number(r.asset_id)) || [];
   }
   return workshopId != null ? rows.filter((r) => r.jobs.length) : rows;
 }

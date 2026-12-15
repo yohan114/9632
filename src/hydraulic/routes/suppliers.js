@@ -37,7 +37,7 @@ router.post('/api/suppliers', adminOnly, async (req, res) => {
     if (!String(b.name || '').trim()) return res.status(400).json({ error: 'Supplier name is required' });
     const info = await connection.execute(
       `INSERT INTO Suppliers (Name, ContactPerson, Phone, Email, Address, Notes, Active, CreatedAt, UpdatedAt)
-       VALUES (${sql.q(b.name)}, ${sql.q(b.contactPerson)}, ${sql.q(b.phone)}, ${sql.q(b.email)}, ${sql.q(b.address)}, ${sql.q(b.notes)}, 1, Now(), Now())`
+       VALUES (${sql.q(b.name)}, ${sql.q(b.contactPerson)}, ${sql.q(b.phone)}, ${sql.q(b.email)}, ${sql.q(b.address)}, ${sql.q(b.notes)}, TRUE, Now(), Now())`
     );
     res.json({ success: true, supplierId: info.lastInsertRowid });
   } catch (err) {
@@ -53,7 +53,7 @@ router.put('/api/suppliers/:id', adminOnly, async (req, res) => {
     await connection.execute(
       `UPDATE Suppliers SET Name = ${sql.q(b.name)}, ContactPerson = ${sql.q(b.contactPerson)},
         Phone = ${sql.q(b.phone)}, Email = ${sql.q(b.email)}, Address = ${sql.q(b.address)},
-        Notes = ${sql.q(b.notes)}, Active = ${b.active === false ? 0 : 1}, UpdatedAt = Now()
+        Notes = ${sql.q(b.notes)}, Active = ${b.active === false ? 'FALSE' : 'TRUE'}, UpdatedAt = Now()
        WHERE SupplierID = ${id}`
     );
     res.json({ success: true });

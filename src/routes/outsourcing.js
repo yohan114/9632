@@ -692,7 +692,12 @@ router.get('/requests/:id/pdf', requireCap('outsourcing.view'), asyncHandler(asy
     const safeFilename = `${(r.ref_no || `REQ-${r.id}`).replace(/[^a-zA-Z0-9_-]/g, '_')}.pdf`;
     res.setHeader('Content-Type', 'application/pdf');
     res.setHeader('Content-Disposition', `attachment; filename="${safeFilename}"`);
-    return fs.createReadStream(doc.file_path).pipe(res);
+    const stream = fs.createReadStream(doc.file_path);
+    stream.on('error', () => {
+      if (!res.headersSent) res.status(404).json({ error: 'Unable to read document from storage' });
+      else res.end();
+    });
+    return stream.pipe(res);
   }
 
   // Otherwise generate live

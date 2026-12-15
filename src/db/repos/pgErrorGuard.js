@@ -6,6 +6,7 @@
 //   42803 grouping_error, 42804 datatype_mismatch, 42883 undefined_function,
 //   42P01 undefined_table, 42P02 undefined_parameter, 22P02 invalid_text_representation
 const PG_SQL_ERROR_CODES = new Set([
+  '08P01',
   '42601',
   '42702',
   '42703',
@@ -17,7 +18,7 @@ const PG_SQL_ERROR_CODES = new Set([
   '22P02',
 ]);
 
-const PG_SQL_ERROR_MSG_RE = /column .* does not exist|relation .* does not exist|column reference .* is ambiguous|operator does not exist|function .* does not exist|syntax error at or near|must appear in the GROUP BY clause/i;
+const PG_SQL_ERROR_MSG_RE = /column .* does not exist|relation .* does not exist|column reference .* is ambiguous|operator does not exist|function .* does not exist|syntax error at or near|must appear in the GROUP BY clause|bind message supplies/i;
 
 function isPgSqlError(err) {
   if (!err) return false;

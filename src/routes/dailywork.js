@@ -22,6 +22,7 @@ const scope = require('../lib/scope');
 const { isAdmin } = require('../lib/access_rules');
 const adminInterchange = require('../lib/admin_interchange');
 const siteAttribution = require('../lib/site_attribution');
+const operationsRepo = require('../db/repos/operationsRepo');
 
 // Daily work on a card follows the same rule as the job card's own Daily Work section
 // (jobstate.checkAdd 'daily_work'): a CLOSED card needs "Change items on a CLOSED job card".
@@ -416,7 +417,26 @@ function requireKpiAccess(req, res, next) {
 router.get('/mechanics-kpi', requireKpiAccess, asyncHandler(async (req, res) => {
   const operationsRepo = require('../db/repos/operationsRepo');
   if (operationsRepo.isPg()) {
-    return res.json(await operationsRepo.mechanicsKpi(req));
+    const out = await operationsRepo.mechanicsKpi(req);
+    if (req.query.format === 'xlsx') {
+      const scorecardCols = [
+        { header: 'Mechanic', key: 'mechanic', width: 24 },
+        { header: 'Workshop', key: 'workshop_name', width: 18 },
+        { header: 'Hourly Rate (Rs/hr)', key: 'hourly_rate', width: 18 },
+        { header: 'Regular Hrs', key: 'regular_hours', width: 14 },
+        { header: 'Travel Hrs', key: 'travel_hours', width: 13 },
+        { header: 'Total Working Hrs', key: 'total_hours', width: 18 },
+        { header: 'Internal Wage Cost (Rs)', key: 'internal_cost', width: 22 },
+        { header: 'Outside Cost Value (Rs)', key: 'outside_cost', width: 22 },
+        { header: 'Net Savings (Rs)', key: 'net_savings', width: 20 },
+        { header: 'ROI Multiplier (x)', key: 'roi_ratio', width: 16 },
+      ];
+      const periodSlug = out.month || `${out.from}_to_${out.to}`;
+      return sendXlsx(res, `mechanics-kpi-${periodSlug}.xlsx`, [
+        { name: 'Mechanics KPI Scorecard', columns: scorecardCols, rows: out.mechanics || [] },
+      ]);
+    }
+    return res.json(out);
   }
   rateCache.clear();
   const own = scope.filter(req.user, 'j.workshop_id');
@@ -1011,8 +1031,13 @@ router.get('/mechanics-kpi/detail', requireKpiAccess, asyncHandler(async (req, r
 }));
 
 // Fast inline update for outside_labour on a single daily work line from Mechanics KPI view
-router.patch('/:id/outside-cost', requireCap('dailywork.edit'), asyncHandler((req, res) => {
+router.patch('/:id/outside-cost', requireCap('dailywork.edit'), asyncHandler(async (req, res) => {
   const id = toInt(req.params.id);
+  if (operationsRepo.isPg()) {
+    const out = await operationsRepo.updateDailyWorkOutsideCost(req.user, id, req.body?.outside_labour);
+    if (!out) return res.status(404).json({ error: 'Daily work entry not found' });
+    return res.json(out);
+  }
   const w = get('SELECT * FROM job_daily_work WHERE id = ?', id);
   if (!w) return res.status(404).json({ error: 'Daily work entry not found' });
   assertDailyWorkAllowed(w.job_id, req.user, [w.work_date]);
@@ -1232,7 +1257,11 @@ router.get('/', requireCap('dailywork.view'), asyncHandler(async (req, res) => {
 
 // Log a new daily-work entry from the Daily Work section (one at a time, day by day).
 // Attaches to the vehicle's open/nearest job; each named mechanic is charged full hours.
-router.post('/', requireCap('dailywork.add'), asyncHandler((req, res) => {
+router.post('/', requireCap('dailywork.add'), asyncHandler(async (req, res) => {
+  if (operationsRepo.isPg()) {
+    const row = await operationsRepo.createDailyWork(req.user, req.body || {});
+    return res.status(201).json(row);
+  }
   const b = req.body;
   const date = String(b.work_date || '').slice(0, 10);
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return res.status(400).json({ error: 'A valid work date (YYYY-MM-DD) is required' });
@@ -1331,7 +1360,11 @@ router.post('/', requireCap('dailywork.add'), asyncHandler((req, res) => {
 }));
 
 // Rapid multi-row timesheet logging endpoint
-router.post('/bulk-log', requireCap('dailywork.bulk_log', 'dailywork.edit'), asyncHandler((req, res) => {
+router.post('/bulk-log', requireCap('dailywork.bulk_log', 'dailywork.edit'), asyncHandler(async (req, res) => {
+  if (operationsRepo.isPg()) {
+    const out = await operationsRepo.bulkLogDailyWork(req.user, req.body || {});
+    return res.status(201).json(out);
+  }
   const b = req.body || {};
   const date = String(b.date || '').slice(0, 10);
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return res.status(400).json({ error: 'Valid date (YYYY-MM-DD) required' });
@@ -1435,8 +1468,13 @@ router.post('/bulk-log', requireCap('dailywork.bulk_log', 'dailywork.edit'), asy
 
 // Edit a daily-work line (hours, and optionally the mechanic string).
 // System Admin may also reassign `job_id` directly here.
-router.patch('/:id', requireCap('dailywork.edit'), asyncHandler((req, res) => {
+router.patch('/:id', requireCap('dailywork.edit'), asyncHandler(async (req, res) => {
   const id = toInt(req.params.id);
+  if (operationsRepo.isPg()) {
+    const out = await operationsRepo.updateDailyWork(req.user, id, req.body || {});
+    if (!out) return res.status(404).json({ error: 'Entry not found' });
+    return res.json(out);
+  }
   const w = get('SELECT * FROM job_daily_work WHERE id = ?', id);
   if (!w) return res.status(404).json({ error: 'Entry not found' });
 
@@ -1544,8 +1582,13 @@ router.patch('/:id', requireCap('dailywork.edit'), asyncHandler((req, res) => {
 
 // Remove a daily-work line (mis-keyed entry / duplicate). The job total and that month's labour
 // are re-costed straight away, and the deletion is audited with the full line it removed.
-router.delete('/:id', requireCap('dailywork.delete', 'dailywork.edit'), asyncHandler((req, res) => {
+router.delete('/:id', requireCap('dailywork.delete', 'dailywork.edit'), asyncHandler(async (req, res) => {
   const id = toInt(req.params.id);
+  if (operationsRepo.isPg()) {
+    const out = await operationsRepo.deleteDailyWork(req.user, id);
+    if (!out) return res.status(404).json({ error: 'Entry not found' });
+    return res.json(out);
+  }
   const w = get('SELECT * FROM job_daily_work WHERE id = ?', id);
   if (!w) return res.status(404).json({ error: 'Entry not found' });
   assertDailyWorkAllowed(w.job_id, req.user, [w.work_date]);
@@ -1561,7 +1604,11 @@ router.delete('/:id', requireCap('dailywork.delete', 'dailywork.edit'), asyncHan
 }));
 
 // Batch update working hours for multiple daily work entries at once.
-router.post('/batch-update', requireCap('dailywork.edit'), asyncHandler((req, res) => {
+router.post('/batch-update', requireCap('dailywork.edit'), asyncHandler(async (req, res) => {
+  if (operationsRepo.isPg()) {
+    const out = await operationsRepo.batchUpdateDailyWork(req.user, req.body?.updates);
+    return res.json(out);
+  }
   const updates = req.body.updates;
   if (!Array.isArray(updates) || !updates.length) {
     return res.status(400).json({ error: 'Provide an array of updates: [{ id, hours?, outside_labour? }]' });

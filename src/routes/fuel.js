@@ -23,7 +23,7 @@ const transportRequests = legacy(() => require('../lib/fuel/transport_requests')
 const tankTransfers = legacy(() => require('../lib/fuel/tank_transfers'));
 const chainPipeline = require('../lib/chain_pipeline');
 const { validate, z } = require('../middleware/validate');
-const transferCreateValidation = validate({ body: z.object({ sourceTankId: z.string().trim().min(1).optional(), fromTankId: z.string().trim().min(1).optional(), destTankId: z.string().trim().min(1).optional(), toTankId: z.string().trim().min(1).optional(), targetTankId: z.string().trim().min(1).optional(), requestedLitres: z.coerce.number().positive().optional(), litres: z.coerce.number().positive().optional(), requestedDate: z.string().date().optional() }).passthrough() });
+const transferCreateValidation = validate({ body: z.object({ sourceTankId: z.string().trim().min(1).nullable().optional(), fromTankId: z.string().trim().min(1).nullable().optional(), destTankId: z.string().trim().min(1).nullable().optional(), toTankId: z.string().trim().min(1).nullable().optional(), targetTankId: z.string().trim().min(1).nullable().optional(), requestedLitres: z.coerce.number().positive().nullable().optional(), litres: z.coerce.number().positive().nullable().optional(), requestedDate: z.string().date().nullable().optional() }).passthrough() });
 const fuelScope = clientName === 'sqlite' ? require('../lib/fuel/scope') : fuelRepo;
 const ceypetcoSync = legacy(() => require('../lib/fuel/ceypetco_sync'));
 const fuelReprice = legacy(() => require('../lib/fuel/reprice'));

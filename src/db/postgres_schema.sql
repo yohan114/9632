@@ -16693,3 +16693,31 @@ DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_Suppl
 DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_UserRoles_RoleID_Roles_RoleID') THEN ALTER TABLE "hydraulic"."UserRoles" ADD CONSTRAINT "fk_UserRoles_RoleID_Roles_RoleID" FOREIGN KEY ("RoleID") REFERENCES "hydraulic"."Roles" ("RoleID") ON DELETE CASCADE; END IF; END $$;
 DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_UserRoles_UserID_Users_UserID') THEN ALTER TABLE "hydraulic"."UserRoles" ADD CONSTRAINT "fk_UserRoles_UserID_Users_UserID" FOREIGN KEY ("UserID") REFERENCES "hydraulic"."Users" ("UserID") ON DELETE CASCADE; END IF; END $$;
 DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_UserScopes_UserID_Users_UserID') THEN ALTER TABLE "hydraulic"."UserScopes" ADD CONSTRAINT "fk_UserScopes_UserID_Users_UserID" FOREIGN KEY ("UserID") REFERENCES "hydraulic"."Users" ("UserID") ON DELETE CASCADE; END IF; END $$;
+
+-- Additive columns introduced by migrations 085-093 for clean-room parity
+ALTER TABLE "core"."outsourcing_requests" ADD COLUMN IF NOT EXISTS "project_id" BIGINT;
+ALTER TABLE "core"."outsourcing_requests" ADD COLUMN IF NOT EXISTS "project_id_source" TEXT;
+ALTER TABLE "cw"."outsourcing_requests" ADD COLUMN IF NOT EXISTS "project_id" BIGINT;
+ALTER TABLE "cw"."outsourcing_requests" ADD COLUMN IF NOT EXISTS "project_id_source" TEXT;
+ALTER TABLE "mtr"."outsourcing_requests" ADD COLUMN IF NOT EXISTS "project_id" BIGINT;
+ALTER TABLE "mtr"."outsourcing_requests" ADD COLUMN IF NOT EXISTS "project_id_source" TEXT;
+ALTER TABLE "cw"."fleet_rental_rates" ADD COLUMN IF NOT EXISTS "hr_dry_cents" BIGINT;
+ALTER TABLE "cw"."fleet_rental_rates" ADD COLUMN IF NOT EXISTS "hr_wet_cents" BIGINT;
+ALTER TABLE "cw"."fleet_rental_rates" ADD COLUMN IF NOT EXISTS "hr_fw_cents" BIGINT;
+ALTER TABLE "cw"."fleet_rental_rates" ADD COLUMN IF NOT EXISTS "dy_dry_cents" BIGINT;
+ALTER TABLE "cw"."fleet_rental_rates" ADD COLUMN IF NOT EXISTS "dy_wet_cents" BIGINT;
+ALTER TABLE "cw"."fleet_rental_rates" ADD COLUMN IF NOT EXISTS "dy_fw_cents" BIGINT;
+ALTER TABLE "cw"."fleet_rental_rates" ADD COLUMN IF NOT EXISTS "km_dry_cents" BIGINT;
+ALTER TABLE "cw"."fleet_rental_rates" ADD COLUMN IF NOT EXISTS "km_wet_cents" BIGINT;
+ALTER TABLE "cw"."fleet_rental_rates" ADD COLUMN IF NOT EXISTS "km_fw_cents" BIGINT;
+ALTER TABLE "mtr"."fleet_rental_rates" ADD COLUMN IF NOT EXISTS "hr_dry_cents" BIGINT;
+ALTER TABLE "mtr"."fleet_rental_rates" ADD COLUMN IF NOT EXISTS "hr_wet_cents" BIGINT;
+ALTER TABLE "mtr"."fleet_rental_rates" ADD COLUMN IF NOT EXISTS "hr_fw_cents" BIGINT;
+ALTER TABLE "mtr"."fleet_rental_rates" ADD COLUMN IF NOT EXISTS "dy_dry_cents" BIGINT;
+ALTER TABLE "mtr"."fleet_rental_rates" ADD COLUMN IF NOT EXISTS "dy_wet_cents" BIGINT;
+ALTER TABLE "mtr"."fleet_rental_rates" ADD COLUMN IF NOT EXISTS "dy_fw_cents" BIGINT;
+ALTER TABLE "mtr"."fleet_rental_rates" ADD COLUMN IF NOT EXISTS "km_dry_cents" BIGINT;
+ALTER TABLE "mtr"."fleet_rental_rates" ADD COLUMN IF NOT EXISTS "km_wet_cents" BIGINT;
+ALTER TABLE "mtr"."fleet_rental_rates" ADD COLUMN IF NOT EXISTS "km_fw_cents" BIGINT;
+ALTER TABLE "hydraulic"."Invoices" ADD COLUMN IF NOT EXISTS "W1ProjectID" BIGINT;
+ALTER TABLE "hydraulic"."Invoices" ADD COLUMN IF NOT EXISTS "W1ProjectSource" TEXT;

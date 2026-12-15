@@ -59,12 +59,12 @@ function medianOf(nums) {
  * @param {object} query
  * @param {object} opts - { ws: number|null }
  */
-function buildRequestDelayReport(query = {}, opts = {}) {
+function buildRequestDelayReport(query = {}, opts = {}, pgSnap = null) {
   const ws = opts.ws || null;
   const today = new Date().toISOString().slice(0, 10);
 
   // 1. Pre-index all positive GRN receipts by mrn_line_id and fallback (mrn_id + description)
-  const grnRows = all(`
+  const grnRows = pgSnap ? (pgSnap.grnRows || []) : all(`
     SELECT g.id,
            g.grn_no,
            g.mrn_id,
@@ -109,7 +109,7 @@ function buildRequestDelayReport(query = {}, opts = {}) {
     params.push(Number(ws));
   }
 
-  const rawLines = all(`
+  const rawLines = pgSnap ? (pgSnap.rawLines || []) : all(`
     SELECT ml.id AS line_id,
            ml.mrn_id,
            m.mrn_no,

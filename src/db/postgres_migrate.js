@@ -92,7 +92,7 @@ async function seedWorkshopCatalogue(tx) {
 
 async function migratePostgres(adapter = createAdapter()) {
   if (adapter.client !== 'postgres') throw new Error('PostgreSQL migration requires DB_CLIENT=postgres');
-  const baseline = fs.readFileSync(path.join(__dirname, 'postgres_schema.sql'), 'utf8');
+  const baseline = fs.readFileSync(path.join(__dirname, 'postgres_schema.sql'), 'utf8').replace(/\r\n/g, '\n');
   const version = `phase3b1-${crypto.createHash('sha256').update(baseline).digest('hex').slice(0, 16)}`;
   const statements = splitSql(baseline);
   await adapter.withTransaction(async (tx) => {
@@ -150,8 +150,8 @@ async function migratePostgres(adapter = createAdapter()) {
       for (const schema of ['cw', 'mtr']) {
         // Existing document lines keep their catalogue IDs. Balances are read from each
         // workshop's own movements; the legacy catalogue balance is shared history.
-        await tx.query(`CREATE TABLE ${schema}.store_items (LIKE core.store_items INCLUDING ALL)`);
-        await tx.query(`ALTER TABLE ${schema}.mtn ADD COLUMN raised_by_user BIGINT`);
+        await tx.query(`CREATE TABLE IF NOT EXISTS ${schema}.store_items (LIKE core.store_items INCLUDING ALL)`);
+        await tx.query(`ALTER TABLE ${schema}.mtn ADD COLUMN IF NOT EXISTS raised_by_user BIGINT`);
       }
       await seedWorkshopCatalogue(tx);
       for (const schema of ['cw', 'mtr']) {

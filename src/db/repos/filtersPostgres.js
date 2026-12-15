@@ -34,21 +34,45 @@ const safeAll = async (db, sql, ...params) => { try { return (await db.all(sql, 
 const safeGet = async (db, sql, ...params) => { try { return (await db.get(sql, ...params)) || null; } catch (err) { rethrowIfPgSqlError(err); return null; } };
 
 const normKey = (v) => String(v || '').trim().toUpperCase().replace(/[^A-Z0-9]+/g, '');
+const cleanTxt = (v) => (v == null ? null : String(v).trim() || null);
+const toNum = (v, fb = 0) => { const n = Number(v); return Number.isFinite(n) ? n : fb; };
+const r2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+
+const FILTERS_COST_SQL = `(SELECT COALESCE(SUM(COALESCE(NULLIF(f.price, 0), p.unit_price, 0) * COALESCE(f.qty, 1)), 0)
+  FROM service_filters f LEFT JOIN core.filter_prices p ON p.filter_no_norm = f.filter_no_norm WHERE f.service_id = s.id)`;
+const OILS_COST_SQL = `(SELECT COALESCE(SUM(COALESCE(o.price, 0)), 0) FROM service_oils o WHERE o.service_id = s.id)`;
+const PARTS_COST_SQL = `(SELECT COALESCE(SUM(COALESCE(sp.amount, COALESCE(sp.qty, 1) * COALESCE(sp.rate, 0))), 0) FROM service_parts sp WHERE sp.service_id = s.id)`;
+const COST_SQL = `(${FILTERS_COST_SQL} + ${OILS_COST_SQL} + ${PARTS_COST_SQL} + COALESCE(s.labour_charge, 0) + COALESCE(s.sundry_amount, 0) + COALESCE(s.external_service_charge, 0))`;
+
+const SERVICE_TYPE_PRESETS = [
+  'Full Service', 'Oil & Filter', 'Hydraulic Service', 'Greasing & Wash',
+  '250 Hr PM', '500 Hr PM', '1000 Hr PM', '2000 Hr PM',
+  '5,000 km', '10,000 km', '15,000 km', '20,000 km', 'Other',
+];
 
 async function reference(user) {
   const db = await workshopDb(user);
-  const [categories, brands, assets, projects, stores] = await Promise.all([
-    safeAll(db, 'SELECT DISTINCT category FROM core.filter_prices WHERE category IS NOT NULL ORDER BY category'),
+  const [oils, filterCatRows, oilTypes, brands, projects, sections, stores] = await Promise.all([
+    safeAll(db, 'SELECT name, unit FROM core.oil_list ORDER BY sort_order, id'),
+    safeAll(db, 'SELECT name FROM core.filter_category_list ORDER BY sort_order, id'),
+    safeAll(db, 'SELECT code, unit_price::double precision AS unit_price FROM core.oil_type_prices ORDER BY code'),
     safeAll(db, 'SELECT DISTINCT brand FROM core.filter_xrefs WHERE brand IS NOT NULL ORDER BY brand'),
-    safeAll(db, 'SELECT id, code, registration, ec_code, type, brand, current_project_id FROM assets ORDER BY code'),
-    safeAll(db, 'SELECT id, code, name, location FROM projects WHERE COALESCE(active, TRUE) = TRUE ORDER BY name'),
-    safeAll(db, 'SELECT id, code, name, store_type FROM store_locations WHERE COALESCE(active, TRUE) = TRUE ORDER BY name'),
+    safeAll(db, 'SELECT id, code, name FROM core.projects ORDER BY name'),
+    safeAll(db, 'SELECT id, code, name, sort_order FROM core.fleet_sections WHERE COALESCE(active, TRUE) = TRUE ORDER BY sort_order ASC, name ASC'),
+    safeAll(db, 'SELECT id, code, name, store_type FROM core.store_locations WHERE COALESCE(active, TRUE) = TRUE ORDER BY name'),
   ]);
+  const catList = filterCatRows.map((r) => r.name);
   return {
-    categories: categories.map((r) => r.category),
+    oils,
+    filterCategories: catList,
+    categories: catList,
+    oilTypes: oilTypes.map((o) => ({ code: o.code, unit_price: Number(o.unit_price || 0) })),
     brands: brands.map((r) => r.brand),
-    assets,
     projects,
+    sections,
+    serviceTypes: SERVICE_TYPE_PRESETS,
+    labourRate: 20,
+    sundryRate: 5,
     stores,
   };
 }
@@ -68,14 +92,19 @@ async function stats(user) {
   const db = await workshopDb(user);
   const [svc, pr, xr, pend] = await Promise.all([
     safeGet(db, "SELECT COUNT(*) AS total, COALESCE(SUM(grand_total), 0) AS total_cost FROM service_jobs WHERE COALESCE(status, 'ACTIVE') <> 'VOIDED'"),
-    safeGet(db, 'SELECT COUNT(*) AS total FROM core.filter_prices'),
+    safeGet(db, 'SELECT COUNT(*) AS total, COALESCE(SUM(CASE WHEN unit_price IS NOT NULL AND unit_price > 0 THEN 1 ELSE 0 END), 0) AS priced FROM core.filter_prices'),
     safeGet(db, 'SELECT COUNT(*) AS total FROM core.filter_xrefs'),
     safeGet(db, "SELECT COUNT(*) AS total FROM job_requests WHERE type = 'service' AND approval_status = 'approved' AND service_id IS NULL"),
   ]);
+  const totalPrices = Number((pr && pr.total) || 0);
+  const priced = Number((pr && pr.priced) || 0);
   return {
+    total: totalPrices,
+    priced,
+    missing: Math.max(0, totalPrices - priced),
     services: Number((svc && svc.total) || 0),
     total_cost: Math.round(Number((svc && svc.total_cost) || 0) * 100) / 100,
-    prices: Number((pr && pr.total) || 0),
+    prices: totalPrices,
     xrefs: Number((xr && xr.total) || 0),
     pending_requests: Number((pend && pend.total) || 0),
   };
@@ -127,11 +156,37 @@ async function searchFilters(user, query = {}) {
 
 async function stockContext(user) {
   const db = await workshopDb(user);
-  const [stores, counts] = await Promise.all([
+  const [stores, counts, oilProducts, oilBalances, oilTypes, oilList] = await Promise.all([
     safeAll(db, 'SELECT id, code, name, store_type, workshop_id FROM store_locations WHERE COALESCE(active, TRUE) = TRUE ORDER BY is_default DESC, name ASC'),
     safeGet(db, "SELECT COUNT(DISTINCT item_key) AS items, ROUND(COALESCE(SUM(qty), 0)::numeric, 2) AS total_qty FROM stock_moves WHERE section = 'filter'"),
+    safeAll(db, "SELECT id, code, name, unit FROM core.products WHERE COALESCE(category, '') <> 'fuel'"),
+    safeAll(db, `
+      SELECT DISTINCT ON (product_id) product_id, COALESCE(balance_after, 0)::double precision AS bal
+        FROM stock_ledger
+       WHERE COALESCE(voided, FALSE) = FALSE
+       ORDER BY product_id, id DESC
+    `),
+    safeAll(db, 'SELECT code FROM core.oil_type_prices'),
+    safeAll(db, 'SELECT name FROM core.oil_list'),
   ]);
+  const balByProd = new Map(oilBalances.map((b) => [Number(b.product_id), r2(b.bal)]));
+  const matchProduct = (text) => {
+    const q = String(text || '').trim().toLowerCase();
+    if (!q) return null;
+    const p = oilProducts.find((x) => String(x.name || '').toLowerCase().includes(q) || String(x.code || '').toLowerCase() === q);
+    if (!p) return null;
+    return { id: Number(p.id), name: p.name, unit: p.unit || 'L', in_stock: balByProd.get(Number(p.id)) || 0 };
+  };
+  const types = {};
+  for (const t of oilTypes) if (t.code) types[t.code] = matchProduct(t.code);
+  const names = {};
+  for (const o of oilList) if (o.name) names[o.name] = matchProduct(o.name);
+  const primaryStore = stores[0] ? { id: Number(stores[0].id), name: stores[0].name, code: stores[0].code } : null;
   return {
+    store: primaryStore,
+    rule: { oil: null, filter: null },
+    types,
+    names,
     stores,
     filter_items: Number((counts && counts.items) || 0),
     total_qty: Number((counts && counts.total_qty) || 0),
@@ -196,14 +251,16 @@ async function xrefLookup(user, q) {
 
 async function xrefVehicle(user, assetId) {
   const db = await workshopDb(user);
-  const asset = await safeGet(db, 'SELECT id, code, registration, ec_code, type, brand, model_no AS model FROM assets WHERE id = ?', Number(assetId));
+  const asset = await safeGet(db, 'SELECT id, code, registration, ec_code, type, brand, model_no AS model FROM core.assets WHERE id = ?', Number(assetId));
   if (!asset) return null;
   const filters = await safeAll(db, `
-    SELECT sf.filter_no, sf.filter_type, MAX(sf.brand) AS brand, COUNT(*) AS usage_count, MAX(s.service_date) AS last_used
+    SELECT sf.filter_no, sf.category AS filter_type, sf.category,
+           MAX(fx.brand) AS brand, COUNT(*)::int AS usage_count, MAX(s.service_date) AS last_used
       FROM service_filters sf
       JOIN service_jobs s ON s.id = sf.service_id
+      LEFT JOIN core.filter_xrefs fx ON fx.part_number_norm = sf.filter_no_norm
      WHERE s.asset_id = ?
-     GROUP BY sf.filter_no, sf.filter_type
+     GROUP BY sf.filter_no, sf.category
      ORDER BY usage_count DESC, sf.filter_no ASC
   `, Number(assetId));
   return { asset, filters };
@@ -254,55 +311,276 @@ async function listServices(user, query = {}) {
   const db = await workshopDb(user);
   const where = [];
   const params = [];
-  if (!query.include_voided) where.push("COALESCE(s.status, 'ACTIVE') <> 'VOIDED'");
+  if (query.include_voided !== '1' && query.include_voided !== true) {
+    where.push("COALESCE(s.status, 'ACTIVE') <> 'VOIDED'");
+  }
   if (query.asset_id) { where.push('s.asset_id = ?'); params.push(Number(query.asset_id)); }
-  if (query.project_id) { where.push('s.project_id = ?'); params.push(Number(query.project_id)); }
-  if (query.month && /^\d{4}-\d{2}$/.test(String(query.month))) {
-    where.push('LEFT(CAST(s.service_date AS TEXT), 7) = ?');
-    params.push(String(query.month));
+  if (query.section_id) { where.push('a.section_id = ?'); params.push(Number(query.section_id)); }
+  const projId = Number(query.project_id || query.projectId || query.site_id || 0);
+  if (projId) { where.push('s.project_id = ?'); params.push(projId); }
+  if (query.performed_by_type) {
+    const pbt = String(query.performed_by_type).trim().toUpperCase();
+    const normPbt = (pbt === 'EXTERNAL_VENDOR' || pbt === 'EXTERNAL' || pbt === 'VENDOR') ? 'EXTERNAL_VENDOR' : 'INTERNAL_WORKSHOP';
+    where.push("COALESCE(s.performed_by_type, 'INTERNAL_WORKSHOP') = ?");
+    params.push(normPbt);
+  }
+  if (query.service_type && String(query.service_type).trim()) {
+    where.push("LOWER(TRIM(COALESCE(s.service_type, ''))) LIKE ?");
+    params.push(`%${String(query.service_type).trim().toLowerCase()}%`);
+  }
+  if (query.year && /^\d{4}$/.test(String(query.year).trim())) {
+    const yr = String(query.year).trim();
+    if (query.month && /^\d{1,2}$/.test(String(query.month).trim())) {
+      const mo = String(Number(query.month)).padStart(2, '0');
+      where.push('LEFT(CAST(s.service_date AS TEXT), 7) = ?');
+      params.push(`${yr}-${mo}`);
+    } else {
+      where.push('LEFT(CAST(s.service_date AS TEXT), 4) = ?');
+      params.push(yr);
+    }
+  } else {
+    if (query.month && /^\d{4}-\d{2}$/.test(String(query.month))) {
+      where.push('LEFT(CAST(s.service_date AS TEXT), 7) = ?');
+      params.push(String(query.month));
+    }
+    if (query.from && /^\d{4}-\d{2}-\d{2}$/.test(String(query.from).trim())) {
+      where.push('LEFT(CAST(s.service_date AS TEXT), 10) >= ?');
+      params.push(String(query.from).trim());
+    }
+    if (query.to && /^\d{4}-\d{2}-\d{2}$/.test(String(query.to).trim())) {
+      where.push('LEFT(CAST(s.service_date AS TEXT), 10) <= ?');
+      params.push(String(query.to).trim());
+    }
   }
   if (query.q && String(query.q).trim()) {
-    const like = `%${String(query.q).trim()}%`;
-    where.push('(s.job_no ILIKE ? OR a.code ILIKE ? OR a.registration ILIKE ? OR s.service_type ILIKE ?)');
-    params.push(like, like, like, like);
+    const raw = String(query.q).trim();
+    const like = `%${raw}%`;
+    where.push(`(COALESCE(s.vehicle_label,'') ILIKE ? OR COALESCE(a.code,'') ILIKE ? OR COALESCE(a.registration,'') ILIKE ? OR COALESCE(a.ec_code,'') ILIKE ? OR COALESCE(s.site_location,'') ILIKE ? OR COALESCE(s.service_type,'') ILIKE ? OR COALESCE(s.job_no,'') ILIKE ? OR COALESCE(s.invoice_no,'') ILIKE ? OR COALESCE(s.vendor_name,'') ILIKE ?)`);
+    params.push(like, like, like, like, like, like, like, like, like);
   }
   const w = where.length ? `WHERE ${where.join(' AND ')}` : '';
-  const limit = Math.min(Math.max(Number(query.limit) || 200, 1), 1000);
+  const limit = Math.min(Math.max(Number(query.limit) || 300, 1), 2000);
   const rows = await safeAll(db, `
-    SELECT s.*, a.code AS asset_code, a.registration AS asset_reg, a.ec_code AS asset_ec, p.name AS project_name
+    SELECT s.id, s.asset_id, s.vehicle_label, CAST(s.service_date AS TEXT) AS service_date, s.service_type, s.site_location,
+           s.project_id, s.project_id_source, p.name AS project_name, p.code AS project_code,
+           s.parts_subtotal::double precision AS parts_subtotal,
+           s.labour_charge::double precision AS labour_charge,
+           s.sundry_amount::double precision AS sundry_amount,
+           s.grand_total::double precision AS grand_total,
+           s.outside_estimate::double precision AS outside_estimate,
+           s.meter_reading, s.meter_unit, s.next_service_meter, CAST(s.next_service_date AS TEXT) AS next_service_date,
+           s.job_no, s.invoice_no, s.performed_by_type, s.vendor_name, s.labour_mode,
+           COALESCE(s.external_service_charge, 0)::double precision AS external_service_charge,
+           s.repair_details, s.notes, s.upkeeping, s.workshop_id, s.job_request_id, s.job_card_id,
+           COALESCE(s.status, 'ACTIVE') AS status, s.voided_at, s.void_reason,
+           (SELECT jr_no FROM job_requests WHERE id = s.job_request_id) AS jr_no,
+           (SELECT jc.job_no FROM job_cards jc WHERE jc.id = s.job_card_id) AS linked_job_no,
+           (SELECT w.code FROM core.workshops w WHERE w.id = s.workshop_id) AS workshop_code,
+           a.code AS asset_code, a.registration AS asset_reg, a.ec_code AS asset_ec,
+           a.section_id, fs.code AS section_code, fs.name AS section_name,
+           (SELECT COUNT(*)::int FROM service_filters f WHERE f.service_id = s.id) AS filter_count,
+           (SELECT COUNT(*)::int FROM service_oils o WHERE o.service_id = s.id) AS oil_count,
+           (SELECT COUNT(*)::int FROM service_filters f LEFT JOIN core.filter_prices fp ON fp.filter_no_norm = f.filter_no_norm
+              WHERE f.service_id = s.id AND COALESCE(NULLIF(f.price, 0), fp.unit_price, 0) = 0
+                AND f.filter_no IS NOT NULL AND TRIM(f.filter_no) <> '') AS missing_count,
+           ${OILS_COST_SQL}::double precision AS oils_cost,
+           ${FILTERS_COST_SQL}::double precision AS filters_cost,
+           ${PARTS_COST_SQL}::double precision AS parts_cost,
+           ${COST_SQL}::double precision AS computed_cost
       FROM service_jobs s
-      LEFT JOIN assets a ON a.id = s.asset_id
-      LEFT JOIN projects p ON p.id = s.project_id
+      LEFT JOIN core.assets a ON a.id = s.asset_id
+      LEFT JOIN core.projects p ON p.id = s.project_id
+      LEFT JOIN core.fleet_sections fs ON fs.id = a.section_id
       ${w}
      ORDER BY s.service_date DESC, s.id DESC
      LIMIT ?
   `, ...params, limit);
-  return { services: rows, total: rows.length };
+
+  for (const r of rows) {
+    r.read_only = false;
+    r.oils_cost = r2(r.oils_cost);
+    r.filters_cost = r2(r.filters_cost);
+    r.parts_cost = r2(r.parts_cost);
+    const comp = r2(r.computed_cost);
+    const gt = r2(r.grand_total);
+    r.computed_cost = comp;
+    r.total_service_cost = comp > 0 ? comp : gt;
+  }
+
+  if (query.with_summary === '1') {
+    const [agg, yearRows] = await Promise.all([
+      safeGet(db, `
+        SELECT COUNT(*)::int AS total_count,
+               SUM(CASE WHEN COALESCE(s.performed_by_type, 'INTERNAL_WORKSHOP') = 'EXTERNAL_VENDOR' THEN 1 ELSE 0 END)::int AS external_count,
+               SUM(CASE WHEN COALESCE(s.performed_by_type, 'INTERNAL_WORKSHOP') <> 'EXTERNAL_VENDOR' THEN 1 ELSE 0 END)::int AS internal_count,
+               ROUND(COALESCE(SUM(${OILS_COST_SQL}), 0)::numeric, 2)::double precision AS oils_cost,
+               ROUND(COALESCE(SUM(${FILTERS_COST_SQL}), 0)::numeric, 2)::double precision AS filters_cost,
+               ROUND(COALESCE(SUM(${PARTS_COST_SQL}), 0)::numeric, 2)::double precision AS parts_cost,
+               ROUND(COALESCE(SUM(COALESCE(s.labour_charge, 0)), 0)::numeric, 2)::double precision AS labour_cost,
+               ROUND(COALESCE(SUM(COALESCE(s.sundry_amount, 0)), 0)::numeric, 2)::double precision AS sundry_cost,
+               ROUND(COALESCE(SUM(COALESCE(s.external_service_charge, 0)), 0)::numeric, 2)::double precision AS external_cost,
+               ROUND(COALESCE(SUM(COALESCE(s.outside_estimate, 0)), 0)::numeric, 2)::double precision AS outside_estimate_total,
+               ROUND(COALESCE(SUM(CASE WHEN (${COST_SQL}) > 0 THEN (${COST_SQL}) ELSE COALESCE(s.grand_total, 0) END), 0)::numeric, 2)::double precision AS total_service_cost
+          FROM service_jobs s
+          LEFT JOIN core.assets a ON a.id = s.asset_id
+          LEFT JOIN core.fleet_sections fs ON fs.id = a.section_id
+          ${w}
+      `, ...params),
+      safeAll(db, `
+        SELECT DISTINCT CAST(LEFT(CAST(service_date AS TEXT), 4) AS INTEGER) AS y
+          FROM service_jobs
+         WHERE service_date IS NOT NULL
+           AND LEFT(CAST(service_date AS TEXT), 4) ~ '^[0-9]{4}$'
+           AND CAST(LEFT(CAST(service_date AS TEXT), 4) AS INTEGER) BETWEEN 2020 AND 2035
+         ORDER BY y DESC
+      `),
+    ]);
+    return {
+      items: rows,
+      summary: {
+        total_count: Number(agg?.total_count || 0),
+        internal_count: Number(agg?.internal_count || 0),
+        external_count: Number(agg?.external_count || 0),
+        oils_cost: r2(agg?.oils_cost),
+        filters_cost: r2(agg?.filters_cost),
+        parts_cost: r2(agg?.parts_cost),
+        labour_cost: r2(agg?.labour_cost),
+        sundry_cost: r2(agg?.sundry_cost),
+        external_cost: r2(agg?.external_cost),
+        outside_estimate_total: r2(agg?.outside_estimate_total),
+        total_service_cost: r2(agg?.total_service_cost),
+      },
+      years: yearRows.map((r) => Number(r.y)),
+    };
+  }
+  return rows;
 }
 
 async function getService(user, id) {
   const db = await workshopDb(user);
   const sid = Number(id);
-  const service = await safeGet(db, `
-    SELECT s.*, a.code AS asset_code, a.registration AS asset_reg, a.ec_code AS asset_ec, p.name AS project_name
+  const job = await safeGet(db, `
+    SELECT s.*, CAST(s.service_date AS TEXT) AS service_date, CAST(s.next_service_date AS TEXT) AS next_service_date,
+           a.code AS asset_code, a.registration AS asset_reg, a.ec_code AS asset_ec,
+           p.name AS project_name, p.code AS project_code,
+           a.section_id, fs.code AS section_code, fs.name AS section_name,
+           (SELECT jr_no FROM job_requests WHERE id = s.job_request_id) AS jr_no,
+           (SELECT jc.job_no FROM job_cards jc WHERE jc.id = s.job_card_id) AS linked_job_no,
+           ${OILS_COST_SQL}::double precision AS oils_cost,
+           ${FILTERS_COST_SQL}::double precision AS filters_cost,
+           ${PARTS_COST_SQL}::double precision AS parts_cost,
+           ${COST_SQL}::double precision AS computed_cost
       FROM service_jobs s
-      LEFT JOIN assets a ON a.id = s.asset_id
-      LEFT JOIN projects p ON p.id = s.project_id
+      LEFT JOIN core.assets a ON a.id = s.asset_id
+      LEFT JOIN core.projects p ON p.id = s.project_id
+      LEFT JOIN core.fleet_sections fs ON fs.id = a.section_id
      WHERE s.id = ?
   `, sid);
-  if (!service) return null;
-  const [filters, oils, parts, attachments] = await Promise.all([
-    safeAll(db, 'SELECT * FROM service_filters WHERE service_id = ? ORDER BY id', sid),
-    safeAll(db, 'SELECT * FROM service_oils WHERE service_id = ? ORDER BY id', sid),
-    safeAll(db, 'SELECT * FROM service_parts WHERE service_id = ? ORDER BY id', sid),
-    safeAll(db, 'SELECT * FROM service_attachments WHERE service_id = ? ORDER BY id', sid),
+  if (!job) return null;
+  job.read_only = false;
+  job.oils_cost = r2(job.oils_cost);
+  job.filters_cost = r2(job.filters_cost);
+  job.parts_cost = r2(job.parts_cost);
+  const comp = r2(job.computed_cost);
+  const gt = r2(job.grand_total);
+  job.computed_cost = comp;
+  job.total_service_cost = comp > 0 ? comp : gt;
+  const [filters, oils, parts, attachments, outsourcingRequests] = await Promise.all([
+    safeAll(db, `
+      SELECT f.id, f.filter_no, f.filter_no_norm, f.category, f.action_type, f.qty,
+             f.price::double precision AS price, f.required_no,
+             fp.unit_price::double precision AS book_price
+        FROM service_filters f
+        LEFT JOIN core.filter_prices fp ON fp.filter_no_norm = f.filter_no_norm
+       WHERE f.service_id = ?
+       ORDER BY f.id
+    `, sid),
+    safeAll(db, 'SELECT id, oil_name, oil_type, action_type, qty::double precision AS qty, price::double precision AS price FROM service_oils WHERE service_id = ? ORDER BY id', sid),
+    safeAll(db, 'SELECT id, description, unit, rate::double precision AS rate, qty::double precision AS qty, amount::double precision AS amount FROM service_parts WHERE service_id = ? ORDER BY id', sid),
+    safeAll(db, `
+      SELECT a.id, a.service_id, a.filename, a.mime, a.size_bytes, a.note, a.uploaded_at, u.username AS uploaded_by_name
+        FROM service_attachments a
+        LEFT JOIN core.users u ON u.id = a.uploaded_by
+       WHERE a.service_id = ?
+       ORDER BY a.id DESC
+    `, sid),
+    safeAll(db, `
+      SELECT r.*, v.name AS vendor_name, u.full_name AS assigned_engineer_name, cr.full_name AS created_by_name
+        FROM core.outsourcing_requests r
+        LEFT JOIN core.outsourcing_vendors v ON v.id = r.vendor_id
+        LEFT JOIN core.users u ON u.id = r.assigned_engineer_id
+        LEFT JOIN core.users cr ON cr.id = r.created_by
+       WHERE r.service_record_id = ?
+       ORDER BY r.id DESC
+    `, sid),
   ]);
-  return { ...service, filters, oils, parts, attachments };
+  return { ...job, service: job, filters, oils, parts, attachments, outsourcingRequests };
+}
+
+async function overlapCheck(user, query = {}) {
+  const db = await workshopDb(user);
+  const assetId = Number(query.asset_id || 0);
+  const serviceDate = cleanTxt(query.service_date);
+  const excludeId = Number(query.exclude_service_id || 0);
+  if (!assetId || !serviceDate || !/^\d{4}-\d{2}-\d{2}$/.test(serviceDate)) {
+    return { has_warnings: false, duplicate_services: [], direct_oil_issues: [], direct_filter_issues: [], service_job_cards: [] };
+  }
+  const [duplicateServices, directOilIssues, directFilterIssues, serviceJobCards] = await Promise.all([
+    safeAll(db, `
+      SELECT id, CAST(service_date AS TEXT) AS service_date, service_type, job_no, invoice_no, performed_by_type, grand_total
+        FROM service_jobs
+       WHERE asset_id = ? AND id <> ? AND COALESCE(status, 'ACTIVE') <> 'VOIDED'
+         AND ABS(CAST(service_date AS DATE) - CAST(? AS DATE)) <= 2
+       ORDER BY service_date DESC
+    `, assetId, excludeId, serviceDate),
+    safeAll(db, `
+      SELECT sl.id, CAST(sl.txn_date AS TEXT) AS txn_date, pr.name AS product_name,
+             ABS(COALESCE(sl.qty, 0))::double precision AS qty,
+             COALESCE(sl.unit_price, pr.unit_price, 0)::double precision AS unit_price,
+             ROUND((ABS(COALESCE(sl.qty, 0)) * COALESCE(sl.unit_price, pr.unit_price, 0))::numeric, 2)::double precision AS total_cost,
+             sl.note
+        FROM stock_ledger sl
+        JOIN core.products pr ON pr.id = sl.product_id
+       WHERE sl.asset_id = ? AND sl.kind = 'issue' AND sl.job_id IS NULL
+         AND COALESCE(sl.voided, FALSE) = FALSE
+         AND COALESCE(sl.consumer_type, '') <> 'service'
+         AND COALESCE(sl.note, '') NOT LIKE 'Service record #%'
+         AND sl.service_id IS NULL
+         AND ABS(CAST(sl.txn_date AS DATE) - CAST(? AS DATE)) <= 2
+       ORDER BY sl.txn_date DESC
+    `, assetId, serviceDate),
+    safeAll(db, `
+      SELECT id, CAST(issue_date AS TEXT) AS issue_date, min_no, category, description, qty, unit_price,
+             ROUND((COALESCE(qty, 0) * COALESCE(unit_price, 0))::numeric, 2)::double precision AS total_cost
+        FROM issues
+       WHERE asset_id = ? AND job_id IS NULL AND service_id IS NULL AND COALESCE(voided, FALSE) = FALSE
+         AND (source_table IS NULL OR source_table NOT IN ('stock_ledger', 'general_item_txns'))
+         AND (LOWER(COALESCE(category, '')) LIKE '%filter%' OR LOWER(COALESCE(category, '')) LIKE '%lubric%' OR LOWER(COALESCE(category, '')) LIKE '%oil%')
+         AND ABS(CAST(issue_date AS DATE) - CAST(? AS DATE)) <= 2
+       ORDER BY issue_date DESC
+    `, assetId, serviceDate),
+    safeAll(db, `
+      SELECT id, job_no, type, status, description,
+             LEFT(CAST(COALESCE(completed_at, requested_at, created_at) AS TEXT), 10) AS eff_date,
+             COALESCE(total_cost, 0)::double precision AS total_cost
+        FROM job_cards
+       WHERE asset_id = ? AND type = 'service' AND COALESCE(status, '') <> 'REJECTED'
+         AND ABS(CAST(COALESCE(completed_at, requested_at, created_at) AS DATE) - CAST(? AS DATE)) <= 5
+       ORDER BY id DESC
+    `, assetId, serviceDate),
+  ]);
+  return {
+    has_warnings: Boolean(duplicateServices.length || directOilIssues.length || directFilterIssues.length || serviceJobCards.length),
+    duplicate_services: duplicateServices,
+    direct_oil_issues: directOilIssues,
+    direct_filter_issues: directFilterIssues,
+    service_job_cards: serviceJobCards,
+  };
 }
 
 async function getServiceAttachments(user, id) {
   const db = await workshopDb(user);
-  return safeAll(db, 'SELECT * FROM service_attachments WHERE service_id = ? ORDER BY id DESC', Number(id));
+  return safeAll(db, 'SELECT id, service_id, filename, mime, size_bytes, note, uploaded_by, uploaded_at FROM service_attachments WHERE service_id = ? ORDER BY id DESC', Number(id));
 }
 
 async function getAttachment(user, aid) {
@@ -310,43 +588,204 @@ async function getAttachment(user, aid) {
   return safeGet(db, 'SELECT * FROM service_attachments WHERE id = ?', Number(aid));
 }
 
-async function servicePlan(user, query = {}) {
+async function uploadServiceAttachment(user, serviceId, { filename, note, data }) {
   const db = await workshopDb(user);
-  const assets = await safeAll(db, `
-    SELECT a.id, a.code, a.registration, a.ec_code, a.type, a.category,
-           a.current_hours, a.running_hours, a.running_km, a.running_km AS current_km, a.meter_type,
-           p.name AS project_name,
-           (SELECT MAX(CAST(s.service_date AS TEXT)) FROM service_jobs s WHERE s.asset_id = a.id AND COALESCE(s.status, 'ACTIVE') <> 'VOIDED') AS last_service_date,
-           (SELECT MAX(s.meter_reading) FROM service_jobs s WHERE s.asset_id = a.id AND COALESCE(s.status, 'ACTIVE') <> 'VOIDED') AS last_service_meter
-      FROM assets a
-      LEFT JOIN projects p ON p.id = a.current_project_id
-     WHERE COALESCE(a.status, '') <> 'DISPOSED'
-     ORDER BY a.code ASC
-     LIMIT 500
-  `);
+  const sid = Number(serviceId);
+  const exists = await safeGet(db, 'SELECT id FROM service_jobs WHERE id = ?', sid);
+  if (!exists) return null;
+  const row = await db.get(
+    `INSERT INTO service_attachments (service_id, filename, mime, size_bytes, note, data, uploaded_by)
+     VALUES (?, ?, 'application/pdf', ?, ?, ?, ?)
+     RETURNING id, service_id, filename, mime, size_bytes, note, uploaded_at`,
+    sid, filename, data.length, note || null, data, user ? user.id : null
+  );
+  return row;
+}
+
+async function deleteServiceAttachment(user, aid) {
+  const db = await workshopDb(user);
+  const existing = await safeGet(db, 'SELECT id, service_id, filename, size_bytes FROM service_attachments WHERE id = ?', Number(aid));
+  if (!existing) return null;
+  await db.run('DELETE FROM service_attachments WHERE id = ?', Number(aid));
+  return { ok: true, id: Number(aid) };
+}
+
+async function loadServicePlanPgSnapshot(db, { month, assetId = null } = {}) {
+  const spEngine = require('../../lib/service_plan_engine');
+  const win = spEngine.monthWindow(month);
+  const { monthStart, asOf } = win;
+  const activeStart = (() => {
+    const d = new Date(asOf + 'T00:00:00Z');
+    d.setUTCDate(d.getUTCDate() - 180);
+    return d.toISOString().slice(0, 10);
+  })();
+  const aidNum = assetId ? Number(assetId) : null;
+  const [
+    assets, assetAliases, identityMappings, rateCards,
+    serviceIntervals, serviceIntervalOverrides, serviceSpecs, assignments,
+    fuelIssues, meterReadings, fuelMeterReadings,
+    breakdowns, repairFilterIssues, activeWork, activeIss, activeMrn,
+    serviceJobs, serviceFilters, filterCategoryRules, vehicleFilterSchedules,
+    pmTasks, filterPrices, filterStock, filterCatalogue, filterXrefs,
+  ] = await Promise.all([
+    safeAll(db, `
+      SELECT a.id, a.code, a.code_norm, a.registration, a.ec_code, a.type, a.model_no,
+             a.asset_class, a.status, a.in_register, a.current_project_id, a.home_project_id,
+             a.running_hours, a.category, a.meter_type, a.current_hours,
+             p.name AS current_project_name, p.code AS current_project_code
+        FROM core.assets a
+        LEFT JOIN core.projects p ON p.id = COALESCE(a.current_project_id, a.home_project_id)
+       WHERE LOWER(COALESCE(a.status, 'active')) NOT IN ('decommissioned', 'disposed', 'retired')
+         ${aidNum ? 'AND a.id = ?' : ''}
+       ORDER BY a.code
+    `, ...(aidNum ? [aidNum] : [])),
+    safeAll(db, 'SELECT raw_norm, asset_id FROM core.asset_aliases WHERE resolved = 1 AND asset_id IS NOT NULL'),
+    safeAll(db, "SELECT source_id, source_code, target_id FROM core.fleet_identity_mappings WHERE entity_type = 'ASSET'"),
+    safeAll(db, 'SELECT * FROM core.fleet_rental_rates WHERE asset_id IS NOT NULL'),
+    safeAll(db, 'SELECT * FROM core.service_intervals'),
+    safeAll(db, 'SELECT * FROM service_interval_overrides'),
+    safeAll(db, 'SELECT * FROM core.service_specs WHERE asset_id IS NOT NULL'),
+    safeAll(db, `
+      SELECT fa.asset_id, fa.project_id, p.name AS project_name, p.code AS project_code,
+             CAST(fa.start_date AS TEXT) AS start_date, CAST(fa.end_date AS TEXT) AS end_date
+        FROM core.fleet_asset_assignments fa
+        LEFT JOIN core.projects p ON p.id = fa.project_id
+       ORDER BY CASE WHEN fa.end_date IS NULL THEN 0 ELSE 1 END, fa.start_date DESC
+    `),
+    safeAll(db, `
+      SELECT fi.id, fi.issue_no, fi.asset_id, fi.asset_code, fi.vehicle_ref,
+             fi.litres::double precision AS litres, fi.meter_reading::double precision AS meter_reading,
+             fi.meter_type, CAST(fi.issue_date AS TEXT) AS issue_date,
+             fi.station_name, fi.pump_location, fi.driver_name,
+             COALESCE(tp.name, ip.name, sp.name, tkp.name, fi.station_name, fi.pump_location, t.name, 'Unallocated Pump') AS site_name,
+             t.name AS tank_name
+        FROM core.fuel_issues fi
+        LEFT JOIN core.fuel_tanks t ON t.id = COALESCE(fi.source_tank_id, fi.bulk_tank_id)
+        LEFT JOIN core.projects tkp ON tkp.id = t.project_id
+        LEFT JOIN core.projects tp ON tp.id = fi.target_project_id
+        LEFT JOIN core.projects ip ON ip.id = fi.project_id
+        LEFT JOIN core.projects sp ON sp.id = fi.source_project_id
+       WHERE COALESCE(fi.is_voided, FALSE) = FALSE AND COALESCE(fi.voided, FALSE) = FALSE
+         AND COALESCE(fi.litres, 0) > 0
+       ORDER BY fi.issue_date ASC, fi.created_at ASC
+    `),
+    safeAll(db, 'SELECT asset_id, reading::double precision AS reading, meter_type, CAST(reading_date AS TEXT) AS reading_date, source FROM core.meter_readings WHERE reading > 0 ORDER BY reading_date ASC'),
+    safeAll(db, 'SELECT asset_id, asset_code, meter_reading::double precision AS meter_reading, meter_type, CAST(reading_date AS TEXT) AS reading_date, source FROM core.fuel_meter_readings WHERE meter_reading > 0 ORDER BY reading_date ASC'),
+    safeAll(db, `
+      SELECT j.id, j.job_no, j.asset_id, j.status, j.description, j.severity, j.breakdown,
+             CAST(COALESCE(j.reported_at, j.requested_at, j.created_at) AS TEXT) AS reported_at,
+             CAST(j.working_at AS TEXT) AS working_at,
+             CAST(j.closed_at AS TEXT) AS closed_at,
+             a.code AS vehicle_code, a.registration
+        FROM job_cards j
+        LEFT JOIN core.assets a ON a.id = j.asset_id
+       WHERE j.asset_id IS NOT NULL
+         AND (COALESCE(j.breakdown, FALSE) = TRUE OR j.status NOT IN ('CLOSED', 'REJECTED', 'CANCELLED'))
+         ${aidNum ? 'AND j.asset_id = ?' : ''}
+       ORDER BY j.id DESC LIMIT 1500
+    `, ...(aidNum ? [aidNum] : [])),
+    safeAll(db, `
+      SELECT COALESCE(i.asset_id, j.asset_id) AS asset_id, i.category, i.description,
+             CAST(i.issue_date AS TEXT) AS issue_date, j.job_no
+        FROM issues i
+        JOIN job_cards j ON j.id = i.job_id
+       WHERE COALESCE(i.voided, FALSE) = FALSE AND j.type = 'repair'
+         AND LEFT(CAST(i.issue_date AS TEXT), 10) >= ? AND LEFT(CAST(i.issue_date AS TEXT), 10) <= ?
+    `, monthStart, asOf),
+    safeAll(db, `SELECT DISTINCT j.asset_id FROM job_daily_work w JOIN job_cards j ON j.id = w.job_id WHERE j.asset_id IS NOT NULL AND LEFT(CAST(w.work_date AS TEXT), 10) >= ? AND LEFT(CAST(w.work_date AS TEXT), 10) <= ?`, activeStart, asOf),
+    safeAll(db, `SELECT DISTINCT asset_id FROM issues WHERE asset_id IS NOT NULL AND COALESCE(voided, FALSE) = FALSE AND LEFT(CAST(issue_date AS TEXT), 10) >= ? AND LEFT(CAST(issue_date AS TEXT), 10) <= ?`, activeStart, asOf),
+    safeAll(db, `SELECT DISTINCT asset_id FROM mrn WHERE asset_id IS NOT NULL AND LEFT(CAST(req_date AS TEXT), 10) >= ? AND LEFT(CAST(req_date AS TEXT), 10) <= ?`, activeStart, asOf),
+    safeAll(db, `
+      SELECT s.id, s.asset_id, LEFT(CAST(s.service_date AS TEXT), 10) AS d,
+             s.meter_reading, s.next_service_meter, s.site_location, s.service_type
+        FROM service_jobs s
+       WHERE s.asset_id IS NOT NULL AND s.service_date IS NOT NULL
+         AND COALESCE(s.status, 'ACTIVE') <> 'VOIDED'
+         AND LEFT(CAST(s.service_date AS TEXT), 10) <= ?
+         ${aidNum ? 'AND s.asset_id = ?' : ''}
+       ORDER BY s.asset_id, s.service_date, s.id
+    `, asOf, ...(aidNum ? [aidNum] : [])),
+    safeAll(db, 'SELECT service_id, filter_no, filter_no_norm, category, action_type, qty FROM service_filters ORDER BY id'),
+    safeAll(db, 'SELECT * FROM filter_category_rules'),
+    safeAll(db, 'SELECT * FROM vehicle_filter_schedules WHERE COALESCE(active, TRUE) = TRUE ORDER BY id'),
+    safeAll(db, `
+      SELECT category, interval_hours, component, description, parts
+        FROM core.pm_tasks
+       WHERE interval_hours >= 250
+         AND LOWER(COALESCE(component,'') || ' ' || COALESCE(description,'') || ' ' || COALESCE(parts,'')) LIKE '%filter%'
+       ORDER BY category, interval_hours, sort_order
+    `),
+    safeAll(db, 'SELECT filter_no_norm, unit_price::double precision AS unit_price FROM core.filter_prices WHERE unit_price > 0'),
+    safeAll(db, 'SELECT part_no, qty_in_stock::double precision AS qty_in_stock FROM filter_stock WHERE part_no IS NOT NULL'),
+    safeAll(db, 'SELECT id, oem_pn, hifi_pn FROM core.filter_catalogue'),
+    safeAll(db, 'SELECT catalogue_id, brand, part_number, part_number_norm FROM core.filter_xrefs'),
+  ]);
+  const mappedBreakdowns = breakdowns.map((b) => ({
+    ...b,
+    status: (b.status === 'CLOSED' || b.working_at) ? 'RESOLVED' : 'OPEN',
+    is_open: !(b.status === 'CLOSED' || b.working_at),
+    start_date: b.reported_at ? String(b.reported_at).slice(0, 10) : null,
+    end_date: b.working_at ? String(b.working_at).slice(0, 10) : (b.closed_at ? String(b.closed_at).slice(0, 10) : null),
+  }));
   return {
-    generated_at: new Date().toISOString(),
-    vehicles: assets,
-    summary: {
-      total: assets.length,
-      overdue: 0,
-      due_soon: 0,
-      ok: assets.length,
-    },
+    assets, assetAliases, identityMappings, rateCards,
+    serviceIntervals, serviceIntervalOverrides, serviceSpecs, assignments,
+    fuelIssues, meterReadings, fuelMeterReadings,
+    breakdowns: mappedBreakdowns,
+    repairFilterIssues,
+    activeAssetRows: [...activeWork, ...activeIss, ...activeMrn],
+    serviceJobs, serviceFilters, filterCategoryRules, vehicleFilterSchedules,
+    pmTasks, filterPrices, filterStock, filterCatalogue, filterXrefs,
   };
 }
 
-async function servicePlanVehicle(user, assetId) {
+async function servicePlan(user, query = {}) {
   const db = await workshopDb(user);
-  const asset = await safeGet(db, 'SELECT * FROM assets WHERE id = ?', Number(assetId));
-  if (!asset) return null;
-  const history = await safeAll(db, `
-    SELECT * FROM service_jobs
-     WHERE asset_id = ? AND COALESCE(status, 'ACTIVE') <> 'VOIDED'
-     ORDER BY service_date DESC, id DESC
-     LIMIT 50
-  `, Number(assetId));
-  return { asset, history, schedule: [] };
+  const spEngine = require('../../lib/service_plan_engine');
+  const month = /^\d{4}-\d{2}$/.test(String(query.month || '')) ? String(query.month) : undefined;
+  const includeLongOverdue = query.include_long_overdue === '1' || query.include_long_overdue === 'true' || query.include_parked === '1';
+  const includeOk = query.include_ok === '1' || query.include_ok === 'true';
+  const site = String(query.site || '').trim();
+  const search = String(query.search || query.q || '').trim();
+  const assetId = query.asset_id ? Number(query.asset_id) : null;
+  const snap = await loadServicePlanPgSnapshot(db, { month, assetId });
+  return spEngine.buildAdvancedServicePlan({ month, includeLongOverdue, includeOk, site, search, assetId }, snap);
+}
+
+async function servicePlanVehicle(user, assetIdOrCode, query = {}) {
+  const db = await workshopDb(user);
+  const spEngine = require('../../lib/service_plan_engine');
+  let aid = Number(assetIdOrCode);
+  if (!Number.isFinite(aid) || aid <= 0) {
+    const norm = normKey(assetIdOrCode);
+    const match = await safeGet(
+      db,
+      `SELECT id FROM core.assets WHERE UPPER(COALESCE(code_norm,'')) = ? OR UPPER(REGEXP_REPLACE(COALESCE(ec_code,''),'[^A-Za-z0-9]','','g')) = ? OR UPPER(REGEXP_REPLACE(COALESCE(registration,''),'[^A-Za-z0-9]','','g')) = ? LIMIT 1`,
+      norm, norm, norm
+    );
+    aid = match ? Number(match.id) : 0;
+  }
+  if (!aid) return null;
+  const month = /^\d{4}-\d{2}$/.test(String((query && query.month) || '')) ? String(query.month) : undefined;
+  const snap = await loadServicePlanPgSnapshot(db, { month, assetId: aid });
+  const plan = spEngine.buildAdvancedServicePlan({ month, assetId: aid, includeLongOverdue: true, includeOk: true }, snap);
+  const vehicle = [
+    ...(plan.breakdown_opportunities || []),
+    ...(plan.carry || []),
+    ...(plan.due || []),
+    ...(plan.on_breakdown || []),
+    ...(plan.ok || []),
+    ...(plan.parked || []),
+  ][0] || null;
+  if (!vehicle) return null;
+  return {
+    month: plan.month,
+    month_start: plan.month_start,
+    month_end: plan.month_end,
+    as_of: plan.as_of,
+    rule_version: plan.rule_version,
+    vehicle,
+  };
 }
 
 async function servicePlanCategoryRules(user) {
@@ -355,29 +794,380 @@ async function servicePlanCategoryRules(user) {
   return { rules };
 }
 
+function parseServiceBody(b, user) {
+  const rawPbt = String(b.performed_by_type || '').trim().toUpperCase();
+  const performedByType = (rawPbt === 'EXTERNAL_VENDOR' || rawPbt === 'EXTERNAL' || rawPbt === 'VENDOR')
+    ? 'EXTERNAL_VENDOR' : 'INTERNAL_WORKSHOP';
+  const rawLm = String(b.labour_mode || '').trim().toUpperCase();
+  const labourMode = (rawLm === 'FIXED' || rawLm === 'FLAT') ? 'FIXED' : 'PERCENT';
+  const rawMu = String(b.meter_unit || '').trim().toUpperCase();
+  const meterUnit = (rawMu === 'KM' || rawMu === 'KMS') ? 'KM' : ((rawMu === 'HRS' || rawMu === 'HR' || rawMu === 'HOURS') ? 'HRS' : null);
+
+  const filters = (Array.isArray(b.filters) ? b.filters : []).filter((f) => f && cleanTxt(f.filter_no));
+  const oils = (Array.isArray(b.oils) ? b.oils : []).filter((o) => o && cleanTxt(o.oil_name) && (toNum(o.qty, 0) > 0 || toNum(o.price, 0) > 0));
+  const parts = (Array.isArray(b.parts) ? b.parts : []).filter((p) => p && cleanTxt(p.description));
+
+  const labourRate = b.labour_rate !== undefined && b.labour_rate !== '' ? toNum(b.labour_rate, 0) : (performedByType === 'EXTERNAL_VENDOR' ? 0 : 20);
+  const sundryRate = b.sundry_rate !== undefined && b.sundry_rate !== '' ? toNum(b.sundry_rate, 0) : (performedByType === 'EXTERNAL_VENDOR' ? 0 : 5);
+  const externalServiceCharge = Math.max(0, r2(toNum(b.external_service_charge, 0)));
+  const rawOutEst = b.outside_estimate !== undefined ? b.outside_estimate : b.outside_labour;
+  const outsideEstimate = (rawOutEst === undefined || rawOutEst === null || rawOutEst === '')
+    ? null
+    : Math.max(0, r2(toNum(rawOutEst, 0)));
+
+  const filterSub = filters.reduce((s, f) => s + toNum(f.price, 0) * toNum(f.qty, 1), 0);
+  const oilSub = oils.reduce((s, o) => s + toNum(o.price, 0), 0);
+  const partSub = parts.reduce((s, p) => s + (toNum(p.amount, 0) || toNum(p.rate, 0) * toNum(p.qty, 0)), 0);
+  const partsSubtotal = r2(filterSub + oilSub + partSub);
+
+  let labourCharge;
+  let sundryAmount;
+  if (labourMode === 'FIXED') {
+    labourCharge = Math.max(0, r2(toNum(b.labour_charge, 0)));
+    sundryAmount = Math.max(0, r2(toNum(b.sundry_amount, 0)));
+  } else {
+    labourCharge = r2((partsSubtotal * labourRate) / 100);
+    sundryAmount = r2((partsSubtotal * sundryRate) / 100);
+  }
+  const grandTotal = (partsSubtotal > 0 || labourCharge > 0 || sundryAmount > 0 || externalServiceCharge > 0)
+    ? r2(partsSubtotal + labourCharge + sundryAmount + externalServiceCharge)
+    : r2(toNum(b.grand_total, 0));
+
+  return {
+    assetId: b.asset_id ? Number(b.asset_id) : null,
+    vehicleLabel: cleanTxt(b.vehicle_label) || cleanTxt(b.asset),
+    projectId: b.project_id ? Number(b.project_id) : (b.projectId ? Number(b.projectId) : null),
+    date: cleanTxt(b.service_date) || new Date().toISOString().slice(0, 10),
+    jobNo: cleanTxt(b.job_no),
+    invoiceNo: cleanTxt(b.invoice_no),
+    regId: cleanTxt(b.reg_id),
+    modelNo: cleanTxt(b.model_no),
+    meterReading: cleanTxt(b.meter_reading),
+    meterUnit,
+    nextServiceMeter: cleanTxt(b.next_service_meter),
+    nextServiceDate: cleanTxt(b.next_service_date),
+    serviceType: cleanTxt(b.service_type) || 'Full Service',
+    siteLocation: cleanTxt(b.site_location),
+    performedByType,
+    vendorName: cleanTxt(b.vendor_name),
+    repairDetails: cleanTxt(b.repair_details),
+    notes: cleanTxt(b.notes),
+    upkeeping: cleanTxt(b.upkeeping),
+    labourMode,
+    labourRate,
+    sundryRate,
+    partsSubtotal,
+    labourCharge,
+    sundryAmount,
+    externalServiceCharge,
+    outsideEstimate,
+    grandTotal,
+    jobRequestId: b.job_request_id ? Number(b.job_request_id) : null,
+    jobCardId: b.job_card_id ? Number(b.job_card_id) : null,
+    workshopId: b.workshop_id ? Number(b.workshop_id) : Number((user && (user.activeWorkshopId || user.workshop_id)) || 1),
+    filters,
+    oils,
+    parts,
+    by: user ? (user.fullName || user.full_name || user.username) : null,
+  };
+}
+
+async function writeServiceChildLinesPg(tx, sid, p) {
+  for (const f of p.filters) {
+    const fn = cleanTxt(f.filter_no);
+    const norm = normKey(fn);
+    let price = f.price === '' || f.price == null ? null : toNum(f.price, 0);
+    if ((price == null || price === 0) && norm) {
+      const bp = await tx.get('SELECT unit_price FROM core.filter_prices WHERE filter_no_norm = ? LIMIT 1', norm);
+      if (bp && Number(bp.unit_price) > 0) price = Number(bp.unit_price);
+    }
+    const reqNo = cleanTxt(f.required_no) && normKey(f.required_no) !== norm ? cleanTxt(f.required_no) : null;
+    await tx.run(
+      `INSERT INTO service_filters (service_id, filter_no, filter_no_norm, category, action_type, qty, price, required_no, required_no_norm)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      sid, fn, norm, cleanTxt(f.category), cleanTxt(f.xe) || cleanTxt(f.action_type), toNum(f.qty, 1), price || 0, reqNo, reqNo ? normKey(reqNo) : null
+    );
+    if (norm && price && price > 0) {
+      const ex = await tx.get('SELECT id FROM core.filter_prices WHERE filter_no_norm = ? LIMIT 1', norm);
+      if (ex) {
+        await tx.run(
+          `UPDATE core.filter_prices SET uses = COALESCE(uses, 0) + 1, category = COALESCE(category, ?), unit_price = ?, updated_by = COALESCE(?, updated_by), updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+          cleanTxt(f.category), price, p.by, ex.id
+        );
+      } else {
+        await tx.run(
+          `INSERT INTO core.filter_prices (filter_no, filter_no_norm, category, unit_price, uses, source, updated_by) VALUES (?, ?, ?, ?, 1, 'service', ?)`,
+          fn, norm, cleanTxt(f.category), price, p.by
+        );
+      }
+    }
+  }
+  for (const o of p.oils) {
+    await tx.run(
+      `INSERT INTO service_oils (service_id, oil_name, oil_type, action_type, qty, price) VALUES (?, ?, ?, ?, ?, ?)`,
+      sid, cleanTxt(o.oil_name), cleanTxt(o.oil_type), cleanTxt(o.cv) || cleanTxt(o.action_type), toNum(o.qty, 0), toNum(o.price, 0)
+    );
+  }
+  for (const pt of p.parts) {
+    const amt = r2(toNum(pt.amount, 0) || toNum(pt.rate, 0) * toNum(pt.qty, 0));
+    await tx.run(
+      `INSERT INTO service_parts (service_id, description, unit, rate, qty, amount) VALUES (?, ?, ?, ?, ?, ?)`,
+      sid, cleanTxt(pt.description), cleanTxt(pt.unit), toNum(pt.rate, 0), toNum(pt.qty, 0), amt
+    );
+  }
+}
+
 async function createService(user, body = {}) {
   const db = await workshopDb(user);
-  const jobNo = String(body.job_no || '').trim() || `SVC-${Date.now()}`;
-  const row = await db.get(`
-    INSERT INTO service_jobs (
-      job_no, asset_id, project_id, service_date, service_type, meter_reading,
-      labour_charge, sundry_amount, external_service_charge, grand_total, notes, status
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE')
-    RETURNING *
-  `,
-    jobNo,
-    body.asset_id ? Number(body.asset_id) : null,
-    body.project_id ? Number(body.project_id) : null,
-    body.service_date || new Date().toISOString().slice(0, 10),
-    body.service_type || 'full_service',
-    body.meter_reading != null ? Number(body.meter_reading) : null,
-    Number(body.labour_charge || 0),
-    Number(body.sundry_amount || 0),
-    Number(body.external_service_charge || 0),
-    Number(body.grand_total || 0),
-    body.notes || null
+  const p = parseServiceBody(body, user);
+  if (!p.assetId && !p.vehicleLabel) {
+    throw Object.assign(new Error('Vehicle / machine is required'), { status: 400 });
+  }
+  if (p.performedByType === 'EXTERNAL_VENDOR' && !p.vendorName) {
+    throw Object.assign(new Error('Vendor name is required when Performed By is External Vendor'), { status: 400 });
+  }
+  const sid = await db.tx(async (tx) => {
+    const row = await tx.get(`
+      INSERT INTO service_jobs (
+        vehicle_label, asset_id, project_id, service_date, job_no, invoice_no, reg_id, model_no,
+        meter_reading, meter_unit, next_service_meter, next_service_date,
+        service_type, site_location, performed_by_type, vendor_name,
+        repair_details, notes, upkeeping, labour_mode, labour_rate, sundry_rate,
+        parts_subtotal, labour_charge, sundry_amount, external_service_charge, outside_estimate, grand_total,
+        workshop_id, job_request_id, job_card_id, status, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', CURRENT_TIMESTAMP)
+      RETURNING id
+    `,
+      p.vehicleLabel, p.assetId, p.projectId, p.date, p.jobNo || `SVC-${Date.now()}`, p.invoiceNo, p.regId, p.modelNo,
+      p.meterReading, p.meterUnit, p.nextServiceMeter, p.nextServiceDate,
+      p.serviceType, p.siteLocation, p.performedByType, p.vendorName,
+      p.repairDetails, p.notes, p.upkeeping, p.labourMode, p.labourRate, p.sundryRate,
+      p.partsSubtotal, p.labourCharge, p.sundryAmount, p.externalServiceCharge, p.outsideEstimate, p.grandTotal,
+      p.workshopId, p.jobRequestId, p.jobCardId
+    );
+    const id = Number(row.id);
+    if (p.jobRequestId) {
+      await tx.run('UPDATE job_requests SET service_id = ? WHERE id = ?', id, p.jobRequestId);
+    }
+    await writeServiceChildLinesPg(tx, id, p);
+    return id;
+  });
+  const full = await getService(user, sid);
+  return { ...full, id: sid, service: full.service, oil_issues: p.oils.length };
+}
+
+async function updateService(user, id, body = {}) {
+  const db = await workshopDb(user);
+  const sid = Number(id);
+  const existing = await safeGet(db, 'SELECT * FROM service_jobs WHERE id = ?', sid);
+  if (!existing) return null;
+  if (existing.status === 'VOIDED') {
+    throw Object.assign(new Error('Cannot edit a voided service record'), { status: 409 });
+  }
+  const hasLines = Array.isArray(body.filters) || Array.isArray(body.oils) || Array.isArray(body.parts);
+  if (hasLines) {
+    const p = parseServiceBody(body, user);
+    await db.tx(async (tx) => {
+      await tx.run(`
+        UPDATE service_jobs SET
+          vehicle_label = COALESCE(?, vehicle_label),
+          asset_id = COALESCE(?, asset_id),
+          project_id = COALESCE(?, project_id),
+          service_date = ?,
+          job_no = COALESCE(?, job_no),
+          invoice_no = ?,
+          reg_id = COALESCE(?, reg_id),
+          model_no = COALESCE(?, model_no),
+          meter_reading = ?,
+          meter_unit = ?,
+          next_service_meter = ?,
+          next_service_date = ?,
+          service_type = ?,
+          site_location = ?,
+          performed_by_type = ?,
+          vendor_name = ?,
+          repair_details = ?,
+          notes = ?,
+          upkeeping = ?,
+          labour_mode = ?,
+          labour_rate = ?,
+          sundry_rate = ?,
+          parts_subtotal = ?,
+          labour_charge = ?,
+          sundry_amount = ?,
+          external_service_charge = ?,
+          outside_estimate = ?,
+          grand_total = ?,
+          job_card_id = COALESCE(?, job_card_id),
+          updated_at = CURRENT_TIMESTAMP
+        WHERE id = ?
+      `,
+        p.vehicleLabel, p.assetId, p.projectId, p.date, p.jobNo, p.invoiceNo, p.regId, p.modelNo,
+        p.meterReading, p.meterUnit, p.nextServiceMeter, p.nextServiceDate,
+        p.serviceType, p.siteLocation, p.performedByType, p.vendorName,
+        p.repairDetails, p.notes, p.upkeeping, p.labourMode, p.labourRate, p.sundryRate,
+        p.partsSubtotal, p.labourCharge, p.sundryAmount, p.externalServiceCharge,
+        (body.outside_estimate !== undefined || body.outside_labour !== undefined) ? p.outsideEstimate : existing.outside_estimate,
+        p.grandTotal,
+        p.jobCardId, sid
+      );
+      await tx.run('DELETE FROM service_filters WHERE service_id = ?', sid);
+      await tx.run('DELETE FROM service_oils WHERE service_id = ?', sid);
+      await tx.run('DELETE FROM service_parts WHERE service_id = ?', sid);
+      await writeServiceChildLinesPg(tx, sid, p);
+    });
+    return getService(user, sid);
+  }
+  const labour = body.labour_charge != null ? Number(body.labour_charge) : Number(existing.labour_charge || 0);
+  const sundry = body.sundry_amount != null ? Number(body.sundry_amount) : Number(existing.sundry_amount || 0);
+  const ext = body.external_service_charge != null ? Number(body.external_service_charge) : Number(existing.external_service_charge || 0);
+  const rawOut = body.outside_estimate !== undefined ? body.outside_estimate : body.outside_labour;
+  const outEst = rawOut === undefined
+    ? existing.outside_estimate
+    : ((rawOut === null || rawOut === '') ? null : Math.max(0, r2(Number(rawOut) || 0)));
+  const grand = body.grand_total != null ? Number(body.grand_total) : r2(Number(existing.parts_subtotal || 0) + labour + sundry + ext);
+  await db.run(
+    `UPDATE service_jobs
+        SET asset_id = COALESCE(?, asset_id),
+            service_date = COALESCE(?, service_date),
+            service_type = COALESCE(?, service_type),
+            meter_reading = COALESCE(?, meter_reading),
+            labour_charge = ?,
+            sundry_amount = ?,
+            external_service_charge = ?,
+            outside_estimate = ?,
+            grand_total = ?,
+            notes = COALESCE(?, notes),
+            updated_at = CURRENT_TIMESTAMP
+      WHERE id = ?`,
+    body.asset_id != null ? Number(body.asset_id) : null,
+    body.service_date || null,
+    body.service_type || null,
+    body.meter_reading != null ? String(body.meter_reading) : null,
+    labour, sundry, ext, outEst, grand,
+    body.notes !== undefined ? (body.notes || null) : null,
+    sid
   );
-  return row;
+  return getService(user, sid);
+}
+
+async function saveCategoryRules(user, body = {}) {
+  const db = await workshopDb(user);
+  const items = Array.isArray(body.rules) ? body.rules : [body];
+  if (!items.length) throw Object.assign(new Error('No category rules supplied'), { status: 400 });
+  const actor = (user && (user.username || user.full_name)) || 'system';
+  for (const item of items) {
+    const category = String(item.category || '').trim();
+    if (!category) throw Object.assign(new Error('category is required'), { status: 400 });
+    const everyN = Number(item.every_n_services || 1);
+    if (!Number.isInteger(everyN) || everyN < 1 || everyN > 20) {
+      throw Object.assign(new Error(`Invalid every_n_services for ${category} (must be 1..20)`), { status: 400 });
+    }
+    const between = String(item.between_action || 'SKIP').toUpperCase() === 'E' ? 'E' : 'SKIP';
+    const defH = item.default_hours != null && item.default_hours !== '' ? Number(item.default_hours) : (item.interval_hours != null ? Number(item.interval_hours) : null);
+    const defK = item.default_km != null && item.default_km !== '' ? Number(item.default_km) : null;
+    await db.run(
+      `INSERT INTO filter_category_rules
+         (category, every_n_services, default_hours, default_km, between_action, notes, updated_by, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+       ON CONFLICT (category) DO UPDATE SET
+         every_n_services = EXCLUDED.every_n_services,
+         default_hours = EXCLUDED.default_hours,
+         default_km = EXCLUDED.default_km,
+         between_action = EXCLUDED.between_action,
+         notes = EXCLUDED.notes,
+         updated_by = EXCLUDED.updated_by,
+         updated_at = CURRENT_TIMESTAMP`,
+      category, everyN, defH, defK, between, item.notes || null, actor
+    );
+  }
+  const rules = await safeAll(db, 'SELECT * FROM filter_category_rules ORDER BY every_n_services ASC, category ASC');
+  return { ok: true, rules };
+}
+
+async function saveVehicleFilterSchedule(user, assetId, body = {}) {
+  const db = await workshopDb(user);
+  const aid = Number(assetId);
+  const asset = await safeGet(db, 'SELECT id, code FROM assets WHERE id = ?', aid);
+  if (!asset) return null;
+  const actor = (user && (user.username || user.full_name)) || 'system';
+  if (body.interval_override) {
+    const ov = body.interval_override;
+    if (ov.clear) {
+      await db.run('DELETE FROM service_interval_overrides WHERE asset_id = ?', aid);
+    } else if (ov.interval_value != null && ov.interval_value !== '') {
+      const invVal = Number(ov.interval_value);
+      if (!(invVal > 0)) throw Object.assign(new Error('interval_value must be greater than 0'), { status: 400 });
+      const basis = ov.basis && ['HOURS', 'KM'].includes(String(ov.basis).toUpperCase()) ? String(ov.basis).toUpperCase() : null;
+      await db.run(
+        `INSERT INTO service_interval_overrides (asset_id, basis, interval_value, warn_threshold, combine_pct, notes, updated_by, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+         ON CONFLICT (asset_id) DO UPDATE SET
+           basis = EXCLUDED.basis, interval_value = EXCLUDED.interval_value,
+           warn_threshold = EXCLUDED.warn_threshold, combine_pct = EXCLUDED.combine_pct,
+           notes = EXCLUDED.notes, updated_by = EXCLUDED.updated_by, updated_at = CURRENT_TIMESTAMP`,
+        aid, basis, invVal,
+        ov.warn_threshold != null && ov.warn_threshold !== '' ? Number(ov.warn_threshold) : null,
+        ov.combine_pct != null && ov.combine_pct !== '' ? Math.max(0, Math.min(0.9, Number(ov.combine_pct))) : 0.2,
+        ov.notes || null, actor
+      );
+    }
+  }
+  const list = Array.isArray(body.schedules) ? body.schedules : (body.category ? [body] : []);
+  for (const s of list) {
+    const category = String(s.category || '').trim();
+    if (!category) continue;
+    const partNo = String(s.part_no || s.filter_no || '').trim() || null;
+    const partNorm = partNo ? partNo.toUpperCase().replace(/[^A-Z0-9]/g, '') : null;
+    const everyN = Math.max(1, Number(s.every_n_services || 1));
+    const intervalUnits = s.interval_units != null ? Number(s.interval_units) : (s.interval_hours != null ? Number(s.interval_hours) : null);
+    const existing = await safeGet(db, 'SELECT id FROM vehicle_filter_schedules WHERE asset_id = ? AND category = ? LIMIT 1', aid, category);
+    if (existing) {
+      await db.run(
+        `UPDATE vehicle_filter_schedules
+            SET part_no = COALESCE(?, part_no), part_no_norm = COALESCE(?, part_no_norm),
+                qty = COALESCE(?, qty), every_n_services = ?, interval_units = COALESCE(?, interval_units),
+                between_action = COALESCE(?, between_action), active = COALESCE(?, active),
+                notes = COALESCE(?, notes), updated_by = ?, updated_at = CURRENT_TIMESTAMP
+          WHERE id = ?`,
+        partNo, partNorm, s.qty != null ? Number(s.qty) : null, everyN, intervalUnits,
+        s.between_action || null, s.active !== undefined ? Boolean(s.active) : true, s.notes || null, actor, existing.id
+      );
+    } else {
+      await db.run(
+        `INSERT INTO vehicle_filter_schedules
+           (asset_id, category, part_no, part_no_norm, qty, every_n_services, interval_units, between_action, active, source, notes, updated_by, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, TRUE, 'manual', ?, ?, CURRENT_TIMESTAMP)`,
+        aid, category, partNo, partNorm, Number(s.qty || 1), everyN, intervalUnits, s.between_action || 'SKIP', s.notes || null, actor
+      );
+    }
+  }
+  const detail = await servicePlanVehicle(user, aid);
+  return { ok: true, detail };
+}
+
+async function createServiceRequest(user, assetId, body = {}) {
+  const db = await workshopDb(user);
+  const aid = Number(assetId);
+  const asset = await safeGet(db, 'SELECT id, code, current_project_id, home_project_id FROM assets WHERE id = ?', aid);
+  if (!asset) return null;
+  const maxRow = await safeGet(db, 'SELECT COALESCE(MAX(id), 0)::int AS m FROM job_requests', []);
+  const jrNo = `JR-SVC-${Number(maxRow?.m || 0) + 1}`;
+  const today = new Date().toISOString().slice(0, 10);
+  const row = await db.get(
+    `INSERT INTO job_requests
+       (jr_no, req_date, asset_id, project_id, type, severity, description, approval_status, requested_by, requested_by_user, workshop_id, service_type)
+     VALUES (?, ?, ?, ?, 'service', 'normal', ?, 'requested', ?, ?, ?, ?)
+     RETURNING *`,
+    jrNo, today, aid,
+    body.project_id ? Number(body.project_id) : (asset.current_project_id || asset.home_project_id || null),
+    body.description || body.notes || `Planned service for ${asset.code}`,
+    (user && (user.fullName || user.full_name || user.username)) || 'user',
+    user ? user.id : null,
+    Number(body.workshop_id || (user && (user.activeWorkshopId || user.workshop_id)) || 1),
+    body.service_type || 'Planned Service'
+  );
+  return { ok: true, request: row, id: row.id };
 }
 
 async function deleteService(user, id, reason = '') {
@@ -412,11 +1202,18 @@ module.exports = {
   pendingRequests,
   listServices,
   getService,
+  overlapCheck,
   getServiceAttachments,
   getAttachment,
+  uploadServiceAttachment,
+  deleteServiceAttachment,
   servicePlan,
   servicePlanVehicle,
   servicePlanCategoryRules,
   createService,
+  updateService,
+  saveCategoryRules,
+  saveVehicleFilterSchedule,
+  createServiceRequest,
   deleteService,
 };

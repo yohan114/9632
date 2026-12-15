@@ -23,7 +23,7 @@ const siteAttribution = legacy(() => require('../lib/site_attribution'));
 const jobInspections = require('../lib/job_inspections');
 const { validate, z } = require('../middleware/validate');
 const jobIdValidation = validate({ params: z.object({ id: z.coerce.number().int().positive() }) });
-const transitionValidation = validate({ params: z.object({ id: z.coerce.number().int().positive() }), body: z.object({ to: z.string().trim().min(1).max(40), reason: z.string().max(2000).optional() }).passthrough() });
+const transitionValidation = validate({ params: z.object({ id: z.coerce.number().int().positive() }), body: z.object({ to: z.string().trim().min(1).max(40), reason: z.string().max(2000).nullable().optional() }).passthrough() });
 
 const router = express.Router();
 
@@ -306,7 +306,7 @@ router.post(
   '/',
   requireAuth,
   requireCap('jobs.create', 'fabrication.open_card'),
-  validate({ body: z.object({ job_request_id: z.coerce.number().int().positive().optional(), take_in: z.coerce.boolean().optional(), workshop_id: z.coerce.number().int().positive().optional() }).passthrough() }),
+  validate({ body: z.object({ job_request_id: z.coerce.number().int().positive().nullable().optional(), take_in: z.coerce.boolean().nullable().optional(), workshop_id: z.coerce.number().int().positive().nullable().optional() }).passthrough() }),
   asyncHandler(async (req, res) => {
     const result = await req.jobRepo.mutation(req, 'create', async (repo) => {
       const pg = repo.client === 'postgres';
@@ -522,7 +522,7 @@ router.get('/review/stuck', requireAuth, requireCap('jobs.triage'), asyncHandler
   res.json(await require('../lib/job_review').listStuckAsync(req.jobRepo, { workshopId }));
 }));
 
-router.post('/review/apply', requireAuth, requireCap('jobs.triage'), validate({ body: z.object({ actions: z.array(z.object({ job_id: z.coerce.number().int().positive(), action: z.string().trim().min(1) }).passthrough()).min(1), reason: z.string().optional() }).passthrough() }), jobAction('review_apply', async (req, repo) => {
+router.post('/review/apply', requireAuth, requireCap('jobs.triage'), validate({ body: z.object({ actions: z.array(z.object({ job_id: z.coerce.number().int().positive(), action: z.string().trim().min(1) }).passthrough()).min(1), reason: z.string().nullable().optional() }).passthrough() }), jobAction('review_apply', async (req, repo) => {
   const ids = [...new Set(req.body.actions.map(({ job_id }) => job_id))].sort((a, b) => a - b);
   for (const id of ids) {
     await lockJobRow(repo, id);
@@ -565,7 +565,7 @@ router.get('/reopen-requests', requireAuth, requireCap('jobs.reopen'), asyncHand
   res.json(await closeLib.pendingRequestsAsync(req.jobRepo, { excludeRequester: isAdmin(req.user) ? null : req.user.id, workshopId }));
 }));
 
-router.post('/reopen-requests/:rid/:decision', requireAuth, requireCap('jobs.reopen'), validate({ params: z.object({ rid: z.coerce.number().int().positive(), decision: z.enum(['approve', 'refuse']) }), body: z.object({ note: z.string().max(2000).optional() }).passthrough() }), jobAction('reopen_decision', async (req, repo) => {
+router.post('/reopen-requests/:rid/:decision', requireAuth, requireCap('jobs.reopen'), validate({ params: z.object({ rid: z.coerce.number().int().positive(), decision: z.enum(['approve', 'refuse']) }), body: z.object({ note: z.string().max(2000).nullable().optional() }).passthrough() }), jobAction('reopen_decision', async (req, repo) => {
   const decision = req.params.decision;
   const asked = await repo.get('SELECT job_id FROM job_reopen_requests WHERE id = ?', req.params.rid);
   if (!asked) return jobError(404, 'Reopen request not found');
@@ -712,61 +712,118 @@ router.get(
     const parts = await repo.all('SELECT * FROM job_parts WHERE job_id = ? ORDER BY id', id);
     // MRN request lines behind this job (requested, on order, or received), linked by
     // job_id, job_parts attachment, or unlinked vehicle date window [job start - 7d ... job close + 7d].
-    const mrnItems = await repo.all(
-      `SELECT m.id AS mrn_id, m.mrn_no, m.req_date, m.approval_status,
-              ml.id AS mrn_line_id, ml.description, ml.category, ml.qty, ml.qty_received,
-              ml.buying_priority, ml.priority_note, ml.priority_updated_at, ml.priority_updated_by,
-              ml.purchase_source, ml.purchased_at,
-              g.id AS grn_id, g.grn_no, g.delivery_date, g.unit_price,
-              ROUND((COALESCE((SELECT SUM(i.qty) FROM issues i WHERE i.grn_id = g.id), 0) - COALESCE((SELECT SUM(r.qty) FROM issue_returns r JOIN issues ir ON ir.id = r.issue_id WHERE ir.grn_id = g.id), 0)), 2) AS qty_issued,
-              ROUND(${shelfQty}(0, COALESCE(g.qty, ml.qty_received, 0) - (COALESCE((SELECT SUM(i.qty) FROM issues i WHERE i.grn_id = g.id), 0) - COALESCE((SELECT SUM(r.qty) FROM issue_returns r JOIN issues ir ON ir.id = r.issue_id WHERE ir.grn_id = g.id), 0))), 2) AS remaining_in_store,
-              EXISTS (
-                SELECT 1 FROM job_parts jp
-                 WHERE jp.job_id = j.id
-                   AND (jp.mrn_line_id = ml.id
-                        OR (jp.source_type = 'issue' AND g.id IS NOT NULL AND EXISTS (
-                          SELECT 1 FROM issues ix WHERE ix.id = jp.source_id AND ix.grn_id = g.id
-                        )))
-              ) AS attached_this_job,
-              (SELECT jp.id FROM job_parts jp
-                 JOIN job_cards jc ON jc.id = jp.job_id
-                WHERE COALESCE(jc.legacy_ref, '') = 'general-workshop'
-                  AND (jp.mrn_line_id = ml.id
-                       OR (jp.source_type = 'issue' AND g.id IS NOT NULL AND EXISTS (
-                         SELECT 1 FROM issues ix WHERE ix.id = jp.source_id AND ix.grn_id = g.id
-                       )))
-                ORDER BY jp.id LIMIT 1) AS general_ws_part_id,
-              (SELECT i.min_no FROM job_parts jp
-                 JOIN job_cards jc ON jc.id = jp.job_id
-                 JOIN issues i ON jp.source_type = 'issue' AND i.id = jp.source_id
-                WHERE COALESCE(jc.legacy_ref, '') = 'general-workshop'
-                  AND (jp.mrn_line_id = ml.id OR (g.id IS NOT NULL AND i.grn_id = g.id))
-                ORDER BY jp.id LIMIT 1) AS general_ws_min_no
-         FROM mrn_lines ml
-         JOIN mrn m ON m.id = ml.mrn_id
-         LEFT JOIN grn g ON (g.mrn_line_id = ml.id OR (g.mrn_line_id IS NULL AND g.mrn_id = ml.mrn_id))
-         JOIN job_cards j ON j.id = ?
-        WHERE (m.job_id = j.id
-               AND NOT EXISTS (
-                 SELECT 1 FROM job_parts jp
+    const mrnItems = pg
+      ? await repo.all(
+        `SELECT m.id AS mrn_id, m.mrn_no, m.req_date, m.approval_status,
+                ml.id AS mrn_line_id, ml.description, ml.category, ml.qty, ml.qty_received,
+                ml.buying_priority, ml.priority_note, ml.priority_updated_at, ml.priority_updated_by,
+                ml.purchase_source, ml.purchased_at,
+                g.id AS grn_id, g.grn_no, g.delivery_date, g.unit_price,
+                ROUND((COALESCE(gi.qty_issued, 0) - COALESCE(gr.qty_returned, 0))::numeric, 2)::double precision AS qty_issued,
+                ROUND(GREATEST(0, COALESCE(g.qty, ml.qty_received, 0) - (COALESCE(gi.qty_issued, 0) - COALESCE(gr.qty_returned, 0)))::numeric, 2)::double precision AS remaining_in_store,
+                (tjp.mrn_line_id IS NOT NULL OR tjg.grn_id IS NOT NULL) AS attached_this_job,
+                gw.gw_part_id AS general_ws_part_id,
+                gw.gw_min_no AS general_ws_min_no
+           FROM mrn_lines ml
+           JOIN mrn m ON m.id = ml.mrn_id
+           JOIN job_cards j ON j.id = ?
+           LEFT JOIN grn g ON (g.mrn_line_id = ml.id OR (g.mrn_line_id IS NULL AND g.mrn_id = ml.mrn_id))
+           LEFT JOIN (
+             SELECT grn_id, SUM(qty) AS qty_issued FROM issues WHERE grn_id IS NOT NULL GROUP BY grn_id
+           ) gi ON gi.grn_id = g.id
+           LEFT JOIN (
+             SELECT ir.grn_id, SUM(r.qty) AS qty_returned
+               FROM issue_returns r JOIN issues ir ON ir.id = r.issue_id
+              WHERE ir.grn_id IS NOT NULL GROUP BY ir.grn_id
+           ) gr ON gr.grn_id = g.id
+           LEFT JOIN (
+             SELECT DISTINCT mrn_line_id FROM job_parts WHERE job_id = ? AND mrn_line_id IS NOT NULL
+           ) tjp ON tjp.mrn_line_id = ml.id
+           LEFT JOIN (
+             SELECT DISTINCT ix.grn_id
+               FROM job_parts jp JOIN issues ix ON jp.source_type = 'issue' AND ix.id = jp.source_id
+              WHERE jp.job_id = ? AND ix.grn_id IS NOT NULL
+           ) tjg ON tjg.grn_id = g.id
+           LEFT JOIN (
+             SELECT DISTINCT ON (jp.mrn_line_id) jp.mrn_line_id, jp.id AS gw_part_id, i.min_no AS gw_min_no
+               FROM job_parts jp
+               JOIN job_cards jc ON jc.id = jp.job_id
+               LEFT JOIN issues i ON jp.source_type = 'issue' AND i.id = jp.source_id
+              WHERE COALESCE(jc.legacy_ref, '') = 'general-workshop' AND jp.mrn_line_id IS NOT NULL
+              ORDER BY jp.mrn_line_id, jp.id
+           ) gw ON gw.mrn_line_id = ml.id
+          WHERE (m.job_id = j.id
+                 AND NOT EXISTS (
+                   SELECT 1 FROM job_parts jp JOIN job_cards jc ON jc.id = jp.job_id
+                    WHERE jp.mrn_line_id = ml.id AND jp.job_id <> j.id AND COALESCE(jc.legacy_ref, '') <> 'general-workshop'
+                 ))
+             OR tjp.mrn_line_id IS NOT NULL
+             OR (m.job_id IS NULL
+                 AND j.asset_id IS NOT NULL
+                 AND m.asset_id = j.asset_id
+                 AND NOT EXISTS (
+                   SELECT 1 FROM job_parts jp JOIN job_cards jc ON jc.id = jp.job_id
+                    WHERE jp.mrn_line_id = ml.id AND COALESCE(jc.legacy_ref, '') <> 'general-workshop'
+                 )
+                 AND ${mrnDateRange})
+          ORDER BY m.id DESC, ml.id`,
+        id, id, id
+      )
+      : await repo.all(
+        `SELECT m.id AS mrn_id, m.mrn_no, m.req_date, m.approval_status,
+                ml.id AS mrn_line_id, ml.description, ml.category, ml.qty, ml.qty_received,
+                ml.buying_priority, ml.priority_note, ml.priority_updated_at, ml.priority_updated_by,
+                ml.purchase_source, ml.purchased_at,
+                g.id AS grn_id, g.grn_no, g.delivery_date, g.unit_price,
+                ROUND((COALESCE((SELECT SUM(i.qty) FROM issues i WHERE i.grn_id = g.id), 0) - COALESCE((SELECT SUM(r.qty) FROM issue_returns r JOIN issues ir ON ir.id = r.issue_id WHERE ir.grn_id = g.id), 0)), 2) AS qty_issued,
+                ROUND(${shelfQty}(0, COALESCE(g.qty, ml.qty_received, 0) - (COALESCE((SELECT SUM(i.qty) FROM issues i WHERE i.grn_id = g.id), 0) - COALESCE((SELECT SUM(r.qty) FROM issue_returns r JOIN issues ir ON ir.id = r.issue_id WHERE ir.grn_id = g.id), 0))), 2) AS remaining_in_store,
+                EXISTS (
+                  SELECT 1 FROM job_parts jp
+                   WHERE jp.job_id = j.id
+                     AND (jp.mrn_line_id = ml.id
+                          OR (jp.source_type = 'issue' AND g.id IS NOT NULL AND EXISTS (
+                            SELECT 1 FROM issues ix WHERE ix.id = jp.source_id AND ix.grn_id = g.id
+                          )))
+                ) AS attached_this_job,
+                (SELECT jp.id FROM job_parts jp
                    JOIN job_cards jc ON jc.id = jp.job_id
-                  WHERE jp.mrn_line_id = ml.id
-                    AND jp.job_id <> j.id
-                    AND COALESCE(jc.legacy_ref, '') <> 'general-workshop'
-               ))
-           OR ml.id IN (SELECT mrn_line_id FROM job_parts WHERE job_id = j.id AND mrn_line_id IS NOT NULL)
-           OR (m.job_id IS NULL
-               AND NOT EXISTS (
-                 SELECT 1 FROM job_parts jp
+                  WHERE COALESCE(jc.legacy_ref, '') = 'general-workshop'
+                    AND (jp.mrn_line_id = ml.id
+                         OR (jp.source_type = 'issue' AND g.id IS NOT NULL AND EXISTS (
+                           SELECT 1 FROM issues ix WHERE ix.id = jp.source_id AND ix.grn_id = g.id
+                         )))
+                  ORDER BY jp.id LIMIT 1) AS general_ws_part_id,
+                (SELECT i.min_no FROM job_parts jp
                    JOIN job_cards jc ON jc.id = jp.job_id
-                  WHERE jp.mrn_line_id = ml.id
-                    AND COALESCE(jc.legacy_ref, '') <> 'general-workshop'
-               )
-               AND m.asset_id = j.asset_id
-               AND ${mrnDateRange})
-        ORDER BY m.id DESC, ml.id`,
-      id
-    );
+                   JOIN issues i ON jp.source_type = 'issue' AND i.id = jp.source_id
+                  WHERE COALESCE(jc.legacy_ref, '') = 'general-workshop'
+                    AND (jp.mrn_line_id = ml.id OR (g.id IS NOT NULL AND i.grn_id = g.id))
+                  ORDER BY jp.id LIMIT 1) AS general_ws_min_no
+           FROM mrn_lines ml
+           JOIN mrn m ON m.id = ml.mrn_id
+           LEFT JOIN grn g ON (g.mrn_line_id = ml.id OR (g.mrn_line_id IS NULL AND g.mrn_id = ml.mrn_id))
+           JOIN job_cards j ON j.id = ?
+          WHERE (m.job_id = j.id
+                 AND NOT EXISTS (
+                   SELECT 1 FROM job_parts jp
+                     JOIN job_cards jc ON jc.id = jp.job_id
+                    WHERE jp.mrn_line_id = ml.id
+                      AND jp.job_id <> j.id
+                      AND COALESCE(jc.legacy_ref, '') <> 'general-workshop'
+                 ))
+             OR ml.id IN (SELECT mrn_line_id FROM job_parts WHERE job_id = j.id AND mrn_line_id IS NOT NULL)
+             OR (m.job_id IS NULL
+                 AND NOT EXISTS (
+                   SELECT 1 FROM job_parts jp
+                     JOIN job_cards jc ON jc.id = jp.job_id
+                    WHERE jp.mrn_line_id = ml.id
+                      AND COALESCE(jc.legacy_ref, '') <> 'general-workshop'
+                 )
+                 AND m.asset_id = j.asset_id
+                 AND ${mrnDateRange})
+          ORDER BY m.id DESC, ml.id`,
+        id
+      );
     const labour = await repo.all('SELECT * FROM job_labour WHERE job_id = ? ORDER BY id', id);
     const oilIssues = await repo.all(
       `SELECT sl.*, pr.name AS product_name, pr.unit FROM stock_ledger sl
@@ -945,8 +1002,8 @@ async function changeState(repo, req, id, target, reason, action = 'transition')
     signedName = signerName(actorUser, actingFor);
   }
 
-  const now = "datetime('now')";
-  const sets = ["status = ?", "updated_at = " + now];
+  const now = repo.now();
+  const sets = ['status = ?', 'updated_at = ' + now];
   const params = [target];
 
   switch (check.def.action) {
@@ -979,7 +1036,7 @@ async function changeState(repo, req, id, target, reason, action = 'transition')
       break;
     case 'close':
       sets.push('closed_at = ' + now);
-      await repo.run(`UPDATE job_reopens SET reclosed_at = datetime('now') WHERE job_id = ? AND reclosed_at IS NULL`, id);
+      await repo.run(`UPDATE job_reopens SET reclosed_at = ${now} WHERE job_id = ? AND reclosed_at IS NULL`, id);
       break;
     default:
       break;
@@ -1424,8 +1481,10 @@ router.get('/unassigned/daily-work', requireAuth, asyncHandler(async (req, res) 
     }
     clauses.push('(' + ors.join(' OR ') + ')');
   }
-  if (req.query.from) { clauses.push('date(d.work_date) >= date(?)'); params.push(String(req.query.from)); }
-  if (req.query.to) { clauses.push('date(d.work_date) <= date(?)'); params.push(String(req.query.to)); }
+  const pg = repo.client === 'postgres';
+  const dateExpr = (col) => (pg ? `CAST(${col} AS DATE)` : `date(${col})`);
+  if (req.query.from) { clauses.push(`${dateExpr('d.work_date')} >= ${pg ? 'CAST(? AS DATE)' : 'date(?)'}`); params.push(String(req.query.from)); }
+  if (req.query.to) { clauses.push(`${dateExpr('d.work_date')} <= ${pg ? 'CAST(? AS DATE)' : 'date(?)'}`); params.push(String(req.query.to)); }
 
   // This job's own machine first, then newest — the same ordering the parts picker uses, and for
   // the same reason: the line you are looking for is nearly always about the vehicle in front of
@@ -1439,17 +1498,22 @@ router.get('/unassigned/daily-work', requireAuth, asyncHandler(async (req, res) 
        FROM job_daily_work d
        LEFT JOIN assets a ON a.id = d.asset_id
       WHERE ${clauses.join(' AND ')}
-      ORDER BY ${ownFirst} date(d.work_date) DESC, d.id DESC
+      ORDER BY ${ownFirst} ${dateExpr('d.work_date')} DESC, d.id DESC
       LIMIT ${toInt(req.query.limit, 200)}`, ...params, ...orderParams));
 }));
 
 router.get('/unassigned/parts', requireAuth, asyncHandler(async (req, res) => {
   const repo = req.jobRepo;
+  const pg = repo.client === 'postgres';
   const gid = await generalJobId(repo, await poolWorkshop(repo, req));
   const assetId = toInt(req.query.asset_id);
   const q = req.query.q && String(req.query.q).trim()
     ? '%' + String(req.query.q).trim().replace(/[\\%_]/g, (c) => '\\' + c) + '%' : null;
   const limit = toInt(req.query.limit, 200);
+  const delivDateExpr = pg ? "CAST(NULLIF(CAST(g.delivery_date AS TEXT), '') AS DATE)" : "date(NULLIF(CAST(g.delivery_date AS TEXT), ''))";
+  const issueDateExpr = pg
+    ? "COALESCE(CAST(NULLIF(CAST(i.issue_date AS TEXT), '') AS DATE), CAST(p.created_at AS DATE))"
+    : "COALESCE(date(NULLIF(CAST(i.issue_date AS TEXT), '')), date(p.created_at))";
 
   // Goods received against a request with no job, and never booked to one.
   const recParams = [];
@@ -1462,13 +1526,13 @@ router.get('/unassigned/parts', requireAuth, asyncHandler(async (req, res) => {
             a.code AS asset_code, a.registration AS asset_reg,
             COALESCE(g.description, ml.description) AS description,
             g.qty, g.unit_price, ROUND(g.qty * COALESCE(g.unit_price, 0), 2) AS value,
-            date(NULLIF(CAST(g.delivery_date AS TEXT), '')) AS on_date, ml.category, ml.id AS mrn_line_id
+            ${delivDateExpr} AS on_date, ml.category, ml.id AS mrn_line_id
        FROM grn g
        JOIN mrn_lines ml ON ml.id = g.mrn_line_id
        JOIN mrn m        ON m.id  = ml.mrn_id
        LEFT JOIN assets a ON a.id = m.asset_id
       WHERE ${recWhere}
-      ORDER BY (m.asset_id IS NOT NULL AND m.asset_id = ?) DESC, date(NULLIF(CAST(g.delivery_date AS TEXT),'')) DESC, g.id DESC
+      ORDER BY (m.asset_id IS NOT NULL AND m.asset_id = ?) DESC, ${delivDateExpr} DESC, g.id DESC
       LIMIT ${limit}`, ...recParams, assetId || 0);
 
   // Lines already booked, but to the catch-all rather than to a real job.
@@ -1489,7 +1553,7 @@ router.get('/unassigned/parts', requireAuth, asyncHandler(async (req, res) => {
               a.code AS asset_code, a.registration AS asset_reg,
               p.description, p.qty, p.unit_price,
               ROUND(p.qty * COALESCE(p.unit_price, 0), 2) AS value,
-              COALESCE(date(NULLIF(CAST(i.issue_date AS TEXT), '')), date(p.created_at)) AS on_date,
+              ${issueDateExpr} AS on_date,
               COALESCE(i.category, ml.category) AS category, p.mrn_line_id
          FROM job_parts p
          LEFT JOIN issues i ON (p.source_type = 'issue' AND i.id = p.source_id)
@@ -1806,7 +1870,7 @@ router.patch(
     // or the vehicle it left keeps costs it no longer has.
     const oldBuckets = newAssetId !== undefined ? await costing.vehicleMonthsForJobAsync(repo, id, job.asset_id) : [];
 
-      await repo.run(`UPDATE job_cards SET ${sets.join(', ')}, updated_at = datetime('now') WHERE id = ?`, ...params, id);
+      await repo.run(`UPDATE job_cards SET ${sets.join(', ')}, updated_at = ${repo.now()} WHERE id = ?`, ...params, id);
       if (newWorkshopId !== undefined) await repo.run('INSERT INTO job_workshop_moves (job_id, from_workshop_id, to_workshop_id, reason, moved_by) VALUES (?, ?, ?, ?, ?)', id, job.workshop_id, newWorkshopId, handoverReason, req.user.id);
       if (newAssetId !== undefined) {
         // The issues were raised against whatever vehicle the card named, so they follow it.

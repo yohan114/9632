@@ -95,10 +95,14 @@ router.patch('/aliases/:id', requireCap('oil.identity.resolve'),
 // ---- products -------------------------------------------------------------
 router.get('/products',
   oilRepo.read(async (req, res, repo) => {
-  const rows = (await repo.all('SELECT * FROM products ORDER BY name'));
-  for (const p of rows) p.current_balance = (await repo.currentBalance(p.id));
+  const [rows, balMap, own] = await Promise.all([
+    repo.all('SELECT * FROM products ORDER BY name'),
+    repo.allBalances(),
+    repo.ownStore(req.user),
+  ]);
+  for (const p of rows) p.current_balance = balMap.get(Number(p.id)) ?? 0;
   // Step 2c: kept to your own store, its quantity — not the company's one figure.
-  if ((await repo.ownStore(req.user))) for (const p of (await repo.onOwnShelf(req.user, rows))) p.current_balance = p.stock_qty;
+  if (own) for (const p of (await repo.onOwnShelf(req.user, rows))) p.current_balance = p.stock_qty;
   res.json(rows);
 }));
 
@@ -274,9 +278,11 @@ router.post('/ledger', requireCap('oil.ledger.post'),
 
 router.get('/balances',
   oilRepo.read(async (req, res, repo) => {
-  const rows = (await repo.all('SELECT id, code, name, unit, reorder_level FROM products ORDER BY name'))
-    ;
-  for (const p of rows) p.stock_qty = await repo.currentBalance(p.id);
+  const [rows, balMap] = await Promise.all([
+    repo.all('SELECT id, code, name, unit, reorder_level FROM products ORDER BY name'),
+    repo.allBalances(),
+  ]);
+  for (const p of rows) p.stock_qty = balMap.get(Number(p.id)) ?? 0;
   res.json((await repo.onOwnShelf(req.user, rows)).map((p) => ({ product_id: p.id, name: p.name, unit: p.unit, balance: p.stock_qty, reorder_level: p.reorder_level })));
 }));
 

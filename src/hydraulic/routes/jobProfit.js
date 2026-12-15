@@ -370,15 +370,17 @@ router.get('/api/job-profit/excel', async (req, res) => {
     const buffer = xlsx.write(wb, { type: 'buffer', bookType: 'xlsx' });
 
     // Record Security Audit log (AUD-02, T27)
-    auditLog.recordSecurityAudit(connection._db, {
-      actorId: (req.user && (req.user.sub || req.user.username)) || 'anonymous',
-      actorRole: req.user && req.user.role,
-      action: 'export_download',
-      resource: '/api/job-profit/excel',
-      ip: req.ip || (req.socket && req.socket.remoteAddress),
-      rowCount: model.blocks.length,
-      details: { format: 'xlsx', blockCount: model.blocks.length },
-    });
+    if (connection._db) {
+      auditLog.recordSecurityAudit(connection._db, {
+        actorId: (req.user && (req.user.sub || req.user.username)) || 'anonymous',
+        actorRole: req.user && req.user.role,
+        action: 'export_download',
+        resource: '/api/job-profit/excel',
+        ip: req.ip || (req.socket && req.socket.remoteAddress),
+        rowCount: model.blocks.length,
+        details: { format: 'xlsx', blockCount: model.blocks.length },
+      });
+    }
 
     res.setHeader('Content-Disposition', 'attachment; filename="Job_Profit_Analysis.xlsx"');
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');

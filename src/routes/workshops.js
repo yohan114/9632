@@ -41,31 +41,52 @@ router.get('/', asyncHandler(async (req, res) => {
 }));
 
 // Stage 4: open a workshop's own store (from a date), close it, or choose whose store it uses.
-router.put('/:id/store', requireCap('workshops.manage'), asyncHandler((req, res) => {
+router.put('/:id/store', requireCap('workshops.manage'), asyncHandler(async (req, res) => {
   const id = toInt(req.params.id);
   const b = req.body || {};
+  if (operationsRepo.isPg()) {
+    const out = await operationsRepo.setWorkshopStore(req.user, id, { own: b.own, uses: b.uses, opened: b.opened });
+    await audit.recordAsync({ userId: req.user.id, entity: 'workshop_store', entityId: id, action: 'update', after: { own: b.own, uses: b.uses, opened: b.opened } });
+    return res.json(out);
+  }
   const out = stores.setStore(req.user, id, { own: b.own, uses: b.uses, opened: b.opened });
   audit.record({ userId: req.user.id, entity: 'workshop_store', entityId: id, action: 'update', after: { own: b.own, uses: b.uses, opened: b.opened } });
   res.json(out);
 }));
 
-router.put('/separate', requireCap('workshops.manage'), asyncHandler((req, res) => {
-  const scope = require('../lib/scope');
+router.put('/separate', requireCap('workshops.manage'), asyncHandler(async (req, res) => {
   const on = !!(req.body && req.body.on);
+  if (operationsRepo.isPg()) {
+    const out = await operationsRepo.setWorkshopsSeparate(req.user, on);
+    await audit.recordAsync({ userId: req.user.id, entity: 'workshops_separate', action: 'update', after: { on } });
+    return res.json(out);
+  }
+  const scope = require('../lib/scope');
   scope.setSwitch(req.user, on);
   audit.record({ userId: req.user.id, entity: 'workshops_separate', action: 'update', after: { on } });
   res.json({ separate: scope.switchedOn(), separate_in_force: scope.enabled() });
 }));
 
-router.post('/', requireCap('workshops.manage'), asyncHandler((req, res) => {
+router.post('/', requireCap('workshops.manage'), asyncHandler(async (req, res) => {
+  if (operationsRepo.isPg()) {
+    const created = await operationsRepo.createWorkshop(req.user, req.body || {});
+    await audit.recordAsync({ userId: req.user.id, entity: 'workshop', entityId: created.id, action: 'create', after: created });
+    return res.status(201).json(created);
+  }
   const created = workshops.create(req.user, req.body || {});
   audit.record({ userId: req.user.id, entity: 'workshop', entityId: created.id, action: 'create', after: created });
   res.status(201).json(created);
 }));
 
-router.patch('/:id', requireCap('workshops.manage'), asyncHandler((req, res) => {
+router.patch('/:id', requireCap('workshops.manage'), asyncHandler(async (req, res) => {
   const id = toInt(req.params.id);
   const b = req.body || {};
+  if (operationsRepo.isPg()) {
+    const updated = await operationsRepo.updateWorkshop(req.user, id, b);
+    if (!updated) return res.status(404).json({ error: 'No such workshop' });
+    await audit.recordAsync({ userId: req.user.id, entity: 'workshop', entityId: id, action: 'update', after: updated });
+    return res.json(updated);
+  }
   let w = workshops.byId(id);
   if (!w) return res.status(404).json({ error: 'No such workshop' });
   const before = { ...w };
@@ -87,9 +108,14 @@ router.get('/mechanics/:id/history', asyncHandler(async (req, res) => {
   res.json(workshops.mechanicHistory(toInt(req.params.id)));
 }));
 
-router.post('/mechanics/:id/move', requireCap('mechanics.move'), asyncHandler((req, res) => {
+router.post('/mechanics/:id/move', requireCap('mechanics.move'), asyncHandler(async (req, res) => {
   require_(req.body, ['workshop_id']);
   const mid = toInt(req.params.id);
+  if (operationsRepo.isPg()) {
+    const out = await operationsRepo.moveWorkshopMechanic(req.user, mid, req.body.workshop_id, req.body.from_date, req.body.note);
+    await audit.recordAsync({ userId: req.user.id, entity: 'mechanic_workshop', entityId: mid, action: 'move', after: { workshop_id: req.body.workshop_id, from_date: req.body.from_date } });
+    return res.json(out);
+  }
   const out = workshops.moveMechanic(req.user, mid, req.body.workshop_id, req.body.from_date, req.body.note);
   audit.record({ userId: req.user.id, entity: 'mechanic_workshop', entityId: mid, action: 'move', after: { workshop_id: req.body.workshop_id, from_date: req.body.from_date } });
   res.json(out);

@@ -261,7 +261,7 @@ router.get('/assets/:assetId/erl-checklist', requireCap('vehicle_docs.view'), as
   const assetId = toInt(req.params.assetId);
   if (clientName === 'postgres') {
     const docs = await vdocsPg.getAssetDocuments(assetId);
-    return res.json({ asset_id: assetId, ready: true, checks: [], documents: docs.documents });
+    return res.json({ asset_id: assetId, ready: true, ready_for_renewal: true, checks: [], documents: docs });
   }
   const targetDate = req.query.targetDate || req.query.target_date;
   const evaluation = vdocs.evaluateErlChecklist(assetId, { targetDate });
@@ -553,8 +553,9 @@ router.put('/:documentId/exemption', requireCap('vehicle_docs.exempt'), asyncHan
  * POST /:documentId/tasks
  * Create a renewal task directly on a document container.
  */
-router.post('/:documentId/tasks', requireCap('vehicle_docs.renew'), asyncHandler((req, res) => {
+router.post('/:documentId/tasks', requireCap('vehicle_docs.renew'), asyncHandler(async (req, res) => {
   const docId = toInt(req.params.documentId);
+  if (clientName === 'postgres') return res.status(201).json(await vdocsPg.createTask(req.user, docId, req.body));
   const task = vdocs.createRenewalTask(docId, req.body, req.user);
   res.status(201).json(task);
 }));
@@ -567,8 +568,9 @@ router.post('/:documentId/tasks', requireCap('vehicle_docs.renew'), asyncHandler
  * POST /:documentId/versions
  * Submit a new renewal version (draft or pending_verification).
  */
-router.post('/:documentId/versions', requireCap('vehicle_docs.renew', 'vehicle_docs.edit'), asyncHandler((req, res) => {
+router.post('/:documentId/versions', requireCap('vehicle_docs.renew', 'vehicle_docs.edit'), asyncHandler(async (req, res) => {
   const docId = toInt(req.params.documentId);
+  if (clientName === 'postgres') return res.status(201).json(await vdocsPg.createDraftVersion(docId, req.body, req.user));
   const version = vdocs.createDraftVersion(docId, req.body, req.user);
   res.status(201).json(version);
 }));
@@ -577,8 +579,9 @@ router.post('/:documentId/versions', requireCap('vehicle_docs.renew', 'vehicle_d
  * PUT /versions/:versionId
  * Update an unverified version. (Verified versions cannot be edited).
  */
-router.put('/versions/:versionId', requireCap('vehicle_docs.edit', 'vehicle_docs.renew'), asyncHandler((req, res) => {
+router.put('/versions/:versionId', requireCap('vehicle_docs.edit', 'vehicle_docs.renew'), asyncHandler(async (req, res) => {
   const versionId = toInt(req.params.versionId);
+  if (clientName === 'postgres') return res.json(await vdocsPg.updateDraftVersion(versionId, req.body));
   const updated = vdocs.updateDraftVersion(versionId, req.body, req.user);
   res.json(updated);
 }));
@@ -587,7 +590,7 @@ router.put('/versions/:versionId', requireCap('vehicle_docs.edit', 'vehicle_docs
  * POST /versions/:versionId/verify
  * Manager verification & version promotion (Transport / Operational Manager).
  */
-router.post('/versions/:versionId/verify', requireCap('vehicle_docs.verify'), asyncHandler((req, res) => {
+router.post('/versions/:versionId/verify', requireCap('vehicle_docs.verify'), asyncHandler(async (req, res) => {
   const versionId = toInt(req.params.versionId);
   const decision = String(req.body.decision || '').trim().toLowerCase();
   const notes = String(req.body.notes || '').trim();
@@ -595,6 +598,7 @@ router.post('/versions/:versionId/verify', requireCap('vehicle_docs.verify'), as
   if (decision !== 'approve' && decision !== 'reject') {
     return res.status(400).json({ error: 'Decision must be "approve" or "reject"' });
   }
+  if (clientName === 'postgres') return res.json(await vdocsPg.verifyVersion(versionId, { decision, notes }, req.user));
 
   const verified = vdocs.verifyVersion(versionId, { decision, notes }, req.user);
   res.json(verified);
@@ -604,8 +608,12 @@ router.post('/versions/:versionId/verify', requireCap('vehicle_docs.verify'), as
  * POST /promote-future
  * Periodic or manual promotion of verified future-dated versions whose start date has arrived.
  */
-router.post('/promote-future', requireCap('vehicle_docs.verify'), asyncHandler((req, res) => {
+router.post('/promote-future', requireCap('vehicle_docs.verify'), asyncHandler(async (req, res) => {
   const today = req.body.today ? String(req.body.today).trim() : undefined;
+  if (clientName === 'postgres') {
+    const promoted = await vdocsPg.promoteFutureVersions(today);
+    return res.json({ ok: true, promoted_count: promoted.length, promoted_ids: promoted });
+  }
   const promoted = vdocs.checkAndPromoteFutureVersions(today);
   res.json({ ok: true, promoted_count: promoted.length, promoted_ids: promoted });
 }));
@@ -614,8 +622,12 @@ router.post('/promote-future', requireCap('vehicle_docs.verify'), asyncHandler((
  * POST /check-reminders
  * Trigger on-demand compliance check and deduplicated reminder logging.
  */
-router.post('/check-reminders', requireCap('vehicle_docs.renew'), asyncHandler((req, res) => {
+router.post('/check-reminders', requireCap('vehicle_docs.renew'), asyncHandler(async (req, res) => {
   const today = req.body.today ? String(req.body.today).trim() : undefined;
+  if (clientName === 'postgres') {
+    const result = await vdocsPg.runDailyReminderCheck({ today });
+    return res.json({ ok: true, ...result });
+  }
   const result = vdocs.runDailyReminderCheck({ today });
   res.json({ ok: true, ...result });
 }));
@@ -628,12 +640,17 @@ router.post('/check-reminders', requireCap('vehicle_docs.renew'), asyncHandler((
  * POST /versions/:versionId/attachments
  * Upload a certificate scan, receipt, or slip.
  */
-router.post('/versions/:versionId/attachments', requireCap('vehicle_docs.upload'), asyncHandler((req, res) => {
+router.post('/versions/:versionId/attachments', requireCap('vehicle_docs.upload'), asyncHandler(async (req, res) => {
   const versionId = toInt(req.params.versionId);
   const { buffer, mimeType, originalFilename, kind } = parseFileUpload(req.body);
 
   if (!buffer) {
     return res.status(400).json({ error: 'File payload is required (dataUrl or base64)' });
+  }
+
+  if (clientName === 'postgres') {
+    const attachment = await vdocsPg.addAttachment(versionId, { originalFilename, mimeType, buffer, kind }, req.user);
+    return res.status(201).json(attachment);
   }
 
   const attachment = vdocs.addAttachment(versionId, {
@@ -670,7 +687,12 @@ router.get('/attachments/:attachmentId/download', requireCap('vehicle_docs.downl
   res.setHeader('Content-Type', att.mime_type || 'application/pdf');
   res.setHeader('Content-Length', att.file_size);
   res.setHeader('Content-Disposition', `inline; filename="${encodeURIComponent(att.original_filename)}"`);
-  fs.createReadStream(att.absolute_path).pipe(res);
+  const stream = fs.createReadStream(att.absolute_path);
+  stream.on('error', () => {
+    if (!res.headersSent) res.status(404).json({ error: 'Unable to read attachment file from storage' });
+    else res.end();
+  });
+  stream.pipe(res);
 }));
 
 /**

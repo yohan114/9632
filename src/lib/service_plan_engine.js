@@ -347,39 +347,41 @@ function breakdownRiskCategories(episodes) {
   return risks;
 }
 
-function stockAndPriceContext() {
+function stockAndPriceContext(pgSnap = null) {
   const prices = new Map();
-  if (tableExists('filter_prices')) {
-    for (const p of all('SELECT filter_no_norm, unit_price FROM filter_prices WHERE unit_price > 0')) {
-      if (p.filter_no_norm) prices.set(p.filter_no_norm, p.unit_price);
-    }
+  const fpRows = pgSnap ? (pgSnap.filterPrices || []) : (tableExists('filter_prices') ? all('SELECT filter_no_norm, unit_price FROM filter_prices WHERE unit_price > 0') : []);
+  for (const p of fpRows) {
+    if (p.filter_no_norm) prices.set(p.filter_no_norm, Number(p.unit_price));
   }
 
   const stockMap = new Map();
-  if (tableExists('filter_stock')) {
-    for (const f of all('SELECT part_no, qty_in_stock FROM filter_stock WHERE part_no IS NOT NULL')) {
-      const k = normF(f.part_no);
-      if (!k) continue;
-      const cur = stockMap.get(k) || { qty: 0, rows: 0 };
-      cur.qty += Number(f.qty_in_stock) || 0;
-      cur.rows += 1;
-      stockMap.set(k, cur);
-    }
+  const fsRows = pgSnap ? (pgSnap.filterStock || []) : (tableExists('filter_stock') ? all('SELECT part_no, qty_in_stock FROM filter_stock WHERE part_no IS NOT NULL') : []);
+  for (const f of fsRows) {
+    const k = normF(f.part_no);
+    if (!k) continue;
+    const cur = stockMap.get(k) || { qty: 0, rows: 0 };
+    cur.qty += Number(f.qty_in_stock) || 0;
+    cur.rows += 1;
+    stockMap.set(k, cur);
   }
 
   // Build equivalent lookup from filter_catalogue + filter_xrefs
   const xrefsByNorm = new Map();
-  if (tableExists('filter_catalogue') && tableExists('filter_xrefs')) {
+  const hasCatXref = pgSnap ? true : (tableExists('filter_catalogue') && tableExists('filter_xrefs'));
+  if (hasCatXref) {
     const byCat = new Map();
-    for (const c of all('SELECT id, oem_pn, hifi_pn FROM filter_catalogue')) {
+    const catRows = pgSnap ? (pgSnap.filterCatalogue || []) : all('SELECT id, oem_pn, hifi_pn FROM filter_catalogue');
+    for (const c of catRows) {
       const set = [];
       if (c.oem_pn) set.push({ part_number: c.oem_pn, norm: normF(c.oem_pn), brand: 'OEM' });
       if (c.hifi_pn) set.push({ part_number: c.hifi_pn, norm: normF(c.hifi_pn), brand: 'HIFI' });
-      byCat.set(c.id, set);
+      byCat.set(Number(c.id), set);
     }
-    for (const x of all('SELECT catalogue_id, brand, part_number, part_number_norm FROM filter_xrefs')) {
-      if (!byCat.has(x.catalogue_id)) byCat.set(x.catalogue_id, []);
-      byCat.get(x.catalogue_id).push({ part_number: x.part_number, norm: x.part_number_norm || normF(x.part_number), brand: x.brand || 'XREF' });
+    const xrefRows = pgSnap ? (pgSnap.filterXrefs || []) : all('SELECT catalogue_id, brand, part_number, part_number_norm FROM filter_xrefs');
+    for (const x of xrefRows) {
+      const cid = Number(x.catalogue_id);
+      if (!byCat.has(cid)) byCat.set(cid, []);
+      byCat.get(cid).push({ part_number: x.part_number, norm: x.part_number_norm || normF(x.part_number), brand: x.brand || 'XREF' });
     }
     for (const list of byCat.values()) {
       for (const item of list) {
@@ -415,13 +417,15 @@ function equivalentsInStock(partNorm, ctx) {
   return out.sort((a, b) => b.in_stock - a.in_stock);
 }
 
+const { clientName } = require('../db/adapter');
 function splitFilterTokens(partNo) {
   if (!partNo) return [];
+  const canUseSqliteStock = clientName !== 'postgres';
   const split = splitTopLevelParts(partNo).filter(isUsablePartToken);
   if (split.length) {
     const out = [];
     for (const seg of split) {
-      const fromStock = stock.filterParts(seg);
+      const fromStock = canUseSqliteStock ? stock.filterParts(seg) : [];
       if (fromStock.length) {
         for (const p of fromStock) out.push({ part: p.text, norm: p.key });
       } else {
@@ -431,7 +435,7 @@ function splitFilterTokens(partNo) {
     }
     if (out.length) return out;
   }
-  const fromStock = stock.filterParts(partNo);
+  const fromStock = canUseSqliteStock ? stock.filterParts(partNo) : [];
   if (fromStock.length) {
     return fromStock.map((p) => ({ part: p.text, norm: p.key }));
   }
@@ -449,13 +453,15 @@ function buildAdvancedServicePlan({
   site = '',
   search = '',
   assetId = null,
-} = {}) {
+} = {}, pgSnap = null) {
   const win = monthWindow(month);
   const { monthStart, monthEnd, asOf } = win;
 
   // 1. Canonical assets & lookup maps
-  const aCols = tableCols('assets');
-  const assets = all(`
+  const aCols = pgSnap ? null : tableCols('assets');
+  const assets = pgSnap
+    ? (pgSnap.assets || []).map((a) => ({ ...a, id: Number(a.id), in_register: a.in_register === true || Number(a.in_register) === 1 ? 1 : 0 }))
+    : all(`
     SELECT a.id, a.code, a.code_norm, a.registration, a.ec_code, a.type, a.model_no,
            a.asset_class, a.status, a.in_register, a.current_project_id, a.home_project_id,
            a.running_hours,
@@ -470,26 +476,24 @@ function buildAdvancedServicePlan({
      ORDER BY a.code
   `, ...(assetId ? [Number(assetId)] : []));
 
-  const assetById = new Map(assets.map((a) => [a.id, a]));
+  const assetById = new Map(assets.map((a) => [Number(a.id), a]));
   const byKey = new Map();
-  const regKey = (k, id) => { if (k && !byKey.has(k)) byKey.set(k, id); };
+  const regKey = (k, id) => { if (k && !byKey.has(k)) byKey.set(k, Number(id)); };
   for (const a of assets) {
     regKey(codeKey(a.ec_code), a.id);
     regKey(a.code_norm || codeKey(a.code), a.id);
     regKey(codeKey(a.registration), a.id);
   }
-  if (tableExists('asset_aliases')) {
-    for (const al of all('SELECT raw_norm, asset_id FROM asset_aliases WHERE resolved = 1 AND asset_id IS NOT NULL')) {
-      if (assetById.has(al.asset_id)) regKey(al.raw_norm, al.asset_id);
-    }
+  const aliasRows = pgSnap ? (pgSnap.assetAliases || []) : (tableExists('asset_aliases') ? all('SELECT raw_norm, asset_id FROM asset_aliases WHERE resolved = 1 AND asset_id IS NOT NULL') : []);
+  for (const al of aliasRows) {
+    if (assetById.has(Number(al.asset_id))) regKey(al.raw_norm, al.asset_id);
   }
-  if (tableExists('fleet_identity_mappings')) {
-    for (const fm of all("SELECT source_id, source_code, target_id FROM fleet_identity_mappings WHERE entity_type = 'ASSET'")) {
-      const aid = Number(fm.target_id);
-      if (assetById.has(aid)) {
-        regKey(codeKey(fm.source_code), aid);
-        regKey(String(fm.source_id || ''), aid);
-      }
+  const idMapRows = pgSnap ? (pgSnap.identityMappings || []) : (tableExists('fleet_identity_mappings') ? all("SELECT source_id, source_code, target_id FROM fleet_identity_mappings WHERE entity_type = 'ASSET'") : []);
+  for (const fm of idMapRows) {
+    const aid = Number(fm.target_id);
+    if (assetById.has(aid)) {
+      regKey(codeKey(fm.source_code), aid);
+      regKey(String(fm.source_id || ''), aid);
     }
   }
   const resolveAssetId = (aid, rawCode, rawReg) => {
@@ -503,39 +507,37 @@ function buildAdvancedServicePlan({
 
   // Rate cards, intervals, overrides, current assignments
   const rateCards = new Map();
-  if (tableExists('fleet_rental_rates')) {
-    for (const r of all('SELECT * FROM fleet_rental_rates WHERE asset_id IS NOT NULL')) {
-      if (!rateCards.has(r.asset_id)) rateCards.set(r.asset_id, r);
-    }
+  const rcRows = pgSnap ? (pgSnap.rateCards || []) : (tableExists('fleet_rental_rates') ? all('SELECT * FROM fleet_rental_rates WHERE asset_id IS NOT NULL') : []);
+  for (const r of rcRows) {
+    const aid = Number(r.asset_id);
+    if (!rateCards.has(aid)) rateCards.set(aid, r);
   }
   const intervalsByCat = new Map();
-  if (tableExists('service_intervals')) {
-    for (const inv of all('SELECT * FROM service_intervals')) {
-      intervalsByCat.set(String(inv.category || '').toUpperCase(), inv);
-    }
+  const invRows = pgSnap ? (pgSnap.serviceIntervals || []) : (tableExists('service_intervals') ? all('SELECT * FROM service_intervals') : []);
+  for (const inv of invRows) {
+    intervalsByCat.set(String(inv.category || '').toUpperCase(), inv);
   }
   const overridesByAsset = new Map();
-  if (tableExists('service_interval_overrides')) {
-    for (const ov of all('SELECT * FROM service_interval_overrides')) {
-      overridesByAsset.set(ov.asset_id, ov);
-    }
+  const ovRows = pgSnap ? (pgSnap.serviceIntervalOverrides || []) : (tableExists('service_interval_overrides') ? all('SELECT * FROM service_interval_overrides') : []);
+  for (const ov of ovRows) {
+    overridesByAsset.set(Number(ov.asset_id), ov);
   }
   const specsByAsset = new Map();
-  if (tableExists('service_specs')) {
-    for (const sp of all('SELECT * FROM service_specs WHERE asset_id IS NOT NULL')) {
-      if (!specsByAsset.has(sp.asset_id)) specsByAsset.set(sp.asset_id, sp);
-    }
+  const spRows = pgSnap ? (pgSnap.serviceSpecs || []) : (tableExists('service_specs') ? all('SELECT * FROM service_specs WHERE asset_id IS NOT NULL') : []);
+  for (const sp of spRows) {
+    const aid = Number(sp.asset_id);
+    if (!specsByAsset.has(aid)) specsByAsset.set(aid, sp);
   }
   const assignmentsByAsset = new Map();
-  if (tableExists('fleet_asset_assignments')) {
-    for (const fa of all(`
+  const faRows = pgSnap ? (pgSnap.assignments || []) : (tableExists('fleet_asset_assignments') ? all(`
       SELECT fa.asset_id, fa.project_id, p.name AS project_name, p.code AS project_code, fa.start_date, fa.end_date
         FROM fleet_asset_assignments fa
         LEFT JOIN projects p ON p.id = fa.project_id
        ORDER BY CASE WHEN fa.end_date IS NULL THEN 0 ELSE 1 END, fa.start_date DESC
-    `)) {
-      if (!assignmentsByAsset.has(fa.asset_id)) assignmentsByAsset.set(fa.asset_id, fa);
-    }
+    `) : []);
+  for (const fa of faRows) {
+    const aid = Number(fa.asset_id);
+    if (!assignmentsByAsset.has(aid)) assignmentsByAsset.set(aid, fa);
   }
 
   // 2. Stage 1 data: ALL-SITE fuel issues + meter logs
@@ -550,53 +552,58 @@ function buildAdvancedServicePlan({
     meterByAsset.get(aid).push(row);
   };
 
-  if (tableExists('fuel_issues')) {
-    const fiCols = tableCols('fuel_issues');
-    const hasTanks = tableExists('fuel_tanks');
-    const tankCols = hasTanks ? tableCols('fuel_tanks') : new Set();
-    const tankIdExpr = (fiCols.has('source_tank_id') && fiCols.has('bulk_tank_id'))
-      ? 'COALESCE(fi.source_tank_id, fi.bulk_tank_id)'
-      : (fiCols.has('source_tank_id') ? 'fi.source_tank_id' : (fiCols.has('bulk_tank_id') ? 'fi.bulk_tank_id' : 'NULL'));
-    const voidConds = [];
-    if (fiCols.has('is_voided')) voidConds.push('COALESCE(fi.is_voided, 0) = 0');
-    if (fiCols.has('voided')) voidConds.push('COALESCE(fi.voided, 0) = 0');
-    const voidWhere = voidConds.length ? voidConds.join(' AND ') : '1=1';
-    const siteFallbacks = [
-      fiCols.has('target_project_id') ? 'tp.name' : null,
-      fiCols.has('project_id') ? 'ip.name' : null,
-      fiCols.has('source_project_id') ? 'sp.name' : null,
-      (hasTanks && tankCols.has('project_id')) ? 'tkp.name' : null,
-      fiCols.has('station_name') ? 'fi.station_name' : null,
-      fiCols.has('pump_location') ? 'fi.pump_location' : null,
-      (hasTanks && tankCols.has('name')) ? 't.name' : null,
-      "'Unallocated Pump'",
-    ].filter(Boolean);
+  if (pgSnap || tableExists('fuel_issues')) {
+    let fuelRows;
+    if (pgSnap) {
+      fuelRows = pgSnap.fuelIssues || [];
+    } else {
+      const fiCols = tableCols('fuel_issues');
+      const hasTanks = tableExists('fuel_tanks');
+      const tankCols = hasTanks ? tableCols('fuel_tanks') : new Set();
+      const tankIdExpr = (fiCols.has('source_tank_id') && fiCols.has('bulk_tank_id'))
+        ? 'COALESCE(fi.source_tank_id, fi.bulk_tank_id)'
+        : (fiCols.has('source_tank_id') ? 'fi.source_tank_id' : (fiCols.has('bulk_tank_id') ? 'fi.bulk_tank_id' : 'NULL'));
+      const voidConds = [];
+      if (fiCols.has('is_voided')) voidConds.push('COALESCE(fi.is_voided, 0) = 0');
+      if (fiCols.has('voided')) voidConds.push('COALESCE(fi.voided, 0) = 0');
+      const voidWhere = voidConds.length ? voidConds.join(' AND ') : '1=1';
+      const siteFallbacks = [
+        fiCols.has('target_project_id') ? 'tp.name' : null,
+        fiCols.has('project_id') ? 'ip.name' : null,
+        fiCols.has('source_project_id') ? 'sp.name' : null,
+        (hasTanks && tankCols.has('project_id')) ? 'tkp.name' : null,
+        fiCols.has('station_name') ? 'fi.station_name' : null,
+        fiCols.has('pump_location') ? 'fi.pump_location' : null,
+        (hasTanks && tankCols.has('name')) ? 't.name' : null,
+        "'Unallocated Pump'",
+      ].filter(Boolean);
 
-    const fuelRows = all(`
-      SELECT fi.id,
-             ${fiCols.has('issue_no') ? 'fi.issue_no' : 'NULL'} AS issue_no,
-             fi.asset_id,
-             ${fiCols.has('asset_code') ? 'fi.asset_code' : 'NULL'} AS asset_code,
-             ${fiCols.has('vehicle_ref') ? 'fi.vehicle_ref' : 'NULL'} AS vehicle_ref,
-             fi.litres,
-             ${fiCols.has('meter_reading') ? 'fi.meter_reading' : 'NULL'} AS meter_reading,
-             ${fiCols.has('meter_type') ? 'fi.meter_type' : 'NULL'} AS meter_type,
-             fi.issue_date,
-             ${fiCols.has('station_name') ? 'fi.station_name' : 'NULL'} AS station_name,
-             ${fiCols.has('pump_location') ? 'fi.pump_location' : 'NULL'} AS pump_location,
-             ${fiCols.has('driver_name') ? 'fi.driver_name' : 'NULL'} AS driver_name,
-             COALESCE(${siteFallbacks.join(', ')}) AS site_name,
-             ${(hasTanks && tankCols.has('name')) ? 't.name' : 'NULL'} AS tank_name
-        FROM fuel_issues fi
-        ${hasTanks ? `LEFT JOIN fuel_tanks t ON t.id = ${tankIdExpr}` : ''}
-        ${(hasTanks && tankCols.has('project_id')) ? 'LEFT JOIN projects tkp ON tkp.id = t.project_id' : ''}
-        ${fiCols.has('target_project_id') ? 'LEFT JOIN projects tp ON tp.id = fi.target_project_id' : ''}
-        ${fiCols.has('project_id') ? 'LEFT JOIN projects ip ON ip.id = fi.project_id' : ''}
-        ${fiCols.has('source_project_id') ? 'LEFT JOIN projects sp ON sp.id = fi.source_project_id' : ''}
-       WHERE ${voidWhere}
-         AND fi.litres > 0
-       ORDER BY fi.issue_date ASC, fi.created_at ASC
-    `);
+      fuelRows = all(`
+        SELECT fi.id,
+               ${fiCols.has('issue_no') ? 'fi.issue_no' : 'NULL'} AS issue_no,
+               fi.asset_id,
+               ${fiCols.has('asset_code') ? 'fi.asset_code' : 'NULL'} AS asset_code,
+               ${fiCols.has('vehicle_ref') ? 'fi.vehicle_ref' : 'NULL'} AS vehicle_ref,
+               fi.litres,
+               ${fiCols.has('meter_reading') ? 'fi.meter_reading' : 'NULL'} AS meter_reading,
+               ${fiCols.has('meter_type') ? 'fi.meter_type' : 'NULL'} AS meter_type,
+               fi.issue_date,
+               ${fiCols.has('station_name') ? 'fi.station_name' : 'NULL'} AS station_name,
+               ${fiCols.has('pump_location') ? 'fi.pump_location' : 'NULL'} AS pump_location,
+               ${fiCols.has('driver_name') ? 'fi.driver_name' : 'NULL'} AS driver_name,
+               COALESCE(${siteFallbacks.join(', ')}) AS site_name,
+               ${(hasTanks && tankCols.has('name')) ? 't.name' : 'NULL'} AS tank_name
+          FROM fuel_issues fi
+          ${hasTanks ? `LEFT JOIN fuel_tanks t ON t.id = ${tankIdExpr}` : ''}
+          ${(hasTanks && tankCols.has('project_id')) ? 'LEFT JOIN projects tkp ON tkp.id = t.project_id' : ''}
+          ${fiCols.has('target_project_id') ? 'LEFT JOIN projects tp ON tp.id = fi.target_project_id' : ''}
+          ${fiCols.has('project_id') ? 'LEFT JOIN projects ip ON ip.id = fi.project_id' : ''}
+          ${fiCols.has('source_project_id') ? 'LEFT JOIN projects sp ON sp.id = fi.source_project_id' : ''}
+         WHERE ${voidWhere}
+           AND fi.litres > 0
+         ORDER BY fi.issue_date ASC, fi.created_at ASC
+      `);
+    }
     for (const r of fuelRows) {
       const aid = resolveAssetId(r.asset_id, r.asset_code, r.vehicle_ref);
       if (!aid) continue;
@@ -620,23 +627,21 @@ function buildAdvancedServicePlan({
     }
   }
 
-  if (tableExists('meter_readings')) {
-    for (const mr of all('SELECT asset_id, reading, meter_type, reading_date, source FROM meter_readings WHERE reading > 0 ORDER BY reading_date ASC')) {
-      const aid = resolveAssetId(mr.asset_id);
-      if (!aid) continue;
-      const day = toColomboDay(mr.reading_date);
-      if (!day || day > asOf) continue;
-      pushMeter(aid, { day, value: Number(mr.reading), meterType: mr.meter_type || null, source: mr.source || 'MANUAL' });
-    }
+  const mrRows = pgSnap ? (pgSnap.meterReadings || []) : (tableExists('meter_readings') ? all('SELECT asset_id, reading, meter_type, reading_date, source FROM meter_readings WHERE reading > 0 ORDER BY reading_date ASC') : []);
+  for (const mr of mrRows) {
+    const aid = resolveAssetId(mr.asset_id);
+    if (!aid) continue;
+    const day = toColomboDay(mr.reading_date);
+    if (!day || day > asOf) continue;
+    pushMeter(aid, { day, value: Number(mr.reading), meterType: mr.meter_type || null, source: mr.source || 'MANUAL' });
   }
-  if (tableExists('fuel_meter_readings')) {
-    for (const fmr of all('SELECT asset_id, asset_code, meter_reading, meter_type, reading_date, source FROM fuel_meter_readings WHERE meter_reading > 0 ORDER BY reading_date ASC')) {
-      const aid = resolveAssetId(fmr.asset_id, fmr.asset_code);
-      if (!aid) continue;
-      const day = toColomboDay(fmr.reading_date);
-      if (!day || day > asOf) continue;
-      pushMeter(aid, { day, value: Number(fmr.meter_reading), meterType: fmr.meter_type || null, source: fmr.source || 'FUEL_LOG' });
-    }
+  const fmrRows = pgSnap ? (pgSnap.fuelMeterReadings || []) : (tableExists('fuel_meter_readings') ? all('SELECT asset_id, asset_code, meter_reading, meter_type, reading_date, source FROM fuel_meter_readings WHERE meter_reading > 0 ORDER BY reading_date ASC') : []);
+  for (const fmr of fmrRows) {
+    const aid = resolveAssetId(fmr.asset_id, fmr.asset_code);
+    if (!aid) continue;
+    const day = toColomboDay(fmr.reading_date);
+    if (!day || day > asOf) continue;
+    pushMeter(aid, { day, value: Number(fmr.meter_reading), meterType: fmr.meter_type || null, source: fmr.source || 'FUEL_LOG' });
   }
   for (const pts of meterByAsset.values()) {
     pts.sort((a, b) => (a.day < b.day ? -1 : a.day > b.day ? 1 : a.value - b.value));
@@ -645,10 +650,14 @@ function buildAdvancedServicePlan({
   // 3. Stage 2 data: Unified Breakdowns + Repair-Job Consumed Filters
   const breakdownsByAsset = new Map();
   let allBreakdowns = [];
-  try {
-    allBreakdowns = breakdownsLib.buildUnifiedRecords({ assetId: assetId ? Number(assetId) : null, scopeMode: 'all' });
-  } catch {
-    allBreakdowns = [];
+  if (pgSnap) {
+    allBreakdowns = pgSnap.breakdowns || [];
+  } else {
+    try {
+      allBreakdowns = breakdownsLib.buildUnifiedRecords({ assetId: assetId ? Number(assetId) : null, scopeMode: 'all' });
+    } catch {
+      allBreakdowns = [];
+    }
   }
   for (const b of allBreakdowns) {
     if (String(b.status || '').toUpperCase() === 'WAIVED') continue;
@@ -660,10 +669,11 @@ function buildAdvancedServicePlan({
 
   // Filters/parts already issued on repair job cards in [monthStart, asOf]
   const repairReplacedByAsset = new Map();
-  const issCols = tableCols('issues');
-  if (tableExists('issues') && tableExists('job_cards')) {
+  const repairIssueRows = pgSnap ? (pgSnap.repairFilterIssues || []) : (() => {
+    const issCols = tableCols('issues');
+    if (!tableExists('issues') || !tableExists('job_cards')) return [];
     const issVoidClause = issCols.has('voided') ? 'COALESCE(i.voided, 0) = 0' : '1=1';
-    for (const iss of all(`
+    return all(`
       SELECT COALESCE(i.asset_id, j.asset_id) AS asset_id,
              ${issCols.has('category') ? 'i.category' : 'NULL'} AS category,
              i.description, i.issue_date, j.job_no
@@ -672,39 +682,45 @@ function buildAdvancedServicePlan({
        WHERE ${issVoidClause}
          AND j.type = 'repair'
          AND date(i.issue_date) >= ? AND date(i.issue_date) <= ?
-    `, monthStart, asOf)) {
-      const aid = iss.asset_id;
-      if (!aid) continue;
-      const desc = `${iss.category || ''} ${iss.description || ''}`.toLowerCase();
-      if (!desc.includes('filter') && !desc.includes('water separator')) continue;
-      if (!repairReplacedByAsset.has(aid)) repairReplacedByAsset.set(aid, []);
-      repairReplacedByAsset.get(aid).push({
-        category: iss.category || null,
-        description: iss.description,
-        date: String(iss.issue_date).slice(0, 10),
-        job_no: iss.job_no,
-      });
-    }
+    `, monthStart, asOf);
+  })();
+  for (const iss of repairIssueRows) {
+    const aid = Number(iss.asset_id);
+    if (!aid) continue;
+    const desc = `${iss.category || ''} ${iss.description || ''}`.toLowerCase();
+    if (!desc.includes('filter') && !desc.includes('water separator')) continue;
+    if (!repairReplacedByAsset.has(aid)) repairReplacedByAsset.set(aid, []);
+    repairReplacedByAsset.get(aid).push({
+      category: iss.category || null,
+      description: iss.description,
+      date: String(iss.issue_date).slice(0, 10),
+      job_no: iss.job_no,
+    });
   }
 
   // 4. Activity signals (180d) & Service Visits
   const activeSet = new Set();
-  const markActive = (rows) => { for (const r of rows) if (r.asset_id) activeSet.add(r.asset_id); };
+  const markActive = (rows) => { for (const r of rows) if (r.asset_id) activeSet.add(Number(r.asset_id)); };
   const activeStart = addDays(asOf, -ACTIVE_DAYS);
-  if (tableExists('job_daily_work') && tableExists('job_cards')) {
-    markActive(all(`SELECT DISTINCT j.asset_id FROM job_daily_work w JOIN job_cards j ON j.id = w.job_id WHERE j.asset_id IS NOT NULL AND date(w.work_date) >= ? AND date(w.work_date) <= ?`, activeStart, asOf));
-  }
-  if (tableExists('issues')) {
-    const issVoidPlain = issCols.has('voided') ? 'AND COALESCE(voided, 0) = 0' : '';
-    markActive(all(`SELECT DISTINCT asset_id FROM issues WHERE asset_id IS NOT NULL ${issVoidPlain} AND date(issue_date) >= ? AND date(issue_date) <= ?`, activeStart, asOf));
-  }
-  if (tableExists('mrn')) {
-    markActive(all(`SELECT DISTINCT asset_id FROM mrn WHERE asset_id IS NOT NULL AND date(req_date) >= ? AND date(req_date) <= ?`, activeStart, asOf));
+  if (pgSnap) {
+    markActive(pgSnap.activeAssetRows || []);
+  } else {
+    const issCols = tableCols('issues');
+    if (tableExists('job_daily_work') && tableExists('job_cards')) {
+      markActive(all(`SELECT DISTINCT j.asset_id FROM job_daily_work w JOIN job_cards j ON j.id = w.job_id WHERE j.asset_id IS NOT NULL AND date(w.work_date) >= ? AND date(w.work_date) <= ?`, activeStart, asOf));
+    }
+    if (tableExists('issues')) {
+      const issVoidPlain = issCols.has('voided') ? 'AND COALESCE(voided, 0) = 0' : '';
+      markActive(all(`SELECT DISTINCT asset_id FROM issues WHERE asset_id IS NOT NULL ${issVoidPlain} AND date(issue_date) >= ? AND date(issue_date) <= ?`, activeStart, asOf));
+    }
+    if (tableExists('mrn')) {
+      markActive(all(`SELECT DISTINCT asset_id FROM mrn WHERE asset_id IS NOT NULL AND date(req_date) >= ? AND date(req_date) <= ?`, activeStart, asOf));
+    }
   }
 
   const visitsByAsset = new Map();
-  if (tableExists('service_jobs')) {
-    const sjRows = all(`
+  if (pgSnap || tableExists('service_jobs')) {
+    const sjRows = pgSnap ? (pgSnap.serviceJobs || []) : all(`
       SELECT s.id, s.asset_id, date(s.service_date) AS d, s.meter_reading, s.next_service_meter, s.site_location, s.service_type
         FROM service_jobs s
        WHERE s.asset_id IS NOT NULL AND s.service_date IS NOT NULL AND TRIM(s.service_date) <> ''
@@ -714,21 +730,23 @@ function buildAdvancedServicePlan({
     `, asOf, ...(assetId ? [Number(assetId)] : []));
 
     const sfBySvc = new Map();
-    if (tableExists('service_filters')) {
-      for (const sf of all('SELECT service_id, filter_no, filter_no_norm, category, action_type, qty FROM service_filters ORDER BY id')) {
-        if (!sfBySvc.has(sf.service_id)) sfBySvc.set(sf.service_id, []);
-        sfBySvc.get(sf.service_id).push(sf);
-      }
+    const sfRows = pgSnap ? (pgSnap.serviceFilters || []) : (tableExists('service_filters') ? all('SELECT service_id, filter_no, filter_no_norm, category, action_type, qty FROM service_filters ORDER BY id') : []);
+    for (const sf of sfRows) {
+      const sid = Number(sf.service_id);
+      if (!sfBySvc.has(sid)) sfBySvc.set(sid, []);
+      sfBySvc.get(sid).push(sf);
     }
 
     const seenVisit = new Map();
     for (const r of sjRows) {
-      const k = `${r.asset_id}|${r.d}`;
+      const aid = Number(r.asset_id);
+      const d = String(r.d || '').slice(0, 10);
+      const k = `${aid}|${d}`;
       let v = seenVisit.get(k);
       if (!v) {
         v = {
-          asset_id: r.asset_id,
-          date: r.d,
+          asset_id: aid,
+          date: d,
           service_ids: [],
           meter_reading: r.meter_reading,
           next_service_meter: r.next_service_meter,
@@ -737,11 +755,12 @@ function buildAdvancedServicePlan({
           lines: [],
         };
         seenVisit.set(k, v);
-        if (!visitsByAsset.has(r.asset_id)) visitsByAsset.set(r.asset_id, []);
-        visitsByAsset.get(r.asset_id).push(v);
+        if (!visitsByAsset.has(aid)) visitsByAsset.set(aid, []);
+        visitsByAsset.get(aid).push(v);
       }
-      v.service_ids.push(r.id);
-      v.lines.push(...(sfBySvc.get(r.id) || []));
+      const sid = Number(r.id);
+      v.service_ids.push(sid);
+      v.lines.push(...(sfBySvc.get(sid) || []));
       if (!v.meter_reading && r.meter_reading) v.meter_reading = r.meter_reading;
       if (!v.next_service_meter && r.next_service_meter) v.next_service_meter = r.next_service_meter;
     }
@@ -750,34 +769,32 @@ function buildAdvancedServicePlan({
   // 5. Filter category rules, per-vehicle schedules, PM master tasks, stock & prices
   const rulesMap = new Map();
   for (const r of DEFAULT_CATEGORY_RULES) rulesMap.set(r.category, r);
-  if (tableExists('filter_category_rules')) {
-    for (const r of all('SELECT * FROM filter_category_rules')) rulesMap.set(r.category, r);
-  }
+  const fcrRows = pgSnap ? (pgSnap.filterCategoryRules || []) : (tableExists('filter_category_rules') ? all('SELECT * FROM filter_category_rules') : []);
+  for (const r of fcrRows) rulesMap.set(r.category, r);
 
   const schedulesByAsset = new Map();
-  if (tableExists('vehicle_filter_schedules')) {
-    for (const s of all('SELECT * FROM vehicle_filter_schedules WHERE active = 1 ORDER BY id')) {
-      if (!schedulesByAsset.has(s.asset_id)) schedulesByAsset.set(s.asset_id, []);
-      schedulesByAsset.get(s.asset_id).push(s);
-    }
+  const vfsRows = pgSnap ? (pgSnap.vehicleFilterSchedules || []) : (tableExists('vehicle_filter_schedules') ? all('SELECT * FROM vehicle_filter_schedules WHERE active = 1 ORDER BY id') : []);
+  for (const s of vfsRows) {
+    const aid = Number(s.asset_id);
+    if (!schedulesByAsset.has(aid)) schedulesByAsset.set(aid, []);
+    schedulesByAsset.get(aid).push(s);
   }
 
   const pmFiltersByCat = new Map();
-  if (tableExists('pm_tasks')) {
-    for (const pm of all(`
+  const pmRows = pgSnap ? (pgSnap.pmTasks || []) : (tableExists('pm_tasks') ? all(`
       SELECT category, interval_hours, component, description, parts
         FROM pm_tasks
        WHERE interval_hours >= 250
          AND LOWER(COALESCE(component,'') || ' ' || COALESCE(description,'') || ' ' || COALESCE(parts,'')) LIKE '%filter%'
        ORDER BY category, interval_hours, sort_order
-    `)) {
-      const ck = String(pm.category || '').trim().toLowerCase();
-      if (!pmFiltersByCat.has(ck)) pmFiltersByCat.set(ck, []);
-      pmFiltersByCat.get(ck).push(pm);
-    }
+    `) : []);
+  for (const pm of pmRows) {
+    const ck = String(pm.category || '').trim().toLowerCase();
+    if (!pmFiltersByCat.has(ck)) pmFiltersByCat.set(ck, []);
+    pmFiltersByCat.get(ck).push(pm);
   }
 
-  const spCtx = stockAndPriceContext();
+  const spCtx = stockAndPriceContext(pgSnap);
 
   // 6. Evaluate each canonical vehicle across all 4 stages
   const fleetCounts = {

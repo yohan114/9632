@@ -325,6 +325,14 @@
       `;
 
       const imgEl = qs('#ji-lb-img', backdrop);
+      if (imgEl) {
+        imgEl.addEventListener('error', () => {
+          const box = document.createElement('div');
+          box.style.cssText = 'padding:24px 32px;border:1px dashed #475569;border-radius:8px;color:#cbd5e1;font-size:13px;text-align:center';
+          box.textContent = '🖼️ Inspection image file unavailable on storage';
+          imgEl.replaceWith(box);
+        }, { once: true });
+      }
       const updateTransform = () => {
         if (imgEl) imgEl.style.transform = `scale(${zoom}) rotate(${rot}deg)`;
       };
@@ -819,6 +827,16 @@
             btn.disabled = false;
           }
         });
+      });
+
+      // Graceful fallback for any missing/broken thumbnail image
+      qsa('.jc-insp-thumb-open img', panel).forEach((img) => {
+        img.addEventListener('error', () => {
+          const box = document.createElement('div');
+          box.style.cssText = 'display:flex;align-items:center;justify-content:center;width:100%;height:120px;background:#f1f5f9;color:#64748b;font-size:12px;text-align:center;padding:8px';
+          box.textContent = '🖼️ Image file unavailable';
+          img.replaceWith(box);
+        }, { once: true });
       });
 
       // Wire compare populated-only toggle

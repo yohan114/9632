@@ -33,7 +33,7 @@ router.get('/api/customers', async (req, res) => {
              (SELECT COUNT(*) FROM Invoices i WHERE i.CustomerID = c.CustomerID) AS Jobs,
              (SELECT COUNT(*) FROM Machines m WHERE m.CustomerID = c.CustomerID) AS MachineCount
       FROM Customers c
-      ${activeOnly ? 'WHERE c.Active = 1' : ''}
+      ${activeOnly ? 'WHERE c.Active = TRUE' : ''}
       ORDER BY c.Kind DESC, c.Name`);
     res.json(rows);
   } catch (err) {
@@ -77,7 +77,7 @@ router.post('/api/customers', async (req, res) => {
       (Code, Name, Kind, Address, Phone, Email, TIN, CreditLimit, PaymentTermsDays, Active, Notes, CreatedAt, UpdatedAt)
       VALUES (${sql.q(b.code, true)}, ${sql.q(name)}, ${sql.q(kind)}, ${sql.q(b.address)}, ${sql.q(b.phone)},
               ${sql.q(b.email)}, ${sql.q(b.tin)}, ${sql.n(b.creditLimit, 0)}, ${sql.n(b.paymentTermsDays, 0)},
-              1, ${sql.q(b.notes)}, Now(), Now())`);
+              TRUE, ${sql.q(b.notes)}, Now(), Now())`);
     const row = await connection.query(`SELECT * FROM Customers WHERE Name = ${sql.q(name)}`);
     res.locals.audit = { entity: 'customer', entityId: row[0] && row[0].CustomerID, action: 'create' };
     res.json({ success: true, customer: row[0] });
@@ -108,7 +108,7 @@ router.put('/api/customers/:id', async (req, res) => {
       TIN = ${sql.q(keep(b.tin, before.TIN))},
       CreditLimit = ${sql.n(keep(b.creditLimit, before.CreditLimit), 0)},
       PaymentTermsDays = ${sql.n(keep(b.paymentTermsDays, before.PaymentTermsDays), 0)},
-      Active = ${b.active === undefined ? sql.n(before.Active, 1) : (b.active ? 1 : 0)},
+      Active = ${b.active === undefined ? (before.Active === false || before.Active === 0 ? 'FALSE' : 'TRUE') : (b.active ? 'TRUE' : 'FALSE')},
       Notes = ${sql.q(keep(b.notes, before.Notes))},
       UpdatedAt = Now()
       WHERE CustomerID = ${id}`);
@@ -127,7 +127,7 @@ router.delete('/api/customers/:id', async (req, res) => {
     // owner. Deactivating hides it from pickers while the links stay intact.
     const used = await connection.query(`SELECT COUNT(*) AS c FROM Invoices WHERE CustomerID = ${id}`);
     if (used[0].c > 0) {
-      await connection.execute(`UPDATE Customers SET Active = 0, UpdatedAt = Now() WHERE CustomerID = ${id}`);
+      await connection.execute(`UPDATE Customers SET Active = FALSE, UpdatedAt = Now() WHERE CustomerID = ${id}`);
       res.locals.audit = { entity: 'customer', entityId: id, action: 'deactivate' };
       return res.json({ success: true, deactivated: true, jobs: used[0].c });
     }
@@ -162,7 +162,7 @@ router.post('/api/machines', async (req, res) => {
 
     await connection.execute(`INSERT INTO Machines (Code, Name, Kind, CustomerID, Active, Notes, CreatedAt, UpdatedAt)
       VALUES (${sql.q(b.code, true)}, ${sql.q(name)}, ${sql.q(MACHINE_KINDS.includes(b.kind) ? b.kind : 'equipment')},
-              ${b.customerId ? sql.n(b.customerId) : 'NULL'}, 1, ${sql.q(b.notes)}, Now(), Now())`);
+              ${b.customerId ? sql.n(b.customerId) : 'NULL'}, TRUE, ${sql.q(b.notes)}, Now(), Now())`);
     res.locals.audit = { entity: 'machine', action: 'create' };
     res.json({ success: true });
   } catch (err) {
@@ -188,7 +188,7 @@ router.put('/api/machines/:id', async (req, res) => {
       Name = ${sql.q(name)},
       Kind = ${sql.q(MACHINE_KINDS.includes(b.kind) ? b.kind : before.Kind)},
       CustomerID = ${owner == null ? 'NULL' : sql.n(owner)},
-      Active = ${b.active === undefined ? sql.n(before.Active, 1) : (b.active ? 1 : 0)},
+      Active = ${b.active === undefined ? (before.Active === false || before.Active === 0 ? 'FALSE' : 'TRUE') : (b.active ? 'TRUE' : 'FALSE')},
       Notes = ${sql.q(keep(b.notes, before.Notes))},
       UpdatedAt = Now()
       WHERE MachineID = ${id}`);

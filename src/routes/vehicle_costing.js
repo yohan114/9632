@@ -69,7 +69,16 @@ function resolveAssetId(raw) {
 // -----------------------------------------------------------------------------
 // 1. FINAL VEHICLE COSTING REPORT (PER VEHICLE & MONTH)
 // -----------------------------------------------------------------------------
-const handleSingleVehicleReport = asyncHandler((req, res) => {
+const handleSingleVehicleReport = asyncHandler(async (req, res) => {
+  const b2Pg = require('../db/repos/batchB2Postgres');
+  if (b2Pg.isPg()) {
+    try {
+      return res.json(await b2Pg.vehicleCostingSingleVehicle(req.user, req.query || {}));
+    } catch (err) {
+      if (err && err.status) return res.status(err.status).json({ error: err.message });
+      throw err;
+    }
+  }
   const assetId = resolveAssetId(req.query.asset_id);
   let month = clean(req.query.month); // Format: 'YYYY-MM'
 
@@ -802,7 +811,42 @@ const handleGetHiringRevenue = asyncHandler(async (req, res) => {
   res.json({ rows: combined, items: combined });
 });
 
-const handlePostHiringRevenue = asyncHandler((req, res) => {
+const handlePostHiringRevenue = asyncHandler(async (req, res) => {
+  const b2Pg = require('../db/repos/batchB2Postgres');
+  if (b2Pg.isPg()) {
+    const { coreDb } = require('../db/runtime');
+    const authRepo = require('../db/repos/authRepo');
+    const core = coreDb();
+    let assetId = toInt(req.body.asset_id);
+    if (!assetId && req.body.asset_id) {
+      const a = await core.get('SELECT id FROM core.assets WHERE LOWER(code) = LOWER(?) OR LOWER(registration) = LOWER(?) LIMIT 1', [String(req.body.asset_id).trim(), String(req.body.asset_id).trim()]);
+      assetId = a ? Number(a.id) : null;
+    }
+    const date = clean(req.body.date || req.body.revenue_date) || new Date().toISOString().slice(0, 10);
+    const month = clean(req.body.month) || date.slice(0, 7);
+    const projectId = toInt(req.body.project_id) || null;
+    const hireType = clean(req.body.hire_type || req.body.rate_type) || 'HOURLY';
+    const quantity = toFloat(req.body.quantity ?? req.body.hours_or_days);
+    const hireRate = toFloat(req.body.hire_rate ?? req.body.rate);
+    let totalRevenue = toFloat(req.body.total_revenue ?? req.body.total_amount);
+    if (!assetId || (quantity <= 0 && totalRevenue <= 0)) {
+      return res.status(400).json({ error: 'Valid vehicle (ID or code) and quantity or total_revenue are required' });
+    }
+    if (!totalRevenue || totalRevenue <= 0) totalRevenue = Math.round(quantity * hireRate * 100) / 100;
+    const invoiceNo = clean(req.body.invoice_no);
+    const notes = clean(req.body.notes);
+    const ins = await core.run(
+      `INSERT INTO core.vehicle_hiring_revenue
+         (asset_id, date, month, project_id, project_id_source, hire_type, quantity, hire_rate, total_revenue, invoice_no, notes, created_by)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [assetId, date, month, projectId, projectId ? 'explicit' : null, hireType, quantity, hireRate, totalRevenue, invoiceNo, notes, req.user.id],
+      { returning: 'id' }
+    );
+    const id = Number(ins.lastInsertRowid);
+    await authRepo.auditAsync({ userId: req.user.id, entity: 'vehicle_hiring_revenue', entityId: id, action: 'create', after: { asset_id: assetId, month, total_revenue: totalRevenue } }).catch(() => {});
+    emitter.emit('data_changed', { type: 'vehicle_revenue', asset_id: assetId, month });
+    return res.json({ ok: true, id, total_revenue: totalRevenue });
+  }
   const assetId = resolveAssetId(req.body.asset_id);
   const date = clean(req.body.date || req.body.revenue_date) || new Date().toISOString().slice(0, 10);
   const month = clean(req.body.month) || date.slice(0, 7);
@@ -841,8 +885,20 @@ const handlePostHiringRevenue = asyncHandler((req, res) => {
   res.json({ ok: true, id: info.lastInsertRowid, total_revenue: totalRevenue });
 });
 
-const handleDeleteHiringRevenue = asyncHandler((req, res) => {
+const handleDeleteHiringRevenue = asyncHandler(async (req, res) => {
   const id = toInt(req.params.id);
+  const b2Pg = require('../db/repos/batchB2Postgres');
+  if (b2Pg.isPg()) {
+    const { coreDb } = require('../db/runtime');
+    const authRepo = require('../db/repos/authRepo');
+    const core = coreDb();
+    const row = await core.get('SELECT id, asset_id, month, total_revenue, invoice_no FROM core.vehicle_hiring_revenue WHERE id = ?', [id]);
+    if (!row) return res.status(404).json({ error: 'Record not found' });
+    await core.run('DELETE FROM core.vehicle_hiring_revenue WHERE id = ?', [id]);
+    await authRepo.auditAsync({ userId: req.user.id, entity: 'vehicle_hiring_revenue', entityId: id, action: 'delete', before: row }).catch(() => {});
+    emitter.emit('data_changed', { type: 'vehicle_revenue', asset_id: row.asset_id, month: row.month });
+    return res.json({ ok: true, id });
+  }
   const row = get('SELECT id, asset_id, month, total_revenue, invoice_no FROM vehicle_hiring_revenue WHERE id = ?', id);
   if (!row) return res.status(404).json({ error: 'Record not found' });
 
@@ -898,7 +954,41 @@ router.get('/driver-costs', requireAuth, requireModule('costing'), asyncHandler(
   res.json({ rows, items: rows });
 }));
 
-router.post('/driver-costs', requireAuth, requireModule('costing', 'add'), asyncHandler((req, res) => {
+router.post('/driver-costs', requireAuth, requireModule('costing', 'add'), asyncHandler(async (req, res) => {
+  const b2Pg = require('../db/repos/batchB2Postgres');
+  if (b2Pg.isPg()) {
+    const { coreDb } = require('../db/runtime');
+    const authRepo = require('../db/repos/authRepo');
+    const core = coreDb();
+    let assetId = toInt(req.body.asset_id);
+    if (!assetId && req.body.asset_id) {
+      const a = await core.get('SELECT id FROM core.assets WHERE LOWER(code) = LOWER(?) OR LOWER(registration) = LOWER(?) LIMIT 1', [String(req.body.asset_id).trim(), String(req.body.asset_id).trim()]);
+      assetId = a ? Number(a.id) : null;
+    }
+    if (!assetId) return res.status(400).json({ error: 'Valid vehicle (ID or code) is required' });
+    const date = clean(req.body.date || req.body.cost_date) || new Date().toISOString().slice(0, 10);
+    const month = clean(req.body.month) || date.slice(0, 7);
+    const projectId = toInt(req.body.project_id) || null;
+    const costType = clean(req.body.cost_type) || 'SALARY';
+    const driverName = clean(req.body.driver_name || req.body.payee);
+    const driverSalary = toFloat(req.body.driver_salary);
+    const bataOt = toFloat(req.body.bata_ot);
+    const otherExpenses = toFloat(req.body.other_expenses);
+    let amount = toFloat(req.body.amount);
+    if (!amount || amount <= 0) amount = Math.round((driverSalary + bataOt + otherExpenses) * 100) / 100;
+    const description = clean(req.body.description || req.body.notes);
+    const ins = await core.run(
+      `INSERT INTO core.vehicle_driver_other_costs
+         (asset_id, date, month, project_id, project_id_source, cost_type, driver_name, driver_salary, bata_ot, other_expenses, amount, description, created_by)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [assetId, date, month, projectId, projectId ? 'explicit' : null, costType, driverName, driverSalary, bataOt, otherExpenses, amount, description, req.user.id],
+      { returning: 'id' }
+    );
+    const id = Number(ins.lastInsertRowid);
+    await authRepo.auditAsync({ userId: req.user.id, entity: 'vehicle_driver_other_costs', entityId: id, action: 'create', after: { asset_id: assetId, month, amount } }).catch(() => {});
+    emitter.emit('data_changed', { type: 'vehicle_driver_cost', asset_id: assetId, month });
+    return res.json({ ok: true, id, amount });
+  }
   const assetId = resolveAssetId(req.body.asset_id);
   const date = clean(req.body.date || req.body.cost_date) || new Date().toISOString().slice(0, 10);
   const month = clean(req.body.month) || date.slice(0, 7);
@@ -939,8 +1029,20 @@ router.post('/driver-costs', requireAuth, requireModule('costing', 'add'), async
   res.json({ ok: true, id: info.lastInsertRowid, amount });
 }));
 
-router.delete('/driver-costs/:id', requireAuth, requireModule('costing', 'edit'), asyncHandler((req, res) => {
+router.delete('/driver-costs/:id', requireAuth, requireModule('costing', 'edit'), asyncHandler(async (req, res) => {
   const id = toInt(req.params.id);
+  const b2Pg = require('../db/repos/batchB2Postgres');
+  if (b2Pg.isPg()) {
+    const { coreDb } = require('../db/runtime');
+    const authRepo = require('../db/repos/authRepo');
+    const core = coreDb();
+    const row = await core.get('SELECT id, asset_id, month, cost_type, amount FROM core.vehicle_driver_other_costs WHERE id = ?', [id]);
+    if (!row) return res.status(404).json({ error: 'Record not found' });
+    await core.run('DELETE FROM core.vehicle_driver_other_costs WHERE id = ?', [id]);
+    await authRepo.auditAsync({ userId: req.user.id, entity: 'vehicle_driver_other_costs', entityId: id, action: 'delete', before: row }).catch(() => {});
+    emitter.emit('data_changed', { type: 'vehicle_driver_cost', asset_id: row.asset_id, month: row.month });
+    return res.json({ ok: true, id });
+  }
   const row = get('SELECT id, asset_id, month, cost_type, amount FROM vehicle_driver_other_costs WHERE id = ?', id);
   if (!row) return res.status(404).json({ error: 'Record not found' });
 

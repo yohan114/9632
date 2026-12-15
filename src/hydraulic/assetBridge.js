@@ -23,6 +23,7 @@ const audit = require('../lib/audit');
 const emitter = require('../lib/emitter');
 const jobstate = require('../lib/jobstate');
 const money = require('./lib/money');
+const isPg = () => require('../db/adapter').clientName === 'postgres';
 
 const SHOP_OVERHEAD_RE = /standby|grease|lathshop|press\s*mach|tractor\s*hose|service\s*truck|service\s*bay\s*grease/i;
 const VALID_COST_STATUSES = new Set([
@@ -1585,17 +1586,84 @@ router.post('/api/jobs/:id/link-w1-job', (req, res) => {
   }
 });
 
-router.get('/api/reconciliation/w1-vehicle-costs', (req, res) => {
+router.get('/api/reconciliation/w1-vehicle-costs', async (req, res) => {
   try {
     const month = req.query.month ? String(req.query.month).trim() : null;
     const status = req.query.status ? String(req.query.status).trim().toUpperCase() : null;
+    if (isPg()) {
+      const hydConn = require('./db');
+      const { coreDb } = require('../db/runtime');
+      const [invRows, assets] = await Promise.all([
+        hydConn.query(`
+          SELECT i.InvoiceID, i.InvoiceNo, i.InvoiceDate, i.GrandTotal, i.SubTotal,
+                 i.W1CostStatus, i.W1CostBasisAmount, i.W1CostReviewNote, i.W1CostReviewedBy, i.W1CostReviewedAt,
+                 i.W1JobCardID, i.W1ProjectID,
+                 m.MachineID, m.Code AS MachineCode, m.Name AS MachineName, m.W1AssetID,
+                 COALESCE((SELECT SUM(COALESCE(it.UnitCostAtBilling, 0) * COALESCE(it.Qty, 1)) FROM InvoiceItems it WHERE it.InvoiceID = i.InvoiceID), 0) AS OurCostTotal
+            FROM Invoices i
+            LEFT JOIN Machines m ON m.MachineID = i.MachineID
+           WHERE COALESCE(i.IsInternal, 0) = 1
+             AND COALESCE(i.Status, '') = 'Finalized'
+             ${month && /^\d{4}-\d{2}$/.test(month) ? 'AND SUBSTR(i.InvoiceDate, 1, 7) = ?' : ''}
+           ORDER BY i.InvoiceDate DESC, i.InvoiceID DESC
+        `, month && /^\d{4}-\d{2}$/.test(month) ? [month] : []),
+        coreDb().all('SELECT id, code, registration, ec_code FROM core.assets'),
+      ]);
+      const assetMap = new Map(assets.map((a) => [Number(a.id), a]));
+      const allItems = invRows.map((r) => {
+        const st = String(r.W1CostStatus || 'PENDING_REVIEW').toUpperCase();
+        const billed = Math.round((Number(r.GrandTotal || 0)) * 100) / 100;
+        const ourCost = Math.round((Number(r.OurCostTotal || 0)) * 100) / 100;
+        const basis = r.W1CostBasisAmount != null ? Number(r.W1CostBasisAmount) : (st === 'INCLUDE_OUR_COST' ? ourCost : billed);
+        const asset = r.W1AssetID ? assetMap.get(Number(r.W1AssetID)) : null;
+        return {
+          invoice_id: Number(r.InvoiceID),
+          invoice_no: r.InvoiceNo,
+          invoice_date: r.InvoiceDate,
+          machine_id: r.MachineID ? Number(r.MachineID) : null,
+          machine_code: r.MachineCode || '',
+          machine_name: r.MachineName || '',
+          asset_id: r.W1AssetID ? Number(r.W1AssetID) : null,
+          asset_code: asset ? (asset.code || asset.registration || '') : (r.MachineCode || ''),
+          asset_reg: asset ? (asset.registration || '') : '',
+          billed_total: billed,
+          our_cost_total: ourCost,
+          cost_basis: Math.round(basis * 100) / 100,
+          w1_cost_status: st,
+          review_note: r.W1CostReviewNote || '',
+          reviewed_by: r.W1CostReviewedBy || null,
+          reviewed_at: r.W1CostReviewedAt || null,
+          potential_overlaps: [],
+          has_overlap: false,
+        };
+      });
+      const summary = {
+        total: allItems.length,
+        pendingReview: allItems.filter((x) => !['INCLUDE_OUR_COST', 'INCLUDE_BILLED', 'EXCLUDE_DUPLICATE', 'SHOP_OVERHEAD'].includes(x.w1_cost_status)).length,
+        cleanPendingCount: allItems.filter((x) => !['INCLUDE_OUR_COST', 'INCLUDE_BILLED', 'EXCLUDE_DUPLICATE', 'SHOP_OVERHEAD'].includes(x.w1_cost_status) && !x.has_overlap).length,
+        overlapPendingCount: 0,
+        includedCount: allItems.filter((x) => ['INCLUDE_OUR_COST', 'INCLUDE_BILLED'].includes(x.w1_cost_status)).length,
+        excludedCount: allItems.filter((x) => x.w1_cost_status === 'EXCLUDE_DUPLICATE').length,
+        shopOverheadCount: allItems.filter((x) => x.w1_cost_status === 'SHOP_OVERHEAD').length,
+        totalBilled: Math.round(allItems.reduce((s, x) => s + x.billed_total, 0) * 100) / 100,
+        totalOurCost: Math.round(allItems.reduce((s, x) => s + x.our_cost_total, 0) * 100) / 100,
+      };
+      const items = allItems.filter((x) => {
+        if (!status || status === 'ALL') return true;
+        if (status === 'INCLUDED') return ['INCLUDE_OUR_COST', 'INCLUDE_BILLED'].includes(x.w1_cost_status);
+        if (status === 'PENDING_REVIEW') return !['INCLUDE_OUR_COST', 'INCLUDE_BILLED', 'EXCLUDE_DUPLICATE', 'SHOP_OVERHEAD'].includes(x.w1_cost_status);
+        if (status === 'OVERLAPS') return x.has_overlap;
+        return x.w1_cost_status === status;
+      });
+      return res.json({ summary, items });
+    }
     res.json(getW1VehicleCostReconciliation({ month, status }));
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });
 
-router.post('/api/reconciliation/w1-vehicle-costs/bulk-approve-clean', (req, res) => {
+router.post('/api/reconciliation/w1-vehicle-costs/bulk-approve-clean', async (req, res) => {
   try {
     const w1User = req.w1User || req.user;
     const canManage = (w1User && Array.isArray(w1User.roles) && w1User.roles.includes('admin'))
@@ -1607,6 +1675,29 @@ router.post('/api/reconciliation/w1-vehicle-costs/bulk-approve-clean', (req, res
     const body = req.body || {};
     const actor = (req.user && (req.user.username || req.user.sub)) || 'system';
     const w1UserId = (req.w1User && req.w1User.id) || null;
+    if (isPg()) {
+      const hydConn = require('./db');
+      const basis = body.basis === 'INCLUDE_BILLED' ? 'INCLUDE_BILLED' : 'INCLUDE_OUR_COST';
+      const nowIso = new Date().toISOString();
+      const rows = await hydConn.query(`
+        SELECT i.InvoiceID, i.GrandTotal,
+               COALESCE((SELECT SUM(COALESCE(it.UnitCostAtBilling, 0) * COALESCE(it.Qty, 1)) FROM InvoiceItems it WHERE it.InvoiceID = i.InvoiceID), 0) AS OurCost
+          FROM Invoices i
+         WHERE COALESCE(i.IsInternal, 0) = 1 AND COALESCE(i.Status, '') = 'Finalized'
+           AND COALESCE(UPPER(i.W1CostStatus), 'PENDING_REVIEW') NOT IN ('INCLUDE_OUR_COST', 'INCLUDE_BILLED', 'EXCLUDE_DUPLICATE', 'SHOP_OVERHEAD')
+           ${body.month && /^\d{4}-\d{2}$/.test(String(body.month)) ? 'AND SUBSTR(i.InvoiceDate, 1, 7) = ?' : ''}
+      `, body.month && /^\d{4}-\d{2}$/.test(String(body.month)) ? [String(body.month)] : []);
+      let approved = 0;
+      for (const r of rows) {
+        const amt = basis === 'INCLUDE_OUR_COST' ? Number(r.OurCost || r.GrandTotal || 0) : Number(r.GrandTotal || 0);
+        await hydConn.execute(
+          'UPDATE Invoices SET W1CostStatus = ?, W1CostBasisAmount = ?, W1CostReviewedBy = ?, W1CostReviewedAt = ? WHERE InvoiceID = ?',
+          [basis, Math.round(amt * 100) / 100, actor, nowIso, r.InvoiceID]
+        );
+        approved++;
+      }
+      return res.json({ ok: true, approved, basis });
+    }
     const out = bulkApproveCleanInvoices({
       basis: body.basis || 'INCLUDE_OUR_COST',
       month: body.month || null,
@@ -1619,7 +1710,7 @@ router.post('/api/reconciliation/w1-vehicle-costs/bulk-approve-clean', (req, res
   }
 });
 
-router.post('/api/reconciliation/w1-vehicle-costs/:invoiceId', (req, res) => {
+router.post('/api/reconciliation/w1-vehicle-costs/:invoiceId', async (req, res) => {
   try {
     const w1User = req.w1User || req.user;
     const canManage = (w1User && Array.isArray(w1User.roles) && w1User.roles.includes('admin'))
@@ -1631,6 +1722,23 @@ router.post('/api/reconciliation/w1-vehicle-costs/:invoiceId', (req, res) => {
     const body = req.body || {};
     const actor = (req.user && (req.user.username || req.user.sub)) || 'system';
     const w1UserId = (req.w1User && req.w1User.id) || null;
+    if (isPg()) {
+      const hydConn = require('./db');
+      const invId = Number(req.params.invoiceId);
+      const st = String(body.status || 'PENDING_REVIEW').toUpperCase();
+      const inv = (await hydConn.query(`
+        SELECT i.InvoiceID, i.GrandTotal,
+               COALESCE((SELECT SUM(COALESCE(it.UnitCostAtBilling, 0) * COALESCE(it.Qty, 1)) FROM InvoiceItems it WHERE it.InvoiceID = i.InvoiceID), 0) AS OurCost
+          FROM Invoices i WHERE i.InvoiceID = ?
+      `, [invId]))[0];
+      if (!inv) return res.status(404).json({ error: 'Invoice not found' });
+      const basisAmt = st === 'INCLUDE_OUR_COST' ? Number(inv.OurCost || inv.GrandTotal || 0) : (st === 'INCLUDE_BILLED' ? Number(inv.GrandTotal || 0) : 0);
+      await hydConn.execute(
+        'UPDATE Invoices SET W1CostStatus = ?, W1CostBasisAmount = ?, W1CostReviewNote = ?, W1CostReviewedBy = ?, W1CostReviewedAt = ? WHERE InvoiceID = ?',
+        [st, Math.round(basisAmt * 100) / 100, body.note || '', actor, new Date().toISOString(), invId]
+      );
+      return res.json({ ok: true, invoice_id: invId, w1_cost_status: st, cost_basis: Math.round(basisAmt * 100) / 100 });
+    }
     const out = setInvoiceCostReconciliation(req.params.invoiceId, {
       status: body.status,
       note: body.note || '',

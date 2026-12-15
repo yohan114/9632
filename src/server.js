@@ -179,7 +179,7 @@ app.get('/uploads/*', requireAuth, asyncHandler(async (req, res) => {
       const jobId = Number(jobMatch[1]);
       const wsDb = await workshopDb(user);
       const jobRow = await wsDb.get(`SELECT workshop_id FROM ${wsDb.table('job_cards')} WHERE id = ?`, [jobId]);
-      if (jobRow && !require('./lib/scope').mayRead(user, Number(jobRow.workshop_id), 'job')) {
+      if (jobRow && !(await require('./lib/scope').mayReadAsync(user, Number(jobRow.workshop_id), 'job'))) {
         return res.status(403).json({ error: 'Forbidden: Inspection photo belongs to a job card outside your workshop' });
       }
     }
@@ -209,7 +209,11 @@ app.get('/uploads/*', requireAuth, asyncHandler(async (req, res) => {
   const ext = path.extname(fullPath).toLowerCase();
   if (ext !== '.pdf') res.setHeader('Content-Security-Policy', 'sandbox');
   if (!INLINE_UPLOAD_EXTS.has(ext)) res.attachment(path.basename(fullPath));
-  return res.sendFile(fullPath);
+  return res.sendFile(fullPath, (err) => {
+    if (err && !res.headersSent) {
+      res.status(err.statusCode || 404).json({ error: 'File not found' });
+    }
+  });
 }));
 // SVG is deliberately absent: it is an image format that can carry script.
 const INLINE_UPLOAD_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.pdf']);

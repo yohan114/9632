@@ -279,12 +279,12 @@ async function checkMeter(query = {}) {
   const assetId = Number(query.asset_id) || null;
   let last = null;
   if (assetId) {
-    last = await safeGet(core, 'SELECT reading_value, meter_type, reading_date FROM core.meter_readings WHERE asset_id = ? ORDER BY reading_date DESC, id DESC LIMIT 1', [assetId]);
+    last = await safeGet(core, 'SELECT reading, meter_type, reading_date FROM core.meter_readings WHERE asset_id = ? ORDER BY reading_date DESC, id DESC LIMIT 1', [assetId]);
   }
   return {
     ok: true,
     asset_id: assetId,
-    previous_reading: last ? num(last.reading_value) : null,
+    previous_reading: last ? num(last.reading) : null,
     meter_type: last ? last.meter_type : (query.meter_type || 'KM'),
     warnings: [],
   };
@@ -311,24 +311,42 @@ async function listMeters(query = {}) {
 
 async function createMeterReading(user, body = {}) {
   const core = coreDb();
-  const assetId = Number(body.asset_id) || null;
-  const val = num(body.reading_value ?? body.reading);
+  let assetId = Number(body.asset_id) || null;
+  if (!assetId && (body.asset_code || body.assetCode)) {
+    const code = String(body.asset_code || body.assetCode).trim();
+    const row = await safeGet(core, 'SELECT id FROM core.assets WHERE LOWER(code) = LOWER(?) OR LOWER(registration) = LOWER(?) LIMIT 1', [code, code]);
+    assetId = row ? Number(row.id) : null;
+  }
+  const val = num(body.reading ?? body.reading_value ?? body.value);
   if (!assetId) { const e = new Error('asset_id is required'); e.status = 400; throw e; }
-  const meterType = String(body.meter_type || 'KM').toUpperCase();
+  if (!Number.isFinite(val) || val <= 0) { const e = new Error('Valid reading > 0 is required'); e.status = 400; throw e; }
+  const meterType = String(body.meter_type || 'HOURS').toUpperCase();
   const date = body.reading_date || new Date().toISOString().slice(0, 10);
   const res = await core.run(
-    `INSERT INTO core.meter_readings (asset_id, meter_type, reading_value, reading_date, source, notes, recorded_by)
+    `INSERT INTO core.meter_readings (asset_id, reading, meter_type, reading_date, recorded_by, source, notes)
      VALUES (?, ?, ?, ?, ?, ?, ?)`,
-    [assetId, meterType, val, date, body.source || 'MANUAL', body.notes || null, user ? user.id : null],
+    [assetId, val, meterType, date, user ? user.id : null, String(body.source || 'MANUAL').toUpperCase(), body.notes || null],
     { returning: 'id' }
   );
-  return { id: Number(res.lastInsertRowid), asset_id: assetId, meter_type: meterType, reading_value: val, reading_date: date };
+  // Keep asset meter snapshot in sync monotonically
+  if (meterType === 'KM') {
+    await core.run(
+      'UPDATE core.assets SET running_km = GREATEST(COALESCE(running_km, 0), ?), meter_updated_at = NOW() WHERE id = ?',
+      [val, assetId]
+    );
+  } else {
+    await core.run(
+      'UPDATE core.assets SET running_hours = GREATEST(COALESCE(running_hours, 0), ?), current_hours = GREATEST(COALESCE(current_hours, 0), ?), meter_updated_at = NOW() WHERE id = ?',
+      [val, val, assetId]
+    );
+  }
+  return { ok: true, id: Number(res.lastInsertRowid), asset_id: assetId, meter_type: meterType, reading: val, reading_value: val, reading_date: date };
 }
 
 async function getMeterSummary(assetId) {
   const core = coreDb();
   const id = Number(assetId) || 0;
-  const asset = await safeGet(core, 'SELECT id, code, registration, current_km, current_hours FROM core.assets WHERE id = ?', [id]);
+  const asset = await safeGet(core, 'SELECT id, code, registration, running_km AS current_km, running_km, running_hours, current_hours, meter_type, meter_updated_at FROM core.assets WHERE id = ?', [id]);
   if (!asset) return null;
   const recent = await safeAll(core, 'SELECT * FROM core.meter_readings WHERE asset_id = ? ORDER BY reading_date DESC, id DESC LIMIT 20', [id]);
   return { asset, recent };

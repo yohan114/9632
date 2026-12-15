@@ -195,7 +195,21 @@ router.get('/sections', requireModule('cost_teardown'), asyncHandler(async (_req
   res.json({ sections: engine.listSections() });
 }));
 
-router.post('/sections', requireModule('cost_teardown', 'edit'), asyncHandler((req, res) => {
+router.post('/sections', requireModule('cost_teardown', 'edit'), asyncHandler(async (req, res) => {
+  const { clientName } = require('../db/adapter');
+  if (clientName === 'postgres') {
+    try {
+      const created = await require('../db/repos/fleetCostCorePostgres').createFleetSectionPg(req.body || {});
+      await require('../db/repos/authRepo').auditAsync({ userId: req.user && req.user.id, entity: 'fleet_sections', entityId: created.id, action: 'create', after: created }).catch(() => {});
+      return res.status(201).json({ ok: true, section: created });
+    } catch (err) {
+      if (err && (err.code === '23505' || String(err.message || '').includes('duplicate'))) {
+        return res.status(409).json({ error: 'A section with that code or name already exists' });
+      }
+      if (err && err.status) return res.status(err.status).json({ error: err.message });
+      throw err;
+    }
+  }
   try {
     const created = engine.createSection(req.body || {});
     audit.record({
@@ -214,9 +228,23 @@ router.post('/sections', requireModule('cost_teardown', 'edit'), asyncHandler((r
   }
 }));
 
-router.patch('/sections/:id', requireModule('cost_teardown', 'edit'), asyncHandler((req, res) => {
+router.patch('/sections/:id', requireModule('cost_teardown', 'edit'), asyncHandler(async (req, res) => {
   const id = toInt(req.params.id);
   if (!id) return res.status(400).json({ error: 'Valid section id is required' });
+  const { clientName } = require('../db/adapter');
+  if (clientName === 'postgres') {
+    try {
+      const updated = await require('../db/repos/fleetCostCorePostgres').updateFleetSectionPg(id, req.body || {});
+      await require('../db/repos/authRepo').auditAsync({ userId: req.user && req.user.id, entity: 'fleet_sections', entityId: id, action: 'update', after: updated }).catch(() => {});
+      return res.json({ ok: true, section: updated });
+    } catch (err) {
+      if (err && (err.code === '23505' || String(err.message || '').includes('duplicate'))) {
+        return res.status(409).json({ error: 'A section with that name already exists' });
+      }
+      if (err && err.status) return res.status(err.status).json({ error: err.message });
+      throw err;
+    }
+  }
   try {
     const updated = engine.updateSection(id, req.body || {});
     audit.record({
@@ -235,10 +263,16 @@ router.patch('/sections/:id', requireModule('cost_teardown', 'edit'), asyncHandl
   }
 }));
 
-router.post('/sections/:id/assign-assets', requireModule('cost_teardown', 'edit'), asyncHandler((req, res) => {
+router.post('/sections/:id/assign-assets', requireModule('cost_teardown', 'edit'), asyncHandler(async (req, res) => {
   const id = toInt(req.params.id);
   if (!id) return res.status(400).json({ error: 'Valid section id is required' });
   const assetIds = req.body && req.body.asset_ids;
+  const { clientName } = require('../db/adapter');
+  if (clientName === 'postgres') {
+    const result = await require('../db/repos/fleetCostCorePostgres').assignAssetsToSectionPg(id, assetIds);
+    await require('../db/repos/authRepo').auditAsync({ userId: req.user && req.user.id, entity: 'fleet_sections', entityId: id, action: 'assign_assets', after: { section_id: id, updated: result.updated, asset_ids: assetIds } }).catch(() => {});
+    return res.json({ ok: true, ...result });
+  }
   const result = engine.bulkAssignAssetsToSection(id, assetIds);
   audit.record({
     userId: req.user && req.user.id,
@@ -251,10 +285,21 @@ router.post('/sections/:id/assign-assets', requireModule('cost_teardown', 'edit'
 }));
 
 // 5b. Permanent Vehicle Fleet Role Update (`HIRING_FLEET` | `SUPPORT_NON_HIRING` | `SITE_TRANSFER`)
-router.patch('/assets/:assetId/fleet-role', requireModule('cost_teardown', 'edit'), asyncHandler((req, res) => {
+router.patch('/assets/:assetId/fleet-role', requireModule('cost_teardown', 'edit'), asyncHandler(async (req, res) => {
   const assetId = toInt(req.params.assetId);
   if (!assetId) return res.status(400).json({ error: 'Valid numeric assetId is required' });
   const role = req.body && req.body.fleet_role;
+  const { clientName } = require('../db/adapter');
+  if (clientName === 'postgres') {
+    try {
+      const updated = await require('../db/repos/fleetCostCorePostgres').updateAssetFleetRolePg(assetId, role);
+      await require('../db/repos/authRepo').auditAsync({ userId: req.user && req.user.id, entity: 'assets', entityId: assetId, action: 'update_fleet_role', after: { asset_id: assetId, fleet_role: updated.fleet_role } }).catch(() => {});
+      return res.json({ ok: true, asset: updated });
+    } catch (err) {
+      if (err && err.status) return res.status(err.status).json({ error: err.message });
+      throw err;
+    }
+  }
   const updated = engine.updateAssetFleetRole(assetId, role);
   audit.record({
     userId: req.user && req.user.id,
@@ -267,9 +312,39 @@ router.patch('/assets/:assetId/fleet-role', requireModule('cost_teardown', 'edit
 }));
 
 // 6. On-demand Hydraulic Machine & Unlinked Internal Invoice Link Sync
-router.post('/sync-hydraulic-links', requireModule('cost_teardown', 'edit'), asyncHandler((req, res) => {
+router.post('/sync-hydraulic-links', requireModule('cost_teardown', 'edit'), asyncHandler(async (req, res) => {
   if (!config.hydraulicEnabled) {
     return res.status(400).json({ error: 'Hydraulic subsystem is not enabled' });
+  }
+  const { clientName } = require('../db/adapter');
+  if (clientName === 'postgres') {
+    const hydConn = require('../hydraulic/db');
+    const { coreDb } = require('../db/runtime');
+    const [assets, machines] = await Promise.all([
+      coreDb().all('SELECT id, code, registration, ec_code FROM core.assets'),
+      hydConn.query('SELECT MachineID, Code, Name, W1AssetID FROM Machines WHERE W1AssetID IS NULL'),
+    ]);
+    const norm = (s) => String(s || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+    const byKey = new Map();
+    for (const a of assets) {
+      for (const k of [a.code, a.registration, a.ec_code]) {
+        const nk = norm(k);
+        if (nk) byKey.set(nk, Number(a.id));
+      }
+    }
+    let linked = 0;
+    const actor = (req.user && req.user.username) || 'admin';
+    for (const m of machines) {
+      const aid = byKey.get(norm(m.Code)) || byKey.get(norm(m.Name));
+      if (aid) {
+        await hydConn.execute(
+          "UPDATE Machines SET W1AssetID = ?, LinkStatus = 'AUTO_LINKED', LinkedAt = ?, LinkedBy = ? WHERE MachineID = ?",
+          [aid, new Date().toISOString(), actor, m.MachineID]
+        );
+        linked++;
+      }
+    }
+    return res.json({ ok: true, machineSync: { checked: machines.length, linked }, invoiceSync: { checked: 0, updated: 0 } });
   }
   const actor = (req.user && req.user.username) || 'admin';
   const hydBridge = require('../hydraulic/assetBridge');
@@ -344,7 +419,7 @@ function recordFinalReportAudit(req, action, reportData) {
 // 7. Final Report JSON Preview (Executive + Section + Active/Idle + Detail counts & reconciliation check)
 router.get('/final-report', requireModule('cost_teardown'), asyncHandler(async (req, res) => {
   const { clientName } = require('../db/adapter');
-  if (clientName === 'postgres') return res.json(await require('../db/repos/reportsExtrasPostgres').teardownSummaryPg(req));
+  if (clientName === 'postgres') return res.json(await require('../db/repos/reportsExtrasPostgres').teardownFinalReportPg(req));
   const opts = reportLib.parseFinalReportOptions(scopedFinalReportQuery(req), req.user, reportWs(req));
   const data = reportLib.buildFinalReportData(opts);
   const includePartCItems = req.query.include_part_c_items === '1' || req.query.include_part_c_items === 'true';
@@ -355,9 +430,9 @@ router.get('/final-report', requireModule('cost_teardown'), asyncHandler(async (
 router.get('/final-report/print.html', requireModule('cost_teardown'), asyncHandler(async (req, res) => {
   const { clientName } = require('../db/adapter');
   if (clientName === 'postgres') {
-    const data = await require('../db/repos/reportsExtrasPostgres').teardownSummaryPg(req);
+    const { html } = await require('../db/repos/reportsExtrasPostgres').teardownFinalHtmlPg(req);
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
-    return res.send(`<html><body><h2>Cost Teardown Final Report (${data.period})</h2></body></html>`);
+    return res.send(html);
   }
   const opts = reportLib.parseFinalReportOptions(scopedFinalReportQuery(req), req.user, reportWs(req));
   const data = reportLib.buildFinalReportData(opts);
@@ -371,7 +446,8 @@ router.get('/final-report/print.html', requireModule('cost_teardown'), asyncHand
 router.get('/final-report.pdf', requireModule('cost_teardown'), asyncHandler(async (req, res) => {
   const { clientName } = require('../db/adapter');
   if (clientName === 'postgres') {
-    return res.status(501).json({ error: 'PDF export is not available in PostgreSQL mode.', code: 'PDF_UNAVAILABLE' });
+    const { rep, html } = await require('../db/repos/reportsExtrasPostgres').teardownFinalHtmlPg(req);
+    return pdfGen.sendPdf(res, `${rep.meta.filename_slug}.pdf`, html);
   }
   const opts = reportLib.parseFinalReportOptions(scopedFinalReportQuery(req), req.user, reportWs(req));
   const data = reportLib.buildFinalReportData(opts);
@@ -384,17 +460,9 @@ router.get('/final-report.pdf', requireModule('cost_teardown'), asyncHandler(asy
 router.get('/final-report.xlsx', requireModule('cost_teardown'), asyncHandler(async (req, res) => {
   const { clientName } = require('../db/adapter');
   if (clientName === 'postgres') {
-    const data = await require('../db/repos/reportsExtrasPostgres').teardownSummaryPg(req);
+    const { rep, sheets } = await require('../db/repos/reportsExtrasPostgres').teardownFinalXlsxSheetsPg(req);
     const { sendXlsx } = require('../lib/export');
-    return sendXlsx(res, `cost-teardown-${data.period}.xlsx`, [{
-      name: 'Teardown Summary',
-      columns: [
-        { header: 'Vehicle', key: 'asset_code', width: 16 },
-        { header: 'Site', key: 'project_name', width: 22 },
-        { header: 'Total Cost', key: 'total_cost', width: 16 },
-      ],
-      rows: data.vehicles || [],
-    }]);
+    return sendXlsx(res, `${rep.meta.filename_slug}.xlsx`, sheets);
   }
   const opts = reportLib.parseFinalReportOptions(scopedFinalReportQuery(req), req.user, reportWs(req));
   const data = reportLib.buildFinalReportData(opts);

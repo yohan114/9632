@@ -942,61 +942,7 @@ router.get('/bills/site-summary', requireAuth, requireCap('hire.billing.view', '
   return res.json({ mode: 'SINGLE', month: result.month, summary: result.summary, summaries: result.summaries });
 }));
 
-router.get('/bills/site-summary/print.html', requireAuth, requireCap('hire.billing.view', 'hire.rates.view', 'costing.view'), asyncHandler(async (req, res) => {
-  const hbPg = require('../db/repos/hireBillingPostgres');
-  if (hbPg.isPg()) {
-    const out = await hbPg.siteSummary(req.user, req.query || {});
-    res.setHeader('Content-Type', 'text/html; charset=utf-8');
-    return res.send(`<html><body><h2>Hire Billing Site Summary (${out.periodKey})</h2></body></html>`);
-  }
-  const result = resolveSiteSummaryQuery(req.query);
-  if (!result.summaries.length) {
-    return res.status(404).send(`No site summary data found for ${result.month}`);
-  }
-  const qStr = new URLSearchParams(req.query).toString();
-  const basePath = req.baseUrl || '/api/hire';
-  const html = siteSummaryDoc.renderSiteSummaryHtml(result.summaries, {
-    forPdf: false,
-    downloadUrl: `${basePath}/bills/site-summary/download.pdf?${qStr}`,
-  });
-  res.setHeader('Content-Type', 'text/html; charset=utf-8');
-  res.send(html);
-}));
-
-router.get('/bills/site-summary/download.pdf', requireAuth, requireCap('hire.billing.view', 'hire.rates.view', 'costing.view'), asyncHandler(async (req, res) => {
-  const hbPg = require('../db/repos/hireBillingPostgres');
-  if (hbPg.isPg()) return res.status(501).json({ error: 'PDF export is not available in PostgreSQL mode.', code: 'PDF_UNAVAILABLE' });
-  const result = resolveSiteSummaryQuery(req.query);
-  if (!result.summaries.length) {
-    return res.status(404).json({ error: `No site summary data found for ${result.month}` });
-  }
-  const flat = (s) => String(s || '').replace(/[^A-Za-z0-9]/g, '');
-  const filename = result.isAll
-    ? `sitesummaries_ALL_${flat(result.month)}.pdf`
-    : `sitesummary_${flat(result.summary.siteCode)}_${flat(result.month)}.pdf`;
-  const html = siteSummaryDoc.renderSiteSummaryHtml(result.summaries, { forPdf: true });
-  await sendPdf(res, filename, html);
-}));
-
-router.get('/bills/site-summary/download.xlsx', requireAuth, requireCap('hire.billing.view', 'hire.rates.view', 'costing.view'), asyncHandler(async (req, res) => {
-  const hbPg = require('../db/repos/hireBillingPostgres');
-  if (hbPg.isPg()) {
-    const out = await hbPg.siteSummary(req.user, req.query || {});
-    const { sendXlsx } = require('../lib/export');
-    return sendXlsx(res, `hire-site-summary-${out.periodKey}.xlsx`, [{
-      name: 'Site Summary',
-      columns: [
-        { header: 'Site', key: 'project_name', width: 24 },
-        { header: 'Bills', key: 'bill_count', width: 10 },
-        { header: 'Total (cents)', key: 'total_amount_cents', width: 18 },
-      ],
-      rows: out.sites || [],
-    }]);
-  }
-  const result = resolveSiteSummaryQuery(req.query);
-  if (!result.summaries.length) {
-    return res.status(404).json({ error: `No site summary data found for ${result.month}` });
-  }
+async function sendSiteSummaryXlsx(res, result) {
   const siteSummaryRows = [];
   const lineRows = [];
   const exclRows = [];
@@ -1067,7 +1013,7 @@ router.get('/bills/site-summary/download.xlsx', requireAuth, requireCap('hire.bi
   const filename = result.isAll
     ? `sitesummaries_ALL_${flat(result.month)}.xlsx`
     : `sitesummary_${flat(result.summary.siteCode)}_${flat(result.month)}.xlsx`;
-  await sendXlsx(res, filename, [
+  return sendXlsx(res, filename, [
     {
       name: 'Site Totals',
       columns: [
@@ -1129,9 +1075,78 @@ router.get('/bills/site-summary/download.xlsx', requireAuth, requireCap('hire.bi
       rows: exclRows,
     },
   ]);
+}
+
+router.get('/bills/site-summary/print.html', requireAuth, requireCap('hire.billing.view', 'hire.rates.view', 'costing.view'), asyncHandler(async (req, res) => {
+  const hbPg = require('../db/repos/hireBillingPostgres');
+  const result = hbPg.isPg()
+    ? await require('../db/repos/siteSummaryPostgres').resolveSiteSummaryQueryPg(req.user, req.query || {})
+    : resolveSiteSummaryQuery(req.query);
+  if (!result.summaries.length) {
+    return res.status(404).send(`No site summary data found for ${result.month}`);
+  }
+  const qStr = new URLSearchParams(req.query).toString();
+  const basePath = req.baseUrl || '/api/hire';
+  const html = siteSummaryDoc.renderSiteSummaryHtml(result.summaries, {
+    forPdf: false,
+    downloadUrl: `${basePath}/bills/site-summary/download.pdf?${qStr}`,
+  });
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  res.send(html);
+}));
+
+router.get('/bills/site-summary/download.pdf', requireAuth, requireCap('hire.billing.view', 'hire.rates.view', 'costing.view'), asyncHandler(async (req, res) => {
+  const hbPg = require('../db/repos/hireBillingPostgres');
+  const result = hbPg.isPg()
+    ? await require('../db/repos/siteSummaryPostgres').resolveSiteSummaryQueryPg(req.user, req.query || {})
+    : resolveSiteSummaryQuery(req.query);
+  if (!result.summaries.length) {
+    return res.status(404).json({ error: `No site summary data found for ${result.month}` });
+  }
+  const flat = (s) => String(s || '').replace(/[^A-Za-z0-9]/g, '');
+  const filename = result.isAll
+    ? `sitesummaries_ALL_${flat(result.month)}.pdf`
+    : `sitesummary_${flat(result.summary.siteCode)}_${flat(result.month)}.pdf`;
+  const html = siteSummaryDoc.renderSiteSummaryHtml(result.summaries, { forPdf: true });
+  await sendPdf(res, filename, html);
+}));
+
+router.get('/bills/site-summary/download.xlsx', requireAuth, requireCap('hire.billing.view', 'hire.rates.view', 'costing.view'), asyncHandler(async (req, res) => {
+  const hbPg = require('../db/repos/hireBillingPostgres');
+  const result = hbPg.isPg()
+    ? await require('../db/repos/siteSummaryPostgres').resolveSiteSummaryQueryPg(req.user, req.query || {})
+    : resolveSiteSummaryQuery(req.query);
+  if (!result.summaries.length) {
+    return res.status(404).json({ error: `No site summary data found for ${result.month}` });
+  }
+  await sendSiteSummaryXlsx(res, result);
 }));
 
 router.post('/bills/site-summary/generate', requireAuth, requireCap('hire.billing.generate', 'costing.manage'), asyncHandler(async (req, res) => {
+  const hbPg = require('../db/repos/hireBillingPostgres');
+  if (hbPg.isPg()) {
+    const out = await require('../db/repos/siteSummaryPostgres').generateSiteSummaryBillsPg(req.user, req.body || {});
+    if (out.statusCode === 201) {
+      try {
+        const authRepo = require('../db/repos/authRepo');
+        await authRepo.auditAsync({
+          userId: req.user ? req.user.id : null,
+          entity: 'fleet_bill',
+          entityId: out.auditEntityId,
+          action: 'hire.bill.site_summary_generated',
+          after: {
+            month: out.payload.month,
+            projectId: out.payload.projectId,
+            generatedBills: out.payload.generatedBills,
+            refreshedBills: out.payload.refreshedBills,
+            skippedBreakdownsCount: out.payload.skippedBreakdownsCount,
+            status: out.targetStatus,
+          },
+        });
+      } catch (_) {}
+    }
+    return res.status(out.statusCode).json(out.payload);
+  }
   const {
     projectId = 'ALL',
     siteId = undefined,
@@ -1327,6 +1342,8 @@ router.post('/bills/site-summary/generate', requireAuth, requireCap('hire.billin
 }));
 
 router.get('/bills/prefill', requireAuth, requireCap('hire.billing.view', 'hire.rates.view'), asyncHandler(async (req, res) => {
+  const hbPg = require('../db/repos/hireBillingPostgres');
+  if (hbPg.isPg()) return res.json(await hbPg.prefillBill(req.user, req.query || {}));
   const nowYm = currentMonthKey().split('-');
   const { assetCode, year = Number(nowYm[0]), month = Number(nowYm[1]), projectId: reqProjId } = req.query;
   if (!assetCode) return res.status(400).json({ error: 'assetCode is required' });
@@ -1583,6 +1600,11 @@ router.get('/bills/:id', requireAuth, requireCap('hire.billing.view', 'costing.v
 }));
 
 router.post('/bills/generate', requireAuth, requireCap('hire.billing.generate', 'costing.manage'), asyncHandler(async (req, res) => {
+  const hbPg = require('../db/repos/hireBillingPostgres');
+  if (hbPg.isPg()) {
+    const bill = await hbPg.generateBill(req.user, req.body || {});
+    return res.status(201).json({ ok: true, id: bill.id, bill });
+  }
   const {
     assetCode, assetId: reqAssetId, year, month, actualUnits, openingMeter, closingMeter,
     rateCents, rateBasis = 'HOURLY', billingMode = 'DRY_WITH_DRIVER',
@@ -1710,6 +1732,11 @@ router.post('/bills/generate', requireAuth, requireCap('hire.billing.generate', 
 }));
 
 router.post('/bills/generate-site', requireAuth, requireCap('hire.billing.generate', 'costing.manage'), asyncHandler(async (req, res) => {
+  const hbPg = require('../db/repos/hireBillingPostgres');
+  if (hbPg.isPg()) {
+    const out = await hbPg.generateSiteBills(req.user, req.body || {});
+    return res.status(out.statusCode).json(out.payload);
+  }
   const {
     projectId = 'ALL',
     month = currentMonthKey(),
@@ -1887,6 +1914,11 @@ router.post('/bills/generate-site', requireAuth, requireCap('hire.billing.genera
 }));
 
 router.post('/bills/:id/revise', requireAuth, requireCap('hire.billing.generate', 'hire.billing.finalise'), asyncHandler(async (req, res) => {
+  const hbPg = require('../db/repos/hireBillingPostgres');
+  if (hbPg.isPg()) {
+    const out = await hbPg.reviseBill(req.user, req.params.id, req.body || {});
+    return res.status(out.statusCode).json(out.payload);
+  }
   const bill = get('SELECT * FROM fleet_bills WHERE id = ?', req.params.id);
   if (!bill) return res.status(404).json({ error: 'Rental bill not found' });
 
@@ -2021,6 +2053,12 @@ router.post('/bills/:id/revise', requireAuth, requireCap('hire.billing.generate'
 }));
 
 router.post('/bills/:id/finalise', requireAuth, requireCap('hire.billing.finalise', 'costing.manage'), asyncHandler(async (req, res) => {
+  const hbPg = require('../db/repos/hireBillingPostgres');
+  if (hbPg.isPg()) {
+    const out = await hbPg.finaliseBill(req.user, req.params.id);
+    if (!out) return res.status(404).json({ error: 'Rental bill not found' });
+    return res.json({ ok: true, id: out.id, status: out.status, invoice_number: out.invoice_number, bill: out });
+  }
   const bill = get('SELECT * FROM fleet_bills WHERE id = ?', req.params.id);
   if (!bill) return res.status(404).json({ error: 'Rental bill not found' });
   if (bill.status === 'FINAL') return res.status(400).json({ error: 'Bill is already finalized' });
@@ -2094,6 +2132,11 @@ router.post('/bills/:id/finalise', requireAuth, requireCap('hire.billing.finalis
 }));
 
 router.post('/bills/finalise-site', requireAuth, requireCap('hire.billing.finalise', 'costing.manage'), asyncHandler(async (req, res) => {
+  const hbPg = require('../db/repos/hireBillingPostgres');
+  if (hbPg.isPg()) {
+    const out = await hbPg.finaliseSiteBills(req.user, req.body || {});
+    return res.status(out.statusCode).json(out.payload);
+  }
   const { projectId, periodKey, month, lockAfter = false, lockReason = null } = req.body || {};
   const pk = String(periodKey || month || '').trim().slice(0, 7);
   if (!/^\d{4}-(?:0[1-9]|1[0-2])$/.test(pk)) {
@@ -2221,6 +2264,8 @@ router.get('/period-locks', requireAuth, requireCap('hire.billing.view', 'costin
 }));
 
 router.post('/period-locks', requireAuth, requireCap('hire.billing.finalise', 'costing.manage'), asyncHandler(async (req, res) => {
+  const hbPg = require('../db/repos/hireBillingPostgres');
+  if (hbPg.isPg()) return res.json(await hbPg.setPeriodLock(req.user, req.body || {}));
   const { periodKey, projectId = 0, locked = true, reason = '' } = req.body || {};
   const pk = String(periodKey || '').trim().slice(0, 7);
   if (!/^\d{4}-(?:0[1-9]|1[0-2])$/.test(pk)) {
@@ -2370,7 +2415,7 @@ router.get('/rates', requireAuth, requireCap('hire.rates.view', 'fuel.view'), as
 
 router.get('/rates-overview', requireAuth, requireCap('hire.rates.view', 'fuel.view'), asyncHandler(async (req, res) => {
   const hbPg = require('../db/repos/hireBillingPostgres');
-  if (hbPg.isPg()) return res.json(await hbPg.ratesOverview(req.user));
+  if (hbPg.isPg()) return res.json(await hbPg.ratesOverview(req.user, req.query || {}));
   const { search = '', category = '', equipType = '', consBasis = '' } = req.query;
 
   const fleetRates = all(`
@@ -2510,6 +2555,8 @@ router.get('/rates-overview', requireAuth, requireCap('hire.rates.view', 'fuel.v
 }));
 
 router.post('/rates', requireAuth, requireCap('hire.rates.manage', 'costing.manage'), asyncHandler(async (req, res) => {
+  const hbPg = require('../db/repos/hireBillingPostgres');
+  if (hbPg.isPg()) return res.status(201).json(await hbPg.saveRate(req.user, req.body || {}));
   const {
     id, assetId: reqAssetId, assetCode, categoryName, rateBasis, rateCents,
     dryRateCents, wetRateCents, fullyWetRateCents, minBillHours = null,
@@ -2840,6 +2887,8 @@ router.get('/rates-unrated', requireAuth, requireCap('hire.rates.view', 'hire.bi
 }));
 
 router.post('/rates/assign-template', requireAuth, requireCap('hire.rates.manage', 'costing.manage'), asyncHandler(async (req, res) => {
+  const hbPg = require('../db/repos/hireBillingPostgres');
+  if (hbPg.isPg()) return res.status(201).json(await hbPg.assignRateTemplate(req.user, req.body || {}));
   const {
     assetId,
     templateRateId = null,
@@ -2983,6 +3032,8 @@ router.post('/rates/assign-template', requireAuth, requireCap('hire.rates.manage
 }));
 
 router.post('/rates/mark-hired', requireAuth, requireCap('hire.rates.manage', 'costing.manage'), asyncHandler(async (req, res) => {
+  const hbPg = require('../db/repos/hireBillingPostgres');
+  if (hbPg.isPg()) return res.json(await hbPg.markAssetHired(req.user, req.body || {}));
   const { assetId, flagDirectBilledFuel = true, reason = 'Hired / outside-billed vehicle' } = req.body || {};
   if (!assetId) return res.status(400).json({ error: 'assetId is required' });
 
@@ -3200,6 +3251,8 @@ router.get('/allocations', requireAuth, requireCap('allocations.view', 'hire.bil
 }));
 
 router.post('/allocations/sync-from-fuel', requireAuth, requireCap('allocations.manage', 'hire.billing.generate'), asyncHandler(async (req, res) => {
+  const hbPg = require('../db/repos/hireBillingPostgres');
+  if (hbPg.isPg()) return res.json(await hbPg.syncAllocationsFromFuel(req.user, req.body || {}));
   const {
     month = currentMonthKey(),
     projectId = null,
@@ -3218,6 +3271,8 @@ router.post('/allocations/sync-from-fuel', requireAuth, requireCap('allocations.
 }));
 
 router.post('/allocations', requireAuth, requireCap('allocations.manage', 'hire.billing.generate'), asyncHandler(async (req, res) => {
+  const hbPg = require('../db/repos/hireBillingPostgres');
+  if (hbPg.isPg()) return res.status(201).json(await hbPg.createAllocation(req.user, req.body || {}));
   const {
     assetId: reqAssetId, assetCode, projectId, siteName,
     month, monthFrom, monthTo, dateFrom, dateTo, isCurrent,
@@ -3413,6 +3468,8 @@ router.post('/allocations', requireAuth, requireCap('allocations.manage', 'hire.
 }));
 
 router.patch('/allocations/:id', requireAuth, requireCap('allocations.manage', 'hire.billing.generate'), asyncHandler(async (req, res) => {
+  const hbPg = require('../db/repos/hireBillingPostgres');
+  if (hbPg.isPg()) return res.json(await hbPg.patchAllocation(req.user, req.params.id, req.body || {}));
   const row = get('SELECT * FROM fleet_vehicle_allocations WHERE id = ?', req.params.id);
   if (!row) return res.status(404).json({ error: 'Allocation not found' });
 
@@ -3501,6 +3558,8 @@ router.get('/breakdowns', requireAuth, requireCap('hire.billing.view', 'fuel.vie
 }));
 
 router.post('/breakdowns', requireAuth, requireCap('hire.billing.generate', 'field.create', 'jobs.breakdown'), asyncHandler(async (req, res) => {
+  const hbPg = require('../db/repos/hireBillingPostgres');
+  if (hbPg.isPg()) return res.status(201).json(await hbPg.createBreakdown(req.user, req.body || {}));
   const { assetId: reqAssetId, assetCode, projectId, breakdownStart, breakdownEnd, totalDays, reason, jobCardNo } = req.body;
   if ((!assetCode && !reqAssetId) || !breakdownStart) {
     return res.status(400).json({ error: 'Vehicle code and breakdown start date are required' });
@@ -3542,12 +3601,22 @@ router.post('/breakdowns', requireAuth, requireCap('hire.billing.generate', 'fie
 }));
 
 router.patch('/breakdowns/:id', requireAuth, requireCap('hire.breakdowns.adjust'), asyncHandler(async (req, res) => {
+  const hbPg = require('../db/repos/hireBillingPostgres');
+  if (hbPg.isPg()) {
+    const updated = await hbPg.adjustBreakdown(req.user, req.params.id, req.body || {});
+    return res.json({ ok: true, breakdown: updated });
+  }
   const updated = breakdowns.adjustBreakdownRecord(req.user, req.params.id, req.body || {});
   res.json({ ok: true, breakdown: updated });
 }));
 
 router.post('/breakdowns/adjust', requireAuth, requireCap('hire.breakdowns.adjust'), asyncHandler(async (req, res) => {
+  const hbPg = require('../db/repos/hireBillingPostgres');
   const key = (req.body && (req.body.id || req.body.key)) || '';
+  if (hbPg.isPg()) {
+    const updated = await hbPg.adjustBreakdown(req.user, key, req.body || {});
+    return res.json({ ok: true, breakdown: updated });
+  }
   const updated = breakdowns.adjustBreakdownRecord(req.user, key, req.body || {});
   res.json({ ok: true, breakdown: updated });
 }));
@@ -3557,6 +3626,11 @@ router.post('/breakdowns/adjust', requireAuth, requireCap('hire.breakdowns.adjus
 // ---------------------------------------------------------------------------
 
 router.post('/sync-to-costing', requireAuth, requireCap('hire.billing.generate', 'costing.manage'), asyncHandler(async (req, res) => {
+  const hbPg = require('../db/repos/hireBillingPostgres');
+  if (hbPg.isPg()) {
+    const out = await hbPg.syncToCosting(req.user, req.body || {});
+    return res.status(out.statusCode).json(out.payload);
+  }
   const month = String((req.body && req.body.month) || currentMonthKey()).trim().slice(0, 7);
   const projectId = (req.body && req.body.projectId) || 'ALL';
   const plan = buildSiteMonthlyPlan(projectId, month);

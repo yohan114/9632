@@ -176,9 +176,15 @@ bridgeAuthRouter.post('/api/auth/logout', asyncHandler(async (req, res) => {
 // Account creation, password resets, and role assignments live strictly in WorkshopOne Access Control.
 bridgeAuthRouter.get('/api/users', asyncHandler(async (req, res) => {
   const rows = await hydraulicRepo.listCoreUsersWithRoles();
-  const mapped = rows.map((u) => {
+  const isPg = hydraulicRepo.isPg();
+  const mapped = (await Promise.all(rows.map(async (u) => {
     const roles = u.role_names ? String(u.role_names).split(',').filter(Boolean) : [];
     const synthUser = { id: u.id, username: u.username, roles };
+    if (isPg) {
+      const access = await authRepo.getUserAccess(synthUser, { includeContext: false });
+      synthUser.caps = access.caps;
+      synthUser.permissions = access.permissions;
+    }
     const hydRole = deriveHydraulicRole(synthUser);
     const hasAccess = roles.includes('admin') || permissions.reaches(synthUser, 'hydraulic') || hasCap(synthUser, 'hydraulic.view');
     return {
@@ -193,7 +199,7 @@ bridgeAuthRouter.get('/api/users', asyncHandler(async (req, res) => {
       CreatedAt: u.created_at,
       ManagedBy: 'WorkshopOne Access Control',
     };
-  }).filter((u) => u.HasHydraulicAccess);
+  }))).filter((u) => u.HasHydraulicAccess);
   res.json(mapped);
 }));
 

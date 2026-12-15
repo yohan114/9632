@@ -645,7 +645,7 @@ function issueOperations(repo, { deductStock, restoreStock }, { resolveVehicle }
         ) VALUES (
           ?, ?, 'COST_FUEL', ?, ?, ?, ?,
           ?, ?, ?, ?, 'LITRES', 'WORKSHOPONE', 'fuel_issues', ?,
-          1, ?
+          TRUE, ?
         )
       `, reversalId, reversalId, issue.asset_id, issue.asset_code, issue.target_project_id || issue.source_project_id || null,
          new Date().toISOString().slice(0, 10), dt.getFullYear(), dt.getMonth() + 1,

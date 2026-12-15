@@ -275,6 +275,9 @@ function formatPhotoRow(row) {
   const relativeUrl = row.image_url && String(row.image_url).startsWith('/uploads/')
     ? row.image_url
     : `/uploads/${normalizedPath}`;
+  const base = path.resolve(config.uploadDir);
+  const abs = normalizedPath ? path.resolve(base, normalizedPath) : '';
+  const existsOnDisk = Boolean(abs && abs.startsWith(base + path.sep) && fs.existsSync(abs));
   return {
     id: inspectionNumber(row.id),
     inspection_id: inspectionNumber(row.inspection_id),
@@ -283,6 +286,7 @@ function formatPhotoRow(row) {
     section: row.section,
     file_path: normalizedPath,
     image_url: relativeUrl,
+    exists_on_disk: existsOnDisk,
     file_name: row.file_name,
     mime_type: row.mime_type,
     file_size: inspectionNumber(row.file_size),

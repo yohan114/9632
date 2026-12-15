@@ -676,7 +676,7 @@ router.post('/api/invoices/finalize', async (req, res) => {
     const body = req.body || {};
     const key = req.headers['idempotency-key'] || body.idempotencyKey;
     const actor = (req.user && (req.user.sub || req.user.username)) || 'anonymous';
-    if (key) {
+    if (key && connection._db) {
         const idemp = checkIdempotency(connection._db, key, actor, body);
         if (idemp.match) {
             if (idemp.mismatch) {
@@ -794,19 +794,21 @@ router.post('/api/invoices/finalize', async (req, res) => {
                 });
                 markWarrantyOverheadStatus(invoiceId, warranty);
 
-                // Post the sale / warranty expense to the ledger. If ledger posting fails, it throws and unwinds!
-                posting = glPosting.postInvoice(invoiceId, { postedBy: req.user && req.user.username });
+                // Post the sale / warranty expense to the ledger (SQLite sync path).
+                if (connection._db) {
+                    posting = glPosting.postInvoice(invoiceId, { postedBy: req.user && req.user.username });
 
-                // Transactional Business Audit (AUD-01, T26)
-                auditLog.recordBusinessAudit(connection._db, {
-                    actorId: actor,
-                    actorRole: req.user && req.user.role,
-                    action: warranty.isWarranty ? 'finalize_warranty_repair' : 'finalize_invoice',
-                    entityType: 'Invoices',
-                    entityId: String(invoiceId),
-                    payloadAfter: { invoiceId, invoiceNo, totals, isInternal: ownership.isInternal, warranty },
-                    reason: warranty.isWarranty ? `Warranty repair finalization (${warranty.faultType})` : 'Invoice finalization',
-                });
+                    // Transactional Business Audit (AUD-01, T26)
+                    auditLog.recordBusinessAudit(connection._db, {
+                        actorId: actor,
+                        actorRole: req.user && req.user.role,
+                        action: warranty.isWarranty ? 'finalize_warranty_repair' : 'finalize_invoice',
+                        entityType: 'Invoices',
+                        entityId: String(invoiceId),
+                        payloadAfter: { invoiceId, invoiceNo, totals, isInternal: ownership.isInternal, warranty },
+                        reason: warranty.isWarranty ? `Warranty repair finalization (${warranty.faultType})` : 'Invoice finalization',
+                    });
+                }
             } catch (workErr) {
                 try {
                     for (const d of applied) {
@@ -827,15 +829,17 @@ router.post('/api/invoices/finalize', async (req, res) => {
         });
 
         const resp = { success: true, invoiceId: result.invoiceId, invoiceNo: result.invoiceNo, totals, posting: result.posting };
-        if (key) {
+        if (key && connection._db) {
             recordIdempotency(connection._db, key, actor, 'finalize_invoice', body, 200, resp);
         }
 
         // Asynchronous check for workshop labour bill generation triggers
-        try {
-            const labourBills = require('../services/labourBills');
-            labourBills.evaluateTriggers({ actor: 'system' }).catch((e) => console.warn('Auto labour bill check:', e.message));
-        } catch (_) {}
+        if (connection._db) {
+            try {
+                const labourBills = require('../services/labourBills');
+                labourBills.evaluateTriggers({ actor: 'system' }).catch((e) => console.warn('Auto labour bill check:', e.message));
+            } catch (_) {}
+        }
 
         res.json(resp);
     } catch (err) {
@@ -1536,11 +1540,13 @@ router.post('/api/invoices/:id/cancel', async (req, res) => {
 
         // A void is corrected by reversing its journal, never by deleting one.
         let reversal = null;
-        try {
-            reversal = glPosting.reverseInvoice(id, { postedBy: req.user && req.user.username });
-        } catch (revErr) {
-            console.error('Ledger reversal failed for invoice', id, '-', revErr.message);
-            reversal = { error: revErr.message };
+        if (connection._db) {
+            try {
+                reversal = glPosting.reverseInvoice(id, { postedBy: req.user && req.user.username });
+            } catch (revErr) {
+                console.error('Ledger reversal failed for invoice', id, '-', revErr.message);
+                reversal = { error: revErr.message };
+            }
         }
 
         res.json({ success: true, reversal });

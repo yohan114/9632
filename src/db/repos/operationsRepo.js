@@ -2,6 +2,13 @@
 
 const { clientName } = require('../adapter');
 const { coreDb, workshopDb } = require('../runtime');
+const {
+  toIsoDate,
+  loadLabourRateContextPg,
+  computeEntryLabour,
+  refreshJobCardsTotalsPg,
+  syncJobLabourForMonthPg,
+} = require('./dailyWorkLabourPostgres');
 
 const isPg = () => clientName === 'postgres';
 const r2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
@@ -13,44 +20,54 @@ async function getSetting(key, fallback) {
 }
 
 async function attendanceSettings() {
+  const rows = await coreDb().all("SELECT key, value FROM core.settings WHERE key LIKE 'attendance.%'");
+  const map = new Map(rows.map((r) => [r.key, r.value]));
+  const get = (k, fb) => (map.has(k) && map.get(k) != null ? map.get(k) : fb);
   return {
-    enabled: String(await getSetting('attendance.enabled', '0')) === '1',
-    start_date: String(await getSetting('attendance.start_date', '2026-01-01')),
-    shift_start: String(await getSetting('attendance.shift_start', '08:00')),
-    shift_end: String(await getSetting('attendance.shift_end', '17:00')),
-    break_minutes: Number(await getSetting('attendance.break_minutes', '60')) || 60,
-    tolerance_minutes: Number(await getSetting('attendance.tolerance_minutes', '30')) || 30,
+    enabled: String(get('attendance.enabled', '0')) === '1',
+    start_date: String(get('attendance.start_date', '2026-01-01')),
+    shift_start: String(get('attendance.shift_start', '08:00')),
+    shift_end: String(get('attendance.shift_end', '17:00')),
+    break_minutes: Number(get('attendance.break_minutes', '60')) || 60,
+    tolerance_minutes: Number(get('attendance.tolerance_minutes', '30')) || 30,
   };
 }
 
 async function attendanceDay(user, date) {
   const db = await workshopDb(user);
   const s = db.schema;
-  const cfg = await attendanceSettings();
-  const mechs = await db.all(
-    `SELECT id, name, COALESCE(active, TRUE) AS active FROM ${s}.mechanics WHERE COALESCE(active, TRUE) = TRUE ORDER BY name`
-  );
-  const attRows = await db.all(
-    `SELECT * FROM ${s}.mechanic_attendance WHERE work_date = ?`,
-    [date]
-  );
+  const { isAdmin } = require('../../lib/access_rules');
+  const { hasCap } = require('../../lib/auth');
+  const [cfg, mechs, attRows, workRows, signoff] = await Promise.all([
+    attendanceSettings(),
+    db.all(`SELECT id, name, COALESCE(active, TRUE) AS active FROM ${s}.mechanics WHERE COALESCE(active, TRUE) = TRUE ORDER BY name`),
+    db.all(`SELECT * FROM ${s}.mechanic_attendance WHERE work_date = ?`, [date]),
+    db.all(`SELECT mechanic, COALESCE(SUM(hours), 0)::double precision AS hours FROM ${s}.job_daily_work WHERE work_date = ? GROUP BY mechanic`, [date]),
+    db.get(`SELECT * FROM ${s}.workday_signoffs WHERE work_date = ? AND unlocked_at IS NULL ORDER BY id DESC LIMIT 1`, [date]),
+  ]);
   const attByMech = new Map(attRows.map((r) => [Number(r.mechanic_id), r]));
-  const workRows = await db.all(
-    `SELECT mechanic, COALESCE(SUM(hours), 0)::double precision AS hours FROM ${s}.job_daily_work WHERE work_date = ? GROUP BY mechanic`,
-    [date]
-  );
   const bookedByName = new Map(workRows.map((r) => [String(r.mechanic || '').trim().toLowerCase(), Number(r.hours) || 0]));
-  const signoff = await db.get(
-    `SELECT * FROM ${s}.workday_signoffs WHERE work_date = ? AND unlocked_at IS NULL ORDER BY id DESC LIMIT 1`,
-    [date]
-  );
 
   const counts = { present: 0, absent: 0, leave: 0, unmarked: 0, matched: 0, unbooked: 0, overbooked: 0 };
+  let workedTotal = 0;
+  let bookedTotal = 0;
   const rows = mechs.map((m) => {
     const a = attByMech.get(Number(m.id));
     const status = a ? a.status : 'unmarked';
-    const attended_hours = a ? r2(a.attended_hours || a.hours || 0) : 0;
+    let attended_hours = 0;
+    if (a && (status === 'present' || status === 'half_day')) {
+      let hrs = status === 'half_day' ? 4 : 8;
+      if (a.time_in && a.time_out && /^\d{2}:\d{2}/.test(a.time_in) && /^\d{2}:\d{2}/.test(a.time_out)) {
+        const [h1, m1] = String(a.time_in).split(':').map(Number);
+        const [h2, m2] = String(a.time_out).split(':').map(Number);
+        const mins = (h2 * 60 + m2) - (h1 * 60 + m1) - (Number(a.break_minutes) || 0);
+        if (mins > 0) hrs = mins / 60;
+      }
+      attended_hours = r2(hrs);
+    }
     const booked_hours = r2(bookedByName.get(String(m.name || '').trim().toLowerCase()) || 0);
+    workedTotal += attended_hours;
+    bookedTotal += booked_hours;
     const diff_hours = r2(attended_hours - booked_hours);
     let tally = 'unmarked';
     if (status === 'present') {
@@ -79,14 +96,31 @@ async function attendanceDay(user, date) {
     };
   });
 
+  const adm = isAdmin(user);
   return {
     date,
+    today: todayIso(),
+    workshop_id: null,
     enabled: cfg.enabled,
     before_start: date < cfg.start_date,
     locked: Boolean(signoff),
     signoff: signoff || null,
+    settings: cfg,
+    can: {
+      edit: adm || hasCap(user, 'attendance.edit', 'dailywork.edit'),
+      edit_reason: adm || hasCap(user, 'attendance.edit', 'dailywork.edit'),
+      book_rest: adm || hasCap(user, 'dailywork.edit'),
+      signoff: adm || hasCap(user, 'attendance.signoff'),
+      unlock: adm || hasCap(user, 'attendance.unlock'),
+      settings: adm || hasCap(user, 'attendance.settings'),
+    },
     counts,
     red_count: counts.unbooked + counts.overbooked,
+    totals: {
+      worked_hours: r2(workedTotal),
+      booked_hours: r2(bookedTotal),
+      unmatched_hours: 0,
+    },
     rows,
     unmatched: [],
     unsigned_days: [],
@@ -163,22 +197,28 @@ async function fieldPlaces() {
 async function fieldBoard(user) {
   const db = await workshopDb(user);
   const s = db.schema;
-  const jobs = await db.all(`
-    SELECT j.*, a.code AS asset_code, a.registration AS asset_reg, a.ec_code AS asset_ec,
-           p.name AS project_name, w.name AS workshop_name, w.code AS workshop_code
-      FROM ${s}.job_cards j
-      LEFT JOIN core.assets a ON a.id = j.asset_id
-      LEFT JOIN core.projects p ON p.id = j.project_id
-      LEFT JOIN core.workshops w ON w.id = j.workshop_id
-     WHERE j.field = TRUE AND j.status NOT IN ('CLOSED', 'REJECTED')
-     ORDER BY CASE WHEN j.breakdown = TRUE AND j.working_at IS NULL THEN 0 ELSE 1 END,
-              j.reported_at DESC NULLS LAST, j.id DESC
-  `);
+  const [jobs, settings] = await Promise.all([
+    db.all(`
+      SELECT j.*, a.code AS asset_code, a.registration AS asset_reg, a.ec_code AS asset_ec,
+             p.name AS project_name, w.name AS workshop_name, w.code AS workshop_code
+        FROM ${s}.job_cards j
+        LEFT JOIN core.assets a ON a.id = j.asset_id
+        LEFT JOIN core.projects p ON p.id = j.project_id
+        LEFT JOIN core.workshops w ON w.id = j.workshop_id
+       WHERE j.field = TRUE AND j.status NOT IN ('CLOSED', 'REJECTED')
+       ORDER BY CASE WHEN j.breakdown = TRUE AND j.working_at IS NULL THEN 0 ELSE 1 END,
+                j.reported_at DESC NULLS LAST, j.id DESC
+    `),
+    fieldSettings(),
+  ]);
   const down = jobs.filter((j) => j.breakdown && !j.working_at);
   return {
+    down: down.length,
     down_count: down.length,
     open_count: jobs.length,
+    rows: jobs,
     jobs,
+    settings,
   };
 }
 
@@ -208,29 +248,72 @@ async function listDailyWork(user, query = {}) {
   const s = db.schema;
   const conds = [];
   const params = [];
+  const dateStr = query.date ? String(query.date).slice(0, 10) : todayIso();
   if (query.date) {
     conds.push('w.work_date = ?');
-    params.push(String(query.date).slice(0, 10));
+    params.push(dateStr);
   }
   if (query.job_id) {
     conds.push('w.job_id = ?');
     params.push(Number(query.job_id));
   }
+  if (query.q && String(query.q).trim()) {
+    const like = '%' + String(query.q).trim() + '%';
+    conds.push('(a.code ILIKE ? OR a.registration ILIKE ? OR w.mechanic ILIKE ? OR w.description ILIKE ? OR j.job_no ILIKE ?)');
+    params.push(like, like, like, like, like);
+  }
   const where = conds.length ? `WHERE ${conds.join(' AND ')}` : '';
-  return db.all(`
-    SELECT w.*, j.job_no, a.code AS asset_code
-      FROM ${s}.job_daily_work w
-      LEFT JOIN ${s}.job_cards j ON j.id = w.job_id
-      LEFT JOIN core.assets a ON a.id = COALESCE(w.asset_id, j.asset_id)
-     ${where}
-     ORDER BY w.work_date DESC, w.id DESC
-     LIMIT 500
-  `, params);
+  const [rows, rateCtx] = await Promise.all([
+    db.all(`
+      SELECT w.id, w.job_id, CAST(w.work_date AS TEXT) AS work_date, w.mechanic, w.description,
+             w.hours, w.is_external, w.external_value, w.outside_labour, w.asset_id, w.travel,
+             w.service_id, w.work_type, w.created_at,
+             sv.service_type, sv.job_no AS service_job_no,
+             j.job_no, j.type, j.status,
+             a.code AS asset_code, a.registration AS asset_reg, a.ec_code AS asset_ec,
+             p.name AS project_name
+        FROM ${s}.job_daily_work w
+        LEFT JOIN ${s}.job_cards j ON j.id = w.job_id
+        LEFT JOIN ${s}.service_jobs sv ON sv.id = w.service_id
+        LEFT JOIN core.assets a ON a.id = COALESCE(w.asset_id, sv.asset_id, j.asset_id)
+        LEFT JOIN core.projects p ON p.id = j.project_id
+       ${where}
+       ORDER BY a.code NULLS LAST, w.id
+       LIMIT 500
+    `, params),
+    loadLabourRateContextPg(db, s),
+  ]);
+  const entries = rows.map((e) => {
+    const lab = computeEntryLabour(rateCtx, e);
+    return {
+      ...e,
+      work_date: toIsoDate(e.work_date),
+      hours: Number(e.hours || 0),
+      external_value: Number(e.external_value || 0),
+      outside_labour: e.outside_labour == null ? null : Number(e.outside_labour),
+      ...lab,
+    };
+  });
+  const total_hours = r2(entries.reduce((acc, e) => acc + e.hours, 0));
+  const total_labour = r2(entries.reduce((acc, e) => acc + Number(e.labour_cost || 0), 0));
+  const total_outside_labour = r2(entries.reduce((acc, e) => acc + Number(e.outside_labour || 0), 0));
+  const external_value = r2(entries.reduce((acc, e) => acc + e.external_value, 0));
+  return {
+    date: dateStr,
+    count: entries.length,
+    total_hours,
+    total_labour,
+    total_outside_labour,
+    external_value,
+    entries,
+  };
 }
 
 async function mechanicsKpi(req) {
   const db = await workshopDb(req.user);
   const s = db.schema;
+  const mechanicsLib = require('../../lib/mechanics');
+
   const monthsRows = await db.all(`
     SELECT DISTINCT TO_CHAR(w.work_date, 'YYYY-MM') AS month
       FROM ${s}.job_daily_work w
@@ -246,168 +329,1001 @@ async function mechanicsKpi(req) {
     month = months.length ? months[0] : todayIso().slice(0, 7);
   }
 
+  const wsFilterId = req.query && req.query.workshop_id ? Number(req.query.workshop_id) : 0;
+  const mechFilterRaw = String((req.query && req.query.mechanic) || '').trim();
+
   const conds = [];
   const params = [];
   if (isCustomRange) {
     conds.push('w.work_date >= ? AND w.work_date <= ?');
     params.push(qFrom, qTo);
   } else {
-    conds.push(`TO_CHAR(w.work_date, 'YYYY-MM') = ?`);
+    conds.push("TO_CHAR(w.work_date, 'YYYY-MM') = ?");
     params.push(month);
   }
-  if (req.query && req.query.workshop_id) {
+  if (wsFilterId) {
     conds.push('j.workshop_id = ?');
-    params.push(Number(req.query.workshop_id));
+    params.push(wsFilterId);
   }
 
-  const rows = await db.all(`
-    SELECT w.*, j.job_no, j.asset_id AS job_asset_id, j.workshop_id,
-           j.outside_estimate::double precision AS job_outside_estimate,
-           j.status AS job_status, a.code AS asset_code, a.registration AS asset_reg, a.ec_code AS asset_ec,
-           ws.name AS workshop_name, ws.code AS workshop_code
-      FROM ${s}.job_daily_work w
-      JOIN ${s}.job_cards j ON j.id = w.job_id
-      LEFT JOIN core.assets a ON a.id = COALESCE(w.asset_id, j.asset_id)
-      LEFT JOIN core.workshops ws ON ws.id = j.workshop_id
-     WHERE ${conds.join(' AND ')}
-     ORDER BY w.work_date DESC, w.id DESC
-  `, params);
+  const [rows, mechRows, aliasRows, rateRows, workshopsList] = await Promise.all([
+    db.all(`
+      SELECT w.*, CAST(w.work_date AS TEXT) AS work_date_str,
+             j.job_no, j.asset_id AS job_asset_id, j.workshop_id,
+             j.outside_estimate::double precision AS job_outside_estimate,
+             j.status AS job_status,
+             a.code AS asset_code, a.registration AS asset_reg, a.ec_code AS asset_ec,
+             ws.name AS workshop_name, ws.code AS workshop_code,
+             sv.service_type, sv.job_no AS service_job_no
+        FROM ${s}.job_daily_work w
+        JOIN ${s}.job_cards j ON j.id = w.job_id
+        LEFT JOIN ${s}.service_jobs sv ON sv.id = w.service_id
+        LEFT JOIN core.assets a ON a.id = COALESCE(w.asset_id, sv.asset_id, j.asset_id)
+        LEFT JOIN core.workshops ws ON ws.id = j.workshop_id
+       WHERE ${conds.join(' AND ')}
+       ORDER BY w.work_date DESC, w.id DESC
+    `, params),
+    db.all(`
+      SELECT m.id, m.name, m.name_norm, m.status, COALESCE(m.active, TRUE) AS active,
+             COALESCE(
+               (SELECT mw.workshop_id FROM ${s}.mechanic_workshops mw
+                 WHERE mw.mechanic_id = m.id AND mw.from_date <= CURRENT_DATE
+                 ORDER BY mw.from_date DESC, mw.id DESC LIMIT 1),
+               (SELECT id FROM core.workshops WHERE is_default = TRUE ORDER BY id LIMIT 1),
+               1
+             ) AS workshop_id
+        FROM ${s}.mechanics m
+    `),
+    db.all(`SELECT raw_norm, mechanic_id FROM ${s}.mechanic_aliases WHERE mechanic_id IS NOT NULL`),
+    db.all(`SELECT mechanic, rate::double precision AS rate, CAST(effective_from AS TEXT) AS effective_from, id FROM ${s}.labour_rates ORDER BY effective_from DESC, id DESC`),
+    coreDb().all('SELECT id, code, name FROM core.workshops WHERE COALESCE(active, TRUE) = TRUE ORDER BY is_default DESC, name'),
+  ]);
 
-  const workshopsList = await coreDb().all(
-    'SELECT id, code, name FROM core.workshops WHERE COALESCE(active, TRUE) = TRUE ORDER BY is_default DESC, name'
-  );
+  const wsById = new Map(workshopsList.map((w) => [Number(w.id), w]));
+  const mechById = new Map();
+  const mechByNorm = new Map();
+  const mechProfiles = new Map();
+  const normMech = (str) => String(str || '').trim().toLowerCase().replace(/[^a-z0-9]+/g, '');
+  for (const m of mechRows) {
+    const wsObj = wsById.get(Number(m.workshop_id)) || {};
+    const prof = {
+      id: Number(m.id),
+      name: m.name,
+      status: m.status || 'active',
+      active: m.active ? 1 : 0,
+      workshop_id: Number(m.workshop_id || 1),
+      workshop_name: wsObj.name || null,
+      workshop_code: wsObj.code || null,
+    };
+    mechById.set(prof.id, prof);
+    mechByNorm.set(m.name_norm || normMech(m.name), prof.name);
+    mechProfiles.set(prof.name, prof);
+  }
+  for (const al of aliasRows) {
+    const prof = mechById.get(Number(al.mechanic_id));
+    if (prof && al.raw_norm && !mechByNorm.has(al.raw_norm)) {
+      mechByNorm.set(al.raw_norm, prof.name);
+    }
+  }
+  const resolveMech = (raw) => {
+    const trimmed = String(raw || '').trim();
+    if (!trimmed) return '';
+    return mechByNorm.get(normMech(trimmed)) || trimmed;
+  };
 
-  const byMech = new Map();
-  let totalHours = 0;
-  let totalOutside = 0;
-  let pricedCount = 0;
-  const distinctJobs = new Set();
+  // Effective-dated labour rates indexed by normalized mechanic name (sorted newest effective_from first)
+  const ratesByMech = new Map();
+  for (const rr of rateRows) {
+    const k = normMech(rr.mechanic);
+    if (!k) continue;
+    if (!ratesByMech.has(k)) ratesByMech.set(k, []);
+    ratesByMech.get(k).push({ rate: Number(rr.rate) || 0, from: String(rr.effective_from || '').slice(0, 10) });
+  }
+  const currentRate = (canon) => {
+    const list = ratesByMech.get(normMech(canon));
+    return list && list.length ? list[0].rate : 250;
+  };
+  const rateOnDate = (canon, workDate) => {
+    const list = ratesByMech.get(normMech(canon));
+    if (!list || !list.length) return 250;
+    const d = String(workDate || '').slice(0, 10);
+    for (const item of list) {
+      if (!item.from || !d || item.from <= d) return item.rate;
+    }
+    return list[list.length - 1].rate;
+  };
+
+  const mechFilterCanon = mechFilterRaw ? resolveMech(mechFilterRaw) : '';
+  const mechMap = new Map();
+  const dailyTrendMap = new Map();
+  const vehicleMap = new Map();
+  const unpricedLines = [];
+  const distinctJobs = new Map();
   const distinctVehicles = new Set();
+  const distinctServices = new Set();
+  let totalServiceHours = 0;
+  let totalRepairHours = 0;
+  let totalFabricationHours = 0;
+  let totalLineHours = 0;
+  let totalBookedMechanicHours = 0;
+  let totalRegularHours = 0;
+  let totalTravelHours = 0;
+  let totalInternalCost = 0;
+  let totalOutsideCost = 0;
+  let externalOutsourceTotal = 0;
+  let pricedEntriesCount = 0;
+  let unpricedEntriesCount = 0;
 
-  for (const r of rows) {
-    const name = String(r.mechanic || 'Unassigned').trim() || 'Unassigned';
-    const hrs = Number(r.hours) || 0;
-    const ext = Number(r.external_value) || 0;
-    totalHours += hrs;
-    totalOutside += ext;
-    if (ext > 0) pricedCount += 1;
-    if (r.job_id) distinctJobs.add(Number(r.job_id));
-    if (r.asset_code) distinctVehicles.add(r.asset_code);
-    if (!byMech.has(name)) {
-      byMech.set(name, {
-        name,
-        entries_count: 0,
+  const ensureMechanic = (canonical) => {
+    if (!mechMap.has(canonical)) {
+      const prof = mechProfiles.get(canonical) || {};
+      mechMap.set(canonical, {
+        mechanic: canonical,
+        status: prof.status || 'active',
+        active: prof.active !== undefined ? prof.active : 1,
+        workshop_id: prof.workshop_id || null,
+        workshop_name: prof.workshop_name || null,
+        workshop_code: prof.workshop_code || null,
+        current_rate: currentRate(canonical),
+        regular_hours: 0,
+        travel_hours: 0,
+        service_hours: 0,
+        repair_hours: 0,
+        fabrication_hours: 0,
         total_hours: 0,
         internal_cost: 0,
         outside_cost: 0,
-        net_savings: 0,
-        roi_ratio: 0,
+        raw_outside_cost: 0,
+        entries_count: 0,
+        priced_entries_count: 0,
+        unpriced_entries_count: 0,
+        solo_entries_count: 0,
+        crew_entries_count: 0,
+        jobs_set: new Set(),
+        vehicles_set: new Set(),
+        services_set: new Set(),
       });
     }
-    const m = byMech.get(name);
-    m.entries_count += 1;
-    m.total_hours = r2(m.total_hours + hrs);
-    m.outside_cost = r2(m.outside_cost + ext);
-    m.net_savings = r2(m.outside_cost - m.internal_cost);
+    return mechMap.get(canonical);
+  };
+
+  for (const w of rows) {
+    if (w.is_external) {
+      externalOutsourceTotal += Number(w.external_value) || 0;
+      continue;
+    }
+    const splitNames = mechanicsLib.splitMechanics ? mechanicsLib.splitMechanics(w.mechanic) : String(w.mechanic || '').split(/[,/&+]+/).map((x) => x.trim()).filter(Boolean);
+    const canonNames = splitNames.length
+      ? splitNames.map((n) => resolveMech(n) || n)
+      : (w.mechanic ? [resolveMech(w.mechanic) || w.mechanic] : []);
+    if (mechFilterCanon && !canonNames.includes(mechFilterCanon)) continue;
+
+    const hrs = Number(w.hours) || 0;
+    const isTravel = w.travel === true || w.travel === 'true' || Number(w.travel) === 1;
+    const outsideVal = Number(w.outside_labour) || 0;
+    const hasOutside = outsideVal > 0;
+    const dKey = String(w.work_date_str || w.work_date || '').slice(0, 10);
+
+    totalLineHours += hrs;
+    if (hasOutside) pricedEntriesCount++;
+    else unpricedEntriesCount++;
+
+    if (w.job_id) distinctJobs.set(Number(w.job_id), Number(w.job_outside_estimate) || 0);
+    if (w.job_asset_id) distinctVehicles.add(Number(w.job_asset_id));
+    if (w.service_id) distinctServices.add(Number(w.service_id));
+    if (w.work_type === 'service') totalServiceHours += hrs;
+    else if (w.work_type === 'fabrication') totalFabricationHours += hrs;
+    else totalRepairHours += hrs;
+
+    const crewCosts = canonNames.map((canon) => {
+      const effRate = rateOnDate(canon, dKey);
+      return { canon, effRate, cost: hrs * effRate };
+    });
+    const lineInternalCost = crewCosts.reduce((sum, c) => sum + c.cost, 0);
+    const crewCount = crewCosts.length || 1;
+
+    totalOutsideCost += outsideVal;
+    totalInternalCost += lineInternalCost;
+
+    for (const member of crewCosts) {
+      const share = lineInternalCost > 0 ? (member.cost / lineInternalCost) : (1 / crewCount);
+      const attrOutside = outsideVal * share;
+      const m = ensureMechanic(member.canon);
+      if (isTravel) { m.travel_hours += hrs; totalTravelHours += hrs; }
+      else { m.regular_hours += hrs; totalRegularHours += hrs; }
+      if (w.work_type === 'service') {
+        m.service_hours += hrs;
+        if (w.service_id) m.services_set.add(Number(w.service_id));
+      } else if (w.work_type === 'fabrication') {
+        m.fabrication_hours += hrs;
+      } else {
+        m.repair_hours += hrs;
+      }
+      m.total_hours += hrs;
+      totalBookedMechanicHours += hrs;
+      m.internal_cost += member.cost;
+      m.outside_cost += attrOutside;
+      m.raw_outside_cost += outsideVal;
+      m.entries_count += 1;
+      if (hasOutside) m.priced_entries_count += 1;
+      else m.unpriced_entries_count += 1;
+      if (crewCount === 1) m.solo_entries_count += 1;
+      else m.crew_entries_count += 1;
+      if (w.job_id) m.jobs_set.add(Number(w.job_id));
+      if (w.job_asset_id) m.vehicles_set.add(Number(w.job_asset_id));
+    }
+
+    if (dKey) {
+      const dt = dailyTrendMap.get(dKey) || { date: dKey, hours: 0, internal_cost: 0, outside_cost: 0, entries: 0 };
+      dt.hours += hrs * crewCount;
+      dt.internal_cost += lineInternalCost;
+      dt.outside_cost += outsideVal;
+      dt.entries += 1;
+      dailyTrendMap.set(dKey, dt);
+    }
+
+    const vKey = w.job_asset_id ? Number(w.job_asset_id) : 'general';
+    const vLabel = [w.asset_reg, w.asset_ec, w.asset_code].filter(Boolean).join(' · ') || 'General Workshop';
+    const vb = vehicleMap.get(vKey) || {
+      asset_id: w.job_asset_id ? Number(w.job_asset_id) : null,
+      asset_code: w.asset_code || (w.job_asset_id ? 'Asset #' + w.job_asset_id : 'General Workshop'),
+      asset_reg: w.asset_reg || '',
+      asset_ec: w.asset_ec || '',
+      vehicle: vLabel,
+      hours: 0,
+      internal_cost: 0,
+      outside_cost: 0,
+      entries: 0,
+    };
+    vb.hours += hrs * crewCount;
+    vb.internal_cost += lineInternalCost;
+    vb.outside_cost += outsideVal;
+    vb.entries += 1;
+    vehicleMap.set(vKey, vb);
+
+    if (!hasOutside && unpricedLines.length < 150) {
+      unpricedLines.push({
+        id: Number(w.id),
+        work_date: dKey,
+        job_id: Number(w.job_id),
+        job_no: w.job_no,
+        asset_id: w.job_asset_id ? Number(w.job_asset_id) : null,
+        asset_code: w.asset_code || (w.job_asset_id ? 'Asset #' + w.job_asset_id : ''),
+        asset_reg: w.asset_reg || '',
+        asset_ec: w.asset_ec || '',
+        vehicle: vLabel,
+        mechanic: canonNames.join(', '),
+        description: w.description || '',
+        hours: r2(hrs),
+        crew_count: crewCount,
+        internal_cost: r2(lineInternalCost),
+        outside_labour: w.outside_labour != null ? Number(w.outside_labour) : null,
+      });
+    }
   }
 
-  const mechanicsScorecard = Array.from(byMech.values()).sort((a, b) => b.total_hours - a.total_hours);
-  const totalEntries = rows.length;
-  const unpricedCount = totalEntries - pricedCount;
-  const coveragePct = totalEntries > 0 ? r2((pricedCount / totalEntries) * 100) : 0;
+  let attInfo = null;
+  if (!isCustomRange) {
+    try {
+      const cfg = await attendanceSettings();
+      if (cfg.enabled) {
+        const att = await attendanceMonth(req.user, month);
+        attInfo = { enabled: true, from: `${month}-01`, to: `${month}-31` };
+        const byNorm = new Map((att.mechanics || []).map((m) => [normMech(m.name), m]));
+        for (const m of mechMap.values()) {
+          const a = byNorm.get(normMech(m.mechanic));
+          if (a) {
+            m.attended_hours = a.attended_hours;
+            m.booked_hours = a.booked_hours;
+            m.utilisation = a.utilisation;
+          }
+        }
+      }
+    } catch (_) { /* optional */ }
+  }
+
+  const mechanicsScorecard = [...mechMap.values()].map((m) => {
+    const intCost = r2(m.internal_cost);
+    const outCost = r2(m.outside_cost);
+    const netSav = r2(outCost - intCost);
+    const totHrs = r2(m.total_hours);
+    const roi = intCost > 0 ? r2(outCost / intCost) : 0;
+    const effValPerHr = totHrs > 0 ? r2(outCost / totHrs) : 0;
+    const netSavPerHr = totHrs > 0 ? r2(netSav / totHrs) : 0;
+    const covPct = m.entries_count > 0 ? Math.round((m.priced_entries_count / m.entries_count) * 100) : 0;
+    return {
+      name: m.mechanic,
+      mechanic: m.mechanic,
+      status: m.status,
+      active: m.active,
+      workshop_id: m.workshop_id,
+      workshop_name: m.workshop_name,
+      workshop_code: m.workshop_code,
+      hourly_rate: m.current_rate,
+      regular_hours: r2(m.regular_hours),
+      travel_hours: r2(m.travel_hours),
+      service_hours: r2(m.service_hours),
+      repair_hours: r2(m.repair_hours),
+      fabrication_hours: r2(m.fabrication_hours),
+      services_count: m.services_set.size,
+      total_hours: totHrs,
+      attended_hours: m.attended_hours !== undefined ? r2(m.attended_hours) : null,
+      utilisation: m.utilisation !== undefined ? m.utilisation : null,
+      internal_cost: intCost,
+      outside_cost: outCost,
+      raw_outside_cost: r2(m.raw_outside_cost),
+      net_savings: netSav,
+      roi_ratio: roi,
+      effective_value_per_hr: effValPerHr,
+      net_saving_per_hr: netSavPerHr,
+      entries_count: m.entries_count,
+      priced_entries_count: m.priced_entries_count,
+      entries_with_outside_cost: m.priced_entries_count,
+      unpriced_entries_count: m.unpriced_entries_count,
+      entries_missing_outside_cost: m.unpriced_entries_count,
+      coverage_pct: covPct,
+      solo_entries_count: m.solo_entries_count,
+      crew_entries_count: m.crew_entries_count,
+      jobs_count: m.jobs_set.size,
+      vehicles_count: m.vehicles_set.size,
+    };
+  }).sort((a, b) => (b.net_savings - a.net_savings) || (b.total_hours - a.total_hours));
+
+  const jobOutsideEstimateTotal = r2([...distinctJobs.values()].reduce((acc, v) => acc + v, 0));
+  const totalEntries = pricedEntriesCount + unpricedEntriesCount;
+  const coveragePct = totalEntries > 0 ? Math.round((pricedEntriesCount / totalEntries) * 100) : 0;
+  const netSavingsTotal = r2(totalOutsideCost - totalInternalCost);
+  const overallRoi = totalInternalCost > 0 ? r2(totalOutsideCost / totalInternalCost) : 0;
+  const avgValuePerHr = totalBookedMechanicHours > 0 ? r2(totalOutsideCost / totalBookedMechanicHours) : 0;
+  const avgWagePerHr = totalBookedMechanicHours > 0 ? r2(totalInternalCost / totalBookedMechanicHours) : 0;
+
+  const dailyTrend = [...dailyTrendMap.values()]
+    .sort((a, b) => a.date.localeCompare(b.date))
+    .map((d) => ({
+      date: d.date,
+      hours: r2(d.hours),
+      internal_cost: r2(d.internal_cost),
+      outside_cost: r2(d.outside_cost),
+      net_savings: r2(d.outside_cost - d.internal_cost),
+      entries: d.entries,
+    }));
+
+  const topVehicles = [...vehicleMap.values()]
+    .map((v) => ({
+      ...v,
+      hours: r2(v.hours),
+      internal_cost: r2(v.internal_cost),
+      outside_cost: r2(v.outside_cost),
+      net_savings: r2(v.outside_cost - v.internal_cost),
+    }))
+    .sort((a, b) => b.outside_cost - a.outside_cost || b.hours - a.hours)
+    .slice(0, 15);
+
+  const monthLabels = {
+    '01': 'January', '02': 'February', '03': 'March', '04': 'April',
+    '05': 'May', '06': 'June', '07': 'July', '08': 'August',
+    '09': 'September', '10': 'October', '11': 'November', '12': 'December',
+  };
+  const fmtMonth = (m) => {
+    const [y, mm] = String(m || '').split('-');
+    return `${monthLabels[mm] || mm} ${y || ''}`.trim();
+  };
 
   return {
     mode: isCustomRange ? 'range' : 'month',
     month: isCustomRange ? null : month,
     from: isCustomRange ? qFrom : `${month}-01`,
     to: isCustomRange ? qTo : `${month}-31`,
-    period_label: isCustomRange ? `${qFrom} to ${qTo}` : month,
-    available_months: months.map((m) => ({ month: m, label: m })),
+    period_label: isCustomRange ? `${qFrom} to ${qTo}` : fmtMonth(month),
+    available_months: months.map((m) => ({ month: m, label: fmtMonth(m) })),
     workshops: workshopsList,
     period: {
       mode: isCustomRange ? 'range' : 'month',
       month: isCustomRange ? null : month,
-      month_label: isCustomRange ? `${qFrom} to ${qTo}` : month,
+      month_label: isCustomRange ? `${qFrom} to ${qTo}` : fmtMonth(month),
       from: isCustomRange ? qFrom : `${month}-01`,
       to: isCustomRange ? qTo : `${month}-31`,
-      available_months: months.map((m) => ({ month: m, label: m })),
+      available_months: months.map((m) => ({ month: m, label: fmtMonth(m) })),
       workshops: workshopsList,
-      attendance: { enabled: false },
+      attendance: attInfo,
     },
     summary: {
       mechanics_count: mechanicsScorecard.length,
       entries_count: totalEntries,
-      priced_entries_count: pricedCount,
-      entries_with_outside_cost: pricedCount,
-      unpriced_entries_count: unpricedCount,
-      entries_missing_outside_cost: unpricedCount,
+      priced_entries_count: pricedEntriesCount,
+      entries_with_outside_cost: pricedEntriesCount,
+      unpriced_entries_count: unpricedEntriesCount,
+      entries_missing_outside_cost: unpricedEntriesCount,
       coverage_pct: coveragePct,
-      total_line_hours: r2(totalHours),
-      total_mechanic_hours: r2(totalHours),
-      total_hours: r2(totalHours),
-      regular_hours: r2(totalHours),
-      travel_hours: 0,
-      service_hours: 0,
-      repair_hours: r2(totalHours),
-      fabrication_hours: 0,
-      distinct_services_count: 0,
-      total_internal_cost: 0,
-      internal_cost: 0,
-      total_outside_cost: r2(totalOutside),
-      outside_cost: r2(totalOutside),
-      job_outside_estimate_total: 0,
-      external_outsource_total: 0,
-      net_savings: r2(totalOutside),
-      roi_ratio: 0,
-      avg_value_per_hr: totalHours > 0 ? r2(totalOutside / totalHours) : 0,
-      effective_value_per_hr: totalHours > 0 ? r2(totalOutside / totalHours) : 0,
-      avg_wage_per_hr: 0,
-      avg_hourly_cost: 0,
+      total_line_hours: r2(totalLineHours),
+      total_mechanic_hours: r2(totalBookedMechanicHours),
+      total_hours: r2(totalBookedMechanicHours),
+      regular_hours: r2(totalRegularHours),
+      travel_hours: r2(totalTravelHours),
+      service_hours: r2(totalServiceHours),
+      repair_hours: r2(totalRepairHours),
+      fabrication_hours: r2(totalFabricationHours),
+      distinct_services_count: distinctServices.size,
+      total_internal_cost: r2(totalInternalCost),
+      internal_cost: r2(totalInternalCost),
+      total_outside_cost: r2(totalOutsideCost),
+      outside_cost: r2(totalOutsideCost),
+      job_outside_estimate_total: jobOutsideEstimateTotal,
+      external_outsource_total: r2(externalOutsourceTotal),
+      net_savings: netSavingsTotal,
+      roi_ratio: overallRoi,
+      avg_value_per_hr: avgValuePerHr,
+      effective_value_per_hr: avgValuePerHr,
+      avg_wage_per_hr: avgWagePerHr,
+      avg_hourly_cost: avgWagePerHr,
       distinct_jobs_count: distinctJobs.size,
       distinct_vehicles_count: distinctVehicles.size,
     },
     mechanics: mechanicsScorecard,
-    unpriced_lines: [],
-    daily_trend: [],
-    top_vehicles: [],
+    unpriced_lines: unpricedLines,
+    daily_trend: dailyTrend,
+    top_vehicles: topVehicles,
   };
 }
 
 async function listWorkshops(user) {
   const workshops = await coreDb().all(
-    'SELECT * FROM core.workshops WHERE COALESCE(active, TRUE) = TRUE ORDER BY is_default DESC, name'
+    'SELECT * FROM core.workshops ORDER BY COALESCE(active, TRUE) DESC, COALESCE(is_default, FALSE) DESC, name'
   );
+  const activeCount = workshops.filter((w) => w.active !== false).length;
   const stores = await coreDb().all(
     'SELECT * FROM core.store_locations WHERE COALESCE(active, TRUE) = TRUE ORDER BY id'
   );
+  const sepVal = await getSetting('workshops.separate', '0');
+  const separate = String(sepVal) === '1';
   const defaultWs = workshops.find((w) => w.is_default) || workshops[0] || null;
   const mine = (user && (user.activeWorkshopId || user.workshop_id)) || (defaultWs ? Number(defaultWs.id) : null);
   return {
     workshops,
-    multi: workshops.length > 1,
+    multi: activeCount > 1,
     default_id: defaultWs ? Number(defaultWs.id) : null,
     mine,
-    separate: false,
-    separate_in_force: false,
+    separate,
+    separate_in_force: separate && activeCount > 1,
     sees_all: true,
     stores,
     stores_multi: stores.length > 1,
-    store_of: Object.fromEntries(workshops.map((w) => [w.id, stores.find((st) => Number(st.workshop_id) === Number(w.id))?.id || null])),
+    store_of: Object.fromEntries(workshops.map((w) => [w.id, w.uses_store || (w.own_store ? Number(w.id) : null) || stores.find((st) => Number(st.workshop_id) === Number(w.id))?.id || null])),
   };
+}
+
+async function createWorkshop(_user, body = {}) {
+  const code = String(body.code || '').trim().slice(0, 10).toUpperCase();
+  const name = String(body.name || '').trim().slice(0, 80);
+  const place = body.place != null ? String(body.place).trim().slice(0, 80) || null : null;
+  if (!/^[A-Z0-9-]{1,10}$/.test(code)) {
+    throw Object.assign(new Error('Give a short code: letters and numbers, up to 10 (e.g. MTR).'), { status: 400 });
+  }
+  if (name.length < 3) {
+    throw Object.assign(new Error('Give the workshop a name.'), { status: 400 });
+  }
+  const dup = await coreDb().get(
+    'SELECT id FROM core.workshops WHERE code = ? OR LOWER(name) = LOWER(?) LIMIT 1',
+    [code, name]
+  );
+  if (dup) throw Object.assign(new Error('A workshop with that code or name already exists.'), { status: 409 });
+  const ownStore = body.own_store === true || body.own_store === 'true' || body.own_store === 1 || Boolean(body.store_opened);
+  const storeOpened = ownStore ? (body.store_opened ? String(body.store_opened).slice(0, 10) : todayIso()) : null;
+  const created = await coreDb().get(
+    `INSERT INTO core.workshops (code, name, place, is_default, active, own_store, store_opened, created_at)
+     VALUES (?, ?, ?, FALSE, TRUE, ?, ?, CURRENT_TIMESTAMP)
+     RETURNING *`,
+    [code, name, place, ownStore, storeOpened]
+  );
+  return created;
+}
+
+async function updateWorkshop(_user, id, body = {}) {
+  const wid = Number(id);
+  const existing = await coreDb().get('SELECT * FROM core.workshops WHERE id = ?', [wid]);
+  if (!existing) return null;
+  const sets = [];
+  const params = [];
+  if (body.code !== undefined) {
+    const code = String(body.code || '').trim().slice(0, 10).toUpperCase();
+    if (!/^[A-Z0-9-]{1,10}$/.test(code)) throw Object.assign(new Error('Invalid workshop code.'), { status: 400 });
+    const dup = await coreDb().get('SELECT id FROM core.workshops WHERE code = ? AND id <> ? LIMIT 1', [code, wid]);
+    if (dup) throw Object.assign(new Error('A workshop with that code already exists.'), { status: 409 });
+    sets.push('code = ?'); params.push(code);
+  }
+  if (body.name !== undefined) {
+    const name = String(body.name || '').trim().slice(0, 80);
+    if (name.length < 3) throw Object.assign(new Error('Give the workshop a name.'), { status: 400 });
+    const dup = await coreDb().get('SELECT id FROM core.workshops WHERE LOWER(name) = LOWER(?) AND id <> ? LIMIT 1', [name, wid]);
+    if (dup) throw Object.assign(new Error('A workshop with that name already exists.'), { status: 409 });
+    sets.push('name = ?'); params.push(name);
+  }
+  if (body.place !== undefined) {
+    sets.push('place = ?'); params.push(body.place != null ? String(body.place).trim().slice(0, 80) || null : null);
+  }
+  if (body.active !== undefined) {
+    const active = Boolean(body.active);
+    if (!active && existing.is_default) throw Object.assign(new Error('The default workshop cannot be retired.'), { status: 400 });
+    sets.push('active = ?'); params.push(active);
+  }
+  if (sets.length) {
+    await coreDb().run(`UPDATE core.workshops SET ${sets.join(', ')} WHERE id = ?`, [...params, wid]);
+  }
+  return coreDb().get('SELECT * FROM core.workshops WHERE id = ?', [wid]);
+}
+
+async function setWorkshopStore(_user, id, body = {}) {
+  const wid = Number(id);
+  const existing = await coreDb().get('SELECT * FROM core.workshops WHERE id = ?', [wid]);
+  if (!existing) throw Object.assign(new Error('No such workshop'), { status: 404 });
+  const own = body.own !== undefined ? Boolean(body.own) : Boolean(existing.own_store);
+  const uses = own ? wid : (body.uses ? Number(body.uses) : null);
+  const opened = own ? (body.opened ? String(body.opened).slice(0, 10) : (existing.store_opened || todayIso())) : null;
+  await coreDb().run(
+    'UPDATE core.workshops SET own_store = ?, uses_store = ?, store_opened = ? WHERE id = ?',
+    [own, uses, opened, wid]
+  );
+  return coreDb().get('SELECT * FROM core.workshops WHERE id = ?', [wid]);
+}
+
+async function setWorkshopsSeparate(_user, on) {
+  const flag = Boolean(on);
+  await coreDb().run(
+    `INSERT INTO core.settings (key, value) VALUES ('workshops.separate', ?)
+     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
+    [flag ? '1' : '0']
+  );
+  const cnt = await coreDb().get('SELECT COUNT(*)::int AS n FROM core.workshops WHERE COALESCE(active, TRUE) = TRUE');
+  return { separate: flag, separate_in_force: flag && Number(cnt?.n || 0) > 1 };
+}
+
+async function moveWorkshopMechanic(user, mechanicId, workshopId, fromDate, note) {
+  const db = await workshopDb(user);
+  const s = db.schema;
+  const mid = Number(mechanicId);
+  const wid = Number(workshopId);
+  const mech = await db.get(`SELECT id, name FROM ${s}.mechanics WHERE id = ?`, [mid]);
+  if (!mech) throw Object.assign(new Error('Mechanic not found'), { status: 404 });
+  const ws = await coreDb().get('SELECT id, name FROM core.workshops WHERE id = ?', [wid]);
+  if (!ws) throw Object.assign(new Error('Workshop not found'), { status: 404 });
+  const dt = /^\d{4}-\d{2}-\d{2}$/.test(String(fromDate || '')) ? String(fromDate).slice(0, 10) : todayIso();
+  const row = await db.get(
+    `INSERT INTO ${s}.mechanic_workshops (mechanic_id, workshop_id, from_date, set_by, set_at, note)
+     VALUES (?, ?, ?, ?, ?, ?)
+     RETURNING *`,
+    [mid, wid, dt, user ? user.id : null, new Date().toISOString(), note != null ? String(note).trim().slice(0, 200) || null : null]
+  );
+  return { ok: true, move: row, mechanic_id: mid, workshop_id: wid, from_date: dt };
+}
+
+async function saveAttendanceSettings(body = {}) {
+  const cur = await attendanceSettings();
+  const next = {
+    enabled: body.enabled !== undefined ? Boolean(body.enabled) : cur.enabled,
+    start_date: body.start_date && /^\d{4}-\d{2}-\d{2}$/.test(String(body.start_date)) ? String(body.start_date).slice(0, 10) : cur.start_date,
+    shift_start: body.shift_start && /^\d{2}:\d{2}/.test(String(body.shift_start)) ? String(body.shift_start).slice(0, 5) : cur.shift_start,
+    shift_end: body.shift_end && /^\d{2}:\d{2}/.test(String(body.shift_end)) ? String(body.shift_end).slice(0, 5) : cur.shift_end,
+    break_minutes: body.break_minutes !== undefined && Number.isFinite(Number(body.break_minutes)) ? Math.max(0, Number(body.break_minutes)) : cur.break_minutes,
+    tolerance_minutes: body.tolerance_minutes !== undefined && Number.isFinite(Number(body.tolerance_minutes)) ? Math.max(0, Number(body.tolerance_minutes)) : cur.tolerance_minutes,
+  };
+  const pairs = [
+    ['attendance.enabled', next.enabled ? '1' : '0'],
+    ['attendance.start_date', next.start_date],
+    ['attendance.shift_start', next.shift_start],
+    ['attendance.shift_end', next.shift_end],
+    ['attendance.break_minutes', String(next.break_minutes)],
+    ['attendance.tolerance_minutes', String(next.tolerance_minutes)],
+  ];
+  for (const [k, v] of pairs) {
+    await coreDb().run(
+      `INSERT INTO core.settings (key, value) VALUES (?, ?)
+       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
+      [k, v]
+    );
+  }
+  return attendanceSettings();
+}
+
+async function saveAttendanceDay(user, date, rows = []) {
+  const cfg = await attendanceSettings();
+  if (!cfg.enabled) throw Object.assign(new Error('Attendance is switched off'), { status: 409 });
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(date || ''))) {
+    throw Object.assign(new Error('A valid date (YYYY-MM-DD) is required'), { status: 400 });
+  }
+  const db = await workshopDb(user);
+  const s = db.schema;
+  const locked = await db.get(
+    `SELECT id FROM ${s}.workday_signoffs WHERE work_date = ? AND unlocked_at IS NULL LIMIT 1`,
+    [date]
+  );
+  if (locked) throw Object.assign(new Error(`Day ${date} is signed off and locked`), { status: 409 });
+  const list = Array.isArray(rows) ? rows : [];
+  let saved = 0;
+  for (const r of list) {
+    const mid = Number(r && r.mechanic_id);
+    if (!mid) continue;
+    const status = String(r.status || 'present').trim().toLowerCase();
+    const timeIn = r.time_in != null ? String(r.time_in).slice(0, 5) : (status === 'present' ? cfg.shift_start : null);
+    const timeOut = r.time_out != null ? String(r.time_out).slice(0, 5) : (status === 'present' ? cfg.shift_end : null);
+    const breakMins = r.break_minutes != null && Number.isFinite(Number(r.break_minutes)) ? Number(r.break_minutes) : cfg.break_minutes;
+    const note = r.note != null ? String(r.note).trim().slice(0, 300) || null : null;
+    const unbookedReason = r.unbooked_reason != null ? String(r.unbooked_reason).trim().slice(0, 300) || null : null;
+    await db.run(
+      `INSERT INTO ${s}.mechanic_attendance
+         (mechanic_id, work_date, time_in, time_out, break_minutes, status, note, unbooked_reason, recorded_by, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+       ON CONFLICT (mechanic_id, work_date) DO UPDATE SET
+         time_in = EXCLUDED.time_in,
+         time_out = EXCLUDED.time_out,
+         break_minutes = EXCLUDED.break_minutes,
+         status = EXCLUDED.status,
+         note = EXCLUDED.note,
+         unbooked_reason = EXCLUDED.unbooked_reason,
+         recorded_by = EXCLUDED.recorded_by,
+         updated_at = CURRENT_TIMESTAMP`,
+      [mid, date, timeIn, timeOut, breakMins, status, note, unbookedReason, user ? user.id : null]
+    );
+    saved++;
+  }
+  const day = await attendanceDay(user, date);
+  return { saved, day };
+}
+
+async function signoffAttendanceDay(user, date, wsId = 0) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(date || ''))) {
+    throw Object.assign(new Error('A valid date (YYYY-MM-DD) is required'), { status: 400 });
+  }
+  const db = await workshopDb(user);
+  const s = db.schema;
+  const ws = Number(wsId) || 0;
+  await db.run(
+    `INSERT INTO ${s}.workday_signoffs (work_date, workshop_id, signed_by, signed_at, unlocked_by, unlocked_at, unlock_reason)
+     VALUES (?, ?, ?, CURRENT_TIMESTAMP, NULL, NULL, NULL)
+     ON CONFLICT (work_date, workshop_id) DO UPDATE SET
+       signed_by = EXCLUDED.signed_by,
+       signed_at = CURRENT_TIMESTAMP,
+       unlocked_by = NULL,
+       unlocked_at = NULL,
+       unlock_reason = NULL`,
+    [date, ws, user ? user.id : null]
+  );
+  return attendanceDay(user, date);
+}
+
+async function unlockAttendanceDay(user, date, reason, wsId = 0) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(date || ''))) {
+    throw Object.assign(new Error('A valid date (YYYY-MM-DD) is required'), { status: 400 });
+  }
+  const rsn = String(reason || '').trim();
+  if (!rsn) throw Object.assign(new Error('A reason is required to unlock a signed-off day'), { status: 400 });
+  const db = await workshopDb(user);
+  const s = db.schema;
+  const ws = Number(wsId) || 0;
+  await db.run(
+    `UPDATE ${s}.workday_signoffs
+        SET unlocked_by = ?, unlocked_at = ?, unlock_reason = ?
+      WHERE work_date = ? AND workshop_id = ? AND unlocked_at IS NULL`,
+    [user ? user.id : null, new Date().toISOString(), rsn, date, ws]
+  );
+  return attendanceDay(user, date);
+}
+
+async function bookRestAttendanceDay(user, date, mechanicId, description) {
+  const day = await attendanceDay(user, date);
+  if (!day.enabled) throw Object.assign(new Error('Attendance is switched off'), { status: 409 });
+  if (day.locked) throw Object.assign(new Error('The day is signed off'), { status: 409 });
+  const row = (day.rows || []).find((r) => Number(r.mechanic_id) === Number(mechanicId));
+  if (!row) throw Object.assign(new Error('Mechanic not found'), { status: 404 });
+  if (row.tally !== 'unbooked' || !(row.diff_hours > 0)) {
+    throw Object.assign(new Error(`${row.name} has no unbooked hours on ${date}`), { status: 409 });
+  }
+  const created = await createDailyWork(user, {
+    work_date: date,
+    mechanic: row.name,
+    hours: row.diff_hours,
+    description: String(description || '').trim() || 'Unbooked time (from attendance)',
+  });
+  const nextDay = await attendanceDay(user, date);
+  return { id: Number(created.id), job_no: 'GENERAL-WS', hours: row.diff_hours, day: nextDay };
+}
+
+async function saveFieldSettings(_user, body = {}) {
+  const rate = Number(body.km_rate);
+  if (!Number.isFinite(rate) || rate < 0) {
+    throw Object.assign(new Error('km_rate must be a non-negative number'), { status: 400 });
+  }
+  await coreDb().run(
+    `INSERT INTO core.settings (key, value) VALUES ('field.km_rate', ?)
+     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
+    [String(rate)]
+  );
+  return { km_rate: rate };
+}
+
+async function reportFieldBreakdown(user, body = {}) {
+  const db = await workshopDb(user);
+  const s = db.schema;
+  const assetId = body.asset_id ? Number(body.asset_id) : null;
+  if (!assetId) throw Object.assign(new Error('asset_id is required'), { status: 400 });
+  const asset = await coreDb().get('SELECT * FROM core.assets WHERE id = ?', [assetId]);
+  if (!asset) throw Object.assign(new Error('Unknown vehicle'), { status: 400 });
+  const desc = String(body.description || '').trim();
+  if (!desc) throw Object.assign(new Error('Description is required'), { status: 400 });
+  const wsId = Number(body.workshop_id || (user && (user.activeWorkshopId || user.workshop_id)) || 1);
+  const now = new Date();
+  const yr = now.getFullYear();
+  const mo = now.getMonth() + 1;
+  const maxRow = await db.get(
+    `SELECT COALESCE(MAX(id), 0)::int AS m FROM ${s}.job_cards`
+  );
+  const jobNo = `${yr}/${mo}/R/BD-${Number(maxRow?.m || 0) + 1}`;
+  const settings = await fieldSettings();
+  const job = await db.get(
+    `INSERT INTO ${s}.job_cards
+       (job_no, asset_id, project_id, type, severity, description, status, requested_by, requested_by_user,
+        requested_at, workshop_id, field, breakdown, field_place, field_location, reported_at, field_km_rate, updated_at)
+     VALUES (?, ?, ?, 'repair', ?, ?, 'IN_WORKSHOP', ?, ?, NOW(), ?, TRUE, TRUE, ?, ?, NOW(), ?, NOW())
+     RETURNING *`,
+    [
+      jobNo,
+      assetId,
+      body.project_id ? Number(body.project_id) : (asset.current_project_id || asset.home_project_id || null),
+      body.severity === 'minor' ? 'minor' : 'major',
+      desc.slice(0, 500),
+      (user && (user.fullName || user.full_name || user.username)) || 'user',
+      user ? user.id : null,
+      wsId,
+      body.field_place || null,
+      body.field_location || null,
+      Number(settings.km_rate || 0),
+    ]
+  );
+  await coreDb().run(`UPDATE core.assets SET status = 'under_repair' WHERE id = ? AND status <> 'decommissioned'`, [assetId]);
+  return job;
+}
+
+async function updateFieldJob(user, id, body = {}) {
+  const db = await workshopDb(user);
+  const s = db.schema;
+  const jid = Number(id);
+  const existing = await db.get(`SELECT * FROM ${s}.job_cards WHERE id = ?`, [jid]);
+  if (!existing) throw Object.assign(new Error('Job not found'), { status: 404 });
+  const sets = [];
+  const params = [];
+  const allowed = {
+    field: (v) => Boolean(v),
+    breakdown: (v) => Boolean(v),
+    field_place: (v) => (v == null ? null : String(v).trim() || null),
+    field_location: (v) => (v == null ? null : String(v).trim() || null),
+    field_km: (v) => (v == null || v === '' ? null : Number(v)),
+    field_km_rate: (v) => (v == null || v === '' ? null : Number(v)),
+    reported_at: (v) => (v ? String(v) : null),
+    arrived_at: (v) => (v ? String(v) : null),
+    working_at: (v) => (v ? String(v) : null),
+  };
+  for (const [k, norm] of Object.entries(allowed)) {
+    if (body[k] !== undefined) {
+      sets.push(`${k} = ?`);
+      params.push(norm(body[k]));
+    }
+  }
+  if (sets.length) {
+    sets.push('updated_at = NOW()');
+    await db.run(`UPDATE ${s}.job_cards SET ${sets.join(', ')} WHERE id = ?`, [...params, jid]);
+  }
+  return db.get(`SELECT * FROM ${s}.job_cards WHERE id = ?`, [jid]);
+}
+
+async function stampFieldJob(user, id, step) {
+  const db = await workshopDb(user);
+  const s = db.schema;
+  const jid = Number(id);
+  const existing = await db.get(`SELECT * FROM ${s}.job_cards WHERE id = ?`, [jid]);
+  if (!existing) throw Object.assign(new Error('Job not found'), { status: 404 });
+  const col = step === 'arrived' ? 'arrived_at' : 'working_at';
+  await db.run(
+    `UPDATE ${s}.job_cards SET ${col} = NOW(), field = TRUE, updated_at = NOW() WHERE id = ?`,
+    [jid]
+  );
+  return db.get(`SELECT * FROM ${s}.job_cards WHERE id = ?`, [jid]);
+}
+
+async function createDailyWork(user, body = {}) {
+  const db = await workshopDb(user);
+  const s = db.schema;
+  const workDate = String(body.work_date || '').slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(workDate)) {
+    throw Object.assign(new Error('A valid work date (YYYY-MM-DD) is required'), { status: 400 });
+  }
+  const isExternal = Boolean(body.is_external);
+  const hours = isExternal ? 0 : Number(body.hours || 0);
+  const mechanic = String(body.mechanic || '').trim() || null;
+  const description = String(body.description || '').trim() || null;
+  if (!isExternal && !(hours > 0)) throw Object.assign(new Error('Enter the hours worked'), { status: 400 });
+  if (!isExternal && !mechanic) throw Object.assign(new Error('Enter the mechanic(s) who did the work'), { status: 400 });
+  let jobId = body.job_id ? Number(body.job_id) : null;
+  let assetId = body.asset_id ? Number(body.asset_id) : null;
+  if (jobId) {
+    const job = await db.get(`SELECT id, asset_id FROM ${s}.job_cards WHERE id = ?`, [jobId]);
+    if (!job) throw Object.assign(new Error('Job card not found'), { status: 404 });
+    if (!assetId && job.asset_id) assetId = Number(job.asset_id);
+  } else if (assetId) {
+    const openJob = await db.get(
+      `SELECT id FROM ${s}.job_cards WHERE asset_id = ? AND status NOT IN ('CLOSED', 'REJECTED') ORDER BY id DESC LIMIT 1`,
+      [assetId]
+    );
+    if (openJob) jobId = Number(openJob.id);
+  }
+  if (!jobId) {
+    const genJob = await db.get(`SELECT id FROM ${s}.job_cards WHERE legacy_ref = 'general-workshop' ORDER BY id LIMIT 1`);
+    if (genJob) jobId = Number(genJob.id);
+    else {
+      const created = await db.get(
+        `INSERT INTO ${s}.job_cards (job_no, legacy_ref, type, description, status, workshop_id, requested_at, updated_at)
+         VALUES ('GENERAL-WS', 'general-workshop', 'repair', 'General Workshop Daily Work', 'IN_PROGRESS', 1, NOW(), NOW())
+         RETURNING id`
+      );
+      jobId = Number(created.id);
+    }
+  }
+  const extVal = body.external_value != null && body.external_value !== '' ? Number(body.external_value) : null;
+  const outsideLab = body.outside_labour != null && body.outside_labour !== '' ? Math.max(0, Number(body.outside_labour)) : null;
+  const serviceId = body.service_id ? Number(body.service_id) : null;
+  const workType = body.work_type || (serviceId ? 'service' : 'repair');
+  const row = await db.get(
+    `INSERT INTO ${s}.job_daily_work
+       (job_id, work_date, mechanic, description, hours, is_external, external_value, outside_labour, asset_id, travel, service_id, work_type)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     RETURNING *, CAST(work_date AS TEXT) AS work_date`,
+    [jobId, workDate, mechanic, description, hours, isExternal, extVal, outsideLab, assetId, body.travel ? Number(body.travel) : 0, serviceId, workType]
+  );
+  if (!body._skipSync) {
+    await syncJobLabourForMonthPg(db, workDate.slice(0, 7));
+    if (jobId) await refreshJobCardsTotalsPg(db, [jobId], s);
+  }
+  return row;
+}
+
+async function updateDailyWork(user, id, body = {}) {
+  const db = await workshopDb(user);
+  const s = db.schema;
+  const wid = Number(id);
+  const existing = await db.get(`SELECT *, CAST(work_date AS TEXT) AS work_date_str FROM ${s}.job_daily_work WHERE id = ?`, [wid]);
+  if (!existing) return null;
+  const sets = [];
+  const params = [];
+  if (body.job_id !== undefined) { sets.push('job_id = ?'); params.push(Number(body.job_id)); }
+  if (body.work_date !== undefined) { sets.push('work_date = ?'); params.push(String(body.work_date).slice(0, 10)); }
+  if (body.mechanic !== undefined) { sets.push('mechanic = ?'); params.push(String(body.mechanic || '').trim() || null); }
+  if (body.description !== undefined) { sets.push('description = ?'); params.push(String(body.description || '').trim() || null); }
+  if (body.hours !== undefined) { sets.push('hours = ?'); params.push(Number(body.hours || 0)); }
+  if (body.is_external !== undefined) { sets.push('is_external = ?'); params.push(Boolean(body.is_external)); }
+  if (body.external_value !== undefined) { sets.push('external_value = ?'); params.push(body.external_value === '' || body.external_value == null ? null : Number(body.external_value)); }
+  if (body.outside_labour !== undefined) { sets.push('outside_labour = ?'); params.push(body.outside_labour === '' || body.outside_labour == null ? null : Math.max(0, Number(body.outside_labour))); }
+  if (body.asset_id !== undefined) { sets.push('asset_id = ?'); params.push(body.asset_id ? Number(body.asset_id) : null); }
+  if (body.service_id !== undefined) { sets.push('service_id = ?'); params.push(body.service_id ? Number(body.service_id) : null); }
+  if (body.work_type !== undefined) { sets.push('work_type = ?'); params.push(body.work_type || 'repair'); }
+  if (body.travel !== undefined) { sets.push('travel = ?'); params.push(body.travel ? 1 : 0); }
+  if (sets.length) {
+    await db.run(`UPDATE ${s}.job_daily_work SET ${sets.join(', ')} WHERE id = ?`, [...params, wid]);
+  }
+  const updated = await db.get(`SELECT *, CAST(work_date AS TEXT) AS work_date FROM ${s}.job_daily_work WHERE id = ?`, [wid]);
+  if (!body._skipSync && sets.length) {
+    const months = new Set([existing.work_date_str, updated && updated.work_date].filter(Boolean).map((d) => String(d).slice(0, 7)));
+    for (const m of months) await syncJobLabourForMonthPg(db, m);
+    const affectedJobs = [existing.job_id, updated && updated.job_id].filter(Boolean);
+    if (affectedJobs.length) await refreshJobCardsTotalsPg(db, affectedJobs, s);
+  }
+  const rateCtx = await loadLabourRateContextPg(db, s);
+  return { ...updated, ...computeEntryLabour(rateCtx, updated) };
+}
+
+async function deleteDailyWork(user, id) {
+  const db = await workshopDb(user);
+  const s = db.schema;
+  const wid = Number(id);
+  const existing = await db.get(`SELECT *, CAST(work_date AS TEXT) AS work_date_str FROM ${s}.job_daily_work WHERE id = ?`, [wid]);
+  if (!existing) return null;
+  await db.run(`DELETE FROM ${s}.job_daily_work WHERE id = ?`, [wid]);
+  if (existing.work_date_str) await syncJobLabourForMonthPg(db, existing.work_date_str.slice(0, 7));
+  if (existing.job_id) await refreshJobCardsTotalsPg(db, [existing.job_id], s);
+  return { ok: true, deleted: wid };
+}
+
+async function updateDailyWorkOutsideCost(user, id, outsideLabour) {
+  const db = await workshopDb(user);
+  const s = db.schema;
+  const wid = Number(id);
+  const existing = await db.get(`SELECT * FROM ${s}.job_daily_work WHERE id = ?`, [wid]);
+  if (!existing) return null;
+  const val = (outsideLabour === null || outsideLabour === '' || outsideLabour === undefined) ? null : Number(outsideLabour);
+  if (val !== null && val < 0) throw Object.assign(new Error('Outside cost cannot be negative'), { status: 400 });
+  await db.run(`UPDATE ${s}.job_daily_work SET outside_labour = ? WHERE id = ?`, [val, wid]);
+  if (existing.job_id) await refreshJobCardsTotalsPg(db, [existing.job_id], s);
+  return { ok: true, id: wid, outside_labour: val };
+}
+
+async function bulkLogDailyWork(user, body = {}) {
+  const date = String(body.date || '').slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) throw Object.assign(new Error('Valid date (YYYY-MM-DD) required'), { status: 400 });
+  const entries = Array.isArray(body.entries) ? body.entries : [];
+  if (!entries.length) throw Object.assign(new Error('entries array required'), { status: 400 });
+  const db = await workshopDb(user);
+  const created = [];
+  const months = new Set();
+  const jobIds = new Set();
+  for (const e of entries) {
+    const wd = e.work_date || date;
+    const row = await createDailyWork(user, { ...e, work_date: wd, _skipSync: true });
+    created.push(row.id);
+    if (wd) months.add(String(wd).slice(0, 7));
+    if (row.job_id) jobIds.add(Number(row.job_id));
+  }
+  for (const m of months) await syncJobLabourForMonthPg(db, m);
+  if (jobIds.size) await refreshJobCardsTotalsPg(db, [...jobIds], db.schema);
+  return { ok: true, date, entries_logged: created.length, created_count: created.length, created_ids: created, jobs_affected: jobIds.size };
+}
+
+async function batchUpdateDailyWork(user, updates = []) {
+  if (!Array.isArray(updates) || !updates.length) {
+    throw Object.assign(new Error('Provide an array of updates'), { status: 400 });
+  }
+  const db = await workshopDb(user);
+  let count = 0;
+  const months = new Set();
+  const jobIds = new Set();
+  for (const item of updates) {
+    const id = Number(item.id);
+    if (!id) continue;
+    const patch = { _skipSync: true };
+    if (item.hours !== undefined && item.hours !== null && item.hours !== '') patch.hours = Number(item.hours);
+    if (item.outside_labour !== undefined) patch.outside_labour = item.outside_labour;
+    if (Object.keys(patch).length > 1) {
+      const updated = await updateDailyWork(user, id, patch);
+      if (updated) {
+        count++;
+        if (updated.work_date) months.add(String(updated.work_date).slice(0, 7));
+        if (updated.job_id) jobIds.add(Number(updated.job_id));
+      }
+    }
+  }
+  for (const m of months) await syncJobLabourForMonthPg(db, m);
+  if (jobIds.size) await refreshJobCardsTotalsPg(db, [...jobIds], db.schema);
+  return { ok: true, success: true, updated_count: count, affected_jobs: jobIds.size };
 }
 
 module.exports = {
   isPg,
   todayIso,
   attendanceSettings,
+  saveAttendanceSettings,
   attendanceDay,
+  saveAttendanceDay,
+  signoffAttendanceDay,
+  unlockAttendanceDay,
+  bookRestAttendanceDay,
   attendanceMonth,
   fieldSettings,
+  saveFieldSettings,
   fieldPlaces,
   fieldBoard,
   fieldMonth,
   fieldJob,
+  reportFieldBreakdown,
+  updateFieldJob,
+  stampFieldJob,
   listDailyWork,
+  createDailyWork,
+  updateDailyWork,
+  deleteDailyWork,
+  updateDailyWorkOutsideCost,
+  bulkLogDailyWork,
+  batchUpdateDailyWork,
   mechanicsKpi,
   listWorkshops,
+  createWorkshop,
+  updateWorkshop,
+  setWorkshopStore,
+  setWorkshopsSeparate,
+  moveWorkshopMechanic,
 };

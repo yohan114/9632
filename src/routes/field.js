@@ -70,13 +70,23 @@ router.get('/settings', asyncHandler(async (_req, res) => {
   if (operationsRepo.isPg()) return res.json(await operationsRepo.fieldSettings());
   res.json(field.settings());
 }));
-router.put('/settings', requireCap('jobs.settings'), asyncHandler((req, res) => {
+router.put('/settings', requireCap('jobs.settings'), asyncHandler(async (req, res) => {
+  if (operationsRepo.isPg()) {
+    const out = await operationsRepo.saveFieldSettings(req.user, req.body || {});
+    return res.json(out);
+  }
   const out = field.saveSettings(req.user, req.body || {});
   audit.record({ userId: req.user && req.user.id, entity: 'field_settings', action: 'update', after: out });
   res.json(out);
 }));
 
-router.post('/breakdown', requireCap('jobs.breakdown'), asyncHandler((req, res) => {
+router.post('/breakdown', requireCap('jobs.breakdown'), asyncHandler(async (req, res) => {
+  if (operationsRepo.isPg()) {
+    const job = await operationsRepo.reportFieldBreakdown(req.user, req.body || {});
+    emitter.emit('job_updated', { job_id: job.id, action: 'create' });
+    emitter.emit('dashboard_refresh', { reason: 'breakdown' });
+    return res.status(201).json({ job, field: field.viewFromDailyWork(job, []) });
+  }
   const job = field.reportBreakdown(req.user, req.body || {});
   audit.record({ userId: req.user && req.user.id, entity: 'field_breakdown', entityId: job.id, action: 'create', after: { job_no: job.job_no, asset_id: job.asset_id } });
   emitter.emit('job_updated', { job_id: job.id, action: 'create' });
@@ -85,23 +95,35 @@ router.post('/breakdown', requireCap('jobs.breakdown'), asyncHandler((req, res) 
 }));
 
 router.get('/jobs/:id', asyncHandler(async (req, res) => {
-  const job = operationsRepo.isPg()
+  const isPg = operationsRepo.isPg();
+  const job = isPg
     ? await operationsRepo.fieldJob(req.user, toInt(req.params.id))
     : get('SELECT * FROM job_cards WHERE id = ?', toInt(req.params.id));
   if (!job) return res.status(404).json({ error: 'Job not found' });
-  res.json(field.view(job));
+  res.json(isPg ? field.viewFromDailyWork(job, []) : field.view(job));
 }));
 
-router.patch('/jobs/:id', requireCap('jobs.field'), asyncHandler((req, res) => {
+router.patch('/jobs/:id', requireCap('jobs.field'), asyncHandler(async (req, res) => {
   const jid = toInt(req.params.id);
+  if (operationsRepo.isPg()) {
+    const job = await operationsRepo.updateFieldJob(req.user, jid, req.body || {});
+    emitter.emit('job_updated', { job_id: jid, action: 'field' });
+    return res.json(field.viewFromDailyWork(job, []));
+  }
   const out = field.update(req.user, jid, req.body || {});
   audit.record({ userId: req.user && req.user.id, entity: 'field_job', entityId: jid, action: 'update', after: req.body || {} });
   emitter.emit('job_updated', { job_id: jid, action: 'field' });
   res.json(out);
 }));
 
-router.post('/jobs/:id/:step(arrived|working)', requireCap('jobs.field'), asyncHandler((req, res) => {
+router.post('/jobs/:id/:step(arrived|working)', requireCap('jobs.field'), asyncHandler(async (req, res) => {
   const jid = toInt(req.params.id);
+  if (operationsRepo.isPg()) {
+    const job = await operationsRepo.stampFieldJob(req.user, jid, req.params.step);
+    emitter.emit('job_updated', { job_id: jid, action: 'field' });
+    emitter.emit('dashboard_refresh', { reason: 'field' });
+    return res.json(field.viewFromDailyWork(job, []));
+  }
   const out = field.stamp(req.user, jid, req.params.step);
   audit.record({ userId: req.user && req.user.id, entity: 'field_job', entityId: jid, action: `stamp_${req.params.step}`, after: out });
   emitter.emit('job_updated', { job_id: jid, action: 'field' });

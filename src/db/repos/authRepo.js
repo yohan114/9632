@@ -59,16 +59,34 @@ async function rolesForUser(id, db = coreDb()) {
 const DELEGATABLE = () => require('../../lib/stand_in').DELEGATABLE_CAPS;
 async function grantsFor(user, db) {
   const roles = user.roles || [];
-  const roleCaps = roles.length ? await db.all(`SELECT DISTINCT capability FROM core.role_capabilities
-    WHERE granted = TRUE AND role IN (${marks(roles)})`, roles) : [];
-  const roleLevels = roles.length ? await db.all(`SELECT module, level FROM core.role_permissions
-    WHERE role IN (${marks(roles)})`, roles) : [];
+  const today = toDbTime().slice(0, 10);
+  const [roleCaps, roleLevels, overrides, levels, granters] = await Promise.all([
+    roles.length
+      ? db.all(`SELECT DISTINCT capability FROM core.role_capabilities WHERE granted = TRUE AND role IN (${marks(roles)})`, roles)
+      : Promise.resolve([]),
+    roles.length
+      ? db.all(`SELECT module, level FROM core.role_permissions WHERE role IN (${marks(roles)})`, roles)
+      : Promise.resolve([]),
+    user.id
+      ? db.all('SELECT capability, granted FROM core.user_capabilities WHERE user_id = ?', [user.id])
+      : Promise.resolve([]),
+    user.id
+      ? db.all('SELECT section, level FROM core.user_permissions WHERE user_id = ?', [user.id])
+      : Promise.resolve([]),
+    (!permissions.isAccessExpired(user) && user.id && !user.skipDelegations)
+      ? db.all(`SELECT DISTINCT u.id, u.access_until FROM core.stand_in_delegations d
+          JOIN core.users u ON u.id = d.granter_id AND u.active = TRUE
+          WHERE d.stand_in_id = ? AND d.active = TRUE AND d.revoked_at IS NULL AND d.start_date <= ? AND d.end_date >= ?`, [user.id, today, today])
+        .catch((err) => {
+          if (/no such table|does not exist/i.test(String(err && err.message))) return [];
+          throw err;
+        })
+      : Promise.resolve([]),
+  ]);
   const base = Object.fromEntries(permissions.MODULE_KEYS.map((module) => [module, 'none']));
   for (const { module, level } of roleLevels) {
     if (permissions.rank(level) > permissions.rank(base[module])) base[module] = level;
   }
-  const overrides = user.id ? await db.all('SELECT capability, granted FROM core.user_capabilities WHERE user_id = ?', [user.id]) : [];
-  const levels = user.id ? await db.all('SELECT section, level FROM core.user_permissions WHERE user_id = ?', [user.id]) : [];
   const expired = permissions.isAccessExpired(user);
   if (expired && !overrides.some((row) => row.granted) && !levels.some((row) => permissions.rank(row.level) > permissions.rank(base[row.section]))) {
     return { caps: [], permissions: Object.fromEntries(permissions.MODULE_KEYS.map((module) => [module, 'none'])) };
@@ -86,18 +104,11 @@ async function grantsFor(user, db) {
       personal.add(section);
     }
   }
-  if (!expired && user.id && !user.skipDelegations) {
-    const today = toDbTime().slice(0, 10);
-    let granters = [];
-    try {
-      granters = await db.all(`SELECT DISTINCT u.id, u.access_until FROM core.stand_in_delegations d
-        JOIN core.users u ON u.id = d.granter_id AND u.active = TRUE
-        WHERE d.stand_in_id = ? AND d.active = TRUE AND d.revoked_at IS NULL AND d.start_date <= ? AND d.end_date >= ?`, [user.id, today, today]);
-    } catch (err) {
-      if (!/no such table|does not exist/i.test(String(err && err.message))) throw err;
-    }
-    for (const granter of granters) {
-      const grants = await getUserAccess({ ...granter, roles: await rolesForUser(granter.id, db), skipDelegations: true }, { includeContext: false, db });
+  if (!expired && granters.length) {
+    const granterGrants = await Promise.all(granters.map(async (granter) =>
+      getUserAccess({ ...granter, roles: await rolesForUser(granter.id, db), skipDelegations: true }, { includeContext: false, db })
+    ));
+    for (const grants of granterGrants) {
       for (const cap of grants.caps) {
         if (!DELEGATABLE().has(cap)) continue;
         caps.add(cap);
@@ -118,21 +129,27 @@ async function requiredByRoles(roles) {
 }
 async function getUserAccess(user, { includeContext = true, db = coreDb() } = {}) {
   const roles = user.roles || [];
-  const access = roles.includes('admin') ? {
-    caps: capabilities.CAP_KEYS.slice(), permissions: Object.fromEntries(permissions.MODULE_KEYS.map((module) => [module, 'full'])),
-  } : await grantsFor(user, db);
-  if (!includeContext) return access;
-  let rows = [];
-  let home = null;
-  try {
-    rows = await coreDb().all(`SELECT w.id FROM core.user_workshops uw JOIN core.workshops w ON w.id = uw.workshop_id
-      WHERE uw.user_id = ? AND w.active = TRUE`, [user.id]);
-    home = !rows.length && user.workshop_id && await coreDb().get('SELECT id FROM core.workshops WHERE id = ?', [user.workshop_id]);
-  } catch (err) {
-    if (!/no such table|does not exist/i.test(String(err && err.message))) throw err;
-  }
+  const accessPromise = roles.includes('admin')
+    ? Promise.resolve({
+      caps: capabilities.CAP_KEYS.slice(),
+      permissions: Object.fromEntries(permissions.MODULE_KEYS.map((module) => [module, 'full'])),
+    })
+    : grantsFor(user, db);
+  if (!includeContext) return accessPromise;
+  const [access, rows, mfaReq] = await Promise.all([
+    accessPromise,
+    coreDb().all(`SELECT w.id FROM core.user_workshops uw JOIN core.workshops w ON w.id = uw.workshop_id
+      WHERE uw.user_id = ? AND w.active = TRUE`, [user.id]).catch((err) => {
+      if (/no such table|does not exist/i.test(String(err && err.message))) return [];
+      throw err;
+    }),
+    !user.mfa_enabled ? requiredByRoles(roles) : Promise.resolve(false),
+  ]);
+  const home = !rows.length && user.workshop_id
+    ? await coreDb().get('SELECT id FROM core.workshops WHERE id = ?', [user.workshop_id]).catch(() => null)
+    : null;
   return { ...access, workshop_ids: rows.length ? rows.map(({ id }) => Number(id)) : home ? [Number(home.id)] : [],
-    mfaSetupRequired: !user.mfa_enabled && await requiredByRoles(roles) };
+    mfaSetupRequired: !user.mfa_enabled && Boolean(mfaReq) };
 }
 
 const time = (db, column) => db.client === 'postgres'
@@ -149,15 +166,15 @@ async function createSession(userId, req, { mfaVerified = false } = {}) {
 }
 async function sessionByToken(token) {
   const db = coreDb();
-  const s = normalizeRow(await db.get(`SELECT s.* FROM core.sessions s
-    WHERE s.token = ? AND ${time(db, 's.expires_at')} > ${currentTime(db)}`, [token]));
-  if (!s) return null;
-  const u = await userById(s.user_id, db);
-  if (!u) return null;
-  const { username, full_name, active, must_change_password, mfa_enabled, access_until, approval_limit,
-    workshop_id, project_id, bulk_tank_id, hide_stock, fuel_role } = u;
-  return { ...s, username, full_name, active, must_change_password, mfa_enabled, access_until,
-    approval_limit, workshop_id, project_id, bulk_tank_id, hide_stock, fuel_role };
+  const row = normalizeRow(await db.get(`
+    SELECT s.*, u.username, u.full_name, u.active, u.must_change_password, u.mfa_enabled,
+           u.access_until, u.approval_limit, u.workshop_id, u.project_id, u.bulk_tank_id,
+           u.hide_stock, u.fuel_role
+      FROM core.sessions s
+      JOIN core.users u ON u.id = s.user_id
+     WHERE s.token = ? AND ${time(db, 's.expires_at')} > ${currentTime(db)}
+  `, [token]));
+  return row || null;
 }
 async function sessionById(id, userId) {
   return normalizeRow(await coreDb().get('SELECT id, token, ip, user_agent FROM core.sessions WHERE id = ? AND user_id = ?', [id, userId]));

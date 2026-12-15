@@ -512,10 +512,23 @@ async function storeFilterAsync(user, column) {
   return { sql: `${colExpr} = ?`, params: [s] };
 }
 
+async function mayReachAsync(user, workshopId, opts) {
+  const r = await reachAsync(user, opts);
+  return r == null || r.includes(Number(workshopId));
+}
+
+async function mayReadAsync(user, workshopId, kind) {
+  if (await mayReachAsync(user, workshopId)) return true;
+  if ((kind === 'job' || kind === 'service') && require('./auth').hasCap(user, 'jobs.view_other_workshops')) {
+    return true;
+  }
+  return false;
+}
+
 module.exports = {
   FLAG, switchedOn, setSwitch, enabled, headOffice, storeStaff, seesAll, seesAllJobs, reach, onlyWorkshop,
   filter, mayReach, mayRead, readFilter, isReadOnly, reportWorkshop, refusal, jobRefusal, jobReadRefusal, mrnRefusal, jobRequestRefusal, jobParam,
   jobReadParam, serviceRefusal, serviceReadRefusal, toolRefusal, ownStore, storeOfRow, storeFilter, storeRefusal, reportWs, wsSql,
   fabricationFilter, fabricationClause, fabricationJobRefusal, fabricationRequestRefusal,
-  switchedOnAsync, enabledAsync, seesAllAsync, reachAsync, filterAsync, reportWorkshopAsync, reportWsAsync, ownStoreAsync, storeFilterAsync,
+  switchedOnAsync, enabledAsync, seesAllAsync, reachAsync, filterAsync, mayReachAsync, mayReadAsync, reportWorkshopAsync, reportWsAsync, ownStoreAsync, storeFilterAsync,
 };

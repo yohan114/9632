@@ -832,7 +832,9 @@ router.get('/services', asyncHandler(async (req, res) => {
 // Double-counting & duplicate pre-save advisory check:
 // Checks ±2 days for existing service records, unlinked direct oil/filter store issues,
 // and ±5 days for service-type job cards on the same vehicle so staff can link instead of double-counting.
-router.get('/services/overlap-check', asyncHandler((req, res) => {
+router.get('/services/overlap-check', asyncHandler(async (req, res) => {
+  const filtersPg = require('../db/repos/filtersPostgres');
+  if (filtersPg.isPg()) return res.json(await filtersPg.overlapCheck(req.user, req.query || {}));
   const assetId = toInt(req.query.asset_id);
   const serviceDate = clean(req.query.service_date);
   const excludeId = toInt(req.query.exclude_service_id) || 0;
@@ -1101,8 +1103,14 @@ router.post('/services', asyncHandler(async (req, res) => {
 // Edit a service that has already been recorded. The header, the oil / filter / other-cost
 // lines and the totals are all replaced from the form — and oil/filter stock is settled by
 // exact delta (or fully returned if switched from Internal Workshop to External Vendor).
-router.put('/services/:id', asyncHandler((req, res) => {
+router.put('/services/:id', asyncHandler(async (req, res) => {
   const id = toInt(req.params.id);
+  const filtersPg = require('../db/repos/filtersPostgres');
+  if (filtersPg.isPg()) {
+    const out = await filtersPg.updateService(req.user, id, req.body || {});
+    if (!out) return res.status(404).json({ error: 'Service not found' });
+    return res.json(out);
+  }
   const before = get('SELECT * FROM service_jobs WHERE id = ?', id);
   if (!before) return res.status(404).json({ error: 'Service not found' });
   if (before.status === 'VOIDED') return res.status(409).json({ error: 'Cannot edit a voided service record' });
@@ -1333,7 +1341,6 @@ function resolveAssetParam(rawParam) {
 
 router.get('/service-plan', requireCap('service_plan.view'), asyncHandler(async (req, res) => {
   const filtersPg = require('../db/repos/filtersPostgres');
-  if (filtersPg.isPg()) return res.json(await filtersPg.servicePlan(req.user, req.query || {}));
   if (req.query.format === 'xlsx' && !hasCap(req.user, 'service_plan.export')) {
     return res.status(403).json({
       error: 'Your role does not allow exporting the Service & Filter Plan',
@@ -1349,12 +1356,12 @@ router.get('/service-plan', requireCap('service_plan.view'), asyncHandler(async 
     search: req.query.search || req.query.q || '',
   };
 
-  const plan = req.query.local === '1'
-    ? servicePlan.buildServicePlan(opts)
-    : servicePlan.buildAdvancedServicePlan(opts);
+  const plan = filtersPg.isPg()
+    ? await filtersPg.servicePlan(req.user, req.query || {})
+    : (req.query.local === '1' ? servicePlan.buildServicePlan(opts) : servicePlan.buildAdvancedServicePlan(opts));
 
   if (req.query.format !== 'xlsx') {
-    if (req.query.never_serviced === '1') plan.never_serviced = servicePlan.neverServiced();
+    if (!filtersPg.isPg() && req.query.never_serviced === '1') plan.never_serviced = servicePlan.neverServiced();
     return res.json(plan);
   }
 
@@ -1590,7 +1597,7 @@ router.get('/service-plan', requireCap('service_plan.view'), asyncHandler(async 
 router.get('/service-plan/vehicle/:assetId', requireCap('service_plan.view'), asyncHandler(async (req, res) => {
   const filtersPg = require('../db/repos/filtersPostgres');
   if (filtersPg.isPg()) {
-    const out = await filtersPg.servicePlanVehicle(req.user, req.params.assetId);
+    const out = await filtersPg.servicePlanVehicle(req.user, req.params.assetId, req.query || {});
     if (!out) return res.status(404).json({ error: 'Vehicle not found in Service & Filter Plan' });
     return res.json(out);
   }
@@ -1607,7 +1614,11 @@ router.get('/service-plan/category-rules', requireCap('service_plan.view'), asyn
   res.json({ rules });
 }));
 
-router.put('/service-plan/category-rules', requireCap('service_plan.override_interval'), asyncHandler((req, res) => {
+router.put('/service-plan/category-rules', requireCap('service_plan.override_interval'), asyncHandler(async (req, res) => {
+  const filtersPg = require('../db/repos/filtersPostgres');
+  if (filtersPg.isPg()) {
+    return res.json(await filtersPg.saveCategoryRules(req.user, req.body || {}));
+  }
   if (!tableHas('filter_category_rules')) {
     return res.status(503).json({ error: 'filter_category_rules table not initialized' });
   }
@@ -1658,7 +1669,13 @@ router.put('/service-plan/category-rules', requireCap('service_plan.override_int
   res.json({ ok: true, rules: after });
 }));
 
-router.put('/service-plan/vehicle/:assetId/filter-schedule', requireCap('service_plan.override_interval'), asyncHandler((req, res) => {
+router.put('/service-plan/vehicle/:assetId/filter-schedule', requireCap('service_plan.override_interval'), asyncHandler(async (req, res) => {
+  const filtersPg = require('../db/repos/filtersPostgres');
+  if (filtersPg.isPg()) {
+    const out = await filtersPg.saveVehicleFilterSchedule(req.user, toInt(req.params.assetId), req.body || {});
+    if (!out) return res.status(404).json({ error: 'Vehicle not found' });
+    return res.json(out);
+  }
   const asset = resolveAssetParam(req.params.assetId);
   if (!asset) return res.status(404).json({ error: 'Vehicle not found' });
   if (!tableHas('vehicle_filter_schedules')) {
@@ -1762,7 +1779,13 @@ router.put('/service-plan/vehicle/:assetId/filter-schedule', requireCap('service
   res.json({ ok: true, detail });
 }));
 
-router.post('/service-plan/vehicle/:assetId/create-service-request', requireCap('service_plan.manage', 'jobrequests.create'), asyncHandler((req, res) => {
+router.post('/service-plan/vehicle/:assetId/create-service-request', requireCap('service_plan.manage', 'jobrequests.create'), asyncHandler(async (req, res) => {
+  const filtersPg = require('../db/repos/filtersPostgres');
+  if (filtersPg.isPg()) {
+    const out = await filtersPg.createServiceRequest(req.user, toInt(req.params.assetId), req.body || {});
+    if (!out) return res.status(404).json({ error: 'Vehicle not found' });
+    return res.status(201).json(out);
+  }
   const b = req.body || {};
   const detail = servicePlan.getVehicleServicePlanDetail(req.params.assetId, { month: b.month || req.query.month });
   if (!detail || !detail.vehicle) return res.status(404).json({ error: 'Vehicle not found' });
@@ -1932,11 +1955,8 @@ router.post(
   '/services/:id/attachments',
   requireCap('services.attachments'),
   express.raw({ type: ['application/pdf', 'application/octet-stream'], limit: MAX_ATTACHMENT }),
-  asyncHandler((req, res) => {
+  asyncHandler(async (req, res) => {
     const id = toInt(req.params.id);
-    if (!get('SELECT 1 v FROM service_jobs WHERE id = ?', id)) return res.status(404).json({ error: 'Service not found' });
-    mustReachService(req.user, id);
-
     const data = Buffer.isBuffer(req.body) ? req.body : null;
     if (!data || !data.length) return res.status(400).json({ error: 'No file received' });
     // Trust the bytes, not the extension — a renamed .doc would be unopenable later.
@@ -1945,11 +1965,22 @@ router.post(
     const raw = String(req.query.filename || 'service.pdf');
     // Keep a recognisable name but never a path — this is echoed back in a download header.
     const filename = raw.split(/[\\/]/).pop().replace(/[\r\n"]/g, '').slice(0, 160) || 'service.pdf';
+    const note = req.query.note ? String(req.query.note).slice(0, 300) : null;
+
+    const filtersPg = require('../db/repos/filtersPostgres');
+    if (filtersPg.isPg()) {
+      const att = await filtersPg.uploadServiceAttachment(req.user, id, { filename, note, data });
+      if (!att) return res.status(404).json({ error: 'Service not found' });
+      return res.status(201).json({ ok: true, attachment: att });
+    }
+
+    if (!get('SELECT 1 v FROM service_jobs WHERE id = ?', id)) return res.status(404).json({ error: 'Service not found' });
+    mustReachService(req.user, id);
 
     const info = run(
       `INSERT INTO service_attachments (service_id, filename, mime, size_bytes, note, data, uploaded_by)
        VALUES (?, ?, 'application/pdf', ?, ?, ?, ?)`,
-      id, filename, data.length, req.query.note ? String(req.query.note).slice(0, 300) : null, data, req.user.id);
+      id, filename, data.length, note, data, req.user.id);
 
     audit.record({ userId: req.user.id, entity: 'service_attachment', entityId: info.lastInsertRowid,
       action: 'upload', after: { service_id: id, filename, size_bytes: data.length } });
@@ -1964,7 +1995,11 @@ router.get('/attachments/:aid', asyncHandler(async (req, res) => {
   if (filtersPg.isPg()) {
     const a = await filtersPg.getAttachment(req.user, toInt(req.params.aid));
     if (!a) return res.status(404).send('Attachment not found');
-    return res.json(a);
+    const disp = req.query.download ? 'attachment' : 'inline';
+    res.setHeader('Content-Type', a.mime || 'application/pdf');
+    if (a.size_bytes != null) res.setHeader('Content-Length', a.size_bytes);
+    res.setHeader('Content-Disposition', `${disp}; filename="${String(a.filename || 'service.pdf').replace(/"/g, '')}"`);
+    return res.send(a.data);
   }
   const a = attachmentOf(req.user, toInt(req.params.aid), '*');
   if (!a) return res.status(404).send('Attachment not found');
@@ -1978,8 +2013,14 @@ router.get('/attachments/:aid', asyncHandler(async (req, res) => {
 router.delete(
   '/attachments/:aid',
   requireCap('services.attachments'),
-  asyncHandler((req, res) => {
+  asyncHandler(async (req, res) => {
     const aid = toInt(req.params.aid);
+    const filtersPg = require('../db/repos/filtersPostgres');
+    if (filtersPg.isPg()) {
+      const out = await filtersPg.deleteServiceAttachment(req.user, aid);
+      if (!out) return res.status(404).json({ error: 'Attachment not found' });
+      return res.json(out);
+    }
     const a = attachmentOf(req.user, aid, 'id, service_id, filename, size_bytes');
     if (!a) return res.status(404).json({ error: 'Attachment not found' });
     mustReachService(req.user, a.service_id);

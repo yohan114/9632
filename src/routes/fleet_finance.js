@@ -573,6 +573,56 @@ router.post('/seal-period', requireAuth, requireCap('finance.period.close'), asy
   const periodKey = `${y}-${String(m).padStart(2, '0')}`;
   const actorId = req.user ? req.user.id : 1;
 
+  if (batchAPg.isPg()) {
+    const { coreDb } = require('../db/runtime');
+    const authRepo = require('../db/repos/authRepo');
+    const core = coreDb();
+    const data = await batchAPg.computeVehicleProfitabilityPg(req.user, { year: y, month: m });
+    const rows = Array.isArray(data?.report) ? data.report : [];
+    const activeRows = rows.filter((r) => (r.grossRevenueCents || 0) !== 0 || (r.totalDirectCostCents || 0) !== 0 || (r.fuelLitres || 0) > 0);
+    const nowIso = new Date().toISOString();
+    let sealedCount = 0;
+    await core.withTransaction(async (txDb) => {
+      for (const r of activeRows) {
+        const snapId = `snap-${periodKey}-${r.assetId}`;
+        await txDb.run(
+          `INSERT INTO core.fleet_monthly_snapshots (
+             id, asset_id, asset_code, year, month, period_key,
+             rental_revenue_cents, fuel_recharge_revenue_cents, fuel_cost_cents,
+             maintenance_labour_cents, maintenance_parts_cents, maintenance_oil_cents,
+             ccom_outsourcing_cents, driver_wage_cents, operating_contribution_cents,
+             full_cost_result_cents, diesel_litres, is_sealed, sealed_at, sealed_by, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, TRUE, ?, ?, NOW())
+           ON CONFLICT (asset_id, year, month) DO UPDATE SET
+             asset_code = EXCLUDED.asset_code,
+             rental_revenue_cents = EXCLUDED.rental_revenue_cents,
+             fuel_recharge_revenue_cents = EXCLUDED.fuel_recharge_revenue_cents,
+             fuel_cost_cents = EXCLUDED.fuel_cost_cents,
+             maintenance_labour_cents = EXCLUDED.maintenance_labour_cents,
+             maintenance_parts_cents = EXCLUDED.maintenance_parts_cents,
+             maintenance_oil_cents = EXCLUDED.maintenance_oil_cents,
+             ccom_outsourcing_cents = EXCLUDED.ccom_outsourcing_cents,
+             driver_wage_cents = EXCLUDED.driver_wage_cents,
+             operating_contribution_cents = EXCLUDED.operating_contribution_cents,
+             full_cost_result_cents = EXCLUDED.full_cost_result_cents,
+             diesel_litres = EXCLUDED.diesel_litres,
+             is_sealed = TRUE, sealed_at = EXCLUDED.sealed_at, sealed_by = EXCLUDED.sealed_by, updated_at = NOW()`,
+          [
+            snapId, r.assetId, r.assetCode || String(r.assetId), y, m, periodKey,
+            Math.round(r.rentalRevenueCents || 0), Math.round(r.fuelRechargeRevenueCents || 0), Math.round(r.fuelCostCents || 0),
+            Math.round(r.maintenanceLabourCents || 0), Math.round((r.maintenancePartsCents || 0) + (r.tyreBatteryCostCents || 0)), Math.round(r.maintenanceOilCents || 0),
+            Math.round(r.ccomOutsourceCents || 0), Math.round(r.driverOtherCostCents || 0),
+            Math.round(r.operatingContributionCents || 0), Math.round(r.operatingContributionCents || 0),
+            Number(r.fuelLitres || 0), nowIso, actorId,
+          ]
+        );
+        sealedCount++;
+      }
+    });
+    await authRepo.auditAsync({ userId: actorId, entity: 'fleet_monthly_snapshots', entityId: null, action: 'seal_period', after: { periodKey, sealedCount } }).catch(() => {});
+    return res.json({ ok: true, periodKey, sealedCount, summary: data?.summary || {} });
+  }
+
   const { report, summary } = computeVehicleProfitability({ year: y, month: m });
   const activeRows = report.filter((r) => r.grossRevenueCents !== 0 || r.totalDirectCostCents !== 0 || r.fuelLitres > 0);
   let sealedCount = 0;

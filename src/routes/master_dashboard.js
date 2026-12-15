@@ -497,14 +497,14 @@ router.get('/backups', requireAuth, asyncHandler((req, res) => {
   res.json(backup.listBackups(config.backupDir));
 }));
 
-router.post('/backups/prune', requireAuth, asyncHandler((req, res) => {
+router.post('/backups/prune', requireAuth, asyncHandler(async (req, res) => {
   if (!req.user || !req.user.roles || !req.user.roles.includes('admin')) {
     return res.status(403).json({ error: 'Only System Administrators can prune system backups' });
   }
   const requested = req.body && req.body.keep !== undefined ? toInt(req.body.keep) : null;
   const keep = requested ? Math.max(3, requested) : Math.max(3, config.backupRetention || 10);
   const result = backup.prune(config.backupDir, keep);
-  audit.record({
+  await audit.recordAsync({
     userId: req.user.id,
     entity: 'system_backup',
     action: 'prune',

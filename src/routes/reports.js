@@ -1488,9 +1488,14 @@ router.get('/daily-progress', requireModule('daily_progress'), asyncHandler(asyn
   res.json(dailyProgress(date, reportWs(req)));
 }));
 
-router.get('/daily-progress/print.html', requireModule('daily_progress'), asyncHandler((req, res) => {
+router.get('/daily-progress/print.html', requireModule('daily_progress'), asyncHandler(async (req, res) => {
   const date = String(req.query.date || '').slice(0, 10);
   if (!MDATE.test(date)) return res.status(400).send('A valid ?date=YYYY-MM-DD is required');
+  if (reportsRepo.isPg()) {
+    const html = await reportsExtrasPg.dailyProgressPrintHtmlPg(req, date);
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    return res.send(html);
+  }
   const rep = dailyProgress(date, reportWs(req));
   const wsName = rep.workshop_id ? (get('SELECT name FROM workshops WHERE id = ?', rep.workshop_id) || {}).name : null;
   const esc = (v) => String(v == null ? '' : v).replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
@@ -1784,7 +1789,10 @@ router.get('/issues-by-vehicle', requireAuth, requireModule('reports'), asyncHan
 // ===========================================================================
 // Tyre & Battery are auto-sourced from the issue ledger (tyre_battery_issues); only these three
 // sheets are entered by hand.
-const MONTHLY_SHEETS = ['fuel', 'other', 'salary', 'daily_outside'];
+const MONTHLY_SHEETS = [
+  'fuel', 'other', 'salary', 'daily_outside', 'pending', 'settings',
+  'mechanic_override', 'adj_service', 'adj_battery', 'adj_tyre', 'adj_oils', 'adj_general',
+];
 
 function validPeriod(year, month) {
   return Number.isInteger(year) && year >= 2000 && year <= 2100 && Number.isInteger(month) && month >= 1 && month <= 12;
@@ -1823,6 +1831,14 @@ router.get('/workshops-compared', requireAuth, requireModule('reports'), asyncHa
 router.get('/monthly-cost.xlsx', requireAuth, requireModule('reports'), asyncHandler(async (req, res) => {
   const year = toInt(req.query.year), month = toInt(req.query.month);
   if (!validPeriod(year, month)) return res.status(400).json({ error: 'year (YYYY) and month (1-12) are required' });
+  if (reportsRepo.isPg()) {
+    const { wb } = await reportsExtrasPg.monthlyCostWorkbookPg(req, year, month);
+    const fname = `Job-cost-report-${monthlyReport.MONTHS[month]}-${year}.xlsx`;
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', `attachment; filename="${fname}"`);
+    await wb.xlsx.write(res);
+    return res.end();
+  }
   const ws = reportWs(req);
   const { wb } = await monthlyReport.buildWorkbook(year, month, { ws });
   const fname = `Job-cost-report-${monthlyReport.MONTHS[month]}-${year}${wsCode(ws).replace(' ', '-')}.xlsx`;
@@ -1948,11 +1964,16 @@ router.get('/monthly-inputs', requireAuth, requireModule('reports'), asyncHandle
 }));
 
 // Replace all saved lines for one (year, month, sheet). Body: { year, month, sheet, lines:[...] }.
-router.post('/monthly-inputs', requireAuth, canEditMonthlyInputs, asyncHandler((req, res) => {
+router.post('/monthly-inputs', requireAuth, canEditMonthlyInputs, asyncHandler(async (req, res) => {
   const b = req.body || {};
   const year = toInt(b.year), month = toInt(b.month), sheet = String(b.sheet || '');
   if (!validPeriod(year, month)) return res.status(400).json({ error: 'year and month are required' });
   if (!MONTHLY_SHEETS.includes(sheet)) return res.status(400).json({ error: 'sheet must be one of ' + MONTHLY_SHEETS.join(', ') });
+  if (reportsRepo.isPg()) {
+    const out = await reportsExtrasPg.saveMonthlyInputsPg(req, year, month, sheet, b.lines);
+    await audit.recordAsync({ userId: req.user && req.user.id, entity: 'monthly_report_inputs', action: 'replace', after: { year, month, sheet, workshop_id: out.workshop_id, saved: out.saved } });
+    return res.json(out);
+  }
   // Stage 5: the lines of ONE workshop are replaced — yours, or (head office) the one chosen.
   const workshops = require('../lib/workshops');
   const ws = reportWs(req);
@@ -1985,11 +2006,115 @@ router.post('/monthly-inputs', requireAuth, canEditMonthlyInputs, asyncHandler((
   res.json({ ok: true, sheet, saved: lines.length, workshop_id: target });
 }));
 
+// Fetch the most recent previous month's Fuel / Other / Salaries / Settings rows for quick cloning.
+router.post('/monthly-inputs/copy-prev', requireAuth, canEditMonthlyInputs, asyncHandler(async (req, res) => {
+  const b = req.body || {};
+  const year = toInt(b.year), month = toInt(b.month);
+  if (!validPeriod(year, month)) return res.status(400).json({ error: 'year and month are required' });
+  if (reportsRepo.isPg()) {
+    return res.json(await reportsExtrasPg.copyPreviousMonthlyInputsPg(req, year, month));
+  }
+  const ws = reportWs(req) || require('../lib/workshops').defaultId();
+  const prev = get(
+    `SELECT year, month FROM monthly_report_inputs
+      WHERE sheet IN ('fuel','other','salary','settings') AND (year * 12 + month) < ?${wsIs('workshop_id', ws)}
+      ORDER BY (year * 12 + month) DESC LIMIT 1`,
+    year * 12 + month
+  );
+  if (!prev) return res.json({ ok: true, source: null, copied: 0, source_year: null, source_month: null, inputs: { fuel: [], other: [], salary: [], settings: [] }, count: 0 });
+  const rows = all(
+    `SELECT sheet, seq, vehicle, label, project, qty, rate, amount1, amount2, amount3, note
+       FROM monthly_report_inputs
+      WHERE year = ? AND month = ? AND sheet IN ('fuel','other','salary','settings')${wsIs('workshop_id', ws)}
+      ORDER BY sheet, seq, id`,
+    prev.year, prev.month
+  );
+  const grouped = { fuel: [], other: [], salary: [], settings: [] };
+  for (const r of rows) {
+    if (!grouped[r.sheet]) grouped[r.sheet] = [];
+    grouped[r.sheet].push({ ...r, line_date: '' });
+  }
+  res.json({ ok: true, source: { year: prev.year, month: prev.month }, copied: rows.length, source_year: prev.year, source_month: prev.month, inputs: grouped, count: rows.length });
+}));
+
+// Inline manual edit for Repair Sections Reconciler (closed date, start date, outside estimate, flat labour).
+router.patch('/repair-job/:id', requireAuth, canEditMonthlyInputs, asyncHandler(async (req, res) => {
+  const id = toInt(req.params.id);
+  if (!id) return res.status(400).json({ error: 'Valid job id is required' });
+  if (reportsRepo.isPg()) {
+    const out = await reportsExtrasPg.patchRepairJobPg(req, id, req.body || {});
+    if (!out) return res.status(404).json({ error: 'Job card not found' });
+    await audit.recordAsync({
+      userId: req.user && req.user.id,
+      entity: 'job_cards',
+      entityId: id,
+      action: 'report_manual_edit',
+      before: out.before,
+      after: out.after,
+    });
+    return res.json(out);
+  }
+  return res.status(501).json({ error: 'Manual job patch is enabled in PostgreSQL mode' });
+}));
+
+// Inline manual edit for a single vehicle's Daily Work Outside price from Repair Sections Reconciler.
+router.patch('/daily-outside', requireAuth, canEditMonthlyInputs, asyncHandler(async (req, res) => {
+  const b = req.body || {};
+  const year = toInt(b.year), month = toInt(b.month);
+  if (!validPeriod(year, month)) return res.status(400).json({ error: 'year and month are required' });
+  if (reportsRepo.isPg()) {
+    const out = await reportsExtrasPg.upsertDailyOutsideVehiclePg(req, year, month, b);
+    await audit.recordAsync({
+      userId: req.user && req.user.id,
+      entity: 'monthly_report_inputs',
+      action: 'daily_outside_upsert',
+      after: out,
+    });
+    return res.json(out);
+  }
+  return res.status(501).json({ error: 'Inline daily-outside upsert is enabled in PostgreSQL mode' });
+}));
+
+// Fetch live + manual adjustment rows for any individual sheet (service, battery, tyre, oils, general, mechanics).
+router.get('/sheet-lines', requireAuth, requireModule('reports'), asyncHandler(async (req, res) => {
+  const year = toInt(req.query.year), month = toInt(req.query.month);
+  const sheet = String(req.query.sheet || '').toLowerCase();
+  if (!validPeriod(year, month)) return res.status(400).json({ error: 'year and month are required' });
+  if (reportsRepo.isPg()) {
+    return res.json(await reportsExtrasPg.sheetLinesPg(req, year, month, sheet));
+  }
+  return res.status(501).json({ error: 'Sheet line editor is enabled in PostgreSQL mode' });
+}));
+
+// Inline edit for a single live row on Service / Battery / Tyre / Oils / General / Mechanics sheets.
+router.patch('/sheet-line', requireAuth, canEditMonthlyInputs, asyncHandler(async (req, res) => {
+  const b = req.body || {};
+  if (reportsRepo.isPg()) {
+    const out = await reportsExtrasPg.patchSheetLinePg(req, b);
+    if (!out) return res.status(404).json({ error: 'Sheet row not found' });
+    await audit.recordAsync({
+      userId: req.user && req.user.id,
+      entity: `report_sheet_${String(b.sheet || 'line')}`,
+      entityId: b.id ? toInt(b.id) : null,
+      action: 'report_sheet_inline_edit',
+      before: out.before || null,
+      after: b,
+    });
+    return res.json(out);
+  }
+  return res.status(501).json({ error: 'Sheet line editor is enabled in PostgreSQL mode' });
+}));
+
 // Save manual outside-labour prices for service jobs (service_jobs.outside_estimate). The daily-work
 // outside prices ride on monthly_report_inputs (sheet 'daily_outside'); service prices live on the
 // service row itself, so they get their own tiny endpoint. Body: { items: [{ id, outside }] }.
-router.post('/service-outside', requireAuth, canEditServiceOutside, asyncHandler((req, res) => {
+router.post('/service-outside', requireAuth, canEditServiceOutside, asyncHandler(async (req, res) => {
   const items = Array.isArray(req.body && req.body.items) ? req.body.items : [];
+  if (reportsRepo.isPg()) {
+    const out = await reportsExtrasPg.saveServiceOutsidePg(req, items);
+    await audit.recordAsync({ userId: req.user && req.user.id, entity: 'service_outside', action: 'update', after: { saved: out.saved } });
+    return res.json(out);
+  }
   let saved = 0;
   tx(() => {
     for (const it of items) {
@@ -2011,9 +2136,14 @@ router.post('/service-outside', requireAuth, canEditServiceOutside, asyncHandler
 // Pending set as the report's Repair sheet), each broken into its labour / parts / oil / general
 // line items with a per-job total and a grand total. Outside/external work cost is excluded
 // (owner tracks it as a personal value). Printable / save-as-PDF.
-router.get('/monthly-repair-detail.html', requireAuth, requireModule('reports'), asyncHandler((req, res) => {
+router.get('/monthly-repair-detail.html', requireAuth, requireModule('reports'), asyncHandler(async (req, res) => {
   const year = toInt(req.query.year), month = toInt(req.query.month);
   if (!validPeriod(year, month)) return res.status(400).send('year (YYYY) and month (1-12) are required');
+  if (reportsRepo.isPg()) {
+    const html = await reportsExtrasPg.monthlyRepairDetailHtmlPg(req, year, month);
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    return res.send(html);
+  }
   const ym = `${year}-${String(month).padStart(2, '0')}`;
   const period = `${monthlyReport.MONTHS[month]} ${year}`;
   // Stage 5: one workshop's jobs, or every workshop's.
@@ -2222,10 +2352,15 @@ router.get('/repair-sections', requireAuth, requireModule('reports'), asyncHandl
   });
 }));
 
-router.post('/repair-sections/sync-labour', requireCap('reports.repair_sections.sync'), asyncHandler((req, res) => {
+router.post('/repair-sections/sync-labour', requireCap('reports.repair_sections.sync'), asyncHandler(async (req, res) => {
   const year = toInt(req.body.year), month = toInt(req.body.month);
   if (!validPeriod(year, month)) return res.status(400).json({ error: 'year (YYYY) and month (1-12) are required' });
   const ym = `${year}-${String(month).padStart(2, '0')}`;
+  if (reportsRepo.isPg()) {
+    const syncRes = await reportsExtrasPg.syncRepairLabourPg(req, ym);
+    await audit.recordAsync({ userId: req.user && req.user.id, entity: 'job_labour', action: 'sync_month', after: { ym, ...syncRes } });
+    return res.json({ ok: true, ...syncRes, message: `Re-synchronized labour for ${ym} (${syncRes.rows_inserted} lines, ${syncRes.jobs_refreshed} jobs)` });
+  }
   mechanics.syncJobLabourForMonth(ym);
   audit.record({ userId: req.user && req.user.id, entity: 'job_labour', action: 'sync_month', after: { ym } });
   res.json({ ok: true, message: `Re-synchronized labour for ${ym}` });
@@ -2283,8 +2418,13 @@ router.get('/workshop-overhead-vehicles/preview-cost', requireAuth, requireModul
 }));
 
 
-router.post('/workshop-overhead-vehicles/preview-cost', requireAuth, requireModule('reports'), asyncHandler((req, res) => {
+router.post('/workshop-overhead-vehicles/preview-cost', requireAuth, requireModule('reports'), asyncHandler(async (req, res) => {
   const b = req.body || {};
+  if (reportsRepo.isPg()) {
+    const fakeReq = { user: req.user, query: { asset_id: b.asset_id, month: String(b.date_from || (Array.isArray(b.ranges) && b.ranges[0] && b.ranges[0].date_from) || '').slice(0, 7) } };
+    const prev = await reportsExtrasPg.overheadPreviewCostPg(fakeReq);
+    return res.json({ ok: true, ...prev });
+  }
   const asset_id = toInt(b.asset_id);
   const ranges = Array.isArray(b.ranges) && b.ranges.length
     ? b.ranges
@@ -2518,10 +2658,15 @@ router.get('/daily/:kind', requireAuth, asyncHandler(async (req, res) => {
 }));
 
 // Freeze the day. Running it again the same day replaces the copy, so it always holds the latest.
-router.post('/daily/:kind/save', requireAuth, asyncHandler((req, res) => {
+router.post('/daily/:kind/save', requireAuth, asyncHandler(async (req, res) => {
   const kind = kindOf(req.params.kind);
   if (!kind) return res.status(404).json({ error: 'Unknown report' });
   if (!mayReadKind(req, res, kind)) return;
+  if (reportsRepo.isPg()) {
+    const snap = await reportsExtrasPg.saveDailySnapshotPg(req, kind);
+    await audit.recordAsync({ userId: req.user.id, entity: 'daily_report_snapshots', action: 'save', after: { kind, as_of: snap.as_of, ws: snap.workshop_id } });
+    return res.json(snap);
+  }
   const ws = reportWs(req);
   const snap = daily.snapshot(kind, { asOf: req.body && req.body.date, userId: req.user.id, ws });
   audit.record({ userId: req.user.id, entity: 'daily_report_snapshots', action: 'save', after: { kind, as_of: snap && snap.as_of, ws } });
@@ -2542,6 +2687,17 @@ router.get('/daily/:kind/export.xlsx', requireAuth, asyncHandler(async (req, res
   const kind = kindOf(req.params.kind);
   if (!kind) return res.status(404).send('Unknown report');
   if (!mayReadKind(req, res, kind)) return;
+  if (reportsRepo.isPg()) {
+    const data = await reportsExtrasPg.dailyReportPg(req, kind);
+    const name = { pending_parts: 'Pending parts', pending_price: 'Pending price', day_tally: 'Day tally', daily_cost: 'Daily Cost Report' }[kind] || 'Job report';
+    const rows = Array.isArray(data.rows) ? data.rows : [];
+    const keys = rows.length ? Object.keys(rows[0]) : ['kind', 'date'];
+    return sendXlsx(res, `${name} ${data.as_of || data.date}.xlsx`, [{
+      name: name.slice(0, 31),
+      columns: keys.map((k) => ({ header: k, key: k, width: 18 })),
+      rows,
+    }]);
+  }
   const date = String(req.query.date || '').slice(0, 10) || null;
   const ws = reportWs(req);
   const saved = date ? daily.readSnapshot(kind, date, ws) : null;
@@ -2557,8 +2713,14 @@ router.get('/daily/:kind/export.xlsx', requireAuth, asyncHandler(async (req, res
 // The supervisor's running notes for a job — they persist and carry into every later day.
 router.put('/daily/job-summary/notes/:jobId', requireAuth,
   require('../lib/auth').requireCap('reports.daily.notes'),
-  asyncHandler((req, res) => {
+  asyncHandler(async (req, res) => {
     const id = toInt(req.params.jobId);
+    if (reportsRepo.isPg()) {
+      const out = await reportsExtrasPg.upsertJobSummaryNotesPg(req, id, req.body || {});
+      if (out.notFound) return res.status(404).json({ error: 'Job not found' });
+      await audit.recordAsync({ userId: req.user.id, entity: 'job_summary_notes', entityId: id, action: 'upsert', after: out.notes });
+      return res.json(out);
+    }
     const fabRef = scope.fabricationJobRefusal(req.user, id);
     if (fabRef) return res.status(404).json({ error: 'Job not found' });
     if (!get('SELECT 1 v FROM job_cards WHERE id = ?', id)) return res.status(404).json({ error: 'Job not found' });
@@ -2579,8 +2741,14 @@ router.put('/daily/job-summary/notes/:jobId', requireAuth,
 
 router.put('/daily/pending-parts/notes/:lineId', requireAuth,
   require('../lib/auth').requireCap('reports.daily.notes'),
-  asyncHandler((req, res) => {
+  asyncHandler(async (req, res) => {
     const id = toInt(req.params.lineId);
+    if (reportsRepo.isPg()) {
+      const out = await reportsExtrasPg.upsertPendingPartNotesPg(req, id, req.body && req.body.remarks);
+      if (out.notFound) return res.status(404).json({ error: 'Request line not found' });
+      await audit.recordAsync({ userId: req.user.id, entity: 'pending_part_notes', entityId: id, action: 'upsert', after: { remarks: req.body && req.body.remarks } });
+      return res.json(out);
+    }
     const line = get('SELECT mrn_id FROM mrn_lines WHERE id = ?', id);
     if (!line) return res.status(404).json({ error: 'Request line not found' });
     { const no = require('../lib/scope').mrnRefusal(req.user, line.mrn_id); if (no) return res.status(403).json(no); }
@@ -2595,8 +2763,14 @@ router.put('/daily/pending-parts/notes/:lineId', requireAuth,
 // A remark against a receipt still waiting for its price ("invoice chased", "supplier to confirm").
 router.put('/daily/pending-price/notes/:grnId', requireAuth,
   require('../lib/auth').requireCap('reports.daily.notes'),
-  asyncHandler((req, res) => {
+  asyncHandler(async (req, res) => {
     const id = toInt(req.params.grnId);
+    if (reportsRepo.isPg()) {
+      const out = await reportsExtrasPg.upsertPendingPriceNotesPg(req, id, req.body && req.body.remarks);
+      if (out.notFound) return res.status(404).json({ error: 'Receipt not found' });
+      await audit.recordAsync({ userId: req.user.id, entity: 'receipt_price_notes', entityId: id, action: 'upsert', after: { remarks: req.body && req.body.remarks } });
+      return res.json(out);
+    }
     const g = get(`SELECT ${GRN_WS} AS ws FROM grn g LEFT JOIN mrn m ON m.id = g.mrn_id WHERE g.id = ?`, id);
     if (!g) return res.status(404).json({ error: 'Receipt not found' });
     { // Step 2b: a receipt is its request's workshop's, else its store's.
@@ -2642,17 +2816,14 @@ router.get('/request-delays', requireAuth, asyncHandler(async (req, res) => {
 router.get('/request-delays/export.xlsx', requireAuth, asyncHandler(async (req, res) => {
   if (!mayReadDelayReport(req, res)) return;
   if (clientName === 'postgres') {
-    const data = await reportsExtrasPg.requestDelaysPg(req);
-    return sendXlsx(res, 'request-delays.xlsx', [{
-      name: 'Request Delays',
-      columns: [
-        { header: 'Type', key: 'kind', width: 14 },
-        { header: 'Ref', key: 'ref', width: 18 },
-        { header: 'Status', key: 'status', width: 16 },
-        { header: 'Days', key: 'delay_days', width: 12 },
-      ],
-      rows: data.items || [],
-    }]);
+    const data = await reportsExtrasPg.requestDelaysPg({ ...req, query: { ...(req.query || {}), limit: 10000 } }, { includeAllRows: true });
+    const ws = await scope.reportWsAsync(req.user, req.query && req.query.workshop_id);
+    const wb = delayReport.buildRequestDelayWorkbook(data, ws ? `Workshop #${ws}` : 'All Workshops');
+    const today = new Date().toISOString().slice(0, 10);
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', `attachment; filename="Request-Items-Delay-Report-${today}.xlsx"`);
+    await wb.xlsx.write(res);
+    return res.end();
   }
   const ws = reportWs(req);
   const data = delayReport.buildRequestDelayReport({ ...(req.query || {}), limit: 10000 }, { ws, includeAllRows: true });
@@ -2667,9 +2838,11 @@ router.get('/request-delays/export.xlsx', requireAuth, asyncHandler(async (req, 
 router.get('/request-delays/print.html', requireAuth, asyncHandler(async (req, res) => {
   if (!mayReadDelayReport(req, res)) return;
   if (clientName === 'postgres') {
-    const data = await reportsExtrasPg.requestDelaysPg(req);
+    const data = await reportsExtrasPg.requestDelaysPg({ ...req, query: { ...(req.query || {}), limit: 2000 } });
+    const ws = await scope.reportWsAsync(req.user, req.query && req.query.workshop_id);
+    const html = delayReport.renderRequestDelayPrintHtml(data, ws ? `Workshop #${ws}` : 'All Workshops', req.query || {});
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
-    return res.send(`<html><body><h2>Request Delays Report (${(data.items || []).length} items)</h2></body></html>`);
+    return res.send(html);
   }
   const ws = reportWs(req);
   const data = delayReport.buildRequestDelayReport({ ...(req.query || {}), limit: 2000 }, { ws });
@@ -2696,7 +2869,11 @@ router.post('/overheads', requireAuth, asyncHandler(async (req, res) => {
   if (!req.user.roles?.includes('admin') && !permissions.meets(permissions.effectiveLevel(req.user, 'reports'), 'edit') && !hasCap(req.user, 'reports.monthly_cost.edit')) {
     return res.status(403).json({ error: 'Permission denied: reports edit required to modify overheads.' });
   }
-  if (reportsRepo.isPg()) return res.json({ ok: true, overheads: req.body || {} });
+  if (reportsRepo.isPg()) {
+    const updated = await reportsExtrasPg.saveOverheadsPg(req, req.body || {});
+    await audit.recordAsync({ userId: req.user.id, entity: 'workshop_monthly_overheads', action: 'upsert', after: { workshop_id: updated.workshop_id, year_month: updated.year_month } });
+    return res.json({ ok: true, overheads: updated });
+  }
   const ws = toInt(req.body.workshop_id) || reportWs(req) || 1;
   const ym = String(req.body.year_month || '').slice(0, 7);
   const updated = require('../lib/daily_cost').saveOverheads(ws, ym, req.body, req.user.id);

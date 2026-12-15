@@ -33,9 +33,10 @@ async function createVendor(user, body = {}) {
   const core = coreDb();
   const name = String(body.name || '').trim();
   if (!name) { const e = new Error('Vendor name is required'); e.status = 400; throw e; }
+  const code = String(body.code || `VND-${Date.now().toString(36).toUpperCase()}`).trim().toUpperCase();
   const res = await core.run(
-    'INSERT INTO core.outsourcing_vendors (name, code, email, phone, address, active) VALUES (?, ?, ?, ?, ?, TRUE)',
-    [name, body.code || null, body.email || null, body.phone || null, body.address || null],
+    'INSERT INTO core.outsourcing_vendors (name, code, email, phone, address, notes, active) VALUES (?, ?, ?, ?, ?, ?, TRUE)',
+    [name, code, body.email || null, body.phone || null, body.address || null, body.notes || body.specialty || null],
     { returning: 'id' }
   );
   return safeGet(core, 'SELECT * FROM core.outsourcing_vendors WHERE id = ?', [Number(res.lastInsertRowid)]);
@@ -46,8 +47,8 @@ async function createVendorContact(vendorId, body = {}) {
   const name = String(body.name || '').trim();
   if (!name) { const e = new Error('Contact name is required'); e.status = 400; throw e; }
   const res = await core.run(
-    'INSERT INTO core.outsourcing_vendor_contacts (vendor_id, name, email, phone, role, is_default) VALUES (?, ?, ?, ?, ?, ?)',
-    [Number(vendorId), name, body.email || null, body.phone || null, body.role || null, Boolean(body.is_default)],
+    'INSERT INTO core.outsourcing_vendor_contacts (vendor_id, name, designation, email, phone, is_default, active) VALUES (?, ?, ?, ?, ?, ?, TRUE)',
+    [Number(vendorId), name, body.designation || body.role || null, String(body.email || '').trim(), body.phone || null, Boolean(body.is_default)],
     { returning: 'id' }
   );
   return safeGet(core, 'SELECT * FROM core.outsourcing_vendor_contacts WHERE id = ?', [Number(res.lastInsertRowid)]);
@@ -83,20 +84,46 @@ async function listRequests(query = {}) {
 
 async function createRequest(user, body = {}) {
   const core = coreDb();
-  const refNo = body.request_no || `OUT-${Date.now()}`;
+  const refNo = String(body.ref_no || body.request_no || `OUT-${Date.now()}`).trim();
+  const vendorId = Number(body.vendor_id) || null;
+  if (!vendorId) { const e = new Error('vendor_id is required'); e.status = 400; throw e; }
+  const repairJobId = Number(body.repair_job_id || body.job_id) || null;
+  const serviceRecordId = repairJobId ? null : (Number(body.service_record_id) || null);
+  if (!repairJobId && !serviceRecordId) {
+    const e = new Error('Either repair_job_id (job_id) or service_record_id is required');
+    e.status = 400;
+    throw e;
+  }
+  const reqType = serviceRecordId ? 'service' : 'repair';
+  const priority = ['normal', 'urgent', 'critical', 'low'].includes(String(body.priority || '').toLowerCase()) ? String(body.priority).toLowerCase() : 'normal';
   const res = await core.run(
-    `INSERT INTO core.outsourcing_requests (request_no, asset_id, vendor_id, job_id, workshop_id, description, estimated_cost, status, created_by)
-     VALUES (?, ?, ?, ?, ?, ?, ?, 'DRAFT', ?)`,
-    [refNo, body.asset_id ? Number(body.asset_id) : null, body.vendor_id ? Number(body.vendor_id) : null, body.job_id ? Number(body.job_id) : null, body.workshop_id ? Number(body.workshop_id) : (user.workshop_id || 1), body.description || '', num(body.estimated_cost), user.id],
+    `INSERT INTO core.outsourcing_requests
+       (ref_no, repair_job_id, service_record_id, vendor_id, vendor_contact_id, request_type, required_date, priority,
+        contact_name, contact_number, informed_by, status, created_by, workshop_id, asset_id, project_id)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', ?, ?, ?, ?)`,
+    [
+      refNo, repairJobId, serviceRecordId, vendorId,
+      body.vendor_contact_id ? Number(body.vendor_contact_id) : null,
+      reqType, body.required_date || null, priority,
+      body.contact_name || null, body.contact_number || null, body.informed_by || null,
+      user.id, body.workshop_id ? Number(body.workshop_id) : (user.workshop_id || 1),
+      body.asset_id ? Number(body.asset_id) : null,
+      body.project_id ? Number(body.project_id) : null,
+    ],
     { returning: 'id' }
   );
-  return getRequestById(Number(res.lastInsertRowid));
+  const newId = Number(res.lastInsertRowid);
+  await core.run(
+    'INSERT INTO core.outsourcing_events (request_id, event_type, user_id, details_json) VALUES (?, ?, ?, ?)',
+    [newId, 'created', user.id, JSON.stringify({ description: body.description || '', estimated_cost: num(body.estimated_cost) })]
+  ).catch((err) => { rethrowIfPgSqlError(err); });
+  return getRequestById(newId);
 }
 
 async function getRequestById(id) {
   const core = coreDb();
   const reqRow = await safeGet(core, `
-    SELECT r.*, a.code AS asset_code, a.registration, v.name AS vendor_name
+    SELECT r.*, r.ref_no AS request_no, a.code AS asset_code, a.registration, v.name AS vendor_name
       FROM core.outsourcing_requests r
       LEFT JOIN core.assets a ON a.id = r.asset_id
       LEFT JOIN core.outsourcing_vendors v ON v.id = r.vendor_id
@@ -105,7 +132,7 @@ async function getRequestById(id) {
   if (!reqRow) return null;
   const [events, emails] = await Promise.all([
     safeAll(core, 'SELECT * FROM core.outsourcing_events WHERE request_id = ? ORDER BY id DESC', [Number(id)]),
-    safeAll(core, 'SELECT * FROM core.outsourcing_emails WHERE request_id = ? ORDER BY id DESC', [Number(id)]),
+    safeAll(core, 'SELECT * FROM core.outsourcing_email_outbox WHERE request_id = ? ORDER BY id DESC', [Number(id)]),
   ]);
   return { ...reqRow, events, emails };
 }
@@ -116,7 +143,7 @@ async function updateRequest(id, body = {}) {
   if (!existing) return null;
   const sets = [];
   const params = [];
-  for (const field of ['description', 'estimated_cost', 'vendor_id', 'notes']) {
+  for (const field of ['vendor_id', 'vendor_contact_id', 'required_date', 'priority', 'contact_name', 'contact_number', 'informed_by', 'asset_id', 'project_id']) {
     if (body[field] !== undefined) { sets.push(`${field} = ?`); params.push(body[field]); }
   }
   if (sets.length) {
@@ -125,14 +152,37 @@ async function updateRequest(id, body = {}) {
   return getRequestById(id);
 }
 
+const STATUS_MAP = {
+  DRAFT: 'draft',
+  SUBMITTED: 'pending_approval',
+  PENDING_APPROVAL: 'pending_approval',
+  RETURNED: 'returned',
+  APPROVED: 'approved',
+  SENT: 'sent',
+  ACKNOWLEDGED: 'acknowledged',
+  IN_PROGRESS: 'in_progress',
+  COMPLETED: 'completed',
+  COST_POSTED: 'closed',
+  CLOSED: 'closed',
+  CANCELLED: 'cancelled',
+};
+
 async function transitionRequest(user, id, newStatus, note = null) {
   const core = coreDb();
   const existing = await getRequestById(id);
   if (!existing) return null;
-  await core.run('UPDATE core.outsourcing_requests SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?', [newStatus, Number(id)]);
+  const mapped = STATUS_MAP[String(newStatus || '').toUpperCase()] || String(newStatus || '').toLowerCase();
+  if (mapped === 'cancelled') {
+    await core.run(
+      'UPDATE core.outsourcing_requests SET status = ?, cancellation_reason = ?, cancelled_at = NOW(), updated_at = CURRENT_TIMESTAMP WHERE id = ?',
+      [mapped, note || 'Cancelled', Number(id)]
+    );
+  } else {
+    await core.run('UPDATE core.outsourcing_requests SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?', [mapped, Number(id)]);
+  }
   await core.run(
     'INSERT INTO core.outsourcing_events (request_id, event_type, user_id, details_json) VALUES (?, ?, ?, ?)',
-    [Number(id), newStatus, user.id, note ? JSON.stringify({ note }) : null]
+    [Number(id), mapped, user.id, note ? JSON.stringify({ note }) : null]
   ).catch((err) => { rethrowIfPgSqlError(err); });
   return getRequestById(id);
 }
@@ -152,20 +202,48 @@ async function cockpitOverview(user) {
   const core = coreDb();
   const ws = await workshopDb(user);
   const s = ws.schema;
-  const [stockCount, pendingMrns, openMtns, negCount] = await Promise.all([
+  const [stockCount, pendingMrns, openMtns, negCount, genAgg, oilAgg, filterAgg, batCount, lowItems] = await Promise.all([
     safeGet(core, 'SELECT COUNT(*)::int AS n FROM core.stock_items WHERE active IS TRUE', [], { n: 0 }),
     safeGet(ws, `SELECT COUNT(*)::int AS n FROM ${s}.mrn WHERE approval_status IN ('pending','submitted','approved')`, [], { n: 0 }),
     safeGet(ws, `SELECT COUNT(*)::int AS n FROM ${s}.mtn WHERE status IN ('pending','dispatched','in_transit')`, [], { n: 0 }),
     safeGet(core, 'SELECT COUNT(*)::int AS n FROM core.stock_items WHERE active IS TRUE AND COALESCE(on_hand_qty, 0) < 0', [], { n: 0 }),
+    safeGet(ws, `SELECT COUNT(*)::int AS cnt, COALESCE(SUM(COALESCE(balance,0) * COALESCE(unit_cost,0)), 0)::double precision AS val FROM ${s}.store_items`, [], { cnt: 0, val: 0 }),
+    safeGet(core, `SELECT COUNT(*)::int AS cnt, COALESCE(SUM(COALESCE(stock_qty,0) * COALESCE(unit_price,0)), 0)::double precision AS val FROM core.products WHERE active IS TRUE`, [], { cnt: 0, val: 0 }),
+    safeGet(ws, `SELECT COUNT(*)::int AS cnt, COALESCE(SUM(COALESCE(qty_in_stock,0) * COALESCE(unit_cost,0)), 0)::double precision AS val FROM ${s}.filter_stock`, [], { cnt: 0, val: 0 }),
+    safeGet(ws, `SELECT COUNT(*)::int AS n FROM ${s}.batteries WHERE state = 'in_store'`, [], { n: 0 }),
+    safeAll(ws, `SELECT id, name, category, unit, COALESCE(balance,0)::double precision AS current_stock, COALESCE(min_stock,0)::double precision AS reorder_level, COALESCE(unit_cost,0)::double precision AS unit_price FROM ${s}.store_items WHERE COALESCE(min_stock,0) > 0 AND COALESCE(balance,0) <= COALESCE(min_stock,0) ORDER BY balance ASC LIMIT 50`),
   ]);
+  const r2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+  const genVal = r2(genAgg.val);
+  const oilVal = r2(oilAgg.val);
+  const filVal = r2(filterAgg.val);
+  const totalVal = r2(genVal + oilVal + filVal);
+  const criticalCount = lowItems.filter((i) => num(i.current_stock) <= 0).length;
+  const totalEstCost = r2(lowItems.reduce((acc, i) => acc + Math.max(0, num(i.reorder_level) - num(i.current_stock)) * num(i.unit_price), 0));
   return {
+    total_valuation: totalVal,
+    valuation_breakdown: { general: genVal, oil: oilVal, filters: filVal },
+    sku_counts: {
+      general: num(genAgg.cnt),
+      oil: num(oilAgg.cnt),
+      filters: num(filterAgg.cnt),
+      in_store_batteries: num(batCount.n),
+      total: num(genAgg.cnt) + num(oilAgg.cnt) + num(filterAgg.cnt) + num(batCount.n),
+    },
+    reorder_alerts: lowItems.map((i) => ({ ...i, section: 'general', status: num(i.current_stock) <= 0 ? 'critical' : 'low' })),
+    reorder_summary: {
+      total_alerts: lowItems.length,
+      critical_count: criticalCount,
+      low_count: lowItems.length - criticalCount,
+      total_estimated_cost: totalEstCost,
+    },
     summary: {
       total_items: num(stockCount.n),
       pending_mrns: num(pendingMrns.n),
       open_mtns: num(openMtns.n),
       negative_stock_count: num(negCount.n),
     },
-    low_stock: [],
+    low_stock: lowItems,
     recent_moves: [],
     generated_at: new Date().toISOString(),
   };
@@ -177,23 +255,47 @@ async function cockpitSearch(user, query = {}) {
   const limit = Math.min(Math.max(parseInt(query.limit, 10) || 100, 1), 500);
   const where = q ? "WHERE active IS TRUE AND (LOWER(COALESCE(name,'')) LIKE ? OR LOWER(COALESCE(part_number,'')) LIKE ? OR LOWER(COALESCE(code,'')) LIKE ?)" : 'WHERE active IS TRUE';
   const params = q ? [`%${q.toLowerCase()}%`, `%${q.toLowerCase()}%`, `%${q.toLowerCase()}%`, limit] : [limit];
-  const rows = await safeAll(core, `
+  return safeAll(core, `
     SELECT id, code, part_number, name, section, unit, COALESCE(on_hand_qty, 0) AS on_hand_qty,
            COALESCE(min_stock, 0) AS min_stock, COALESCE(unit_price, 0) AS unit_price
       FROM core.stock_items ${where}
      ORDER BY name ASC LIMIT ?
   `, params);
-  return { items: rows, rows, count: rows.length };
 }
 
 async function cockpitNegativeStock() {
-  const rows = await safeAll(coreDb(), `
-    SELECT id, code, part_number, name, section, unit, COALESCE(on_hand_qty, 0) AS on_hand_qty
-      FROM core.stock_items
-     WHERE active IS TRUE AND COALESCE(on_hand_qty, 0) < 0
-     ORDER BY on_hand_qty ASC LIMIT 200
-  `);
-  return { items: rows, rows, count: rows.length };
+  const core = coreDb();
+  const [rows, policy, oilNeg] = await Promise.all([
+    safeAll(core, `
+      SELECT id, code, part_number, name, section, unit, COALESCE(on_hand_qty, 0) AS on_hand_qty
+        FROM core.stock_items
+       WHERE active IS TRUE AND COALESCE(on_hand_qty, 0) < 0
+       ORDER BY on_hand_qty ASC LIMIT 200
+    `),
+    getGuardPolicy(),
+    safeAll(core, `
+      SELECT id, code, name, unit, COALESCE(stock_qty, 0)::double precision AS stock_qty
+        FROM core.products
+       WHERE active IS TRUE AND COALESCE(stock_qty, 0) < 0
+       ORDER BY stock_qty ASC LIMIT 100
+    `),
+  ]);
+  return {
+    policy: { block_negative_issue: Boolean(policy.block_negative_issue), per_store: false },
+    general_items: rows,
+    oil_products: oilNeg,
+    shelf_items: [],
+    summary: {
+      general_count: rows.length,
+      oil_count: oilNeg.length,
+      oil_drift_count: 0,
+      shelf_count: 0,
+      total_ledger_negatives: rows.length + oilNeg.length,
+    },
+    items: rows,
+    rows,
+    count: rows.length,
+  };
 }
 
 async function getGuardPolicy() {

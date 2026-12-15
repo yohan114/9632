@@ -77,7 +77,7 @@ function analyticsOperations(repo, fuelScope, tankTransfers, { resolveVehicle, i
         FROM fleet_asset_assignments fa
         JOIN assets a ON a.id = fa.asset_id
        WHERE fa.project_id = ? AND (fa.end_date IS NULL OR fa.end_date >= ${repo.client === 'postgres' ? "CURRENT_DATE - INTERVAL '60 days'" : "date('now', '-60 days')"})
-       ORDER BY a.code ASC
+       ORDER BY code ASC
     `, selectedProjectId)).map((v) => {
       const id = resolveVehicleIdentity(v);
       return { ...v, ec_code: id.ec_code, registration: id.registration || v.registration, display: id.display };

@@ -147,10 +147,10 @@ function stockOperations(repo, prices) {
   
   async function recordDip({ tankId, dipLitres, recordedBy, note, dipType = 'PHYSICAL_DIP', dipDate = null }) {
     const tank = (await getTank(tankId));
-    if (!tank) throw new Error(`Bulk tank not found: ${tankId}`);
+    if (!tank) { const e = new Error(`Bulk tank not found: ${tankId}`); e.status = 404; throw e; }
   
     const physical = Number(dipLitres);
-    if (isNaN(physical) || physical < 0) throw new Error('Physical dip litres must be zero or positive');
+    if (isNaN(physical) || physical < 0) { const e = new Error('Physical dip litres must be zero or positive'); e.status = 400; throw e; }
   
     const computed = Number(tank.current_litres) || 0;
     const variance = Math.round((physical - computed) * 1000) / 1000;

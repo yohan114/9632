@@ -635,6 +635,7 @@ function applyCoreMigrations(coreDb) {
     ['unique_part_numbers', (db) => require('./migrations/unique_part_numbers').apply(db)],
     ['092_permission_remediations', (db) => require('../migrate/092_permission_remediations').runMigration(db)],
     ['093_workshop_overhead_vehicles', (db) => require('../migrate/093_workshop_overhead_vehicles').runMigration(db)],
+    ['094_fix_hex27_hex39_consumption_bands', (db) => require('../migrate/094_fix_hex27_hex39_consumption_bands').runMigration(db)],
   ];
   applyTrackedMigrations(coreDb, 'core.db', 'Core', migrations);
 }

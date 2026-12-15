@@ -28,8 +28,10 @@ const workshopDb = async (user) => wrapDb(await rawWorkshopDb(user));
 const scope = require('../../lib/scope');
 const workshops = require('../../lib/workshops');
 const jobstate = require('../../lib/jobstate');
+const mechanics = require('../../lib/mechanics');
 const { isAdmin } = require('../../lib/access_rules');
 const { hasCap } = require('../../lib/auth');
+const { loadLabourRateContextPg, computeEntryLabour, toIsoDate } = require('./dailyWorkLabourPostgres');
 
 function isPg() {
   return clientName === 'postgres';
@@ -284,15 +286,23 @@ async function listJobRequests(user, query = {}) {
   const where = clauses.length ? 'WHERE ' + clauses.join(' AND ') : '';
   const limit = Math.min(Math.max(Number(query.limit) || 300, 1), 1000);
   return db.all(`
-    SELECT r.*, a.code AS asset_code, a.registration AS asset_reg, a.ec_code AS asset_ec,
+    SELECT r.id, r.jr_no, r.req_date, r.asset_id, r.project_id, r.type, r.severity, r.priority,
+           r.description, r.required_date, r.approval_status, r.requested_by, r.requested_by_user,
+           r.driver_name, r.contact_no, r.meter_reading,
+           r.certified_by, r.certified_at, r.approved_by, r.approved_at, r.job_id, r.created_at,
+           r.workshop_id, r.certified_seal, r.service_type, r.service_id, r.fabrication_kind,
+           r.issue_store_location_id, r.work_target, r.category, r.drawing_ref, r.drawing_path,
+           r.drawing_filename, r.cost_centre, r.quantity_or_size, r.deliver_to,
+           a.code AS asset_code, a.registration AS asset_reg, a.ec_code AS asset_ec,
            p.name AS project_name, j.job_no AS job_no,
-           (SELECT code FROM workshops w WHERE w.id = r.workshop_id) AS workshop_code,
+           w.code AS workshop_code,
            s.job_no AS service_job_no, s.service_date
       FROM job_requests r
       LEFT JOIN assets a ON a.id = r.asset_id
       LEFT JOIN projects p ON p.id = r.project_id
       LEFT JOIN job_cards j ON j.id = r.job_id
       LEFT JOIN service_jobs s ON s.id = r.service_id
+      LEFT JOIN core.workshops w ON w.id = r.workshop_id
       ${where}
      ORDER BY r.id DESC
      LIMIT ${limit}
@@ -392,7 +402,7 @@ async function transitionJobRequest(user, id, stage, note = '') {
   const jr = await db.get('SELECT * FROM job_requests WHERE id = ?', jrId);
   if (!jr) return null;
   const now = new Date().toISOString();
-  const signerName = (user && (user.full_name || user.username)) || 'user';
+  const signerName = (user && (user.full_name || user.fullName || user.username)) || 'user';
   if (stage === 'certify') {
     await db.run(
       "UPDATE job_requests SET approval_status = 'certified', certified_by = ?, certified_at = ? WHERE id = ?",
@@ -400,23 +410,21 @@ async function transitionJobRequest(user, id, stage, note = '') {
     );
   } else if (stage === 'approve') {
     await db.run(
-      "UPDATE job_requests SET approval_status = 'approved', approved_by = ?, approved_at = ? WHERE id = ?",
-      signerName, now, jrId
+      "UPDATE job_requests SET approval_status = 'approved', approved_by = ?, approved_at = NOW() WHERE id = ?",
+      signerName, jrId
     );
   } else if (stage === 'reject') {
     await db.run(
-      "UPDATE job_requests SET approval_status = 'rejected', rejected_by = ?, rejected_at = ?, rejection_reason = ? WHERE id = ?",
-      signerName, now, note || '', jrId
+      "UPDATE job_requests SET approval_status = 'rejected' WHERE id = ?",
+      jrId
     );
   }
-  try {
-    await db.run(
-      'INSERT INTO job_request_approvals (job_request_id, stage, approver_id, approver_name, decision, note, decided_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
-      jrId, stage, user ? user.id : null, signerName, stage, note || null, now
-    );
-  } catch (err) {
-    rethrowIfPgSqlError(err);
-  }
+  const roleName = stage === 'certify' ? 'transport_manager' : 'operational_manager';
+  const decision = stage === 'reject' ? 'rejected' : 'approved';
+  await db.run(
+    'INSERT INTO job_request_approvals (job_request_id, stage, role, approver_id, signed_name, decision, reason) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    jrId, stage === 'reject' ? 'approve' : stage, roleName, user ? user.id : null, signerName, decision, note || null
+  );
   return db.get('SELECT * FROM job_requests WHERE id = ?', jrId);
 }
 
@@ -473,19 +481,32 @@ async function getDailyWorkMonth(user, query = {}) {
      ORDER BY w.work_date DESC, a.code, w.id
   `, ...params);
 
-  const mechQ = String(query.mechanic || '').trim().toLowerCase();
-  const filtered = mechQ
-    ? rows.filter((e) => String(e.mechanic || '').toLowerCase().includes(mechQ))
-    : rows;
+  const rawWs = await rawWorkshopDb(user);
+  const rateCtx = await loadLabourRateContextPg(rawWs, rawWs.schema);
 
-  const entries = filtered.map((e) => ({
-    ...e,
-    hours: Number(e.hours || 0),
-    external_value: Number(e.external_value || 0),
-    labour_cost: Number(e.external_value || 0),
-  }));
+  const mechQ = String(query.mechanic || '').trim();
+  let filtered = rows;
+  if (mechQ) {
+    const targetNorm = mechanics.normalizeMechanic(rateCtx.resolveName(mechQ));
+    filtered = rows.filter((e) =>
+      mechanics.splitMechanics(e.mechanic).some((nm) => mechanics.normalizeMechanic(rateCtx.resolveName(nm)) === targetNorm)
+    );
+  }
+
+  const entries = filtered.map((e) => {
+    const lab = computeEntryLabour(rateCtx, e);
+    return {
+      ...e,
+      work_date: toIsoDate(e.work_date),
+      hours: Number(e.hours || 0),
+      external_value: Number(e.external_value || 0),
+      outside_labour: e.outside_labour == null ? null : Number(e.outside_labour),
+      ...lab,
+    };
+  });
   const total_hours = entries.reduce((s, e) => s + e.hours, 0);
-  const total_labour = entries.reduce((s, e) => s + e.labour_cost, 0);
+  const total_labour = entries.reduce((s, e) => s + Number(e.labour_cost || 0), 0);
+  const total_outside_labour = entries.reduce((s, e) => s + Number(e.outside_labour || 0), 0);
   const external_value = entries.reduce((s, e) => s + e.external_value, 0);
 
   return {
@@ -493,6 +514,7 @@ async function getDailyWorkMonth(user, query = {}) {
     count: entries.length,
     total_hours: Math.round(total_hours * 100) / 100,
     total_labour: Math.round(total_labour * 100) / 100,
+    total_outside_labour: Math.round(total_outside_labour * 100) / 100,
     external_value: Math.round(external_value * 100) / 100,
     entries,
   };
@@ -500,6 +522,7 @@ async function getDailyWorkMonth(user, query = {}) {
 
 async function getDailyWorkMonthlySummary(user, query = {}) {
   const db = await workshopDb(user);
+  const rawWs = await rawWorkshopDb(user);
   const own = await scope.filterAsync(user, 'j.workshop_id');
   const andOwn = own.sql ? ` AND ${own.sql}` : '';
   const monthRows = await db.all(`
@@ -516,55 +539,155 @@ async function getDailyWorkMonthlySummary(user, query = {}) {
     month = months.length ? months[0] : todayIso().slice(0, 7);
   }
 
-  const rows = await db.all(`
-    SELECT w.*, CAST(w.work_date AS TEXT) AS work_date, j.job_no, a.code AS asset_code
-      FROM job_daily_work w
-      JOIN job_cards j ON j.id = w.job_id
-      LEFT JOIN assets a ON a.id = j.asset_id
-     WHERE TO_CHAR(w.work_date, 'YYYY-MM') = ?${andOwn}
-     ORDER BY w.work_date, w.id
-  `, month, ...own.params);
+  const [rows, jlRows, rateCtx] = await Promise.all([
+    db.all(`
+      SELECT w.*, CAST(w.work_date AS TEXT) AS work_date, j.job_no, a.code AS asset_code
+        FROM job_daily_work w
+        JOIN job_cards j ON j.id = w.job_id
+        LEFT JOIN assets a ON a.id = j.asset_id
+       WHERE TO_CHAR(w.work_date, 'YYYY-MM') = ?${andOwn}
+       ORDER BY w.work_date, w.id
+    `, month, ...own.params),
+    db.all(`
+      SELECT jl.mechanic,
+             ROUND(COALESCE(SUM(jl.amount), 0)::numeric, 2)::double precision AS total_cost,
+             COUNT(*)::int AS entries
+        FROM job_labour jl
+        LEFT JOIN job_cards j ON j.id = jl.job_id
+       WHERE TO_CHAR(jl.work_date, 'YYYY-MM') = ?${andOwn}
+       GROUP BY jl.mechanic
+    `, month, ...own.params),
+    loadLabourRateContextPg(rawWs, rawWs.schema),
+  ]);
 
-  const byMech = new Map();
-  let totalHours = 0;
-  let totalExternal = 0;
-  const jobsSet = new Set();
-  for (const r of rows) {
-    const hrs = Number(r.hours || 0);
-    const ext = Number(r.external_value || 0);
-    totalHours += hrs;
-    totalExternal += ext;
-    if (r.job_id) jobsSet.add(r.job_id);
-    const name = String(r.mechanic || 'Unassigned').trim() || 'Unassigned';
-    if (!byMech.has(name)) {
-      byMech.set(name, { mechanic: name, hours: 0, entries: 0, labour_cost: 0, external_value: 0, jobs: new Set() });
-    }
-    const m = byMech.get(name);
-    m.hours += hrs;
-    m.entries += 1;
-    m.external_value += ext;
-    if (r.job_id) m.jobs.add(r.job_id);
+  const jlMap = new Map();
+  for (const r of jlRows) {
+    const canonical = rateCtx.resolveName(r.mechanic);
+    const existing = jlMap.get(canonical) || { total_cost: 0, entries: 0 };
+    jlMap.set(canonical, {
+      total_cost: existing.total_cost + (Number(r.total_cost) || 0),
+      entries: existing.entries + (Number(r.entries) || 0),
+    });
   }
 
-  const mechanicsList = Array.from(byMech.values())
-    .map((m) => ({
-      mechanic: m.mechanic,
-      hours: Math.round(m.hours * 100) / 100,
-      entries: m.entries,
-      jobs: m.jobs.size,
-      labour_cost: Math.round(m.labour_cost * 100) / 100,
-      external_value: Math.round(m.external_value * 100) / 100,
-    }))
-    .sort((a, b) => b.hours - a.hours);
+  const byMech = new Map();
+  let totalLineHours = 0;
+  let totalExternal = 0;
+  let totalOutsideLabour = 0;
+  const jobsSet = new Set();
+
+  const ensureMech = (canonical) => {
+    if (!byMech.has(canonical)) {
+      const rate = rateCtx.currentRate(canonical);
+      const jlData = jlMap.get(canonical) || { total_cost: 0, entries: 0 };
+      const st = rateCtx.mechStatusByName.get(canonical) || {};
+      byMech.set(canonical, {
+        mechanic: canonical,
+        total_hours: 0,
+        rate,
+        total_cost: jlData.total_cost,
+        computed_cost: 0,
+        outside_cost: 0,
+        entries: jlData.entries,
+        line_entries: 0,
+        jobs: new Set(),
+        status: st.status || 'active',
+        active: st.active !== undefined ? st.active : 1,
+        left_date: st.left_date || null,
+        left_reason: st.left_reason || null,
+      });
+    }
+    return byMech.get(canonical);
+  };
+
+  for (const r of rows) {
+    if (r.is_external) {
+      totalExternal += Number(r.external_value) || 0;
+      continue;
+    }
+    const hrs = Number(r.hours || 0);
+    const outVal = Number(r.outside_labour || 0);
+    totalLineHours += hrs;
+    totalOutsideLabour += outVal;
+    if (r.job_id) jobsSet.add(r.job_id);
+
+    const names = mechanics.splitMechanics(r.mechanic);
+    if (!names.length) continue;
+
+    const crewCosts = names.map((rawName) => {
+      const canonical = rateCtx.resolveName(rawName);
+      const effRate = rateCtx.rateOnDate(canonical, r.work_date, 250);
+      return { canonical, cost: hrs * effRate };
+    });
+    const lineInternal = crewCosts.reduce((s, c) => s + c.cost, 0);
+
+    for (const member of crewCosts) {
+      const m = ensureMech(member.canonical);
+      const share = lineInternal > 0 ? (member.cost / lineInternal) : (1 / crewCosts.length);
+      m.total_hours += hrs;
+      m.computed_cost += member.cost;
+      m.outside_cost += outVal * share;
+      m.line_entries += 1;
+      if (r.job_id) m.jobs.add(r.job_id);
+    }
+  }
+
+  for (const [canonical] of jlMap.entries()) {
+    ensureMech(canonical);
+  }
+
+  const laborSummary = Array.from(byMech.values())
+    .map((m) => {
+      const cost = m.total_cost > 0 ? m.total_cost : m.computed_cost;
+      const hrs = Math.round(m.total_hours * 100) / 100;
+      const costR = Math.round(cost * 100) / 100;
+      const outR = Math.round(m.outside_cost * 100) / 100;
+      return {
+        mechanic: m.mechanic,
+        total_hours: hrs,
+        hours: hrs,
+        rate: m.rate,
+        total_cost: costR,
+        labour_cost: costR,
+        outside_cost: outR,
+        entries: m.entries || m.line_entries,
+        jobs: m.jobs.size,
+        status: m.status,
+        active: m.active,
+        left_date: m.left_date,
+        left_reason: m.left_reason,
+      };
+    })
+    .sort((a, b) => (b.total_cost - a.total_cost) || (b.total_hours - a.total_hours));
+
+  const totalLabourCost = Math.round(laborSummary.reduce((s, m) => s + (m.total_cost || 0), 0) * 100) / 100;
+  const totalHoursR = Math.round(totalLineHours * 100) / 100;
+  const totalExternalR = Math.round(totalExternal * 100) / 100;
+  const totalOutsideR = Math.round(totalOutsideLabour * 100) / 100;
+  const monthNames = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+  const formatMonthLabel = (mStr) => {
+    const [yrStr, moStr] = String(mStr || '').split('-');
+    return `${monthNames[Math.max(0, (parseInt(moStr, 10) || 1) - 1)] || moStr} ${yrStr}`;
+  };
+  const availableMonths = months.map((mStr) => ({ month: mStr, label: formatMonthLabel(mStr) }));
 
   return {
     month,
+    month_label: formatMonthLabel(month),
+    available_months: availableMonths,
     months,
+    entries_count: rows.length,
     total_entries: rows.length,
     total_jobs: jobsSet.size,
-    total_hours: Math.round(totalHours * 100) / 100,
-    total_external: Math.round(totalExternal * 100) / 100,
-    mechanics: mechanicsList,
+    mechanics_count: laborSummary.length,
+    total_line_hours: totalHoursR,
+    total_hours: totalHoursR,
+    total_labour_cost: totalLabourCost,
+    total_outside_labour: totalOutsideR,
+    external_value_total: totalExternalR,
+    total_external: totalExternalR,
+    labor_summary: laborSummary,
+    mechanics: laborSummary,
   };
 }
 
@@ -583,12 +706,115 @@ async function getMechanicsKpi(user, query = {}) {
 }
 
 async function getMechanicsKpiDetail(user, query = {}) {
-  const monthData = await getDailyWorkMonth(user, query);
+  const db = await workshopDb(user);
+  const rawWs = await rawWorkshopDb(user);
+  const rateCtx = await loadLabourRateContextPg(rawWs, rawWs.schema);
+  const rawMech = String(query.mechanic || '').trim();
+  const targetCanon = rateCtx.resolveName(rawMech) || rawMech;
+
+  const qFrom = String(query.from || '').slice(0, 10);
+  const qTo = String(query.to || '').slice(0, 10);
+  const isCustomRange = /^\d{4}-\d{2}-\d{2}$/.test(qFrom) && /^\d{4}-\d{2}-\d{2}$/.test(qTo);
+  let month = String(query.month || '').slice(0, 7);
+  if (!isCustomRange && !/^\d{4}-\d{2}$/.test(month)) {
+    const latest = await db.get("SELECT TO_CHAR(work_date, 'YYYY-MM') AS m FROM job_daily_work WHERE work_date IS NOT NULL ORDER BY work_date DESC LIMIT 1");
+    month = (latest && latest.m) || todayIso().slice(0, 7);
+  }
+
+  const conds = [];
+  const params = [];
+  if (isCustomRange) {
+    conds.push('w.work_date >= ? AND w.work_date <= ?');
+    params.push(qFrom, qTo);
+  } else {
+    conds.push("TO_CHAR(w.work_date, 'YYYY-MM') = ?");
+    params.push(month);
+  }
+  if (query.workshop_id) {
+    conds.push('j.workshop_id = ?');
+    params.push(Number(query.workshop_id));
+  }
+  const own = await scope.filterAsync(user, 'j.workshop_id');
+  if (own.sql) { conds.push(own.sql); params.push(...own.params); }
+
+  const rows = await db.all(`
+    SELECT w.*, CAST(w.work_date AS TEXT) AS work_date_str,
+           j.job_no, j.asset_id AS job_asset_id, j.outside_estimate AS job_outside_estimate,
+           a.code AS asset_code, a.registration AS asset_reg, a.ec_code AS asset_ec,
+           s.service_type, s.job_no AS service_job_no
+      FROM job_daily_work w
+      JOIN job_cards j ON j.id = w.job_id
+      LEFT JOIN service_jobs s ON s.id = w.service_id
+      LEFT JOIN assets a ON a.id = COALESCE(w.asset_id, s.asset_id, j.asset_id)
+     WHERE ${conds.join(' AND ')}
+     ORDER BY w.work_date DESC, w.id DESC
+  `, ...params);
+
+  const r2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+  const lines = [];
+  let totalHours = 0;
+  for (const w of rows) {
+    if (w.is_external) continue;
+    const names = mechanics.splitMechanics(w.mechanic);
+    const canonNames = names.length
+      ? names.map((n) => rateCtx.resolveName(n) || n)
+      : (w.mechanic ? [rateCtx.resolveName(w.mechanic) || w.mechanic] : []);
+    if (!canonNames.includes(targetCanon)) continue;
+
+    const hrs = Number(w.hours) || 0;
+    const outsideVal = Number(w.outside_labour) || 0;
+    const crewCosts = canonNames.map((canon) => {
+      const effRate = rateCtx.rateOnDate(canon, w.work_date_str, 250);
+      return { canon, effRate, cost: hrs * effRate };
+    });
+    const lineInternalCost = crewCosts.reduce((s, c) => s + c.cost, 0);
+    const me = crewCosts.find((c) => c.canon === targetCanon) || { effRate: rateCtx.currentRate(targetCanon) || 250, cost: 0 };
+    const share = lineInternalCost > 0 ? (me.cost / lineInternalCost) : (1 / (crewCosts.length || 1));
+    const attrOutside = outsideVal * share;
+    totalHours += hrs;
+
+    lines.push({
+      id: Number(w.id),
+      work_date: toIsoDate(w.work_date_str),
+      job_id: Number(w.job_id),
+      job_no: w.job_no,
+      asset_id: w.job_asset_id ? Number(w.job_asset_id) : null,
+      asset_code: w.asset_code,
+      asset_reg: w.asset_reg,
+      asset_ec: w.asset_ec,
+      vehicle: [w.asset_reg, w.asset_ec, w.asset_code].filter(Boolean).join(' · ') || 'General Workshop',
+      description: w.description || '',
+      crew: canonNames.join(', '),
+      crew_size: canonNames.length,
+      is_crew: canonNames.length > 1,
+      travel: Boolean(Number(w.travel)),
+      hours: r2(hrs),
+      hourly_rate: r2(me.effRate),
+      mechanic_rate: r2(me.effRate),
+      internal_cost: r2(me.cost),
+      mechanic_internal_cost: r2(me.cost),
+      line_outside_cost: r2(outsideVal),
+      outside_labour: r2(outsideVal),
+      attributed_outside_cost: r2(attrOutside),
+      mechanic_outside_share: r2(attrOutside),
+      net_saving: r2(attrOutside - me.cost),
+      work_type: w.work_type || 'repair',
+      service_id: w.service_id ? Number(w.service_id) : null,
+      service_job_no: w.service_job_no || null,
+      service_type: w.service_type || null,
+    });
+  }
+
+  const curRate = rateCtx.currentRate(targetCanon);
   return {
-    month: monthData.month,
-    mechanic: query.mechanic || '',
-    entries: monthData.entries,
-    total_hours: monthData.total_hours,
+    month: isCustomRange ? null : month,
+    mechanic: targetCanon,
+    hourly_rate: curRate,
+    current_rate: curRate,
+    total_hours: r2(totalHours),
+    lines_count: lines.length,
+    lines,
+    entries: lines,
   };
 }
 
@@ -724,7 +950,7 @@ async function mechanicHistory(user, mechanicId) {
     SELECT mw.id, mw.mechanic_id, mw.workshop_id, CAST(mw.from_date AS TEXT) AS from_date,
            mw.set_by, mw.set_at, mw.note, w.code AS workshop_code, w.name AS workshop_name
       FROM mechanic_workshops mw
-      LEFT JOIN workshops w ON w.id = mw.workshop_id
+      LEFT JOIN core.workshops w ON w.id = mw.workshop_id
      WHERE mw.mechanic_id = ?
      ORDER BY mw.from_date DESC, mw.id DESC
   `, Number(mechanicId));
@@ -734,7 +960,8 @@ async function mechanicHistory(user, mechanicId) {
 // 6. FLEET FINANCE (vehicle profitability)
 // ===========================================================================
 async function computeVehicleProfitabilityPg(user, rawQuery = {}) {
-  const db = await workshopDb(user);
+  const fcc = require('./fleetCostCorePostgres');
+  const core = coreDb();
   const now = new Date();
   const y = Number(rawQuery.year) || now.getFullYear();
   const m = Number(rawQuery.month) || (now.getMonth() + 1);
@@ -742,72 +969,32 @@ async function computeVehicleProfitabilityPg(user, rawQuery = {}) {
   const periodStart = `${periodKey}-01`;
   const lastDay = new Date(y, m, 0).getDate();
   const periodEnd = `${periodKey}-${String(lastDay).padStart(2, '0')}`;
-  const projectId = rawQuery.projectId || rawQuery.project_id ? Number(rawQuery.projectId || rawQuery.project_id) : null;
-
-  const assetWhere = [];
-  const assetParams = [];
-  if (projectId) {
-    assetWhere.push('a.current_project_id = ?');
-    assetParams.push(projectId);
+  const rawPid = rawQuery.projectId ?? rawQuery.project_id ?? rawQuery.site_id;
+  let filterPid = (rawPid !== undefined && rawPid !== null && String(rawPid).trim() !== '') ? Number(rawPid) : null;
+  if (!filterPid && user && !user.isAllSitesMode && user.activeProjectId) {
+    filterPid = Number(user.activeProjectId);
   }
-  if (rawQuery.assetCode) {
-    const like = `%${String(rawQuery.assetCode).trim()}%`;
-    assetWhere.push('(a.code ILIKE ? OR a.registration ILIKE ? OR a.ec_code ILIKE ?)');
-    assetParams.push(like, like, like);
-  }
+  if (filterPid != null && (!Number.isInteger(filterPid) || filterPid <= 0)) filterPid = null;
+  const searchTerm = String(rawQuery.assetCode || '').trim().toLowerCase();
 
-  const assets = await db.all(`
-    SELECT a.id, a.code, a.registration, a.ec_code, a.type, a.category, a.ownership,
-           a.current_project_id, p.name AS project_name
-      FROM assets a
-      LEFT JOIN projects p ON p.id = a.current_project_id
-      ${assetWhere.length ? 'WHERE ' + assetWhere.join(' AND ') : ''}
-     ORDER BY a.code
-  `, ...assetParams);
+  const [data, sealRow] = await Promise.all([
+    fcc.loadPeriodFinancials(user, {
+      fromDate: periodStart,
+      toDate: periodEnd,
+      fromYm: periodKey,
+      toYm: periodKey,
+      projectId: filterPid,
+      includeDraftBills: true,
+    }),
+    core.get(
+      'SELECT COUNT(*)::int AS c, MAX(sealed_at) AS last_at FROM core.fleet_monthly_snapshots WHERE year = ? AND month = ? AND COALESCE(is_sealed, FALSE) = TRUE',
+      y, m
+    ).catch((err) => { rethrowIfPgSqlError(err); return null; }),
+  ]);
 
-  const bills = await db.all(`
-    SELECT asset_id,
-           COALESCE(SUM(billable_units), 0) AS billable_units,
-           COALESCE(SUM(rental_amount_cents), 0) AS rental_cents,
-           COALESCE(SUM(fuel_cost_cents), 0) AS fuel_recharge_cents
-      FROM fleet_bills
-     WHERE status != 'VOID'
-       AND period_key = ?
-     GROUP BY asset_id
-  `, periodKey).catch((err) => { rethrowIfPgSqlError(err); return []; });
-  const billByAsset = new Map(bills.map((b) => [Number(b.asset_id), b]));
-
-  const fuels = await db.all(`
-    SELECT asset_id,
-           COALESCE(SUM(litres), 0) AS litres,
-           COALESCE(SUM(
-             CASE
-               WHEN COALESCE(total_cost_cents, 0) > 0 THEN total_cost_cents
-               WHEN COALESCE(cost_cents, 0) > 0 THEN cost_cents
-               ELSE ROUND(COALESCE(litres, 0) * COALESCE(unit_price, 0) * 100)
-             END
-           ), 0) AS cost_cents
-      FROM fuel_issues
-     WHERE COALESCE(is_voided, FALSE) = FALSE
-       AND asset_id IS NOT NULL
-       AND CAST(issue_date AS TEXT) >= ? AND CAST(issue_date AS TEXT) <= ?
-     GROUP BY asset_id
-  `, periodStart, periodEnd + ' 23:59:59').catch((err) => { rethrowIfPgSqlError(err); return []; });
-  const fuelByAsset = new Map(fuels.map((f) => [Number(f.asset_id), f]));
-
-  const jobs = await db.all(`
-    SELECT asset_id,
-           ROUND(COALESCE(SUM(labour_cost), 0) * 100) AS labour_cents,
-           ROUND(COALESCE(SUM(material_cost + general_cost), 0) * 100) AS parts_cents,
-           ROUND(COALESCE(SUM(oil_cost), 0) * 100) AS oil_cents,
-           ROUND(COALESCE(SUM(external_cost), 0) * 100) AS external_cents
-      FROM job_cards
-     WHERE asset_id IS NOT NULL
-       AND COALESCE(status, '') != 'REJECTED'
-       AND LEFT(CAST(requested_at AS TEXT), 7) = ?
-     GROUP BY asset_id
-  `, periodKey).catch((err) => { rethrowIfPgSqlError(err); return []; });
-  const jobByAsset = new Map(jobs.map((j) => [Number(j.asset_id), j]));
+  const projById = new Map(data.projects.map((p) => [Number(p.id), p]));
+  const selectedProject = filterPid != null ? (projById.get(filterPid) || null) : null;
+  const toCents = (rs) => Math.round((Number(rs) || 0) * 100);
 
   const summary = {
     totalGrossRevenueCents: 0,
@@ -822,45 +1009,64 @@ async function computeVehicleProfitabilityPg(user, rawQuery = {}) {
     totalDieselLitres: 0,
   };
 
-  const report = assets.map((a) => {
+  const report = [];
+  for (const a of data.assets) {
     const aid = Number(a.id);
-    const b = billByAsset.get(aid) || {};
-    const f = fuelByAsset.get(aid) || {};
-    const j = jobByAsset.get(aid) || {};
-
-    const rentalRevenueCents = Math.round(Number(b.rental_cents || 0));
-    const fuelRechargeRevenueCents = Math.round(Number(b.fuel_recharge_cents || 0));
+    if (filterPid != null && Number(a.current_project_id || 0) !== filterPid && !data.txAssetIds.has(aid)) continue;
+    if (searchTerm) {
+      const hay = `${a.code || ''} ${a.ec_code || ''} ${a.registration || ''}`.toLowerCase();
+      if (!hay.includes(searchTerm)) continue;
+    }
+    const acc = data.byAsset.get(aid) || data.emptyAcc();
+    const rentalRevenueCents = toCents(acc.rental_rev_rs + acc.direct_rev_rs);
+    const fuelRechargeRevenueCents = toCents(acc.fuel_recharge_rs);
     const grossRevenueCents = rentalRevenueCents + fuelRechargeRevenueCents;
-    const fuelLitres = Math.round(Number(f.litres || 0) * 100) / 100;
-    const fuelCostCents = Math.round(Number(f.cost_cents || 0));
-    const maintenanceLabourCents = Math.round(Number(j.labour_cents || 0));
-    const maintenancePartsCents = Math.round(Number(j.parts_cents || 0));
-    const maintenanceOilCents = Math.round(Number(j.oil_cents || 0));
-    const ccomOutsourceCents = Math.round(Number(j.external_cents || 0));
-    const hydraulicHoseCostCents = 0;
-    const tyreBatteryCostCents = 0;
-    const driverOtherCostCents = 0;
-    const maintenanceTotalCents = maintenanceLabourCents + maintenancePartsCents + maintenanceOilCents + ccomOutsourceCents + hydraulicHoseCostCents + tyreBatteryCostCents;
-    const totalDirectCostCents = fuelCostCents + maintenanceTotalCents + driverOtherCostCents;
+    const fuelLitres = Math.round(Number(acc.fuel_litres || 0) * 100) / 100;
+    const fuelCostCents = toCents(acc.fuel_cost_rs);
+    const effectiveParts = acc.parts_rs > 0 ? acc.parts_rs : acc.issues_rs;
+    const maintenanceLabourCents = toCents(acc.labour_rs);
+    const maintenancePartsCents = toCents(effectiveParts);
+    const maintenanceOilCents = toCents(acc.oil_rs);
+    const serviceCostCents = toCents(acc.service_rs);
+    const tyreBatteryCostCents = toCents(acc.tb_rs);
+    const ccomOutsourceCents = toCents(acc.external_rs + acc.ccom_rs);
+    const hydraulicHoseCostCents = toCents(acc.hyd_verified_rs);
+    const driverOtherCostCents = toCents(acc.driver_rs);
+    const totalMaintenanceCents = maintenanceLabourCents + maintenancePartsCents + maintenanceOilCents + serviceCostCents + tyreBatteryCostCents + ccomOutsourceCents + hydraulicHoseCostCents;
+    const totalDirectCostCents = fuelCostCents + totalMaintenanceCents + driverOtherCostCents;
     const operatingContributionCents = grossRevenueCents - totalDirectCostCents;
-    const marginPct = grossRevenueCents > 0 ? Math.round((operatingContributionCents / grossRevenueCents) * 10000) / 100 : 0;
+    const marginPct = grossRevenueCents > 0 ? ((operatingContributionCents / grossRevenueCents) * 100).toFixed(1) : 'N/A';
 
     summary.totalGrossRevenueCents += grossRevenueCents;
     summary.totalFuelCostCents += fuelCostCents;
-    summary.totalMaintenanceCents += maintenanceTotalCents;
+    summary.totalMaintenanceCents += totalMaintenanceCents;
+    summary.totalServiceCostCents += serviceCostCents;
+    summary.totalTyreBatteryCents += tyreBatteryCostCents;
     summary.totalCcomOutsourceCents += ccomOutsourceCents;
+    summary.totalHydraulicHoseCents += hydraulicHoseCostCents;
+    summary.totalDriverOtherCents += driverOtherCostCents;
     summary.totalOperatingContributionCents += operatingContributionCents;
     summary.totalDieselLitres = Math.round((summary.totalDieselLitres + fuelLitres) * 100) / 100;
 
-    return {
+    const isCurrentAtFilterSite = filterPid == null ? true : Number(a.current_project_id || 0) === filterPid;
+    const siteAssignmentStatus = filterPid == null ? 'ALL' : (isCurrentAtFilterSite ? 'CURRENT' : 'TRANSFERRED_OUT');
+
+    report.push({
       assetId: aid,
-      assetCode: a.code || a.ec_code || '',
+      assetCode: a.ec_code || a.code || a.registration || `AST-${aid}`,
       registration: a.registration || '',
       assetType: a.type || a.category || '',
       ownership: a.ownership || 'OWNED',
-      projectId: a.current_project_id || null,
-      projectName: a.project_name || '',
-      billableUnits: Number(b.billable_units || 0),
+      projectId: filterPid != null ? filterPid : (a.current_project_id ? Number(a.current_project_id) : (a.home_project_id ? Number(a.home_project_id) : null)),
+      projectName: filterPid != null
+        ? (selectedProject ? selectedProject.name : `Project #${filterPid}`)
+        : (a.current_project_name || a.home_project_name || 'Central Workshop'),
+      currentProjectId: a.current_project_id ? Number(a.current_project_id) : null,
+      currentProjectName: a.current_project_name || a.home_project_name || 'Unassigned',
+      siteAssignmentStatus,
+      isTransferredOut: siteAssignmentStatus === 'TRANSFERRED_OUT',
+      periodKey,
+      billableUnits: Number(acc.billable_units || 0),
       rentalRevenueCents,
       fuelRechargeRevenueCents,
       grossRevenueCents,
@@ -869,25 +1075,30 @@ async function computeVehicleProfitabilityPg(user, rawQuery = {}) {
       maintenanceLabourCents,
       maintenancePartsCents,
       maintenanceOilCents,
+      serviceCostCents,
       tyreBatteryCostCents,
       ccomOutsourceCents,
       hydraulicHoseCostCents,
       driverOtherCostCents,
+      totalMaintenanceCents,
       totalDirectCostCents,
       operatingContributionCents,
       marginPct,
-    };
-  });
+    });
+  }
 
   return {
     year: y,
     month: m,
     periodKey,
-    projectId,
-    projectName: null,
+    projectId: filterPid,
+    projectName: selectedProject ? selectedProject.name : null,
     filterInvalid: false,
     totalAssets: report.length,
-    sealedCount: 0,
+    currentAssetsCount: report.filter((r) => !r.isTransferredOut).length,
+    transferredOutAssetsCount: report.filter((r) => r.isTransferredOut).length,
+    sealedCount: sealRow ? Number(sealRow.c || 0) : 0,
+    lastSealedAt: sealRow ? (sealRow.last_at || null) : null,
     summary,
     report,
   };
