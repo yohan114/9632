@@ -4793,14 +4793,25 @@ routes.dailywork = async (c) => {
 
   const dayList = days.map((d) => d.date);
   const go = (dt) => {
-    history.replaceState(null, '', '#/dailywork?date=' + dt);
-    qs('#ddate').value = dt;
-    if (dayList.includes(dt)) qs('#ddays').value = dt;
-    const m = dt.slice(0, 7);
+    const d10 = String(dt || '').slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(d10)) return;
+    history.replaceState(null, '', '#/dailywork?date=' + d10);
+    qs('#ddate').value = d10;
+    if (dayList.includes(d10)) qs('#ddays').value = d10;
+    else {
+      api('/daily-work/days').then((freshDays) => {
+        if (Array.isArray(freshDays) && qs('#ddays')) {
+          dayList.length = 0;
+          freshDays.forEach((d) => dayList.push(d.date));
+          qs('#ddays').innerHTML = freshDays.map((d) => `<option value="${d.date}" ${d.date === qs('#ddate').value ? 'selected' : ''}>${d.date} · ${d.entries} entr${d.entries === 1 ? 'y' : 'ies'} · ${d.hours || 0}h</option>`).join('');
+        }
+      }).catch(() => {});
+    }
+    const m = d10.slice(0, 7);
     if (qs('#dwm-month') && qs('#dwm-month').value !== m && currentMonthlyData && currentMonthlyData.available_months.some((o) => o.month === m)) {
       loadMonthly(m);
     }
-    load(dt);
+    load(d10);
   };
 
   const load = async (dt) => {
@@ -4905,8 +4916,14 @@ routes.dailywork = async (c) => {
   qs('#dnext').onclick = () => { const newer = dayList.filter((x) => x > qs('#ddate').value); if (newer.length) go(newer[newer.length - 1]); };
   let deb; qs('#dq').oninput = () => { clearTimeout(deb); deb = setTimeout(() => load(qs('#ddate').value), 250); };
   let attCtl = null;
-  if (qs('#dadd')) qs('#dadd').onclick = () => addWorkDoneModal(qs('#ddate').value, (newDate) => { go(newDate); loadMonthly(newDate.slice(0, 7)); if (attCtl) attCtl.reload(); });
-  if (qs('#dquickgrid')) qs('#dquickgrid').onclick = () => quickTimesheetGridModal(qs('#ddate').value, (newDate) => { go(newDate); loadMonthly(newDate.slice(0, 7)); if (attCtl) attCtl.reload(); });
+  const onWorkAdded = (newDate) => {
+    const dt = String(newDate || (qs('#ddate') && qs('#ddate').value) || today()).slice(0, 10);
+    go(dt);
+    if (dt.length >= 7) loadMonthly(dt.slice(0, 7));
+    if (attCtl) attCtl.reload();
+  };
+  if (qs('#dadd')) qs('#dadd').onclick = () => addWorkDoneModal(qs('#ddate').value, onWorkAdded);
+  if (qs('#dquickgrid')) qs('#dquickgrid').onclick = () => quickTimesheetGridModal(qs('#ddate').value, onWorkAdded);
 
   // Attendance: after a save, booking or sign-off, the day view and the month follow.
   const attEl = qs('#att-card', c);
@@ -5393,28 +5410,40 @@ async function addWorkDoneModal(defaultDate, onDone) {
     });
     for (const n of ['hours', 'is_external']) qs(`input[name=${n}]`, body).addEventListener(n === 'hours' ? 'input' : 'change', hint);
     qs('#dwmech', body).onchange = (e) => { const v = e.target.value; if (v && !crew.includes(v)) { crew.push(v); paint(); } e.target.value = ''; };
-    qs('#s', body).onclick = async () => {
+    const submitBtn = qs('#s', body);
+    const submitWork = async (payload, buildMsg, fallbackJobNo = '') => {
+      submitBtn.disabled = true;
+      submitBtn.textContent = 'Saving…';
+      try {
+        const r = await api('/daily-work', { method: 'POST', body: payload });
+        const savedDate = String((r && (r.date || r.work_date)) || payload.work_date || curDate || today()).slice(0, 10);
+        toast(buildMsg(r, savedDate, fallbackJobNo));
+        close();
+        if (onDone) onDone(savedDate);
+      } catch (e) {
+        toast(e.message, 'err');
+        submitBtn.disabled = false;
+        submitBtn.textContent = 'Add';
+      }
+    };
+    submitBtn.onclick = async () => {
+      if (submitBtn.disabled) return;
       const f = formData(body);
       const kind = qs('input[name=dw_kind]:checked', body) ? qs('input[name=dw_kind]:checked', body).value : 'repair';
       if (kind === 'service') {
         const sid = qs('#dw_service_id', body).value;
         if (!sid) return toast('Please select the Service Job', 'err');
-        try {
-          const r = await api('/daily-work', { method: 'POST', body: { ...f, work_type: 'service', service_id: sid } });
-          toast('Logged to service job ' + (r.job_no || '#' + sid));
-          close();
-          onDone(r.date);
-        } catch (e) { toast(e.message, 'err'); }
-        return;
+        return submitWork(
+          { ...f, work_type: 'service', service_id: sid },
+          (r) => 'Logged to service job ' + (r.job_no || '#' + sid)
+        );
       }
       const t = getTarget();
       if (t.type === 'vehicle' && !t.job_id) return toast('Pick the machine/vehicle job card', 'err');
-      try {
-        const r = await api('/daily-work', { method: 'POST', body: { ...f, request_type: t.type, job_id: t.type === 'vehicle' ? t.job_id : undefined, asset: t.type === 'general' ? t.general_vehicle : undefined } });
-        toast('Logged to job ' + r.job_no + (r.auto_created ? ` — new card created & closed ${r.date}` : '') + (r.unresolved ? ' · vehicle not recognised, queued in Alias Queue' : ''));
-        close();
-        onDone(r.date);
-      } catch (e) { toast(e.message, 'err'); }
+      return submitWork(
+        { ...f, request_type: t.type, job_id: t.type === 'vehicle' ? t.job_id : undefined, asset: t.type === 'general' ? t.general_vehicle : undefined },
+        (r, savedDate) => 'Logged to job ' + (r.job_no || '#' + (r.job_id || '')) + (r.auto_created ? ` — new card created & closed ${savedDate}` : '') + (r.unresolved ? ' · vehicle not recognised, queued in Alias Queue' : '')
+      );
     };
   });
 }

@@ -2,6 +2,14 @@
 
 const { clientName } = require('../adapter');
 const { coreDb, workshopDb } = require('../runtime');
+const { rethrowIfPgSqlError } = require('./pgErrorGuard');
+const { resolveAsset } = require('./assetsRepo');
+const scope = require('../../lib/scope');
+const workshops = require('../../lib/workshops');
+const jobstate = require('../../lib/jobstate');
+const audit = require('../../lib/audit');
+const { isAdmin } = require('../../lib/access_rules');
+const { hasCap } = require('../../lib/auth');
 const {
   toIsoDate,
   loadLabourRateContextPg,
@@ -205,7 +213,7 @@ async function fieldBoard(user) {
         LEFT JOIN core.assets a ON a.id = j.asset_id
         LEFT JOIN core.projects p ON p.id = j.project_id
         LEFT JOIN core.workshops w ON w.id = j.workshop_id
-       WHERE j.field = TRUE AND j.status NOT IN ('CLOSED', 'REJECTED')
+       WHERE j.field = TRUE AND ${jobstate.notFinalSql('j')}
        ORDER BY CASE WHEN j.breakdown = TRUE AND j.working_at IS NULL THEN 0 ELSE 1 END,
                 j.reported_at DESC NULLS LAST, j.id DESC
     `),
@@ -1128,8 +1136,236 @@ async function stampFieldJob(user, id, step) {
   return db.get(`SELECT * FROM ${s}.job_cards WHERE id = ?`, [jid]);
 }
 
-async function createDailyWork(user, body = {}) {
-  const db = await workshopDb(user);
+const JOB_MATCH_SLACK_DAYS = 45;
+
+/** Variadic adapter bridge so shared async helpers (jobstate.checkAddAsync) work against operationsRepo db/tx. */
+function makeCheckAddRepo(db, schema) {
+  const qualify = (sql) => sql
+    .replace(/\bFROM\s+job_cards\b/gi, `FROM ${schema}.job_cards`)
+    .replace(/\bJOIN\s+workshops\b/gi, 'JOIN core.workshops')
+    .replace(/\bFROM\s+role_capabilities\b/gi, 'FROM core.role_capabilities')
+    .replace(/\bFROM\s+settings\b/gi, 'FROM core.settings')
+    .replace(/\bFROM\s+workshops\b/gi, 'FROM core.workshops');
+  const queryFn = (method) => (sql, ...params) => {
+    const q = qualify(sql);
+    if (/\bcore\.(settings|role_capabilities|workshops)\b/.test(q) && !q.includes(`${schema}.`)) {
+      return coreDb()[method](q, params);
+    }
+    return db[method](q, params);
+  };
+  return {
+    client: 'postgres',
+    get: queryFn('get'),
+    all: queryFn('all'),
+  };
+}
+
+/** Throw 423 Locked when attendance is enabled and any work date is signed off. */
+async function assertDailyWorkDaysOpenPg(db, dates, wsId = null) {
+  const cfg = await attendanceSettings();
+  if (!cfg.enabled) return;
+  const s = db.schema;
+  const cleanDates = [...new Set((dates || []).filter(Boolean).map((d) => String(d).slice(0, 10)).filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d)))];
+  if (!cleanDates.length) return;
+  const lockWs = wsId && (await scope.enabledAsync()) ? Number(wsId) : null;
+  for (const d of cleanDates) {
+    try {
+      const rows = lockWs
+        ? await db.all(
+            `SELECT signed_at, unlocked_at FROM ${s}.workday_signoffs WHERE work_date = ?::date AND workshop_id IN (0, ?)`,
+            [d, lockWs]
+          )
+        : await db.all(
+            `SELECT signed_at, unlocked_at FROM ${s}.workday_signoffs WHERE work_date = ?::date`,
+            [d]
+          );
+      if ((rows || []).some((r) => r.signed_at && !r.unlocked_at)) {
+        throw Object.assign(
+          new Error(`${d} is signed off, so its attendance and daily work are locked. Ask a manager to unlock the day.`),
+          { status: 423, data: { error: `${d} is signed off, so its attendance and daily work are locked. Ask a manager to unlock the day.`, locked_date: d } }
+        );
+      }
+    } catch (err) {
+      rethrowIfPgSqlError(err);
+      throw err;
+    }
+  }
+}
+
+/** Enforce attendance lock, fabrication access, workshop scope, and closed/partial-closed rules for a job card. */
+async function assertDailyWorkAllowedPg(db, jobId, user, dates = [], { allowAutoContainer = false } = {}) {
+  const s = db.schema;
+  const card = jobId
+    ? await db.get(
+        `SELECT id, job_no, status, asset_id, partial_closed_at, workshop_id, type, legacy_ref
+           FROM ${s}.job_cards WHERE id = ?`,
+        [Number(jobId)]
+      )
+    : null;
+  await assertDailyWorkDaysOpenPg(db, dates, card && card.workshop_id);
+  if (!card) return null;
+  if (card.type === 'fabrication' && !isAdmin(user) && !hasCap(user, 'fabrication.view', 'fabrication.issue_target')) {
+    throw Object.assign(new Error('Job not found'), { status: 404 });
+  }
+  if (!(await scope.mayReachAsync(user, card.workshop_id))) {
+    const w = card.workshop_id ? await workshops.byIdAsync(card.workshop_id) : null;
+    throw Object.assign(new Error(`This job card belongs to ${w ? w.name : 'another workshop'}.`), { status: 403 });
+  }
+  if (allowAutoContainer && card.legacy_ref === 'auto-container-labour') {
+    return card;
+  }
+  const g = await jobstate.checkAddAsync(makeCheckAddRepo(db, s), card, 'daily_work', { user, dates });
+  if (!g.ok) {
+    throw Object.assign(new Error((g.body && g.body.error) || 'Daily work cannot be modified on this job card'), { status: g.status || 403, data: g.body });
+  }
+  return card;
+}
+
+async function generalWorkshopJobPg(db, s, workshopId = null) {
+  const defId = await workshops.defaultIdAsync();
+  const ref = !workshopId || Number(workshopId) === Number(defId)
+    ? workshops.GENERAL_REF
+    : `${workshops.GENERAL_REF}:${Number(workshopId)}`;
+  const existing = await db.get(`SELECT id FROM ${s}.job_cards WHERE legacy_ref = ? ORDER BY id LIMIT 1`, [ref]);
+  if (existing) return Number(existing.id);
+  const w = ref === workshops.GENERAL_REF ? null : await workshops.byIdAsync(workshopId);
+  const created = await db.get(
+    `INSERT INTO ${s}.job_cards
+       (job_no, type, description, status, requested_by, requested_at, is_historical, synthesized_no, legacy_ref, workshop_id, updated_at)
+     VALUES (?, 'repair', 'General workshop daily work (not vehicle-specific)', 'REQUESTED', 'system', CURRENT_DATE, FALSE, 1, ?, ?, NOW())
+     RETURNING id`,
+    [w ? `GENERAL-WS-${w.code}` : 'GENERAL-WS', ref, w ? Number(w.id) : (defId || 1)]
+  );
+  return Number(created.id);
+}
+
+async function nextAutoJobNoPg(db, s, workDate) {
+  const [y, m] = workDate.split('-');
+  const prefix = `${Number(y)}/${Number(m)}/R/G`;
+  const rows = await db.all(`SELECT job_no FROM ${s}.job_cards WHERE job_no LIKE ?`, [`${prefix}%`]);
+  let max = 0;
+  for (const r of rows || []) {
+    const n = parseInt(String(r.job_no || '').slice(prefix.length), 10);
+    if (Number.isFinite(n) && n > max) max = n;
+  }
+  return prefix + (max + 1);
+}
+
+async function assetLabelPg(assetId, fallback) {
+  const a = assetId ? await coreDb().get('SELECT code, registration, ec_code FROM core.assets WHERE id = ?', [Number(assetId)]) : null;
+  if (!a) return fallback || (`asset ${assetId}`);
+  const reg = a.registration;
+  const code = a.ec_code || a.code;
+  if (reg && code && reg !== code) return `${reg} (${code})`;
+  return reg || code || fallback || (`asset ${assetId}`);
+}
+
+async function resolveProjectForAssetPg(assetId, workDate) {
+  if (!assetId) return { project_id: null, project_id_source: null };
+  const aid = Number(assetId);
+  const assign = await coreDb().get(
+    `SELECT project_id FROM core.fleet_asset_assignments
+      WHERE asset_id = ?
+        AND substr(CAST(start_date AS TEXT), 1, 10) <= ?
+        AND (end_date IS NULL OR substr(CAST(end_date AS TEXT), 1, 10) >= ?)
+      ORDER BY start_date DESC, id DESC LIMIT 1`,
+    [aid, workDate, workDate]
+  ).catch(() => null);
+  if (assign && assign.project_id) {
+    return { project_id: Number(assign.project_id), project_id_source: 'assignment_history' };
+  }
+  const asset = await coreDb().get('SELECT current_project_id, home_project_id FROM core.assets WHERE id = ?', [aid]);
+  const pid = asset ? (asset.current_project_id || asset.home_project_id || null) : null;
+  return { project_id: pid ? Number(pid) : null, project_id_source: pid ? 'asset_current' : null };
+}
+
+async function jobForEntryPg(db, s, assetId, workDate) {
+  const rows = await db.all(
+    `SELECT id, job_no, requested_at, completed_at, closed_at, partial_closed_at, status
+       FROM ${s}.job_cards WHERE asset_id = ?`,
+    [Number(assetId)]
+  );
+  const jobs = (rows || []).filter((j) => !(j.status === jobstate.PARTIAL && workDate > jobstate.partialDay(j)));
+  if (!jobs.length) return null;
+  const day = (v) => toIsoDate(v) || '';
+  const isOpen = (j) => jobstate.isOpen(j.status);
+  const today = todayIso();
+  const span = (j) => {
+    const start = day(j.requested_at);
+    const end = isOpen(j) ? today : (day(j.closed_at) || day(j.partial_closed_at) || day(j.completed_at) || start);
+    return [start, end < start ? start : end];
+  };
+  const gap = (j) => {
+    const [start, end] = span(j);
+    if (!start || !end) return Infinity;
+    if (workDate >= start && workDate <= end) return 0;
+    return Math.min(Math.abs(new Date(workDate) - new Date(start)), Math.abs(new Date(workDate) - new Date(end))) / 86400000;
+  };
+  const covering = jobs.filter((j) => gap(j) === 0);
+  if (covering.length) {
+    const open = covering.filter(isOpen);
+    return (open.length ? open : covering).sort((a, b) => day(b.requested_at).localeCompare(day(a.requested_at)))[0];
+  }
+  let best = null;
+  let bestGap = Infinity;
+  for (const j of jobs) {
+    const g = gap(j);
+    if (g < bestGap) { bestGap = g; best = j; }
+  }
+  return bestGap <= JOB_MATCH_SLACK_DAYS ? best : null;
+}
+
+async function autoVehicleJobPg(db, s, assetId, workDate, rawLabel, user = null) {
+  const aid = Number(assetId);
+  const open = await db.get(
+    `SELECT id, workshop_id, type FROM ${s}.job_cards
+      WHERE asset_id = ? AND ${jobstate.openSql()}
+        AND CAST(COALESCE(requested_at, created_at) AS DATE) <= (?::date + (? * INTERVAL '1 day'))
+        AND ?::date <= (CURRENT_DATE + (? * INTERVAL '1 day'))
+      ORDER BY CAST(COALESCE(requested_at, created_at) AS DATE) DESC, id DESC LIMIT 1`,
+    [aid, workDate, JOB_MATCH_SLACK_DAYS, workDate, JOB_MATCH_SLACK_DAYS]
+  );
+  if (open && (!user || (await scope.mayReachAsync(user, open.workshop_id)))) {
+    return { id: Number(open.id), created: false };
+  }
+  const ws = user ? await workshops.homeOfAsync(user) : await workshops.defaultIdAsync();
+  const wsKey = Number(ws || 0);
+  const ym = workDate.slice(0, 7);
+  const mine = await db.get(
+    `SELECT id FROM ${s}.job_cards
+      WHERE asset_id = ? AND legacy_ref = 'auto-container-labour'
+        AND substr(CAST(COALESCE(completed_at, requested_at) AS TEXT), 1, 7) = ?
+        AND COALESCE(workshop_id, 0) = ?
+      ORDER BY id DESC LIMIT 1`,
+    [aid, ym, wsKey]
+  );
+  if (mine) {
+    await db.run(
+      `UPDATE ${s}.job_cards
+          SET requested_at = LEAST(COALESCE(requested_at, ?::timestamptz), ?::timestamptz),
+              completed_at = GREATEST(COALESCE(completed_at, ?::timestamptz), ?::timestamptz),
+              closed_at    = GREATEST(COALESCE(closed_at, ?::timestamptz), ?::timestamptz),
+              updated_at   = NOW()
+        WHERE id = ?`,
+      [workDate, workDate, workDate, workDate, workDate, workDate, Number(mine.id)]
+    );
+    return { id: Number(mine.id), created: false };
+  }
+  const autoSite = await resolveProjectForAssetPg(aid, workDate);
+  const jobNo = await nextAutoJobNoPg(db, s, workDate);
+  const label = await assetLabelPg(aid, rawLabel);
+  const created = await db.get(
+    `INSERT INTO ${s}.job_cards
+       (job_no, asset_id, project_id, project_id_source, type, description, status, requested_by,
+        requested_at, started_at, completed_at, closed_at, synthesized_no, legacy_ref, workshop_id, updated_at)
+     VALUES (?, ?, ?, ?, 'repair', ?, 'CLOSED', 'system', ?::timestamptz, ?, ?::timestamptz, ?::timestamptz, 1, 'auto-container-labour', ?, NOW())
+     RETURNING id`,
+    [jobNo, aid, autoSite.project_id, autoSite.project_id_source, `Daily work for ${label} (auto container)`, workDate, workDate, workDate, workDate, ws || 1]
+  );
+  return { id: Number(created.id), created: true };
+}
+
+async function insertDailyWorkEntryPg(db, user, body = {}, { allowUnassignedGeneralFallback = false } = {}) {
   const s = db.schema;
   const workDate = String(body.work_date || '').slice(0, 10);
   if (!/^\d{4}-\d{2}-\d{2}$/.test(workDate)) {
@@ -1138,50 +1374,137 @@ async function createDailyWork(user, body = {}) {
   const isExternal = Boolean(body.is_external);
   const hours = isExternal ? 0 : Number(body.hours || 0);
   const mechanic = String(body.mechanic || '').trim() || null;
-  const description = String(body.description || '').trim() || null;
+  let description = String(body.description || '').trim() || null;
   if (!isExternal && !(hours > 0)) throw Object.assign(new Error('Enter the hours worked'), { status: 400 });
   if (!isExternal && !mechanic) throw Object.assign(new Error('Enter the mechanic(s) who did the work'), { status: 400 });
-  let jobId = body.job_id ? Number(body.job_id) : null;
-  let assetId = body.asset_id ? Number(body.asset_id) : null;
-  if (jobId) {
-    const job = await db.get(`SELECT id, asset_id FROM ${s}.job_cards WHERE id = ?`, [jobId]);
-    if (!job) throw Object.assign(new Error('Job card not found'), { status: 404 });
-    if (!assetId && job.asset_id) assetId = Number(job.asset_id);
-  } else if (assetId) {
-    const openJob = await db.get(
-      `SELECT id FROM ${s}.job_cards WHERE asset_id = ? AND status NOT IN ('CLOSED', 'REJECTED') ORDER BY id DESC LIMIT 1`,
-      [assetId]
-    );
-    if (openJob) jobId = Number(openJob.id);
-  }
-  if (!jobId) {
-    const genJob = await db.get(`SELECT id FROM ${s}.job_cards WHERE legacy_ref = 'general-workshop' ORDER BY id LIMIT 1`);
-    if (genJob) jobId = Number(genJob.id);
-    else {
-      const created = await db.get(
-        `INSERT INTO ${s}.job_cards (job_no, legacy_ref, type, description, status, workshop_id, requested_at, updated_at)
-         VALUES ('GENERAL-WS', 'general-workshop', 'repair', 'General Workshop Daily Work', 'IN_PROGRESS', 1, NOW(), NOW())
-         RETURNING id`
-      );
-      jobId = Number(created.id);
+
+  const homeWs = user ? await workshops.homeOfAsync(user) : await workshops.defaultIdAsync();
+  await assertDailyWorkDaysOpenPg(db, [workDate], homeWs);
+
+  const rawVeh = String(body.asset || '').trim();
+  const serviceId = body.service_id ? Number(body.service_id) : null;
+  let workType = (serviceId || body.work_type === 'service') ? 'service' : (body.work_type === 'fabrication' ? 'fabrication' : 'repair');
+  let jobId = null;
+  let unresolved = null;
+  let autoCreated = false;
+  let explicitAssetId = body.asset_id ? Number(body.asset_id) : null;
+
+  if (serviceId) {
+    const svc = await db.get(`SELECT id, asset_id, service_date, job_no FROM ${s}.service_jobs WHERE id = ?`, [serviceId]);
+    if (svc) {
+      const svcAsset = explicitAssetId || (svc.asset_id ? Number(svc.asset_id) : null);
+      if (svcAsset) {
+        explicitAssetId = svcAsset;
+        const jobRow = await jobForEntryPg(db, s, svcAsset, workDate);
+        if (jobRow) jobId = Number(jobRow.id);
+        else {
+          const auto = await autoVehicleJobPg(db, s, svcAsset, workDate, rawVeh || null, user);
+          jobId = auto.id;
+          autoCreated = auto.created;
+        }
+      } else {
+        jobId = await generalWorkshopJobPg(db, s, homeWs);
+      }
     }
   }
-  const extVal = body.external_value != null && body.external_value !== '' ? Number(body.external_value) : null;
+
+  if (!jobId && body.request_type === 'general') {
+    let aid = explicitAssetId;
+    if (!aid && rawVeh) {
+      const r = await resolveAsset(rawVeh, { source: 'daily_work' }, coreDb());
+      aid = r.assetId ? Number(r.assetId) : null;
+      if (!r.resolved) unresolved = { raw: rawVeh };
+    }
+    if (aid) {
+      explicitAssetId = aid;
+      const auto = await autoVehicleJobPg(db, s, aid, workDate, rawVeh || null, user);
+      jobId = auto.id;
+      autoCreated = auto.created;
+    } else {
+      jobId = await generalWorkshopJobPg(db, s, homeWs);
+      if (rawVeh) description = description ? `${rawVeh} — ${description}` : rawVeh;
+    }
+  } else if (!jobId && body.job_id) {
+    jobId = Number(body.job_id);
+  } else if (!jobId) {
+    let aid = explicitAssetId;
+    if (!aid && rawVeh) {
+      const r = await resolveAsset(rawVeh, { source: 'daily_work' }, coreDb());
+      aid = r.assetId ? Number(r.assetId) : null;
+      if (!r.resolved) unresolved = { raw: rawVeh };
+    }
+    if (aid) {
+      explicitAssetId = aid;
+      const jobRow = await jobForEntryPg(db, s, aid, workDate);
+      if (jobRow) jobId = Number(jobRow.id);
+      else {
+        const auto = await autoVehicleJobPg(db, s, aid, workDate, rawVeh || null, user);
+        jobId = auto.id;
+        autoCreated = auto.created;
+      }
+    } else if (allowUnassignedGeneralFallback) {
+      jobId = await generalWorkshopJobPg(db, s, homeWs);
+    } else {
+      throw Object.assign(new Error('Choose General, or pick the machine/vehicle job card.'), { status: 422 });
+    }
+  }
+
+  const job = await assertDailyWorkAllowedPg(db, jobId, user, [workDate], { allowAutoContainer: !body.job_id });
+  if (!job) throw Object.assign(new Error('Job not found'), { status: 404 });
+  if (job.type === 'fabrication') workType = 'fabrication';
+
+  const lineAsset = explicitAssetId || (job.asset_id ? Number(job.asset_id) : null);
+  const extVal = body.external_value != null && body.external_value !== '' ? Number(body.external_value) : 0;
   const outsideLab = body.outside_labour != null && body.outside_labour !== '' ? Math.max(0, Number(body.outside_labour)) : null;
-  const serviceId = body.service_id ? Number(body.service_id) : null;
-  const workType = body.work_type || (serviceId ? 'service' : 'repair');
+
   const row = await db.get(
     `INSERT INTO ${s}.job_daily_work
        (job_id, work_date, mechanic, description, hours, is_external, external_value, outside_labour, asset_id, travel, service_id, work_type)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-     RETURNING *, CAST(work_date AS TEXT) AS work_date`,
-    [jobId, workDate, mechanic, description, hours, isExternal, extVal, outsideLab, assetId, body.travel ? Number(body.travel) : 0, serviceId, workType]
+     VALUES (?, ?::date, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     RETURNING *, CAST(work_date AS TEXT) AS work_date_str`,
+    [
+      jobId, workDate, mechanic, description, hours, isExternal,
+      isExternal ? extVal : 0, outsideLab, lineAsset,
+      body.travel && !isExternal ? 1 : 0, serviceId, workType,
+    ]
   );
+
+  return {
+    id: Number(row.id),
+    job_id: Number(job.id),
+    job_no: job.job_no,
+    date: row.work_date_str || workDate,
+    work_date: row.work_date_str || workDate,
+    unresolved,
+    auto_created: autoCreated,
+    outside_labour: outsideLab,
+  };
+}
+
+async function createDailyWork(user, body = {}) {
+  const db = await workshopDb(user);
+  const s = db.schema;
+  const created = await db.withTransaction(async (tx) => insertDailyWorkEntryPg(tx, user, body, { allowUnassignedGeneralFallback: false }));
   if (!body._skipSync) {
-    await syncJobLabourForMonthPg(db, workDate.slice(0, 7));
-    if (jobId) await refreshJobCardsTotalsPg(db, [jobId], s);
+    await syncJobLabourForMonthPg(db, created.date.slice(0, 7));
+    if (created.job_id) await refreshJobCardsTotalsPg(db, [created.job_id], s);
   }
-  return row;
+  await audit.recordAsync({
+    userId: user ? user.id : null,
+    entity: 'job_daily_work',
+    entityId: created.id,
+    action: 'create',
+    after: { job_no: created.job_no, date: created.date, auto_created: created.auto_created, outside_labour: created.outside_labour },
+  });
+  return {
+    id: created.id,
+    job_id: created.job_id,
+    job_no: created.job_no,
+    date: created.date,
+    work_date: created.work_date,
+    unresolved: created.unresolved,
+    auto_created: created.auto_created,
+  };
 }
 
 async function updateDailyWork(user, id, body = {}) {
@@ -1190,20 +1513,58 @@ async function updateDailyWork(user, id, body = {}) {
   const wid = Number(id);
   const existing = await db.get(`SELECT *, CAST(work_date AS TEXT) AS work_date_str FROM ${s}.job_daily_work WHERE id = ?`, [wid]);
   if (!existing) return null;
+
+  let targetJobId = null;
+  if (body.job_id !== undefined) {
+    if (!isAdmin(user)) {
+      throw Object.assign(new Error('Only System Admin can change the assigned job card of a daily work entry'), { status: 403 });
+    }
+    targetJobId = Number(body.job_id) || null;
+    if (!targetJobId) throw Object.assign(new Error('Select a valid job card'), { status: 400 });
+    const targetCard = await db.get(`SELECT id FROM ${s}.job_cards WHERE id = ?`, [targetJobId]);
+    if (!targetCard) throw Object.assign(new Error('Target job card not found'), { status: 404 });
+  }
+
   const sets = [];
   const params = [];
-  if (body.job_id !== undefined) { sets.push('job_id = ?'); params.push(Number(body.job_id)); }
-  if (body.work_date !== undefined) { sets.push('work_date = ?'); params.push(String(body.work_date).slice(0, 10)); }
+  if (body.work_date !== undefined) {
+    const d = String(body.work_date).slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(d)) throw Object.assign(new Error('A valid work date (YYYY-MM-DD) is required'), { status: 400 });
+    if (d !== existing.work_date_str) { sets.push('work_date = ?::date'); params.push(d); }
+  }
   if (body.mechanic !== undefined) { sets.push('mechanic = ?'); params.push(String(body.mechanic || '').trim() || null); }
   if (body.description !== undefined) { sets.push('description = ?'); params.push(String(body.description || '').trim() || null); }
   if (body.hours !== undefined) { sets.push('hours = ?'); params.push(Number(body.hours || 0)); }
   if (body.is_external !== undefined) { sets.push('is_external = ?'); params.push(Boolean(body.is_external)); }
   if (body.external_value !== undefined) { sets.push('external_value = ?'); params.push(body.external_value === '' || body.external_value == null ? null : Number(body.external_value)); }
   if (body.outside_labour !== undefined) { sets.push('outside_labour = ?'); params.push(body.outside_labour === '' || body.outside_labour == null ? null : Math.max(0, Number(body.outside_labour))); }
-  if (body.asset_id !== undefined) { sets.push('asset_id = ?'); params.push(body.asset_id ? Number(body.asset_id) : null); }
+  if (body.asset_id !== undefined) {
+    if (body.asset_id === null || body.asset_id === '') {
+      sets.push('asset_id = ?'); params.push(null);
+    } else {
+      const aid = Number(body.asset_id) || null;
+      const assetRow = aid ? await coreDb().get('SELECT id FROM core.assets WHERE id = ?', [aid]) : null;
+      if (!assetRow) throw Object.assign(new Error('Unknown vehicle'), { status: 400 });
+      sets.push('asset_id = ?'); params.push(aid);
+    }
+  }
   if (body.service_id !== undefined) { sets.push('service_id = ?'); params.push(body.service_id ? Number(body.service_id) : null); }
   if (body.work_type !== undefined) { sets.push('work_type = ?'); params.push(body.work_type || 'repair'); }
   if (body.travel !== undefined) { sets.push('travel = ?'); params.push(body.travel ? 1 : 0); }
+
+  const jobChanged = targetJobId && targetJobId !== Number(existing.job_id);
+  if (!sets.length && !jobChanged) {
+    throw Object.assign(new Error('Nothing to update'), { status: 400 });
+  }
+
+  if (sets.length) {
+    const nextDate = body.work_date !== undefined ? String(body.work_date).slice(0, 10) : null;
+    await assertDailyWorkAllowedPg(db, jobChanged ? targetJobId : existing.job_id, user, [existing.work_date_str, nextDate]);
+  }
+  if (jobChanged) {
+    sets.push('job_id = ?');
+    params.push(targetJobId);
+  }
   if (sets.length) {
     await db.run(`UPDATE ${s}.job_daily_work SET ${sets.join(', ')} WHERE id = ?`, [...params, wid]);
   }
@@ -1214,6 +1575,14 @@ async function updateDailyWork(user, id, body = {}) {
     const affectedJobs = [existing.job_id, updated && updated.job_id].filter(Boolean);
     if (affectedJobs.length) await refreshJobCardsTotalsPg(db, affectedJobs, s);
   }
+  await audit.recordAsync({
+    userId: user ? user.id : null,
+    entity: 'job_daily_work',
+    entityId: wid,
+    action: 'edit',
+    before: { job_id: existing.job_id, hours: existing.hours, mechanic: existing.mechanic, description: existing.description, work_date: existing.work_date_str, outside_labour: existing.outside_labour },
+    after: body,
+  });
   const rateCtx = await loadLabourRateContextPg(db, s);
   return { ...updated, ...computeEntryLabour(rateCtx, updated) };
 }
@@ -1224,9 +1593,17 @@ async function deleteDailyWork(user, id) {
   const wid = Number(id);
   const existing = await db.get(`SELECT *, CAST(work_date AS TEXT) AS work_date_str FROM ${s}.job_daily_work WHERE id = ?`, [wid]);
   if (!existing) return null;
+  await assertDailyWorkAllowedPg(db, existing.job_id, user, [existing.work_date_str]);
   await db.run(`DELETE FROM ${s}.job_daily_work WHERE id = ?`, [wid]);
   if (existing.work_date_str) await syncJobLabourForMonthPg(db, existing.work_date_str.slice(0, 7));
   if (existing.job_id) await refreshJobCardsTotalsPg(db, [existing.job_id], s);
+  await audit.recordAsync({
+    userId: user ? user.id : null,
+    entity: 'job_daily_work',
+    entityId: wid,
+    action: 'delete',
+    before: { job_id: existing.job_id, work_date: existing.work_date_str, mechanic: existing.mechanic, description: existing.description, hours: existing.hours, outside_labour: existing.outside_labour },
+  });
   return { ok: true, deleted: wid };
 }
 
@@ -1234,12 +1611,21 @@ async function updateDailyWorkOutsideCost(user, id, outsideLabour) {
   const db = await workshopDb(user);
   const s = db.schema;
   const wid = Number(id);
-  const existing = await db.get(`SELECT * FROM ${s}.job_daily_work WHERE id = ?`, [wid]);
+  const existing = await db.get(`SELECT *, CAST(work_date AS TEXT) AS work_date_str FROM ${s}.job_daily_work WHERE id = ?`, [wid]);
   if (!existing) return null;
+  await assertDailyWorkAllowedPg(db, existing.job_id, user, [existing.work_date_str]);
   const val = (outsideLabour === null || outsideLabour === '' || outsideLabour === undefined) ? null : Number(outsideLabour);
   if (val !== null && val < 0) throw Object.assign(new Error('Outside cost cannot be negative'), { status: 400 });
   await db.run(`UPDATE ${s}.job_daily_work SET outside_labour = ? WHERE id = ?`, [val, wid]);
   if (existing.job_id) await refreshJobCardsTotalsPg(db, [existing.job_id], s);
+  await audit.recordAsync({
+    userId: user ? user.id : null,
+    entity: 'job_daily_work',
+    entityId: wid,
+    action: 'edit',
+    before: { outside_labour: existing.outside_labour },
+    after: { outside_labour: val },
+  });
   return { ok: true, id: wid, outside_labour: val };
 }
 
@@ -1249,18 +1635,34 @@ async function bulkLogDailyWork(user, body = {}) {
   const entries = Array.isArray(body.entries) ? body.entries : [];
   if (!entries.length) throw Object.assign(new Error('entries array required'), { status: 400 });
   const db = await workshopDb(user);
+  const homeWs = user ? await workshops.homeOfAsync(user) : await workshops.defaultIdAsync();
+  await assertDailyWorkDaysOpenPg(db, [date], homeWs);
+
   const created = [];
   const months = new Set();
   const jobIds = new Set();
-  for (const e of entries) {
-    const wd = e.work_date || date;
-    const row = await createDailyWork(user, { ...e, work_date: wd, _skipSync: true });
-    created.push(row.id);
-    if (wd) months.add(String(wd).slice(0, 7));
-    if (row.job_id) jobIds.add(Number(row.job_id));
-  }
+  await db.withTransaction(async (tx) => {
+    for (const e of entries) {
+      const mechanic = String((e && e.mechanic) || '').trim();
+      const hours = Number((e && e.hours) || 0);
+      const isExt = Boolean(e && e.is_external);
+      if (!mechanic) continue;
+      if (!(hours > 0) && !isExt) continue;
+      const wd = String((e && e.work_date) || date).slice(0, 10);
+      const row = await insertDailyWorkEntryPg(tx, user, { ...e, work_date: wd }, { allowUnassignedGeneralFallback: true });
+      created.push(row.id);
+      if (row.date) months.add(String(row.date).slice(0, 7));
+      if (row.job_id) jobIds.add(Number(row.job_id));
+    }
+  });
   for (const m of months) await syncJobLabourForMonthPg(db, m);
   if (jobIds.size) await refreshJobCardsTotalsPg(db, [...jobIds], db.schema);
+  await audit.recordAsync({
+    userId: user ? user.id : null,
+    entity: 'job_daily_work',
+    action: 'bulk_log',
+    after: { date, count: created.length, jobs: [...jobIds] },
+  });
   return { ok: true, date, entries_logged: created.length, created_count: created.length, created_ids: created, jobs_affected: jobIds.size };
 }
 
