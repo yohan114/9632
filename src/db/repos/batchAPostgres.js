@@ -1,8 +1,13 @@
 'use strict';
 
+const crypto = require('crypto');
 const { clientName } = require('../adapter');
 const { coreDb: rawCoreDb, workshopDb: rawWorkshopDb } = require('../runtime');
 const { rethrowIfPgSqlError } = require('./pgErrorGuard');
+const audit = require('../../lib/audit');
+const requestRules = require('../../lib/request_rules');
+const standIn = require('../../lib/stand_in');
+const { resolveAsset } = require('./assetsRepo');
 
 function wrapDb(raw, inTx = false) {
   const sp = raw.schema === 'core' ? 'core, public' : `${raw.schema}, core, public`;
@@ -253,8 +258,12 @@ async function createProjectSite(id, name) {
 // ===========================================================================
 // 2. JOB REQUESTS
 // ===========================================================================
-async function nextJrNo(user) {
-  const db = await workshopDb(user);
+const JR_TYPES = ['repair', 'service', 'fabrication'];
+const JR_FAB_KINDS = ['new', 'repair', 'service'];
+const JR_SEVERITIES = ['major', 'minor'];
+const JR_PRIORITIES = ['normal', 'urgent'];
+
+async function computeNextJrNo(db) {
   let max = 0;
   const rows = await db.all("SELECT jr_no FROM job_requests WHERE jr_no LIKE 'JR-%'");
   for (const r of rows) {
@@ -265,6 +274,90 @@ async function nextJrNo(user) {
     }
   }
   return 'JR-' + String(max + 1).padStart(4, '0');
+}
+
+async function nextJrNo(user) {
+  const db = await workshopDb(user);
+  return computeNextJrNo(db);
+}
+
+async function forNewWorkshopPg(user, asked) {
+  if (asked !== undefined && asked !== null && String(asked).trim() !== '') {
+    const w = await workshops.byIdAsync(Number(asked));
+    if (!w) throw Object.assign(new Error('No such workshop'), { status: 400 });
+    if (!w.active) throw Object.assign(new Error(`${w.name} is retired`), { status: 400 });
+    return Number(w.id);
+  }
+  return (await workshops.homeOfAsync(user)) || (await workshops.defaultIdAsync()) || 1;
+}
+
+async function signerPg(userId, actingFor = null) {
+  const u = userId ? await coreDb().get('SELECT full_name, username, signature FROM core.users WHERE id = ?', Number(userId)) : null;
+  return {
+    name: standIn.formatSignerName(u, actingFor),
+    sig: u ? u.signature : null,
+    baseName: u ? (u.full_name || u.username) : 'user',
+  };
+}
+
+async function resolveActingForPg(actor, capability, targetGranterId = null) {
+  if (!actor || !actor.id) return null;
+  const today = todayIso();
+  const delegations = await coreDb().all(`
+    SELECT d.*
+      FROM core.stand_in_delegations d
+      JOIN core.users su ON su.id = d.stand_in_id AND su.active = TRUE
+     WHERE d.stand_in_id = ? AND d.active = TRUE AND d.revoked_at IS NULL
+       AND d.start_date <= ? AND d.end_date >= ?
+  `, Number(actor.id), today, today);
+  if (!delegations.length) return null;
+  if (targetGranterId) {
+    const match = delegations.find((d) => Number(d.granter_id) === Number(targetGranterId));
+    if (!match) throw Object.assign(new Error('You do not have an active delegation from this person.'), { status: 403 });
+    return coreDb().get('SELECT id, username, full_name FROM core.users WHERE id = ?', Number(match.granter_id));
+  }
+  const caps = Array.isArray(actor.caps) ? actor.caps : [];
+  if (caps.includes(capability)) return null;
+  return null;
+}
+
+async function computeJrSealPg(db, id) {
+  const r = await db.get(
+    `SELECT description, type, severity, priority,
+            CAST(req_date AS TEXT) AS req_date,
+            CAST(required_date AS TEXT) AS required_date,
+            project_id, requested_by
+       FROM job_requests WHERE id = ?`,
+    Number(id)
+  );
+  if (!r) return null;
+  const normalized = {
+    description: r.description ?? null,
+    type: r.type ?? null,
+    severity: r.severity ?? null,
+    priority: r.priority ?? null,
+    req_date: r.req_date ? String(r.req_date).slice(0, 10) : null,
+    required_date: r.required_date ? String(r.required_date).slice(0, 10) : null,
+    project_id: r.project_id == null ? null : Number(r.project_id),
+    requested_by: r.requested_by ?? null,
+  };
+  return crypto.createHash('sha256').update(JSON.stringify({ r: normalized })).digest('hex');
+}
+
+async function getJoinedJobRequestPg(db, id) {
+  return db.get(`
+    SELECT r.*, CAST(r.req_date AS TEXT) AS req_date, CAST(r.required_date AS TEXT) AS required_date,
+           a.code AS asset_code, a.registration AS asset_reg, a.ec_code AS asset_ec,
+           p.name AS project_name, j.job_no AS job_no, j.status AS job_status,
+           sj.job_no AS service_job_no, CAST(sj.service_date AS TEXT) AS service_date,
+           (SELECT name FROM core.workshops w WHERE w.id = r.workshop_id) AS workshop_name
+      FROM job_requests r
+      LEFT JOIN core.assets a ON a.id = r.asset_id
+      LEFT JOIN core.projects p ON p.id = r.project_id
+      LEFT JOIN job_cards j ON j.id = r.job_id
+      LEFT JOIN service_jobs sj ON sj.id = r.service_id
+     WHERE r.id = ?
+  `, Number(id));
 }
 
 async function listJobRequests(user, query = {}) {
@@ -286,8 +379,8 @@ async function listJobRequests(user, query = {}) {
   const where = clauses.length ? 'WHERE ' + clauses.join(' AND ') : '';
   const limit = Math.min(Math.max(Number(query.limit) || 300, 1), 1000);
   return db.all(`
-    SELECT r.id, r.jr_no, r.req_date, r.asset_id, r.project_id, r.type, r.severity, r.priority,
-           r.description, r.required_date, r.approval_status, r.requested_by, r.requested_by_user,
+    SELECT r.id, r.jr_no, CAST(r.req_date AS TEXT) AS req_date, r.asset_id, r.project_id, r.type, r.severity, r.priority,
+           r.description, CAST(r.required_date AS TEXT) AS required_date, r.approval_status, r.requested_by, r.requested_by_user,
            r.driver_name, r.contact_no, r.meter_reading,
            r.certified_by, r.certified_at, r.approved_by, r.approved_at, r.job_id, r.created_at,
            r.workshop_id, r.certified_seal, r.service_type, r.service_id, r.fabrication_kind,
@@ -296,10 +389,10 @@ async function listJobRequests(user, query = {}) {
            a.code AS asset_code, a.registration AS asset_reg, a.ec_code AS asset_ec,
            p.name AS project_name, j.job_no AS job_no,
            w.code AS workshop_code,
-           s.job_no AS service_job_no, s.service_date
+           s.job_no AS service_job_no, CAST(s.service_date AS TEXT) AS service_date
       FROM job_requests r
-      LEFT JOIN assets a ON a.id = r.asset_id
-      LEFT JOIN projects p ON p.id = r.project_id
+      LEFT JOIN core.assets a ON a.id = r.asset_id
+      LEFT JOIN core.projects p ON p.id = r.project_id
       LEFT JOIN job_cards j ON j.id = r.job_id
       LEFT JOIN service_jobs s ON s.id = r.service_id
       LEFT JOIN core.workshops w ON w.id = r.workshop_id
@@ -312,23 +405,12 @@ async function listJobRequests(user, query = {}) {
 async function getJobRequest(user, id) {
   const db = await workshopDb(user);
   const jrId = Number(id);
-  const jr = await db.get(`
-    SELECT r.*, a.code AS asset_code, a.registration AS asset_reg, a.ec_code AS asset_ec,
-           p.name AS project_name, j.job_no AS job_no, j.status AS job_status,
-           s.job_no AS service_job_no, s.service_date,
-           (SELECT name FROM workshops w WHERE w.id = r.workshop_id) AS workshop_name
-      FROM job_requests r
-      LEFT JOIN assets a ON a.id = r.asset_id
-      LEFT JOIN projects p ON p.id = r.project_id
-      LEFT JOIN job_cards j ON j.id = r.job_id
-      LEFT JOIN service_jobs s ON s.id = r.service_id
-     WHERE r.id = ?
-  `, jrId);
-  if (!jr || (jr.type === 'fabrication' && !isAdmin(user) && !hasCap(user, 'fabrication.view', 'jobrequests.approve'))) {
+  const jr = await getJoinedJobRequestPg(db, jrId);
+  if (!jr || (jr.type === 'fabrication' && !isAdmin(user) && !hasCap(user, 'fabrication.view', 'jobrequests.certify', 'jobrequests.approve'))) {
     return null;
   }
   const approvals = await db.all(
-    'SELECT a.*, u.username FROM job_request_approvals a LEFT JOIN users u ON u.id = a.approver_id WHERE a.job_request_id = ? ORDER BY a.id',
+    'SELECT a.*, u.username FROM job_request_approvals a LEFT JOIN core.users u ON u.id = a.approver_id WHERE a.job_request_id = ? ORDER BY a.id',
     jrId
   );
   return { request: jr, approvals };
@@ -336,95 +418,419 @@ async function getJobRequest(user, id) {
 
 async function createJobRequest(user, body = {}) {
   const db = await workshopDb(user);
-  const jrNo = String(body.jr_no || '').trim() || await nextJrNo(user);
-  const type = ['repair', 'service', 'fabrication'].includes(body.type) ? body.type : 'repair';
-  const wsId = Number(body.workshop_id || (user && user.workshop_id) || 1);
-  const row = await db.get(`
-    INSERT INTO job_requests (
-      jr_no, req_date, asset_id, project_id, type, severity, priority, description,
-      required_date, approval_status, requested_by, requested_by_user, driver_name,
-      contact_no, meter_reading, workshop_id
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'requested', ?, ?, ?, ?, ?, ?)
-    RETURNING *
-  `,
-    jrNo,
-    body.req_date || todayIso(),
-    body.asset_id ? Number(body.asset_id) : null,
-    body.project_id ? Number(body.project_id) : null,
-    type,
-    body.severity || 'minor',
-    body.priority || 'normal',
-    String(body.description || '').trim(),
-    body.required_date || null,
-    (user && (user.full_name || user.username)) || 'user',
-    user ? user.id : null,
-    body.driver_name || null,
-    body.contact_no || null,
-    body.meter_reading || null,
-    wsId
-  );
-  return row;
+  const type = JR_TYPES.includes(body.type) ? body.type : 'repair';
+  if (type !== 'fabrication' && !hasCap(user, 'jobrequests.create') && !isAdmin(user)) {
+    throw Object.assign(new Error('Permission denied: jobrequests.create required.'), { status: 403 });
+  }
+  let fabricationKind = null;
+  let issueStoreLocationId = null;
+  let workTarget = 'vehicle';
+  let category = null;
+  let drawingRef = null;
+  let drawingPath = null;
+  let drawingFilename = null;
+  let costCentre = null;
+  let quantityOrSize = null;
+  let deliverTo = null;
+
+  if (type === 'fabrication') {
+    const fabSettingRow = await coreDb().get("SELECT value FROM core.settings WHERE key = 'fabrication.enabled'");
+    if (!fabSettingRow || fabSettingRow.value !== '1') {
+      throw Object.assign(new Error('Fabrication section is currently disabled.'), { status: 403 });
+    }
+    if (!hasCap(user, 'jobrequests.create_fabrication')) {
+      throw Object.assign(new Error('Permission denied: jobrequests.create_fabrication required.'), { status: 403 });
+    }
+    fabricationKind = String(body.fabrication_kind || 'new').toLowerCase().trim();
+    if (!JR_FAB_KINDS.includes(fabricationKind)) {
+      throw Object.assign(new Error('fabrication_kind must be one of: new, repair, service'), { status: 400 });
+    }
+    issueStoreLocationId = Number(body.issue_store_location_id) || 1;
+    workTarget = body.work_target === 'general' ? 'general' : 'vehicle';
+    if (workTarget === 'general') {
+      category = String(body.category || '').trim();
+      if (!category) throw Object.assign(new Error('General works requires a category.'), { status: 400 });
+      costCentre = String(body.cost_centre || '').trim();
+      if (!costCentre) throw Object.assign(new Error('General works requires a cost centre (project or department).'), { status: 400 });
+      drawingRef = String(body.drawing_ref || body.drawing_notes || '').trim();
+      if (!drawingRef && !body.drawing_path) {
+        throw Object.assign(new Error('General works requires a drawing reference or justification.'), { status: 400 });
+      }
+      drawingPath = body.drawing_path || null;
+      drawingFilename = body.drawing_filename || null;
+      quantityOrSize = body.quantity_or_size || null;
+      deliverTo = body.deliver_to || null;
+    }
+  }
+
+  const severity = JR_SEVERITIES.includes(body.severity) ? body.severity : null;
+  const priority = JR_PRIORITIES.includes(body.priority) ? body.priority : 'normal';
+
+  let assetId = body.asset_id ? (Number(body.asset_id) || null) : null;
+  let unresolved = null;
+  if (!assetId && body.asset && String(body.asset).trim()) {
+    const resolved = await resolveAsset(String(body.asset).trim(), { source: 'job_request' }, rawCoreDb());
+    assetId = resolved.assetId ? Number(resolved.assetId) : null;
+    if (!resolved.resolved) unresolved = { aliasId: resolved.aliasId, raw: body.asset };
+  }
+
+  const ru = user && user.id
+    ? await coreDb().get('SELECT full_name, username, signature FROM core.users WHERE id = ?', Number(user.id))
+    : null;
+  const reqBy = String(body.requested_by || '').trim() || (ru ? (ru.full_name || ru.username) : null);
+  const workshopId = await forNewWorkshopPg(user, body.workshop_id);
+  const serviceType = type === 'service' ? (String(body.service_type || '').trim() || null) : null;
+  const meterReading = String(body.meter_reading || '').trim() || null;
+  const driverName = String(body.driver_name || '').trim() || null;
+  const contactNo = String(body.contact_no || body.contact_number || '').trim() || null;
+  const projId = body.project_id ? (Number(body.project_id) || null) : null;
+
+  const created = await db.tx(async (tx) => {
+    if (isPg()) {
+      await tx.run("SELECT pg_advisory_xact_lock(hashtext('job_requests_jr_no'))");
+    }
+    const jrNo = String(body.jr_no || '').trim() || await computeNextJrNo(tx);
+    const clash = await tx.get('SELECT id FROM job_requests WHERE jr_no = ?', jrNo);
+    if (clash) {
+      throw Object.assign(new Error(`Job request number ${jrNo} already exists`), { status: 409 });
+    }
+    return tx.get(`
+      INSERT INTO job_requests (
+        jr_no, req_date, asset_id, project_id, type, severity, priority, description,
+        required_date, approval_status, requested_by, requested_by_user, requested_sig, workshop_id,
+        service_type, meter_reading, fabrication_kind, issue_store_location_id,
+        work_target, category, drawing_ref, drawing_path, drawing_filename, cost_centre, quantity_or_size, deliver_to,
+        driver_name, contact_no
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'requested', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      RETURNING *
+    `,
+      jrNo,
+      (body.req_date && String(body.req_date).trim().slice(0, 10)) || todayIso(),
+      assetId,
+      projId,
+      type,
+      severity,
+      priority,
+      String(body.description || '').trim(),
+      body.required_date ? String(body.required_date).trim().slice(0, 10) : null,
+      reqBy,
+      user ? Number(user.id) : null,
+      ru ? ru.signature : null,
+      workshopId,
+      serviceType,
+      meterReading,
+      fabricationKind,
+      issueStoreLocationId,
+      workTarget,
+      category,
+      drawingRef,
+      drawingPath,
+      drawingFilename,
+      costCentre,
+      quantityOrSize,
+      deliverTo,
+      driverName,
+      contactNo
+    );
+  });
+
+  await audit.recordAsync({
+    userId: user ? user.id : null,
+    entity: 'job_request',
+    entityId: Number(created.id),
+    action: 'create',
+    after: { jr_no: created.jr_no, asset_id: assetId },
+  });
+  const open_job = (assetId ? await jobstate.openJobForAsync(db, assetId) : null) || null;
+  return { request: created, unresolved, open_job };
 }
 
 async function updateJobRequest(user, id, body = {}) {
   const db = await workshopDb(user);
   const jrId = Number(id);
-  const existing = await db.get('SELECT * FROM job_requests WHERE id = ?', jrId);
-  if (!existing) return null;
+  const existing = await db.get('SELECT *, CAST(req_date AS TEXT) AS req_date, CAST(required_date AS TEXT) AS required_date FROM job_requests WHERE id = ?', jrId);
+  if (!existing || (existing.type === 'fabrication' && !isAdmin(user) && !hasCap(user, 'fabrication.view', 'jobrequests.certify', 'jobrequests.approve'))) {
+    return null;
+  }
+  if (existing.approval_status === 'approved') {
+    throw Object.assign(new Error('Already approved — a job request cannot be edited after approval'), { status: 409 });
+  }
+  if (existing.approval_status === 'rejected') {
+    throw Object.assign(new Error('This request was rejected — raise a new request instead'), { status: 409 });
+  }
+  if (existing.job_id || existing.service_id) {
+    throw Object.assign(new Error('A job card or service record is already linked to this request'), { status: 409 });
+  }
+
   const sets = [];
   const params = [];
-  const allowed = ['asset_id', 'project_id', 'type', 'severity', 'priority', 'description', 'required_date', 'driver_name', 'contact_no', 'meter_reading', 'workshop_id'];
-  for (const col of allowed) {
-    if (body[col] !== undefined) {
-      sets.push(`${col} = ?`);
-      params.push(body[col]);
+  const before = {};
+  const after = {};
+  const track = (col, nextVal) => {
+    const prevNorm = existing[col] == null ? null : existing[col];
+    const nextNorm = nextVal == null ? null : nextVal;
+    if (String(prevNorm ?? '') === String(nextNorm ?? '')) return;
+    sets.push(`${col} = ?`);
+    params.push(nextNorm);
+    before[col] = prevNorm;
+    after[col] = nextNorm;
+  };
+
+  if (body.jr_no !== undefined) {
+    const nextNo = String(body.jr_no || '').trim();
+    if (!nextNo) throw Object.assign(new Error('jr_no cannot be blank'), { status: 400 });
+    const clash = await db.get('SELECT id FROM job_requests WHERE jr_no = ? AND id <> ?', nextNo, jrId);
+    if (clash) throw Object.assign(new Error(`Job request number ${nextNo} already exists`), { status: 409 });
+    track('jr_no', nextNo);
+  }
+  if (body.req_date !== undefined) {
+    const rd = String(body.req_date || '').trim().slice(0, 10);
+    if (!rd) throw Object.assign(new Error('req_date cannot be blank'), { status: 400 });
+    track('req_date', rd);
+  }
+  if (body.required_date !== undefined) {
+    track('required_date', body.required_date ? String(body.required_date).trim().slice(0, 10) : null);
+  }
+  const nextType = body.type !== undefined ? (JR_TYPES.includes(body.type) ? body.type : null) : existing.type;
+  if (!nextType) throw Object.assign(new Error('type must be repair, service, or fabrication'), { status: 400 });
+  if (nextType === 'fabrication' && existing.type !== 'fabrication') {
+    const fabSettingRow = await coreDb().get("SELECT value FROM core.settings WHERE key = 'fabrication.enabled'");
+    if (!fabSettingRow || fabSettingRow.value !== '1') {
+      throw Object.assign(new Error('Fabrication section is currently disabled.'), { status: 403 });
+    }
+    if (!hasCap(user, 'jobrequests.create_fabrication')) {
+      throw Object.assign(new Error('Permission denied: jobrequests.create_fabrication required.'), { status: 403 });
     }
   }
-  if (sets.length) {
-    await db.run(`UPDATE job_requests SET ${sets.join(', ')} WHERE id = ?`, ...params, jrId);
+  if (body.type !== undefined) track('type', nextType);
+
+  let unresolved = null;
+  if (body.asset_id !== undefined || body.asset !== undefined) {
+    let nextAssetId = body.asset_id !== undefined && body.asset_id !== '' && body.asset_id !== null ? (Number(body.asset_id) || null) : null;
+    if (!nextAssetId && body.asset && String(body.asset).trim()) {
+      const resolved = await resolveAsset(String(body.asset).trim(), { source: 'job_request' }, rawCoreDb());
+      nextAssetId = resolved.assetId ? Number(resolved.assetId) : null;
+      if (!resolved.resolved) unresolved = { aliasId: resolved.aliasId, raw: body.asset };
+    }
+    track('asset_id', nextAssetId);
   }
-  return db.get('SELECT * FROM job_requests WHERE id = ?', jrId);
+  if (body.project_id !== undefined) {
+    track('project_id', body.project_id !== '' && body.project_id !== null ? (Number(body.project_id) || null) : null);
+  }
+  if (body.severity !== undefined) {
+    if (body.severity && !JR_SEVERITIES.includes(body.severity)) {
+      throw Object.assign(new Error('severity must be major or minor'), { status: 400 });
+    }
+    track('severity', body.severity || null);
+  }
+  if (body.priority !== undefined) {
+    if (!JR_PRIORITIES.includes(body.priority)) {
+      throw Object.assign(new Error('priority must be normal or urgent'), { status: 400 });
+    }
+    track('priority', body.priority);
+  }
+  if (body.description !== undefined) {
+    const desc = String(body.description || '').trim();
+    if (!desc) throw Object.assign(new Error('description is required'), { status: 400 });
+    track('description', desc);
+  }
+  if (body.requested_by !== undefined) track('requested_by', String(body.requested_by || '').trim() || null);
+  if (body.service_type !== undefined || (body.type !== undefined && nextType !== 'service')) {
+    const svc = nextType === 'service' ? (String((body.service_type !== undefined ? body.service_type : existing.service_type) || '').trim() || null) : null;
+    track('service_type', svc);
+  }
+  if (body.meter_reading !== undefined) track('meter_reading', String(body.meter_reading || '').trim() || null);
+  if (body.driver_name !== undefined) track('driver_name', String(body.driver_name || '').trim() || null);
+  if (body.contact_no !== undefined || body.contact_number !== undefined) {
+    const rawContact = body.contact_no !== undefined ? body.contact_no : body.contact_number;
+    track('contact_no', String(rawContact || '').trim() || null);
+  }
+  if (body.workshop_id !== undefined && body.workshop_id !== '' && body.workshop_id !== null) {
+    track('workshop_id', await forNewWorkshopPg(user, body.workshop_id));
+  }
+  if (nextType === 'fabrication') {
+    const nextFabKind = body.fabrication_kind !== undefined
+      ? String(body.fabrication_kind || 'new').toLowerCase().trim()
+      : (existing.fabrication_kind || 'new');
+    if (!JR_FAB_KINDS.includes(nextFabKind)) {
+      throw Object.assign(new Error('fabrication_kind must be one of: new, repair, service'), { status: 400 });
+    }
+    track('fabrication_kind', nextFabKind);
+    if (body.issue_store_location_id !== undefined) track('issue_store_location_id', Number(body.issue_store_location_id) || 1);
+    const nextTarget = body.work_target !== undefined
+      ? (body.work_target === 'general' ? 'general' : 'vehicle')
+      : (existing.work_target || 'vehicle');
+    track('work_target', nextTarget);
+    if (nextTarget === 'general') {
+      const cat = String((body.category !== undefined ? body.category : existing.category) || '').trim();
+      const cc = String((body.cost_centre !== undefined ? body.cost_centre : existing.cost_centre) || '').trim();
+      const dRef = String((body.drawing_ref !== undefined ? body.drawing_ref : (body.drawing_notes !== undefined ? body.drawing_notes : existing.drawing_ref)) || '').trim();
+      if (!cat) throw Object.assign(new Error('General works requires a category.'), { status: 400 });
+      if (!cc) throw Object.assign(new Error('General works requires a cost centre (project or department).'), { status: 400 });
+      if (!dRef && !existing.drawing_path && !body.drawing_path) {
+        throw Object.assign(new Error('General works requires a drawing reference or justification.'), { status: 400 });
+      }
+      track('category', cat);
+      track('cost_centre', cc);
+      track('drawing_ref', dRef || null);
+      if (body.quantity_or_size !== undefined) track('quantity_or_size', body.quantity_or_size || null);
+      if (body.deliver_to !== undefined) track('deliver_to', body.deliver_to || null);
+    }
+  }
+
+  let recertificationRequired = false;
+  const wasCertified = existing.approval_status === 'certified';
+  if (sets.length > 0) {
+    await db.tx(async (tx) => {
+      await tx.run(`UPDATE job_requests SET ${sets.join(', ')} WHERE id = ?`, ...params, jrId);
+      if (wasCertified) {
+        await tx.run(
+          "UPDATE job_requests SET approval_status = 'requested', certified_by = NULL, certified_at = NULL, certified_sig = NULL, certified_seal = NULL WHERE id = ?",
+          jrId
+        );
+        await tx.run(
+          "INSERT INTO job_request_approvals (job_request_id, stage, role, approver_id, signed_name, decision, reason) VALUES (?, 'certify', 'transport_manager', ?, ?, 'rejected', 'certification withdrawn — the request changed after signing')",
+          jrId, user ? Number(user.id) : null, existing.certified_by || null
+        );
+        recertificationRequired = true;
+      }
+    });
+    await audit.recordAsync({
+      userId: user ? user.id : null,
+      entity: 'job_request',
+      entityId: jrId,
+      action: 'update',
+      before,
+      after,
+      reason: recertificationRequired ? 'edited before approval — certification withdrawn' : 'edited before approval',
+    });
+  }
+  const updated = await getJoinedJobRequestPg(db, jrId);
+  const open_job = (updated && updated.asset_id ? await jobstate.openJobForAsync(db, updated.asset_id) : null) || null;
+  return { request: updated, unresolved, recertification_required: recertificationRequired, open_job };
 }
 
 async function deleteJobRequest(user, id) {
   const db = await workshopDb(user);
   const jrId = Number(id);
   const existing = await db.get('SELECT * FROM job_requests WHERE id = ?', jrId);
-  if (!existing) return null;
-  await db.run('DELETE FROM job_request_approvals WHERE job_request_id = ?', jrId);
-  await db.run('DELETE FROM job_requests WHERE id = ?', jrId);
+  if (!existing || (existing.type === 'fabrication' && !isAdmin(user) && !hasCap(user, 'fabrication.view', 'jobrequests.certify', 'jobrequests.approve'))) {
+    return null;
+  }
+  const canDeleteAny = isAdmin(user) || hasCap(user, 'jobrequests.delete');
+  const canWithdrawOwn = hasCap(user, 'jobrequests.edit') && Number(existing.requested_by_user) === Number(user && user.id) && existing.approval_status === 'requested';
+  if (!canDeleteAny && !canWithdrawOwn) {
+    throw Object.assign(new Error('Permission denied: jobrequests.delete is required (or edit permission on your own uncertified request).'), { status: 403 });
+  }
+  if (existing.approval_status === 'approved' || existing.job_id || existing.service_id) {
+    throw Object.assign(new Error('Approved or linked job request cannot be deleted'), { status: 409 });
+  }
+  await db.tx(async (tx) => {
+    await tx.run('DELETE FROM job_request_approvals WHERE job_request_id = ?', jrId);
+    await tx.run('DELETE FROM job_requests WHERE id = ?', jrId);
+  });
+  await audit.recordAsync({
+    userId: user ? user.id : null,
+    entity: 'job_request',
+    entityId: jrId,
+    action: 'delete',
+    before: { jr_no: existing.jr_no, approval_status: existing.approval_status, description: existing.description },
+  });
   return { ok: true, id: jrId };
 }
 
-async function transitionJobRequest(user, id, stage, note = '') {
+async function transitionJobRequest(user, id, stage, opts = null) {
+  const { reason = null, signature = null, stand_in_for = null } = typeof opts === 'string' ? { reason: opts } : (opts || {});
   const db = await workshopDb(user);
   const jrId = Number(id);
   const jr = await db.get('SELECT * FROM job_requests WHERE id = ?', jrId);
-  if (!jr) return null;
-  const now = new Date().toISOString();
-  const signerName = (user && (user.full_name || user.fullName || user.username)) || 'user';
+  if (!jr || (jr.type === 'fabrication' && !isAdmin(user) && !hasCap(user, 'fabrication.view', 'jobrequests.certify', ...(stage === 'certify' ? [] : ['jobrequests.approve'])))) {
+    return null;
+  }
   if (stage === 'certify') {
-    await db.run(
-      "UPDATE job_requests SET approval_status = 'certified', certified_by = ?, certified_at = ? WHERE id = ?",
-      signerName, now, jrId
-    );
+    if (jr.approval_status === 'approved') throw Object.assign(new Error('Already approved — cannot re-certify'), { status: 409 });
+    if (jr.approval_status === 'rejected') throw Object.assign(new Error('This request was rejected'), { status: 409 });
   } else if (stage === 'approve') {
-    await db.run(
-      "UPDATE job_requests SET approval_status = 'approved', approved_by = ?, approved_at = NOW() WHERE id = ?",
-      signerName, jrId
-    );
+    if (jr.approval_status === 'rejected') throw Object.assign(new Error('This request was rejected'), { status: 409 });
+    if (jr.approval_status === 'approved') throw Object.assign(new Error('Already approved'), { status: 409 });
+    if (jr.approval_status !== 'certified') {
+      throw Object.assign(new Error('Request must be certified (Transport Manager) before Operational Manager approval'), { status: 409 });
+    }
   } else if (stage === 'reject') {
-    await db.run(
-      "UPDATE job_requests SET approval_status = 'rejected' WHERE id = ?",
+    if (jr.approval_status === 'approved') throw Object.assign(new Error('Already approved — cannot reject'), { status: 409 });
+    if (!String(reason || '').trim()) throw Object.assign(new Error('A reason is required to reject'), { status: 400 });
+  }
+
+  const cap = stage === 'certify' ? 'jobrequests.certify' : (stage === 'approve' ? 'jobrequests.approve' : 'jobrequests.reject');
+  const actingFor = await resolveActingForPg(user, cap, stand_in_for);
+  if (stage === 'certify' || stage === 'approve') {
+    const refusal = requestRules.selfRefusal(user, 'jr', jr, stage, actingFor);
+    if (refusal) throw Object.assign(new Error(refusal.error), { status: 403, data: refusal });
+  }
+  if (stage === 'approve') {
+    const certRow = await db.get(
+      "SELECT approver_id FROM job_request_approvals WHERE job_request_id = ? AND stage = 'certify' AND decision = 'approved' ORDER BY id DESC LIMIT 1",
       jrId
     );
+    if (certRow && (Number(certRow.approver_id) === Number(user.id) || (actingFor && Number(certRow.approver_id) === Number(actingFor.id))) && !isAdmin(user)) {
+      throw Object.assign(new Error('Segregation of duties violation: approver cannot be the same person who certified the job request.'), { status: 403 });
+    }
+    const currentSeal = await computeJrSealPg(db, jrId);
+    if (jr.certified_seal && currentSeal && jr.certified_seal !== currentSeal) {
+      await db.tx(async (tx) => {
+        await tx.run("UPDATE job_requests SET approval_status = 'requested', certified_by = NULL, certified_at = NULL, certified_sig = NULL, certified_seal = NULL WHERE id = ?", jrId);
+        await tx.run(
+          "INSERT INTO job_request_approvals (job_request_id, stage, role, approver_id, signed_name, decision, reason) VALUES (?, 'certify', 'transport_manager', ?, ?, 'rejected', 'certification withdrawn — the request changed after signing')",
+          jrId, user.id, jr.certified_by || null
+        );
+      });
+      await audit.recordAsync({ userId: user.id, entity: 'job_request', entityId: jrId, action: 'update', reason: 'certification withdrawn — the request changed after signing' });
+      throw Object.assign(new Error(requestRules.CHANGED), { status: 409, data: { recertification_required: true } });
+    }
   }
-  const roleName = stage === 'certify' ? 'transport_manager' : 'operational_manager';
-  const decision = stage === 'reject' ? 'rejected' : 'approved';
-  await db.run(
-    'INSERT INTO job_request_approvals (job_request_id, stage, role, approver_id, signed_name, decision, reason) VALUES (?, ?, ?, ?, ?, ?, ?)',
-    jrId, stage === 'reject' ? 'approve' : stage, roleName, user ? user.id : null, signerName, decision, note || null
-  );
+
+  const s = await signerPg(user && user.id, actingFor);
+  const sig = signature || s.sig || null;
+  const nowIso = new Date().toISOString();
+
+  await db.tx(async (tx) => {
+    if (stage === 'certify') {
+      const sealVal = await computeJrSealPg(tx, jrId);
+      const certRole = actingFor ? 'stand_in' : 'transport_manager';
+      await tx.run(
+        "UPDATE job_requests SET approval_status = 'certified', certified_by = ?, certified_at = ?, certified_sig = ?, certified_seal = ? WHERE id = ?",
+        s.name, nowIso, sig, sealVal, jrId
+      );
+      await tx.run(
+        "INSERT INTO job_request_approvals (job_request_id, stage, role, approver_id, signed_name, signature, decision, reason) VALUES (?, 'certify', ?, ?, ?, ?, 'approved', ?)",
+        jrId, certRole, user.id, s.name, sig, reason || null
+      );
+    } else if (stage === 'approve') {
+      const appRole = actingFor ? 'stand_in' : 'operational_manager';
+      await tx.run(
+        "UPDATE job_requests SET approval_status = 'approved', approved_by = ?, approved_at = NOW(), approved_sig = ? WHERE id = ?",
+        s.name, sig, jrId
+      );
+      await tx.run(
+        "INSERT INTO job_request_approvals (job_request_id, stage, role, approver_id, signed_name, signature, decision, reason) VALUES (?, 'approve', ?, ?, ?, ?, 'approved', ?)",
+        jrId, appRole, user.id, s.name, sig, reason || null
+      );
+    } else if (stage === 'reject') {
+      const asApprover = hasCap(user, 'jobrequests.approve');
+      const rejStage = asApprover ? 'approve' : 'certify';
+      const roleName = actingFor ? 'stand_in' : (asApprover ? 'operational_manager' : 'transport_manager');
+      await tx.run("UPDATE job_requests SET approval_status = 'rejected' WHERE id = ?", jrId);
+      await tx.run(
+        "INSERT INTO job_request_approvals (job_request_id, stage, role, approver_id, signed_name, signature, decision, reason) VALUES (?, ?, ?, ?, ?, ?, 'rejected', ?)",
+        jrId, rejStage, roleName, user.id, s.name, sig, reason
+      );
+    }
+  });
+
+  const auditAfter = stage === 'certify'
+    ? { certified_by: s.name, stand_in_for: actingFor ? actingFor.id : null }
+    : (stage === 'approve' ? { approved_by: s.name, stand_in_for: actingFor ? actingFor.id : null } : { by: s.name, stand_in_for: actingFor ? actingFor.id : null });
+  await audit.recordAsync({ userId: user.id, entity: 'job_request', entityId: jrId, action: stage, after: auditAfter, reason: reason || null });
   return db.get('SELECT * FROM job_requests WHERE id = ?', jrId);
 }
 

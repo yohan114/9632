@@ -1029,6 +1029,22 @@ router.post('/services', asyncHandler(async (req, res) => {
 
   const out = tx(() => {
     const jrId = toInt(b.job_request_id) || null;
+    if (jrId) {
+      const jr = get('SELECT id, jr_no, approval_status, service_id FROM job_requests WHERE id = ?', jrId);
+      if (!jr) throw Object.assign(new Error('Job request not found'), { status: 404 });
+      if (jr.approval_status && jr.approval_status !== 'approved') {
+        throw Object.assign(new Error(`Job request ${jr.jr_no} is not approved (${jr.approval_status})`), { status: 409 });
+      }
+      if (jr.service_id) {
+        const existingSvc = get('SELECT id, job_no, status FROM service_jobs WHERE id = ?', jr.service_id);
+        if (existingSvc && String(existingSvc.status || 'ACTIVE') !== 'VOIDED') {
+          throw Object.assign(
+            new Error(`Job request ${jr.jr_no} already has service record ${existingSvc.job_no || '#' + existingSvc.id}`),
+            { status: 409, data: { service: existingSvc } }
+          );
+        }
+      }
+    }
     const siteAttr = siteAttribution.resolveSiteAtDate(assetId, date, {
       explicitProjectId: p.projectId,
       jobCardId: resolvedJobCardId,

@@ -7020,6 +7020,8 @@ async function newJobModal(onDone) {
     saveBtn.onclick = async () => {
       const f = formData(body);
       if (!f.job_request_id) return toast('Pick the approved job request this card is for', 'err');
+      if (saveBtn.disabled) return;
+      saveBtn.disabled = true;
       try {
         const r = await api('/jobs', { method: 'POST', body: { ...f, take_in: qs('#njr-takein', body).checked } });
         close();
@@ -7038,6 +7040,8 @@ async function newJobModal(onDone) {
             <b class="err">That request already has a job card</b><br>
             <a href="#/jobs/${e.data.job.id}">${esc(e.data.job.job_no)}</a> ${statusBadge(e.data.job.status)}</div>`;
           saveBtn.disabled = true;
+        } else {
+          saveBtn.disabled = false;
         }
         toast(e.message, 'err');
       }
@@ -7068,6 +7072,9 @@ async function openJobCardModal(r, onDone) {
     <div style="margin-top:14px;text-align:right"><button class="primary" id="s">Open Job Card</button></div>`, (body, close) => {
     qs('#s', body).onclick = async () => {
       const f = formData(body);
+      const saveBtn = qs('#s', body);
+      if (saveBtn.disabled) return;
+      saveBtn.disabled = true;
       try {
         const made = await api('/jobs', { method: 'POST', body: { ...f, job_request_id: r.id, take_in: qs('#ojc-takein', body).checked } });
         toast(`Job card ${made.job.job_no} opened`);
@@ -7080,7 +7087,9 @@ async function openJobCardModal(r, onDone) {
           qs('#ojc-block', body).innerHTML = `<div class="card" style="border-left:4px solid var(--red);padding:8px 10px;margin:0">
             <b class="err">${e.data.blocking_job ? 'That vehicle already has an open job card' : 'This request already has a job card'}</b><br>
             <a href="#/jobs/${b.id}">${esc(b.job_no)}</a> ${statusBadge(b.status)}</div>`;
-          qs('#s', body).disabled = true;
+          saveBtn.disabled = true;
+        } else {
+          saveBtn.disabled = false;
         }
         toast(e.message, 'err');
       }
@@ -17491,6 +17500,9 @@ function jobRequestSignModal(jr, action, onDone) {
       const f = formData(body);
       if (action !== 'reject' && !qs('#confirm', body).checked) return toast('Tick the confirmation to e-sign', 'err');
       if (action === 'reject' && !String(f.reason || '').trim()) return toast('A reason is required to reject', 'err');
+      const signBtn = qs('#s', body);
+      if (signBtn.disabled) return;
+      signBtn.disabled = true;
       const signature = (withSig && pad && !pad.isEmpty()) ? pad.dataURL() : undefined;
       const past = { certify: 'certified', approve: 'approved', reject: 'rejected' }[action];
       try {
@@ -17502,6 +17514,7 @@ function jobRequestSignModal(jr, action, onDone) {
         } else toast('Job request ' + past + (action !== 'reject' ? ' · e-signed' : ''));
         close(); onDone();
       } catch (e) {
+        signBtn.disabled = false;
         toast(e.message, 'err');
         // Step 3a: changed after it was certified — it went back to be certified, so show it as it is now.
         if (e.data && e.data.recertification_required) { close(); onDone(); }
@@ -17628,6 +17641,9 @@ async function newJobRequestModal() {
         d.meter_reading = null;
       }
 
+      const createBtn = qs('#s', body);
+      if (createBtn.disabled) return;
+      createBtn.disabled = true;
       try {
         const r = await api('/job-requests', { method: 'POST', body: d });
         close();
@@ -17636,7 +17652,7 @@ async function newJobRequestModal() {
         else if (r.open_job) toast(`Request ${r.request.jr_no} created — note ${r.open_job.job_no} is still open for this vehicle`, 'err');
         else toast('Job request ' + r.request.jr_no + ' created');
         location.hash = '#/jobrequests/' + r.request.id;
-      } catch (e) { toast(e.message, 'err'); }
+      } catch (e) { createBtn.disabled = false; toast(e.message, 'err'); }
     };
   });
 }
@@ -19903,12 +19919,15 @@ async function editJobRequestModal(r, onDone) {
         requested_by: d.requested_by,
         description: d.description,
       };
+      const saveEditBtn = qs('#ejr-save', body);
+      if (saveEditBtn.disabled) return;
+      saveEditBtn.disabled = true;
       try {
         const res = await api('/job-requests/' + r.id, { method: 'PATCH', body: payload });
         toast(res.recertification_required ? 'Job request updated — certification withdrawn for re-certification' : 'Job request updated');
         close();
         if (onDone) onDone(); else render();
-      } catch (e) { toast(e.message, 'err'); }
+      } catch (e) { saveEditBtn.disabled = false; toast(e.message, 'err'); }
     };
   });
 }

@@ -470,7 +470,11 @@ router.delete('/:id', asyncHandler(async (req, res) => {
 router.post('/:id/certify', requireCap('jobrequests.certify'), asyncHandler(async (req, res) => {
   const id = toInt(req.params.id);
   if (batchAPg.isPg()) {
-    const out = await batchAPg.transitionJobRequest(req.user, id, 'certify', req.body && req.body.reason);
+    const out = await batchAPg.transitionJobRequest(req.user, id, 'certify', {
+      reason: req.body && req.body.reason,
+      signature: req.body && req.body.signature,
+      stand_in_for: req.body && req.body.stand_in_for,
+    });
     if (!out) return res.status(404).json({ error: 'Job request not found' });
     return res.json(out);
   }
@@ -503,9 +507,19 @@ router.post('/:id/certify', requireCap('jobrequests.certify'), asyncHandler(asyn
 router.post('/:id/approve', requireCap('jobrequests.approve'), asyncHandler(async (req, res) => {
   const id = toInt(req.params.id);
   if (batchAPg.isPg()) {
-    const out = await batchAPg.transitionJobRequest(req.user, id, 'approve', req.body && req.body.reason);
+    const out = await batchAPg.transitionJobRequest(req.user, id, 'approve', {
+      reason: req.body && req.body.reason,
+      signature: req.body && req.body.signature,
+      stand_in_for: req.body && req.body.stand_in_for,
+    });
     if (!out) return res.status(404).json({ error: 'Job request not found' });
-    return res.json({ request: out, open_job: null });
+    let openJob = null;
+    if (out.asset_id) {
+      const jobCardsRepo = require('../db/repos/jobCardsRepo');
+      const repo = await jobCardsRepo.forUser(req.user);
+      openJob = await jobstate.openJobForAsync(repo, out.asset_id);
+    }
+    return res.json({ request: out, open_job: openJob });
   }
   const jr = get('SELECT * FROM job_requests WHERE id = ?', id);
   if (!jr || (jr.type === 'fabrication' && !isAdmin(req.user) && !hasCap(req.user, 'fabrication.view', 'jobrequests.certify', 'jobrequests.approve'))) {
@@ -545,7 +559,11 @@ router.post('/:id/reject', requireCap('jobrequests.reject'), asyncHandler(async 
   const id = toInt(req.params.id);
   if (batchAPg.isPg()) {
     if (!String((req.body && req.body.reason) || '').trim()) return res.status(400).json({ error: 'A reason is required to reject' });
-    const out = await batchAPg.transitionJobRequest(req.user, id, 'reject', req.body.reason);
+    const out = await batchAPg.transitionJobRequest(req.user, id, 'reject', {
+      reason: req.body.reason,
+      signature: req.body && req.body.signature,
+      stand_in_for: req.body && req.body.stand_in_for,
+    });
     if (!out) return res.status(404).json({ error: 'Job request not found' });
     return res.json(out);
   }

@@ -1,6 +1,7 @@
 'use strict';
 
 const { coreDb, workshopDb } = require('../runtime');
+const jobstate = require('../../lib/jobstate');
 const { rethrowIfPgSqlError } = require('./pgErrorGuard');
 
 const num = (v) => (v == null ? 0 : Number(v) || 0);
@@ -188,9 +189,9 @@ async function getDashboardOverview(user) {
     statusRows,
     recentAudit,
   ] = await Promise.all([
-    safeGet(ws, `SELECT COUNT(*)::int AS n FROM ${s}.job_cards WHERE LOWER(COALESCE(status,'')) NOT IN ('closed','cancelled','completed') AND partial_closed_at IS NULL`, [], { n: 0 }),
+    safeGet(ws, `SELECT COUNT(*)::int AS n FROM ${s}.job_cards WHERE ${jobstate.openSql()}`, [], { n: 0 }),
     safeGet(ws, `SELECT COUNT(*)::int AS n FROM ${s}.job_requests WHERE LOWER(COALESCE(approval_status,'')) IN ('requested','pending','submitted')`, [], { n: 0 }),
-    safeGet(ws, `SELECT COUNT(DISTINCT asset_id)::int AS n FROM ${s}.job_cards WHERE asset_id IS NOT NULL AND LOWER(COALESCE(status,'')) NOT IN ('closed','cancelled','completed') AND partial_closed_at IS NULL`, [], { n: 0 }),
+    safeGet(ws, `SELECT COUNT(DISTINCT asset_id)::int AS n FROM ${s}.job_cards WHERE asset_id IS NOT NULL AND ${jobstate.openSql()}`, [], { n: 0 }),
     safeGet(ws, `SELECT COALESCE(SUM(COALESCE(line_total, qty * COALESCE(unit_price, 0))), 0) AS total FROM ${s}.issues WHERE CAST(issue_date AS TEXT) LIKE ?`, [`${today}%`], { total: 0 }),
     safeGet(ws, `SELECT COALESCE(SUM(total_cost), 0) AS total FROM ${s}.vehicle_monthly_costs WHERE year = ? AND month = ?`, [yr, mo], { total: 0 }),
     safeAll(ws, `SELECT COALESCE(status, 'unknown') AS status, COUNT(*)::int AS count FROM ${s}.job_cards GROUP BY status ORDER BY count DESC`),
@@ -328,7 +329,7 @@ async function getMasterSummary(user) {
              SUM(CASE WHEN UPPER(COALESCE(status, 'ACTIVE')) = 'ACTIVE' THEN 1 ELSE 0 END)::int AS active_assets
         FROM core.assets
     `, [], { total_assets: 0, registered_assets: 0, active_assets: 0 }),
-    safeGet(ws, `SELECT COUNT(*)::int AS count FROM ${s}.job_cards WHERE LOWER(COALESCE(status,'')) NOT IN ('closed','cancelled','completed') AND partial_closed_at IS NULL`, [], { count: 0 }),
+    safeGet(ws, `SELECT COUNT(*)::int AS count FROM ${s}.job_cards WHERE ${jobstate.openSql()}`, [], { count: 0 }),
     safeGet(core, `SELECT COUNT(*)::int AS count, COALESCE(SUM(litres), 0) AS litres, COALESCE(SUM(total_cost_cents), 0) AS cost_cents FROM core.fuel_issues WHERE is_voided IS NOT TRUE AND CAST(issue_date AS TEXT) >= ?`, [today], { count: 0, litres: 0, cost_cents: 0 }),
     safeGet(core, `SELECT COUNT(*)::int AS count, COALESCE(SUM(litres), 0) AS litres, COALESCE(SUM(total_cost_cents), 0) AS cost_cents FROM core.fuel_issues WHERE is_voided IS NOT TRUE AND CAST(issue_date AS TEXT) >= ?`, [monthStart], { count: 0, litres: 0, cost_cents: 0 }),
     safeGet(core, `SELECT COUNT(*)::int AS bills_count, COALESCE(SUM(rental_amount_cents), 0) AS rental_revenue_cents, COALESCE(SUM(fuel_cost_cents), 0) AS fuel_recharge_revenue_cents, COALESCE(SUM(grand_total_cents), 0) AS grand_total_cents FROM core.fleet_bills WHERE year = ? AND month = ? AND status != 'VOID'`, [y, m], { bills_count: 0, rental_revenue_cents: 0, fuel_recharge_revenue_cents: 0, grand_total_cents: 0 }),

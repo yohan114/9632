@@ -927,6 +927,25 @@ async function createService(user, body = {}) {
     throw Object.assign(new Error('Vendor name is required when Performed By is External Vendor'), { status: 400 });
   }
   const sid = await db.tx(async (tx) => {
+    if (p.jobRequestId) {
+      const jr = await tx.get(
+        'SELECT id, jr_no, approval_status, service_id FROM job_requests WHERE id = ? FOR UPDATE',
+        p.jobRequestId
+      );
+      if (!jr) throw Object.assign(new Error('Job request not found'), { status: 404 });
+      if (jr.approval_status && jr.approval_status !== 'approved') {
+        throw Object.assign(new Error(`Job request ${jr.jr_no} is not approved (${jr.approval_status})`), { status: 409 });
+      }
+      if (jr.service_id) {
+        const existingSvc = await tx.get('SELECT id, job_no, status FROM service_jobs WHERE id = ?', jr.service_id);
+        if (existingSvc && String(existingSvc.status || 'ACTIVE') !== 'VOIDED') {
+          throw Object.assign(
+            new Error(`Job request ${jr.jr_no} already has service record ${existingSvc.job_no || '#' + existingSvc.id}`),
+            { status: 409, data: { service: existingSvc } }
+          );
+        }
+      }
+    }
     const row = await tx.get(`
       INSERT INTO service_jobs (
         vehicle_label, asset_id, project_id, service_date, job_no, invoice_no, reg_id, model_no,

@@ -46,21 +46,23 @@ const changedSinceCertified = (kind, row) => !!(row && row.certified_seal && row
 /** The user who raised a request (null for imported ones, which predate this). */
 const raiserOf = (kind, row) => (row ? (kind === 'mrn' ? row.raised_by_user : row.requested_by_user) : null) || null;
 
+const sameId = (a, b) => a != null && b != null && Number(a) === Number(b);
+
 /** May this person certify or approve (act) a request they raised? null when they may, else the 403 body. */
 function selfRefusal(user, kind, row, act, actingFor = null) {
   const raiser = raiserOf(kind, row);
   if (raiser == null || !user || isAdmin(user)) return null;
-  if (raiser === user.id) {
+  if (sameId(raiser, user.id)) {
     return { error: `You raised this request. Someone else must ${act} it.`, own_request: true };
   }
-  if (actingFor && raiser === actingFor.id) {
+  if (actingFor && sameId(raiser, actingFor.id)) {
     return { error: `You are acting for the person who raised this request. Someone else must ${act} it.`, own_request: true };
   }
   return null;
 }
 
 /** Is this the person's own request, for the screens (false for the admin, who is exempt)? */
-const raisedBy = (user, kind, row) => !!user && !isAdmin(user) && raiserOf(kind, row) === user.id;
+const raisedBy = (user, kind, row) => !!user && !isAdmin(user) && sameId(raiserOf(kind, row), user.id);
 
 const CHANGED = 'This request was changed after it was certified. It must be certified again.';
 

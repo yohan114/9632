@@ -551,7 +551,7 @@ router.get('/workflow-monitor', asyncHandler(async (req, res) => {
     const waiting = all(`SELECT r.id, r.jr_no, r.req_date, r.approved_at, r.requested_by, r.certified_by, r.approved_by, r.description,
           a.code AS asset_code, a.registration AS asset_reg, a.ec_code AS asset_ec
         FROM job_requests r LEFT JOIN assets a ON a.id = r.asset_id
-        WHERE r.approval_status = 'approved' AND r.job_id IS NULL AND (r.type <> 'fabrication' OR r.type IS NULL)${and(rOwn)}${scope.fabricationFilter(user, 'r')} ORDER BY r.approved_at, r.id LIMIT 30`, ...rOwn.params);
+        WHERE r.approval_status = 'approved' AND r.job_id IS NULL AND (LOWER(COALESCE(r.type, '')) <> 'service' OR r.service_id IS NULL) AND (r.type <> 'fabrication' OR r.type IS NULL)${and(rOwn)}${scope.fabricationFilter(user, 'r')} ORDER BY r.approved_at, r.id LIMIT 30`, ...rOwn.params);
     for (const r of waiting) {
       inflow.push({
         id: r.id, kind: 'jr_open_card', ref: r.jr_no, title: `Job Request ${r.jr_no}`,
