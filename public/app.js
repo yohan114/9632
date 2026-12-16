@@ -622,6 +622,7 @@ async function mySignatureModal() {
 const RANKL = { none: 0, view: 1, add: 2, edit: 3, full: 4 };
 const rankL = (l) => RANKL[l] || 0;
 const isAdmin = () => !!(ME && ME.roles && ME.roles.includes('admin'));
+const isAttendanceAllowed = () => !!(ME && ME.roles && (ME.roles.includes('admin') || ME.roles.includes('operational_manager')));
 // Step 3a: a request this person raised. Someone else certifies and approves it (the admin is exempt).
 const raisedByMe = (row, col = 'raised_by_user') => !!(ME && row && row[col] != null && row[col] === ME.id && !isAdmin());
 const canView = (m) => isAdmin() || (ME && ME.permissions ? rankL(ME.permissions[m]) >= 1 : true);
@@ -1221,7 +1222,7 @@ function navVisible(n) {
   if (n[0] === 'hydraulic-ledger') return isAdmin() || (canView('hydraulic') && canDo('hydraulic.journal.read', 'hydraulic.report.financial'));
   if (n[0] === 'hire-billing') return isAdmin() || canView('hire') || canDo('hire.billing.view');
   if (n[0] === 'fleet-profitability') return isAdmin() || canView('finance') || canView('costing') || canDo('fleet.profitability.view');
-  if (n[0] === 'attendance') return canView('dailywork') || canDo('attendance.record', 'attendance.view');
+  if (n[0] === 'attendance') return isAttendanceAllowed();
   if (n[0] === 'mechanics-kpi') return canView('dailywork') || canView('labour') || canView('reports');
   // Job Cards holds the job requests too (its Requests tab).
   if (n[0] === 'jobs') return canView('jobs') || canView('jobrequests');
@@ -4769,6 +4770,10 @@ function importAttendanceExcelModal(onImported) {
 }
 
 routes.attendance = async (c) => {
+  if (!isAttendanceAllowed()) {
+    c.innerHTML = `${pageHeader('Attendance Mark')}<div class="card"><p class="err">Access restricted: Attendance &amp; Wages is only visible to Admin and Operational Manager.</p></div>`;
+    return;
+  }
   const sp = new URLSearchParams(location.hash.split('?')[1] || '');
   let date = /^\d{4}-\d{2}-\d{2}$/.test(sp.get('date') || '') ? sp.get('date') : localDay();
   let view = sp.get('view') === 'monthly' ? 'monthly' : 'daily';
@@ -5436,7 +5441,7 @@ routes.dailywork = async (c) => {
         <h3 style="margin:0">Monthly Labour Working Hours</h3>
         <span class="muted" style="font-weight:400">— selected month total hours &amp; each laborer's monthly working hours</span>
         <div class="spacer"></div>
-        <a class="btn sm" href="#/attendance?date=${esc(date)}" style="background:#f0fdf4;color:#15803d;border-color:#bbf7d0;font-weight:700">✅ Mark Attendance</a>
+        ${isAttendanceAllowed() ? `<a class="btn sm" href="#/attendance?date=${esc(date)}" style="background:#f0fdf4;color:#15803d;border-color:#bbf7d0;font-weight:700">✅ Mark Attendance</a>` : ''}
         <a class="btn sm" href="#/mechanics-kpi" style="background:#eff6ff;color:#1d4ed8;border-color:#bfdbfe;font-weight:700">👷 Mechanics KPI &amp; Outside Cost View</a>
         <div><label>Month</label><select id="dwm-month" style="max-width:190px"></select></div>
         <a class="btn sm" id="dwm-dl" href="#" target="_blank">⬇ Excel Summary</a>
@@ -7048,7 +7053,7 @@ routes.labour = async (c) => {
         </select>
         ${canCreate ? '<button class="sm" id="btn-add-staff" style="background:#eff6ff;color:#1d4ed8;border-color:#93c5fd;font-weight:600">+ Add Staff Member</button>' : ''}
         ${canCreate ? '<button class="primary sm" id="btn-add-mech">+ Register Labourer</button>' : ''}
-        <a class="btn sm" href="#/attendance" style="background:#f0fdf4;color:#15803d;border-color:#bbf7d0;font-weight:700">✅ Attendance Mark</a>
+        ${isAttendanceAllowed() ? '<a class="btn sm" href="#/attendance" style="background:#f0fdf4;color:#15803d;border-color:#bbf7d0;font-weight:700">✅ Attendance Mark</a>' : ''}
         ${canEditRates ? '<button class="sm" id="btn-add-rate">+ Set Hourly Rate</button>' : ''}
         <a class="btn sm" href="#/mechanics-kpi" style="background:#eff6ff;color:#1d4ed8;border-color:#bfdbfe;font-weight:700">👷 Mechanics KPI &amp; Cost Efficiency</a>
       </div>

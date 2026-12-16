@@ -44,6 +44,36 @@ router.use((req, res, next) => {
 });
 
 const capsOf = (user) => (Array.isArray(user.caps) ? user.caps : capabilities.capsForRoles(user.roles || []));
+const isAttendanceManager = (user) => {
+  const roles = Array.isArray(user && user.roles) ? user.roles.map((r) => String(r).toLowerCase()) : [];
+  return roles.includes('admin') || roles.includes('operational_manager');
+};
+const requireAttendanceManager = (req, res, next) => {
+  if (isAttendanceManager(req.user)) return next();
+  return res.status(403).json({ error: 'Attendance & Wages is restricted to Admin and Operational Manager only' });
+};
+const stripWageFields = (payload) => {
+  if (!payload || typeof payload !== 'object') return payload;
+  const copy = { ...payload };
+  delete copy.month_summary;
+  if (copy.can) copy.can = { ...copy.can, edit: false, signoff: false, unlock: false, settings: false };
+  if (Array.isArray(copy.rows)) {
+    copy.rows = copy.rows.map((r) => {
+      const rr = { ...r };
+      delete rr.daily_rate;
+      delete rr.ot_rate;
+      delete rr.monthly_salary;
+      delete rr.hourly_rate;
+      delete rr.month_normal_wages;
+      delete rr.month_ot_wages;
+      delete rr.month_total_wages;
+      delete rr.month_workdone_price;
+      delete rr.month_variance;
+      return rr;
+    });
+  }
+  return copy;
+};
 const fail = (res, status, error) => res.status(status).json({ error });
 const needOn = (res) => (attendance.isEnabled() ? false : (fail(res, 409, 'Attendance is switched off'), true));
 
@@ -60,7 +90,7 @@ function wsFor(req) {
 }
 
 // ---- settings ------------------------------------------------------------------------------------
-router.get('/', asyncHandler(async (req, res) => {
+router.get('/', requireAttendanceManager, asyncHandler(async (req, res) => {
   const date = String((req.query && req.query.date) || operationsRepo.todayIso()).slice(0, 10);
   if (operationsRepo.isPg()) {
     return res.json(await operationsRepo.attendanceDay(req.user, date));
@@ -74,7 +104,7 @@ router.get('/settings', asyncHandler(async (_req, res) => {
   res.json(attendance.settings());
 }));
 
-router.put('/settings', requireCap('attendance.settings'), asyncHandler(async (req, res) => {
+router.put('/settings', requireAttendanceManager, requireCap('attendance.settings'), asyncHandler(async (req, res) => {
   if (operationsRepo.isPg()) {
     const before = await operationsRepo.attendanceSettings();
     const after = await operationsRepo.saveAttendanceSettings(req.body || {});
@@ -108,11 +138,17 @@ router.get('/day', asyncHandler(async (req, res) => {
   const date = String(req.query.date || (operationsRepo.isPg() ? operationsRepo.todayIso() : attendance.today())).slice(0, 10);
   if (!attendance.isDate(date)) return fail(res, 400, 'A valid ?date=YYYY-MM-DD is required');
   const workerType = req.query.worker_type ? String(req.query.worker_type).toLowerCase() : null;
-  if (operationsRepo.isPg()) return res.json(await operationsRepo.attendanceDay(req.user, date, { workerType }));
-  res.json(dayFor(req, date, { queue: true, workerType }));
+  const isMgr = isAttendanceManager(req.user);
+  if (!isMgr && workerType !== 'labour') {
+    return fail(res, 403, 'Attendance & Wages is restricted to Admin and Operational Manager only');
+  }
+  const out = operationsRepo.isPg()
+    ? await operationsRepo.attendanceDay(req.user, date, { workerType })
+    : dayFor(req, date, { queue: true, workerType });
+  res.json(isMgr ? out : stripWageFields(out));
 }));
 
-router.post('/day', requireCap('attendance.record', 'attendance.unlock'), asyncHandler(async (req, res) => {
+router.post('/day', requireAttendanceManager, requireCap('attendance.record', 'attendance.unlock'), asyncHandler(async (req, res) => {
   const b = req.body || {};
   const date = String(b.date || '').slice(0, 10);
   if (operationsRepo.isPg()) {
@@ -184,7 +220,7 @@ router.post('/day/book-rest', requireCap('dailywork.add'), asyncHandler(async (r
   res.status(201).json({ id: info.lastInsertRowid, job_no: job.job_no, hours: row.diff_hours, day: dayFor(req, date) });
 }));
 
-router.post('/day/signoff', requireCap('attendance.signoff'), asyncHandler(async (req, res) => {
+router.post('/day/signoff', requireAttendanceManager, requireCap('attendance.signoff'), asyncHandler(async (req, res) => {
   const date = String((req.body || {}).date || '').slice(0, 10);
   if (operationsRepo.isPg()) {
     const out = await operationsRepo.signoffAttendanceDay(req.user, date, toInt((req.body || {}).workshop_id) || 0);
@@ -198,7 +234,7 @@ router.post('/day/signoff', requireCap('attendance.signoff'), asyncHandler(async
   res.json(dayFor(req, date));
 }));
 
-router.post('/day/unlock', requireCap('attendance.unlock'), asyncHandler(async (req, res) => {
+router.post('/day/unlock', requireAttendanceManager, requireCap('attendance.unlock'), asyncHandler(async (req, res) => {
   const date = String((req.body || {}).date || '').slice(0, 10);
   const reason = String((req.body || {}).reason || '').trim();
   if (operationsRepo.isPg()) {
@@ -215,13 +251,13 @@ router.post('/day/unlock', requireCap('attendance.unlock'), asyncHandler(async (
 }));
 
 // ---- a month, and hours left ---------------------------------------------------------------------
-router.get('/month', asyncHandler(async (req, res) => {
+router.get('/month', requireAttendanceManager, asyncHandler(async (req, res) => {
   const ym = String(req.query.month || (operationsRepo.isPg() ? operationsRepo.todayIso() : attendance.today()).slice(0, 7)).slice(0, 7);
   if (operationsRepo.isPg()) return res.json(await operationsRepo.attendanceMonth(req.user, ym));
   res.json(attendance.month(ym, { ws: wsFor(req) }));
 }));
 
-router.get('/month-grid', asyncHandler(async (req, res) => {
+router.get('/month-grid', requireAttendanceManager, asyncHandler(async (req, res) => {
   const ym = String(req.query.month || (operationsRepo.isPg() ? operationsRepo.todayIso() : attendance.today()).slice(0, 7)).slice(0, 7);
   if (!/^\d{4}-\d{2}$/.test(ym)) return fail(res, 400, 'A valid ?month=YYYY-MM is required');
   if (operationsRepo.isPg()) return res.json(await operationsRepo.attendanceMonthGrid(req.user, ym));
@@ -321,7 +357,7 @@ router.get('/month-grid', asyncHandler(async (req, res) => {
 
 // The month as a spreadsheet: attended, booked and utilisation per mechanic, and each day's red
 // count and sign-off.
-router.get('/month.xlsx', asyncHandler(async (req, res) => {
+router.get('/month.xlsx', requireAttendanceManager, asyncHandler(async (req, res) => {
   const ym = String(req.query.month || (operationsRepo.isPg() ? operationsRepo.todayIso() : attendance.today()).slice(0, 7)).slice(0, 7);
   const m = operationsRepo.isPg()
     ? await operationsRepo.attendanceMonth(req.user, ym)
@@ -354,7 +390,7 @@ const xlsxUpload = multer({
   limits: { fileSize: 15 * 1024 * 1024 },
 });
 
-router.post('/import-xlsx', requireCap('attendance.record', 'attendance.unlock', 'attendance.settings'), xlsxUpload.single('file'), asyncHandler(async (req, res) => {
+router.post('/import-xlsx', requireAttendanceManager, requireCap('attendance.record', 'attendance.unlock', 'attendance.settings'), xlsxUpload.single('file'), asyncHandler(async (req, res) => {
   if (!req.file || !req.file.buffer) {
     return fail(res, 400, 'Please upload an Excel (.xlsx / .xls) file.');
   }
