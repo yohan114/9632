@@ -996,8 +996,12 @@ router.get(
        WHERE t.active = TRUE
        ORDER BY t.name ASC
     `));
+    const canDirectTransfer = Boolean(
+      (req.user && Array.isArray(req.user.roles) && req.user.roles.includes('admin'))
+      || hasCap(req.user, 'fuel.transfer')
+    );
     const sourceTanks = rawTanks.map((t) => repo.fuelScope.maskTankForUser(t, scope));
-    const destTanks = (scope.scoped
+    const destTanks = (scope.scoped && !canDirectTransfer
       ? rawTanks.filter((t) => scope.allowedTankIds && scope.allowedTankIds.includes(String(t.id)))
       : rawTanks
     ).map((t) => repo.fuelScope.maskTankForUser(t, scope));
@@ -1029,7 +1033,7 @@ router.get(
       };
     });
 
-    res.json({ sourceTanks, destTanks, bowsers, fuelScope: scope });
+    res.json({ sourceTanks, destTanks, bowsers, fuelScope: scope, canDirectTransfer });
   })
 );
 
@@ -1083,17 +1087,46 @@ router.post(
   transferCreateValidation,
   fuelRepo.write('post:/tank-transfers', async (req, res, repo, notify) => {
     if (!req.file) {
-      return res.status(400).json({ error: 'Request PDF or Image attachment is required to submit a Tank Transfer.' });
+      return res.status(400).json({ error: 'MRN Request PDF or Image attachment is required to submit a Tank Transfer.' });
+    }
+    const mrnNo = String((req.body && (req.body.mrnNo || req.body.mrn_no)) || '').trim();
+    if (!mrnNo) {
+      return res.status(400).json({ error: 'MRN Number is required to submit a Tank Transfer.' });
     }
     const payload = {
       ...(req.body || {}),
+      mrnNo,
       requestDocName: req.file.originalname,
       requestDocMime: req.file.mimetype,
       requestDocPath: req.file.filename,
     };
-    const created = (await repo.tankTransfers.createTransferRequest(payload, req.user));
+    let created = (await repo.tankTransfers.createTransferRequest(payload, req.user));
+    const mode = String((req.body && (req.body.executionMode || req.body.execution_mode)) || '').toLowerCase();
+    const canDirect = Boolean(
+      (req.user && Array.isArray(req.user.roles) && req.user.roles.includes('admin'))
+      || hasCap(req.user, 'fuel.transfer')
+    );
+    if (canDirect && created.status === 'APPROVED' && (mode === 'dispatch_now' || mode === 'complete_now')) {
+      created = await repo.tankTransfers.dispatchTransfer(created.id, {
+        dispatchedLitres: created.requested_litres,
+        bowserAssetId: created.bowser_asset_id,
+        bowserCode: created.bowser_code,
+        driverName: created.driver_name,
+        sealNo: req.body.sealNo || req.body.seal_no || null,
+        dispatchNote: req.body.reason || null,
+        dispatchDate: created.requested_date || null,
+      }, req.user);
+      if (mode === 'complete_now' && created.status === 'IN_TRANSIT') {
+        created = await repo.tankTransfers.receiveTransfer(created.id, {
+          receivedLitres: created.dispatched_litres || created.requested_litres,
+          receiveSealNo: req.body.sealNo || req.body.seal_no || null,
+          receiveNote: req.body.reason || null,
+          receivedDate: created.requested_date || null,
+        }, req.user);
+      }
+    }
     notify(() => emitter.emit('fuel_tank_transfer_updated', {
-      action: 'created',
+      action: mode === 'complete_now' ? 'received' : (mode === 'dispatch_now' ? 'dispatched' : 'created'),
       transferId: created.id,
       transferNo: created.transfer_no,
       status: created.status,

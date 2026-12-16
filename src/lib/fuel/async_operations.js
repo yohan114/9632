@@ -1041,16 +1041,25 @@ function transferOperations(repo, fuelScope, fuelStock, v2Engine) {
     const dstTank = (await get('SELECT * FROM fuel_tanks WHERE id = ? AND active = TRUE', destTankId));
     if (!dstTank) throw httpError(404, `Destination tank not found or inactive: ${destTankId}`);
   
+    const isDirectOperator = Boolean(
+      (actor && Array.isArray(actor.roles) && actor.roles.includes('admin'))
+      || hasCap(actor, 'fuel.transfer')
+    );
     if (scope.scoped) {
       if (scope.unassigned) {
-        throw httpError(403, 'No fuel site or tank assigned to your account. Contact an Administrator before raising tank transfer requests.');
+        throw httpError(403, 'No fuel site or tank assigned to your account. Contact an Administrator before raising tank transfers.');
       }
-      (await fuelScope.assertTankInScope(actor, destTankId, 'request bulk fuel into this tank'));
+      if (isDirectOperator) {
+        // Direct transfer operator (e.g. Pump Operator): can dispatch from their assigned source tank to ANY active site tank
+        (await fuelScope.assertTankInScope(actor, sourceTankId, 'transfer bulk fuel from this source tank'));
+      } else {
+        (await fuelScope.assertTankInScope(actor, destTankId, 'request bulk fuel into this tank'));
+      }
     }
   
     const transportActor = (await isTransportActor(actor));
-    const requestedChannel = transportActor ? 'TRANSPORT' : 'SITE';
-    const canAutoApprove = !scope.scoped && canApproveTransfer(actor);
+    const requestedChannel = isDirectOperator ? 'PUMP_DIRECT' : (transportActor ? 'TRANSPORT' : 'SITE');
+    const canAutoApprove = isDirectOperator || (!scope.scoped && canApproveTransfer(actor));
     const requireApproval = !canAutoApprove || Boolean(payload.requireApproval);
     const status = requireApproval ? 'PENDING' : 'APPROVED';
     const roundedReq = round1(reqLitres);
@@ -1064,26 +1073,27 @@ function transferOperations(repo, fuelScope, fuelStock, v2Engine) {
     const requestedDate = /^\d{4}-\d{2}-\d{2}$/.test(String(payload.requestedDate || payload.requested_date || ''))
       ? String(payload.requestedDate || payload.requested_date).slice(0, 10)
       : todaySl;
+    const mrnNo = payload.mrnNo || payload.mrn_no ? String(payload.mrnNo || payload.mrn_no).trim() : null;
     const requestDocName = payload.requestDocName ? String(payload.requestDocName).trim() : null;
     const requestDocMime = payload.requestDocMime ? String(payload.requestDocMime).trim() : null;
     const requestDocPath = payload.requestDocPath ? String(payload.requestDocPath).trim() : null;
   
     (await run(`
       INSERT INTO fuel_tank_transfers (
-        id, transfer_no, source_tank_id, dest_tank_id, source_project_id, dest_project_id,
+        id, transfer_no, mrn_no, source_tank_id, dest_tank_id, source_project_id, dest_project_id,
         fuel_type, requested_litres, approved_litres, bowser_asset_id, bowser_code, driver_name,
         requested_channel, status, reason, requested_by, requested_date, requested_at,
         request_doc_name, request_doc_mime, request_doc_path,
         approved_by, approved_at, updated_at
       ) VALUES (
-        ?, ?, ?, ?, ?, ?,
+        ?, ?, ?, ?, ?, ?, ?,
         ?, ?, ?, ?, ?, ?,
         ?, ?, ?, ?, ?, COALESCE(?, datetime('now')),
         ?, ?, ?,
         ?, CASE WHEN ? = 'APPROVED' THEN CURRENT_TIMESTAMP ELSE NULL END, datetime('now')
       )
     `,
-      id, transferNo, srcTank.id, dstTank.id, srcTank.project_id || null, dstTank.project_id || null,
+      id, transferNo, mrnNo, srcTank.id, dstTank.id, srcTank.project_id || null, dstTank.project_id || null,
       fuelType, roundedReq, approvedLitres, bowser.assetId, bowser.code,
       payload.driverName ? String(payload.driverName).trim() : null,
       requestedChannel, status,
@@ -1311,8 +1321,14 @@ function transferOperations(repo, fuelScope, fuelStock, v2Engine) {
     }
   
     const scope = actor ? (await fuelScope.getFuelScope(actor)) : { scoped: false };
+    const isDirectOp = isAdmin || hasCap(actor, 'fuel.transfer');
     if (scope.scoped) {
-      (await fuelScope.assertTankInScope(actor, tr.dest_tank_id, 'receive bulk fuel into this tank'));
+      const allowed = new Set((scope.allowedTankIds || []).map(String));
+      const ownsDest = allowed.has(String(tr.dest_tank_id));
+      const ownsSource = isDirectOp && (allowed.has(String(tr.source_tank_id)) || Number(tr.requested_by) === actorId || Number(tr.dispatched_by) === actorId);
+      if (!ownsDest && !ownsSource) {
+        (await fuelScope.assertTankInScope(actor, tr.dest_tank_id, 'receive bulk fuel into this tank'));
+      }
     }
   
     const rawRec = payload.receivedLitres ?? payload.received_litres ?? payload.litres;

@@ -79,7 +79,9 @@
     const sc = (typeof ME !== 'undefined' && ME && ME.fuelScope) || {};
     if (sc.scoped) {
       const allowed = (sc.allowedTankIds || []).map(String);
-      return allowed.includes(String(tr.dest_tank_id));
+      if (allowed.includes(String(tr.dest_tank_id))) return true;
+      if (typeof canDo === 'function' && canDo('fuel.transfer') && allowed.includes(String(tr.source_tank_id))) return true;
+      return false;
     }
     return true;
   }
@@ -117,40 +119,45 @@
     const dstTanks = boot.destTanks || [];
     const bowsers = boot.bowsers || [];
     const scope = boot.fuelScope || {};
+    const canDirect = Boolean(boot.canDirectTransfer || (typeof isAdmin === 'function' && isAdmin()) || (typeof canDo === 'function' && canDo('fuel.transfer')));
+    const assignedSrcId = (scope.scoped && Array.isArray(scope.allowedTankIds) && scope.allowedTankIds.length)
+      ? String(scope.allowedTankIds[0])
+      : null;
     const badalgamaDefault = srcTanks.find((t) => String(t.id) === '1' || /badalgama/i.test(t.name || ''));
     const initSrcId = defaults.sourceTankId
+      || (canDirect && assignedSrcId ? assignedSrcId : null)
       || (badalgamaDefault && String(badalgamaDefault.id) !== String(defaults.destTankId || '') ? String(badalgamaDefault.id) : (srcTanks[0] && String(srcTanks[0].id)) || '');
     const initDstId = defaults.destTankId
-      || (dstTanks.length === 1 ? String(dstTanks[0].id) : '');
+      || (!canDirect && dstTanks.length === 1 ? String(dstTanks[0].id) : '');
 
     const modal = document.createElement('div');
     modal.className = 'modal-bg modal-backdrop';
     modal.innerHTML = `
-      <div class="modal" style="max-width:580px;padding:24px">
+      <div class="modal" style="max-width:600px;padding:24px">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
-          <h2 style="margin:0;font-size:18px">🔄 New Bulk Tank-to-Tank Transfer Request</h2>
-          <span class="badge blue">Internal Transfer</span>
+          <h2 style="margin:0;font-size:18px">${canDirect ? '🔄 Direct Bulk Tank-to-Tank Transfer' : '🔄 New Bulk Tank-to-Tank Transfer Request'}</h2>
+          <span class="badge ${canDirect ? 'green' : 'blue'}">${canDirect ? 'Direct Transfer (No Request Needed)' : 'Internal Transfer'}</span>
         </div>
         <p class="muted" style="margin:0 0 12px 0;font-size:12px">
-          ${scope.scoped
-            ? 'Site bulk transfer requests go to <b>Transport Section</b> for approval &amp; bowser assignment before Source Tank dispatch.'
-            : 'Move bulk diesel between depot/site tanks (e.g. Badalgama Tank → Wadakada / Galagedara) with transit reconciliation.'}
+          ${canDirect
+            ? 'Transfer bulk fuel directly to <b>any active site tank</b> without waiting for approval. Attach the <b>MRN Number &amp; MRN PDF/Image</b>.'
+            : 'Site bulk transfer requests go to <b>Transport Section</b> for approval &amp; bowser assignment before Source Tank dispatch.'}
         </p>
 
         <form id="form_ftt_create" style="display:flex;flex-direction:column;gap:12px">
           <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
             <div>
               <label style="font-size:12px;font-weight:600">From Source Tank (Dispatch) *</label>
-              <select id="ftt_src_tank" required class="input" style="width:100%">
+              <select id="ftt_src_tank" required class="input" style="width:100%" ${canDirect && scope.scoped && (scope.allowedTankIds || []).length <= 1 ? 'disabled' : ''}>
                 <option value="">-- Select Source Tank --</option>
                 ${renderTankOptions(srcTanks, initSrcId)}
               </select>
             </div>
             <div>
-              <label style="font-size:12px;font-weight:600">To Destination Tank (Receive) *</label>
-              <select id="ftt_dst_tank" required class="input" style="width:100%" ${scope.scoped && dstTanks.length <= 1 ? 'disabled' : ''}>
-                ${!(scope.scoped && dstTanks.length <= 1) ? '<option value="">-- Select Receiving Tank --</option>' : ''}
-                ${renderTankOptions(dstTanks, initDstId)}
+              <label style="font-size:12px;font-weight:600">To Destination Site Tank (Any Site) *</label>
+              <select id="ftt_dst_tank" required class="input" style="width:100%" ${!canDirect && scope.scoped && dstTanks.length <= 1 ? 'disabled' : ''}>
+                <option value="">-- Select Any Destination Site Tank --</option>
+                ${renderTankOptions(dstTanks, initDstId, initSrcId)}
               </select>
             </div>
           </div>
@@ -161,7 +168,7 @@
               <input type="date" id="ftt_date" required class="input" value="${esc(defaults.requestedDate || localTodayStr())}" style="width:100%;font-weight:600">
             </div>
             <div>
-              <label style="font-size:12px;font-weight:600">Requested Litres *</label>
+              <label style="font-size:12px;font-weight:600">Transfer Litres *</label>
               <input type="number" step="1" min="1" id="ftt_litres" required class="input" value="${esc(defaults.requestedLitres || '')}" placeholder="e.g. 3000" style="width:100%;font-weight:700">
             </div>
             <div>
@@ -175,34 +182,56 @@
             </div>
           </div>
 
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+            <div>
+              <label style="font-size:12px;font-weight:700;color:#1d4ed8">MRN Number *</label>
+              <input type="text" id="ftt_mrn_no" required class="input" placeholder="e.g. MRN-2026-0145" style="width:100%;font-weight:700">
+            </div>
+            <div>
+              <label style="font-size:12px;font-weight:600">Seal No (Optional)</label>
+              <input type="text" id="ftt_seal_no" class="input" placeholder="Bowser seal number" style="width:100%">
+            </div>
+          </div>
+
           <div style="display:grid;grid-template-columns:1.2fr 1fr;gap:10px">
             <div>
-              <label style="font-size:12px;font-weight:600">Bowser Vehicle (E&amp;C · Reg No)</label>
+              <label style="font-size:12px;font-weight:600">Bowser Vehicle (Optional)</label>
               <select id="ftt_bowser" class="input" style="width:100%">
-                <option value="">— Transport Will Assign —</option>
+                <option value="">— Optional / Select Bowser —</option>
                 ${renderBowserOptions(bowsers)}
               </select>
             </div>
             <div>
-              <label style="font-size:12px;font-weight:600">Bowser Driver</label>
+              <label style="font-size:12px;font-weight:600">Bowser Driver (Optional)</label>
               <input type="text" id="ftt_driver" class="input" placeholder="Driver name (optional)" style="width:100%">
             </div>
           </div>
 
+          ${canDirect ? `
+            <div>
+              <label style="font-size:12px;font-weight:700;color:#047857">Single-Operate Action</label>
+              <select id="ftt_exec_mode" class="input" style="width:100%;font-weight:600">
+                <option value="dispatch_now" selected>🚚 Dispatch Immediately (Deduct Source → IN TRANSIT)</option>
+                <option value="complete_now">✅ Complete Transfer Now (Deduct Source + Add to Destination Tank)</option>
+                <option value="approved_only">📋 Save as Ready to Dispatch (APPROVED)</option>
+              </select>
+            </div>
+          ` : ''}
+
           <div>
-            <label style="font-size:12px;font-weight:600">Purpose / Site Requirement Note</label>
-            <input type="text" id="ftt_reason" class="input" placeholder="e.g. Galagedara excavator &amp; dump truck weekly stock" style="width:100%">
+            <label style="font-size:12px;font-weight:600">Purpose / Site Note</label>
+            <input type="text" id="ftt_reason" class="input" placeholder="e.g. Galagedara excavator &amp; dump truck fuel transfer" style="width:100%">
           </div>
 
           <div style="padding:10px 12px;border:1px dashed #2563eb;border-radius:8px;background:rgba(37,99,235,0.04)">
-            <label style="font-size:12px;font-weight:700;color:#1d4ed8;display:block;margin-bottom:4px">📎 Request Document (PDF or Image) *</label>
+            <label style="font-size:12px;font-weight:700;color:#1d4ed8;display:block;margin-bottom:4px">📎 Attach MRN Document (PDF or Image) *</label>
             <input type="file" id="ftt_doc" accept="application/pdf,image/*" required style="width:100%;font-size:12px">
-            <div id="ftt_doc_info" class="muted" style="font-size:11px;margin-top:4px">Required: upload the signed transfer request PDF or photo (.pdf, .jpg, .png, .webp · max 10 MB).</div>
+            <div id="ftt_doc_info" class="muted" style="font-size:11px;margin-top:4px">Required: attach the signed MRN PDF or photo (.pdf, .jpg, .png, .webp · max 10 MB).</div>
           </div>
 
           <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:6px">
             <button type="button" class="btn" id="ftt_cancel_btn">Cancel</button>
-            <button type="submit" class="btn primary" id="ftt_submit_btn">📨 Submit Tank Transfer Request</button>
+            <button type="submit" class="btn primary" id="ftt_submit_btn">${canDirect ? '🚚 Submit Direct Transfer' : '📨 Submit Tank Transfer Request'}</button>
           </div>
         </form>
       </div>
@@ -214,35 +243,43 @@
       const f = ev.target.files && ev.target.files[0];
       const info = modal.querySelector('#ftt_doc_info');
       if (info) {
-        info.textContent = f ? `Selected: ${f.name} (${(f.size / 1024).toFixed(1)} KB)` : 'Required: upload the signed transfer request PDF or photo.';
+        info.textContent = f ? `Selected MRN file: ${f.name} (${(f.size / 1024).toFixed(1)} KB)` : 'Required: attach the signed MRN PDF or photo.';
       }
     };
 
     modal.querySelector('#form_ftt_create').onsubmit = async (e) => {
       e.preventDefault();
-      const srcId = modal.querySelector('#ftt_src_tank').value;
+      const srcId = modal.querySelector('#ftt_src_tank').value || initSrcId;
       const dstId = modal.querySelector('#ftt_dst_tank').value || initDstId;
       const reqDate = modal.querySelector('#ftt_date').value;
+      const mrnNo = modal.querySelector('#ftt_mrn_no').value.trim();
       const docFile = modal.querySelector('#ftt_doc').files && modal.querySelector('#ftt_doc').files[0];
       if (!srcId || !dstId) return notify('Select both Source Tank and Destination Tank', 'err');
       if (String(srcId) === String(dstId)) return notify('Source tank and destination tank cannot be the same', 'err');
       if (!reqDate) return notify('Transfer Date is required', 'err');
-      if (!docFile) return notify('Please attach the Request PDF or Image before submitting', 'err');
+      if (!mrnNo) return notify('MRN Number is required', 'err');
+      if (!docFile) return notify('Please attach the MRN PDF or Image before submitting', 'err');
 
       const btn = modal.querySelector('#ftt_submit_btn');
       btn.disabled = true;
-      btn.textContent = 'Uploading & Submitting...';
+      btn.textContent = 'Uploading MRN & Processing...';
       try {
         const bowserVal = modal.querySelector('#ftt_bowser').value;
+        const execModeEl = modal.querySelector('#ftt_exec_mode');
+        const execMode = execModeEl ? execModeEl.value : 'approved_only';
         const fd = new FormData();
         fd.append('sourceTankId', srcId);
         fd.append('destTankId', dstId);
         fd.append('requestedDate', reqDate);
+        fd.append('mrnNo', mrnNo);
         fd.append('requestedLitres', String(Number(modal.querySelector('#ftt_litres').value)));
         fd.append('fuelType', modal.querySelector('#ftt_fuel').value);
+        if (canDirect) fd.append('executionMode', execMode);
         if (bowserVal) fd.append('bowserAssetId', String(Number(bowserVal)));
         const drv = modal.querySelector('#ftt_driver').value.trim();
         if (drv) fd.append('driverName', drv);
+        const seal = modal.querySelector('#ftt_seal_no').value.trim();
+        if (seal) fd.append('sealNo', seal);
         const rsn = modal.querySelector('#ftt_reason').value.trim();
         if (rsn) fd.append('reason', rsn);
         fd.append('requestDoc', docFile);
@@ -255,15 +292,19 @@
         });
         const created = await resp.json().catch(() => ({}));
         if (!resp.ok) throw new Error(created.error || `Request failed (${resp.status})`);
-        toast(created.status === 'PENDING'
-          ? `${created.transfer_no} sent to Transport Section for approval.`
-          : `${created.transfer_no} approved & ready for Source Tank dispatch!`);
+        toast(created.status === 'RECEIVED'
+          ? `✅ ${created.transfer_no} (${mrnNo}) completed — transferred to destination tank!`
+          : created.status === 'IN_TRANSIT'
+            ? `🚚 ${created.transfer_no} (${mrnNo}) dispatched & in transit!`
+            : created.status === 'PENDING'
+              ? `${created.transfer_no} sent to Transport Section for approval.`
+              : `${created.transfer_no} (${mrnNo}) approved & ready for dispatch!`);
         modal.remove();
         if (typeof onDone === 'function') onDone(created);
       } catch (err) {
-        notify(err.message || 'Failed to create tank transfer request', 'err');
+        notify(err.message || 'Failed to create tank transfer', 'err');
         btn.disabled = false;
-        btn.textContent = '📨 Submit Tank Transfer Request';
+        btn.textContent = canDirect ? '🚚 Submit Direct Transfer' : '📨 Submit Tank Transfer Request';
       }
     };
   };
@@ -691,14 +732,15 @@
 
           const trDate = tr.requested_date || String(tr.requested_at || '').slice(0, 10);
           const hasDoc = Boolean(tr.has_request_doc || tr.request_doc_path);
-          const docLabel = /pdf/i.test(tr.request_doc_mime || '') ? '📄 PDF' : '🖼️ Image';
+          const docLabel = /pdf/i.test(tr.request_doc_mime || '') ? '📄 MRN PDF' : '🖼️ MRN Image';
 
           return `
             <tr>
               <td>
                 <div style="font-family:monospace;font-weight:700">${esc(tr.transfer_no)}</div>
+                ${tr.mrn_no ? `<div style="font-size:11px;font-weight:700;color:#047857;margin-top:2px">MRN: ${esc(tr.mrn_no)}</div>` : ''}
                 <div style="font-size:12px;font-weight:700;color:#1d4ed8;margin-top:2px">📅 ${esc(trDate || '—')}</div>
-                ${hasDoc ? `<a class="btn sm" href="/api/fuel/tank-transfers/${encodeURIComponent(tr.id)}/attachment" target="_blank" title="${esc(tr.request_doc_name || 'View Request Document')}" style="margin-top:4px;padding:1px 7px;font-size:11px;display:inline-block">${docLabel}</a>` : ''}
+                ${hasDoc ? `<a class="btn sm" href="/api/fuel/tank-transfers/${encodeURIComponent(tr.id)}/attachment" target="_blank" title="${esc(tr.request_doc_name || 'View MRN Document')}" style="margin-top:4px;padding:1px 7px;font-size:11px;display:inline-block">${docLabel}</a>` : ''}
               </td>
               <td>
                 <div><b>${esc(tr.source_tank_name)}</b> <span class="muted">(${esc(tr.source_tank_code)})</span></div>
