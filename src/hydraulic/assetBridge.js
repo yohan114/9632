@@ -228,6 +228,72 @@ function ensureHydraulicMachineForAsset(w1AssetId, actor = 'system') {
   return { machine: created, created: true, asset };
 }
 
+async function ensureHydraulicMachineForAssetPg(w1AssetId, actor = 'system') {
+  const aid = Number(w1AssetId);
+  if (!Number.isFinite(aid) || aid <= 0) {
+    const e = new Error('Valid w1AssetId is required');
+    e.httpStatus = 400;
+    throw e;
+  }
+  const { coreDb } = require('../db/runtime');
+  const asset = await coreDb().get(
+    'SELECT id, code, registration, ec_code, brand, type FROM core.assets WHERE id = ?',
+    [aid]
+  );
+  if (!asset) {
+    const e = new Error('WorkshopOne asset not found');
+    e.httpStatus = 404;
+    throw e;
+  }
+
+  const existingRows = await hConn.query(
+    'SELECT * FROM Machines WHERE W1AssetID = ? ORDER BY MachineID ASC LIMIT 1',
+    [aid]
+  );
+  if (existingRows.length > 0) {
+    return { machine: existingRows[0], created: false, asset };
+  }
+
+  const mCode = `M-${asset.code}`;
+  const byNameRows = await hConn.query(
+    'SELECT * FROM Machines WHERE UPPER(Code) = UPPER(?) OR UPPER(Name) = UPPER(?) LIMIT 1',
+    [mCode, asset.code]
+  );
+  if (byNameRows.length > 0) {
+    const byName = byNameRows[0];
+    await hConn.execute(
+      `UPDATE Machines
+          SET W1AssetID = ?, LinkStatus = 'auto', LinkedAt = TO_CHAR(NOW(), 'YYYY-MM-DD HH24:MI:SS'), LinkedBy = ?, UpdatedAt = NOW()
+        WHERE MachineID = ?`,
+      [aid, actor, byName.MachineID]
+    );
+    const updatedRows = await hConn.query('SELECT * FROM Machines WHERE MachineID = ?', [byName.MachineID]);
+    return { machine: updatedRows[0] || byName, created: false, asset };
+  }
+
+  const custRows = await hConn.query(
+    "SELECT CustomerID FROM Customers WHERE Kind = 'internal' ORDER BY CustomerID ASC LIMIT 1"
+  );
+  let internalCustId;
+  if (custRows.length > 0) {
+    internalCustId = Number(custRows[0].CustomerID);
+  } else {
+    const custRes = await hConn.execute(
+      `INSERT INTO Customers (Name, Kind, Active, CreatedAt, UpdatedAt)
+       VALUES ('Internal / Own Fleet', 'internal', TRUE, NOW(), NOW())`
+    );
+    internalCustId = Number(custRes.lastInsertRowid);
+  }
+
+  const info = await hConn.execute(
+    `INSERT INTO Machines (Code, Name, Kind, CustomerID, Active, W1AssetID, LinkStatus, LinkedAt, LinkedBy, CreatedAt, UpdatedAt)
+     VALUES (?, ?, 'internal', ?, TRUE, ?, 'auto', TO_CHAR(NOW(), 'YYYY-MM-DD HH24:MI:SS'), ?, NOW(), NOW())`,
+    [mCode, asset.code, internalCustId, aid, actor]
+  );
+  const createdRows = await hConn.query('SELECT * FROM Machines WHERE MachineID = ?', [Number(info.lastInsertRowid)]);
+  return { machine: createdRows[0], created: true, asset };
+}
+
 function getMachineLinksReport() {
   const hdb = hConn._db;
   const hasLinks = hasCol(hdb, 'Machines', 'W1AssetID');
@@ -1360,12 +1426,43 @@ router.get('/api/w1-assets/search', async (req, res) => {
         return res.json(rows);
       }
       const like = `%${q}%`;
+      const qNorm = normCode(q);
+      const normLike = qNorm ? `%${qNorm}%` : null;
+      const aliasClause = normLike
+        ? '(al.raw_text ILIKE ? OR al.raw_norm ILIKE ?)'
+        : 'al.raw_text ILIKE ?';
+      const aliasParams = normLike ? [like, normLike] : [like];
+
+      const whereParts = [
+        'a.code ILIKE ?',
+        'a.registration ILIKE ?',
+        'a.ec_code ILIKE ?',
+        'a.brand ILIKE ?',
+        'a.type ILIKE ?',
+      ];
+      const whereParams = [like, like, like, like, like];
+      if (normLike) {
+        whereParts.push(
+          'a.code_norm ILIKE ?',
+          "UPPER(REPLACE(REPLACE(COALESCE(a.registration, ''), '-', ''), ' ', '')) ILIKE ?",
+          "UPPER(REPLACE(REPLACE(COALESCE(a.ec_code, ''), '-', ''), ' ', '')) ILIKE ?"
+        );
+        whereParams.push(normLike, normLike, normLike);
+      }
+      whereParts.push(`EXISTS (SELECT 1 FROM core.asset_aliases al WHERE al.asset_id = a.id AND ${aliasClause})`);
+      whereParams.push(...aliasParams);
+
       const rows = await db.all(
-        `SELECT id, code, registration, ec_code, brand, type, status, NULL AS matched_alias
-           FROM core.assets
-          WHERE code ILIKE ? OR registration ILIKE ? OR ec_code ILIKE ? OR brand ILIKE ? OR type ILIKE ?
-          ORDER BY in_register DESC, code ASC LIMIT ?`,
-        [like, like, like, like, like, limit]
+        `SELECT a.id, a.code, a.registration, a.ec_code, a.brand, a.type, a.status,
+                (SELECT al.raw_text
+                   FROM core.asset_aliases al
+                  WHERE al.asset_id = a.id AND ${aliasClause}
+                  ORDER BY al.resolved DESC, al.hit_count DESC, al.id ASC
+                  LIMIT 1) AS matched_alias
+           FROM core.assets a
+          WHERE ${whereParts.join(' OR ')}
+          ORDER BY a.in_register DESC, a.code ASC LIMIT ?`,
+        [...aliasParams, ...whereParams, limit]
       );
       return res.json(rows);
     }
@@ -1435,24 +1532,39 @@ router.get('/api/w1-jobcards/search', async (req, res) => {
       const db = await workshopDb(req.user);
       const s = db.schema;
       const limit = Math.max(1, Math.min(100, parseInt(req.query.limit, 10) || 30));
-      const assetId = parseInt(req.query.assetId, 10) || null;
+      let assetId = parseInt(req.query.assetId, 10) || null;
+      if (!assetId && req.query.machineId) {
+        const mRows = await hConn.query('SELECT W1AssetID FROM Machines WHERE MachineID = ?', [Number(req.query.machineId)]);
+        if (mRows[0] && mRows[0].W1AssetID) assetId = Number(mRows[0].W1AssetID);
+      }
+      if (!assetId && req.query.machineName) {
+        const nm = String(req.query.machineName).trim();
+        const mRows = await hConn.query(
+          'SELECT W1AssetID FROM Machines WHERE UPPER(Name) = UPPER(?) OR UPPER(Code) = UPPER(?) LIMIT 1',
+          [nm, nm]
+        );
+        if (mRows[0] && mRows[0].W1AssetID) assetId = Number(mRows[0].W1AssetID);
+      }
+      const openOnly = req.query.openOnly === '1' || req.query.openOnly === 'true';
       const q = String(req.query.q || '').trim();
       const clauses = [];
       const params = [];
       if (assetId) { clauses.push('j.asset_id = ?'); params.push(assetId); }
+      if (openOnly) { clauses.push(jobstate.openSql('j')); }
       if (q) {
         const like = `%${q}%`;
-        clauses.push('(j.job_no ILIKE ? OR a.code ILIKE ? OR a.registration ILIKE ?)');
-        params.push(like, like, like);
+        clauses.push('(j.job_no ILIKE ? OR j.description ILIKE ? OR a.code ILIKE ? OR a.registration ILIKE ?)');
+        params.push(like, like, like, like);
       }
       const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
       const rows = await db.all(
-        `SELECT j.id, j.job_no, j.status, j.asset_id, j.requested_at, j.completed_at,
-                a.code AS asset_code, a.registration AS asset_registration
+        `SELECT j.id, j.job_no, j.type, j.status, j.description, j.asset_id, j.requested_at, j.completed_at,
+                a.code AS asset_code, a.registration AS asset_registration, a.registration AS asset_reg, a.type AS asset_type,
+                COALESCE(j.total_cost, 0) AS total_cost
            FROM ${s}.job_cards j
            LEFT JOIN core.assets a ON a.id = j.asset_id
            ${where}
-          ORDER BY j.id DESC LIMIT ?`,
+          ORDER BY CASE WHEN ${jobstate.openSql('j')} THEN 0 ELSE 1 END ASC, j.id DESC LIMIT ?`,
         [...params, limit]
       );
       return res.json(rows);
@@ -1505,28 +1617,63 @@ router.get('/api/w1-jobcards/search', async (req, res) => {
   }
 });
 
-router.post('/api/machines/ensure-for-w1-asset', (req, res) => {
+router.post('/api/machines/ensure-for-w1-asset', async (req, res) => {
   try {
     const w1AssetId = req.body && req.body.w1AssetId;
     const actor = (req.user && (req.user.username || req.user.sub)) || 'system';
-    const out = ensureHydraulicMachineForAsset(w1AssetId, actor);
+    const out = hConn.client === 'postgres'
+      ? await ensureHydraulicMachineForAssetPg(w1AssetId, actor)
+      : ensureHydraulicMachineForAsset(w1AssetId, actor);
     res.json({ ok: true, ...out });
   } catch (err) {
     res.status(err.httpStatus || 500).json({ error: err.message });
   }
 });
 
-router.post('/api/invoices/:id/link-w1-job', (req, res) => {
+router.post('/api/invoices/:id/link-w1-job', async (req, res) => {
   try {
     const invId = Number(req.params.id);
     if (!Number.isFinite(invId) || invId <= 0) return res.status(400).json({ error: 'Valid invoice ID required' });
-    const hdb = hConn._db;
-    const inv = hdb.prepare('SELECT InvoiceID, InvoiceNo, MachineID FROM Invoices WHERE InvoiceID = ?').get(invId);
-    if (!inv) return res.status(404).json({ error: 'Hydraulic invoice not found' });
-
     const rawJobId = req.body ? req.body.w1JobCardId : null;
     const actor = (req.user && (req.user.username || req.user.sub)) || 'system';
     const w1UserId = (req.w1User && req.w1User.id) || null;
+
+    if (hConn.client === 'postgres') {
+      const invRows = await hConn.query('SELECT InvoiceID, InvoiceNo, MachineID FROM Invoices WHERE InvoiceID = ?', [invId]);
+      const inv = invRows[0];
+      if (!inv) return res.status(404).json({ error: 'Hydraulic invoice not found' });
+
+      if (rawJobId === null || rawJobId === '' || rawJobId === undefined) {
+        await hConn.execute('UPDATE Invoices SET W1JobCardID = NULL WHERE InvoiceID = ?', [invId]);
+        emitter.emit('job_updated', { source: 'hydraulic', invoiceId: invId });
+        return res.json({ ok: true, invoiceId: invId, w1JobCardId: null });
+      }
+
+      const jobId = Number(rawJobId);
+      const { workshopDb } = require('../db/runtime');
+      const wdb = await workshopDb(req.user);
+      const w1Job = await wdb.get(`SELECT id, job_no, asset_id, status FROM ${wdb.schema}.job_cards WHERE id = ?`, [jobId]);
+      if (!w1Job) return res.status(404).json({ error: 'WorkshopOne job card not found' });
+
+      await hConn.execute('UPDATE Invoices SET W1JobCardID = ? WHERE InvoiceID = ?', [w1Job.id, invId]);
+      try {
+        audit.log({
+          user_id: w1UserId,
+          username: actor,
+          action: 'hydraulic.invoice.link_w1_job',
+          entity: 'hydraulic_invoice',
+          entity_id: invId,
+          details: { invoiceNo: inv.InvoiceNo, w1JobCardId: w1Job.id, w1JobNo: w1Job.job_no },
+        });
+      } catch (_) {}
+
+      emitter.emit('job_updated', { id: w1Job.id, source: 'hydraulic', invoiceId: invId });
+      return res.json({ ok: true, invoiceId: invId, w1JobCardId: w1Job.id, w1JobNo: w1Job.job_no });
+    }
+
+    const hdb = hConn._db;
+    const inv = hdb.prepare('SELECT InvoiceID, InvoiceNo, MachineID FROM Invoices WHERE InvoiceID = ?').get(invId);
+    if (!inv) return res.status(404).json({ error: 'Hydraulic invoice not found' });
 
     if (rawJobId === null || rawJobId === '' || rawJobId === undefined) {
       hdb.prepare('UPDATE Invoices SET W1JobCardID = NULL WHERE InvoiceID = ?').run(invId);
@@ -1557,15 +1704,40 @@ router.post('/api/invoices/:id/link-w1-job', (req, res) => {
   }
 });
 
-router.post('/api/jobs/:id/link-w1-job', (req, res) => {
+router.post('/api/jobs/:id/link-w1-job', async (req, res) => {
   try {
     const hydJobId = Number(req.params.id);
     if (!Number.isFinite(hydJobId) || hydJobId <= 0) return res.status(400).json({ error: 'Valid hydraulic job ID required' });
+    const rawJobId = req.body ? req.body.w1JobCardId : null;
+
+    if (hConn.client === 'postgres') {
+      const hJobRows = await hConn.query('SELECT JobID, JobNo, InvoiceID FROM JobCards WHERE JobID = ?', [hydJobId]);
+      const hJob = hJobRows[0];
+      if (!hJob) return res.status(404).json({ error: 'Hydraulic job card not found' });
+
+      if (rawJobId === null || rawJobId === '' || rawJobId === undefined) {
+        await hConn.execute('UPDATE JobCards SET W1JobCardID = NULL WHERE JobID = ?', [hydJobId]);
+        return res.json({ ok: true, jobId: hydJobId, w1JobCardId: null });
+      }
+
+      const jobId = Number(rawJobId);
+      const { workshopDb } = require('../db/runtime');
+      const wdb = await workshopDb(req.user);
+      const w1Job = await wdb.get(`SELECT id, job_no FROM ${wdb.schema}.job_cards WHERE id = ?`, [jobId]);
+      if (!w1Job) return res.status(404).json({ error: 'WorkshopOne job card not found' });
+
+      await hConn.execute('UPDATE JobCards SET W1JobCardID = ? WHERE JobID = ?', [w1Job.id, hydJobId]);
+      if (hJob.InvoiceID) {
+        await hConn.execute('UPDATE Invoices SET W1JobCardID = ? WHERE InvoiceID = ?', [w1Job.id, hJob.InvoiceID]);
+      }
+      emitter.emit('job_updated', { id: w1Job.id, source: 'hydraulic', hydJobId });
+      return res.json({ ok: true, jobId: hydJobId, w1JobCardId: w1Job.id, w1JobNo: w1Job.job_no });
+    }
+
     const hdb = hConn._db;
     const hJob = hdb.prepare('SELECT JobID, JobNo, InvoiceID FROM JobCards WHERE JobID = ?').get(hydJobId);
     if (!hJob) return res.status(404).json({ error: 'Hydraulic job card not found' });
 
-    const rawJobId = req.body ? req.body.w1JobCardId : null;
     if (rawJobId === null || rawJobId === '' || rawJobId === undefined) {
       hdb.prepare('UPDATE JobCards SET W1JobCardID = NULL WHERE JobID = ?').run(hydJobId);
       return res.json({ ok: true, jobId: hydJobId, w1JobCardId: null });
@@ -1795,18 +1967,61 @@ router.post('/api/machines/sync-w1-links', (req, res) => {
   }
 });
 
-router.post('/api/machines/:id/link-w1-asset', (req, res) => {
+router.post('/api/machines/:id/link-w1-asset', async (req, res) => {
   try {
     const machineId = Number(req.params.id);
     if (!Number.isFinite(machineId) || machineId <= 0) {
       return res.status(400).json({ error: 'Valid machine ID is required' });
     }
+    const { w1AssetId, linkStatus } = req.body || {};
+    const actor = (req.user && (req.user.username || req.user.sub)) || 'admin';
+
+    if (hConn.client === 'postgres') {
+      const mRows = await hConn.query('SELECT MachineID, Code, Name FROM Machines WHERE MachineID = ?', [machineId]);
+      if (!mRows[0]) return res.status(404).json({ error: 'Machine not found' });
+
+      if (linkStatus === 'shop_overhead' || linkStatus === 'unmatched' || linkStatus === 'external') {
+        await hConn.execute(
+          `UPDATE Machines
+              SET W1AssetID = NULL, LinkStatus = ?, LinkedAt = TO_CHAR(NOW(), 'YYYY-MM-DD HH24:MI:SS'), LinkedBy = ?, UpdatedAt = NOW()
+            WHERE MachineID = ?`,
+          [linkStatus, actor, machineId]
+        );
+        if (linkStatus === 'shop_overhead') {
+          await hConn.execute(
+            `UPDATE Invoices SET W1CostStatus = 'SHOP_OVERHEAD'
+              WHERE MachineID = ? AND COALESCE(W1CostStatus, 'PENDING_REVIEW') = 'PENDING_REVIEW'`,
+            [machineId]
+          );
+        }
+        return res.json({ ok: true, machineId, w1AssetId: null, linkStatus });
+      }
+
+      const targetId = Number(w1AssetId);
+      if (!Number.isFinite(targetId) || targetId <= 0) {
+        return res.status(400).json({ error: 'Provide a valid w1AssetId or linkStatus (shop_overhead/unmatched)' });
+      }
+      const { coreDb } = require('../db/runtime');
+      const asset = await coreDb().get('SELECT id, code, registration FROM core.assets WHERE id = ?', [targetId]);
+      if (!asset) return res.status(404).json({ error: 'WorkshopOne asset not found' });
+
+      await hConn.execute(
+        `UPDATE Machines
+            SET W1AssetID = ?, LinkStatus = 'manual', LinkedAt = TO_CHAR(NOW(), 'YYYY-MM-DD HH24:MI:SS'), LinkedBy = ?, UpdatedAt = NOW()
+          WHERE MachineID = ?`,
+        [asset.id, actor, machineId]
+      );
+      await hConn.execute(
+        `UPDATE Invoices SET W1CostStatus = 'PENDING_REVIEW'
+          WHERE MachineID = ? AND W1CostStatus = 'SHOP_OVERHEAD'`,
+        [machineId]
+      );
+      return res.json({ ok: true, machineId, w1AssetId: asset.id, linkStatus: 'manual', asset });
+    }
+
     const hdb = hConn._db;
     const machine = hdb.prepare('SELECT MachineID, Code, Name FROM Machines WHERE MachineID = ?').get(machineId);
     if (!machine) return res.status(404).json({ error: 'Machine not found' });
-
-    const { w1AssetId, linkStatus } = req.body || {};
-    const actor = (req.user && (req.user.username || req.user.sub)) || 'admin';
 
     if (linkStatus === 'shop_overhead' || linkStatus === 'unmatched' || linkStatus === 'external') {
       hdb.prepare(`
@@ -1944,6 +2159,7 @@ module.exports = {
   autoSyncMachineLinks,
   backfillUnlinkedInternalInvoices,
   ensureHydraulicMachineForAsset,
+  ensureHydraulicMachineForAssetPg,
   syncWorkersFromW1Mechanics,
   getMachineLinksReport,
   getHydraulicWorkForJobCard,

@@ -497,12 +497,35 @@ function parseW1JobCardId(body) {
     return Number.isFinite(n) && n > 0 ? n : null;
 }
 
-function setInvoiceW1JobCard(invoiceId, w1JobCardId) {
-    if (w1JobCardId == null) return;
+let _pgInvoiceColsCache = null;
+async function hasPgInvoiceColumn(colName) {
+    if (connection.client !== 'postgres') return false;
     try {
+        if (!_pgInvoiceColsCache) {
+            const { runtimeDb } = require('../../db/runtime');
+            const rows = await runtimeDb().all(
+                `SELECT column_name FROM information_schema.columns WHERE table_schema = 'hydraulic' AND table_name = 'Invoices'`
+            );
+            _pgInvoiceColsCache = new Set(rows.map((r) => String(r.column_name)));
+        }
+        return _pgInvoiceColsCache.has(colName);
+    } catch (_) {
+        return false;
+    }
+}
+
+async function setInvoiceW1JobCard(invoiceId, w1JobCardId, { allowNull = false } = {}) {
+    if (w1JobCardId == null && !allowNull) return;
+    try {
+        if (connection.client === 'postgres') {
+            if (await hasPgInvoiceColumn('W1JobCardID')) {
+                await connection.execute('UPDATE Invoices SET W1JobCardID = ? WHERE InvoiceID = ?', [w1JobCardId ?? null, invoiceId]);
+            }
+            return;
+        }
         const cols = connection._db.prepare('PRAGMA table_info(Invoices)').all();
         if (cols.some((c) => c.name === 'W1JobCardID')) {
-            connection._db.prepare('UPDATE Invoices SET W1JobCardID = ? WHERE InvoiceID = ?').run(w1JobCardId, invoiceId);
+            connection._db.prepare('UPDATE Invoices SET W1JobCardID = ? WHERE InvoiceID = ?').run(w1JobCardId ?? null, invoiceId);
         }
     } catch (_) {}
 }
@@ -515,8 +538,71 @@ function parseW1ProjectId(body) {
     return Number.isFinite(n) && n > 0 ? n : null;
 }
 
-function stampInvoiceW1Project(invoiceId, { explicitProjectId = null, w1JobCardId = null, machineId = null, invoiceDate = null, isInternal = false } = {}) {
+async function stampInvoiceW1Project(invoiceId, { explicitProjectId = null, w1JobCardId = null, machineId = null, invoiceDate = null, isInternal = false, user = null } = {}) {
     try {
+        const d = invoiceDate instanceof Date
+            ? invoiceDate.toISOString().slice(0, 10)
+            : (invoiceDate ? String(invoiceDate).slice(0, 10) : new Date().toISOString().slice(0, 10));
+
+        if (connection.client === 'postgres') {
+            if (!(await hasPgInvoiceColumn('W1ProjectID'))) return;
+            let assetId = null;
+            if (machineId != null) {
+                const mRows = await connection.query('SELECT W1AssetID FROM Machines WHERE MachineID = ?', [Number(machineId)]);
+                if (mRows[0] && mRows[0].W1AssetID) assetId = Number(mRows[0].W1AssetID);
+            }
+            if (!isInternal && !assetId && !w1JobCardId && !explicitProjectId) {
+                await connection.execute(
+                    "UPDATE Invoices SET W1ProjectID = NULL, W1ProjectSource = 'unassigned' WHERE InvoiceID = ?",
+                    [invoiceId]
+                );
+                return;
+            }
+            let projectId = null;
+            let source = 'unassigned';
+            if (explicitProjectId != null && Number(explicitProjectId) > 0) {
+                projectId = Number(explicitProjectId);
+                source = 'explicit';
+            } else {
+                if (w1JobCardId) {
+                    const { workshopDb } = require('../../db/runtime');
+                    const wdb = await workshopDb(user);
+                    const job = await wdb.get(`SELECT project_id FROM ${wdb.schema}.job_cards WHERE id = ?`, [Number(w1JobCardId)]);
+                    if (job && job.project_id) {
+                        projectId = Number(job.project_id);
+                        source = 'parent_jc';
+                    }
+                }
+                if (projectId == null && assetId) {
+                    const { coreDb } = require('../../db/runtime');
+                    const cdb = coreDb();
+                    const asgn = await cdb.get(
+                        `SELECT project_id FROM core.fleet_asset_assignments
+                          WHERE asset_id = ? AND project_id IS NOT NULL
+                            AND start_date <= ? AND (end_date IS NULL OR end_date >= ?)
+                          ORDER BY start_date DESC, id DESC LIMIT 1`,
+                        [assetId, d, d]
+                    );
+                    if (asgn && asgn.project_id) {
+                        projectId = Number(asgn.project_id);
+                        source = 'assignment_history';
+                    } else {
+                        const aRow = await cdb.get('SELECT current_project_id, project_id FROM core.assets WHERE id = ?', [assetId]);
+                        const fallbackProj = (aRow && (aRow.current_project_id || aRow.project_id)) || null;
+                        if (fallbackProj) {
+                            projectId = Number(fallbackProj);
+                            source = 'fallback_asset_current';
+                        }
+                    }
+                }
+            }
+            await connection.execute(
+                'UPDATE Invoices SET W1ProjectID = ?, W1ProjectSource = ? WHERE InvoiceID = ?',
+                [projectId, source, invoiceId]
+            );
+            return;
+        }
+
         const cols = connection._db.prepare('PRAGMA table_info(Invoices)').all();
         if (!cols.some((c) => c.name === 'W1ProjectID')) return;
         let assetId = null;
@@ -529,9 +615,6 @@ function stampInvoiceW1Project(invoiceId, { explicitProjectId = null, w1JobCardI
             return;
         }
         const siteAttribution = require('../../lib/site_attribution');
-        const d = invoiceDate instanceof Date
-            ? invoiceDate.toISOString().slice(0, 10)
-            : (invoiceDate ? String(invoiceDate).slice(0, 10) : new Date().toISOString().slice(0, 10));
         const attr = siteAttribution.resolveSiteAtDate(assetId, d, {
             explicitProjectId: explicitProjectId != null ? Number(explicitProjectId) : null,
             jobCardId: w1JobCardId || null,
@@ -562,12 +645,24 @@ function invoiceHeaderValues(body, totals, invoiceNo, ownership = {}, warranty =
     return `${sql.q(invoiceNo)}, ${sql.dbDate(invDate)}, ${sql.q(body.poNo)}, ${sql.dbDate(body.poDate)}, ${sql.dbDate(body.deliveryDate)}, ${sql.q(body.billedToName)}, ${sql.q(body.billedToAddress)}, ${sql.q(body.deliveredToName)}, ${sql.q(body.deliveredToAddress)}, ${totals.subTotal}, ${totals.ssclRate}, ${totals.ssclAmount}, ${totals.vatRate}, ${totals.vatAmount}, ${totals.discount}, ${totals.roundOff}, ${totals.grandTotal}, ${custId}, ${machId}, ${internal}, ${siteId}, ${isW}, ${wFault}, ${wPayLab}, ${wOrigId}, ${wOrigNo}, ${wNotes}`;
 }
 
-function markWarrantyOverheadStatus(invoiceId, warranty) {
+async function markWarrantyOverheadStatus(invoiceId, warranty) {
     if (!warranty || !warranty.isWarranty) return;
     try {
+        const note = `Warranty repair (${warrantyLib.faultLabel(warranty.faultType)}) absorbed by Hydraulic Workshop — not re-charged to vehicle`;
+        if (connection.client === 'postgres') {
+            if (await hasPgInvoiceColumn('W1CostStatus')) {
+                await connection.execute(
+                    `UPDATE Invoices
+                        SET W1CostStatus = 'SHOP_OVERHEAD',
+                            W1CostReviewNote = ?
+                      WHERE InvoiceID = ?`,
+                    [note, invoiceId]
+                );
+            }
+            return;
+        }
         const cols = connection._db.prepare('PRAGMA table_info(Invoices)').all();
         if (cols.some((c) => c.name === 'W1CostStatus')) {
-            const note = `Warranty repair (${warrantyLib.faultLabel(warranty.faultType)}) absorbed by Hydraulic Workshop — not re-charged to vehicle`;
             connection._db.prepare(`
                 UPDATE Invoices
                    SET W1CostStatus = 'SHOP_OVERHEAD',
@@ -627,19 +722,15 @@ router.post('/api/invoices/draft', async (req, res) => {
                 await insertItems(invId, items, totals.lineAmounts, null, { isWarranty: warranty.isWarranty === 1 });
                 if (body.w1JobCardId !== undefined) {
                     const w1Jid = parseW1JobCardId(body);
-                    try {
-                        const cols = connection._db.prepare('PRAGMA table_info(Invoices)').all();
-                        if (cols.some((c) => c.name === 'W1JobCardID')) {
-                            connection._db.prepare('UPDATE Invoices SET W1JobCardID = ? WHERE InvoiceID = ?').run(w1Jid, invId);
-                        }
-                    } catch (_) {}
+                    await setInvoiceW1JobCard(invId, w1Jid, { allowNull: true });
                 }
-                stampInvoiceW1Project(invId, {
+                await stampInvoiceW1Project(invId, {
                     explicitProjectId: parseW1ProjectId(body),
                     w1JobCardId: parseW1JobCardId(body),
                     machineId: ownership.machineId,
                     invoiceDate: invDate,
                     isInternal: ownership.isInternal,
+                    user: req.user,
                 });
                 return { invoiceId: invId, invoiceNo };
             }
@@ -653,13 +744,14 @@ router.post('/api/invoices/draft', async (req, res) => {
             const invoiceId = await resolveInvoiceIdByNo(invoiceNo);
             await insertItems(invoiceId, items, totals.lineAmounts, null, { isWarranty: warranty.isWarranty === 1 });
             const w1JidNew = parseW1JobCardId(body);
-            setInvoiceW1JobCard(invoiceId, w1JidNew);
-            stampInvoiceW1Project(invoiceId, {
+            await setInvoiceW1JobCard(invoiceId, w1JidNew);
+            await stampInvoiceW1Project(invoiceId, {
                 explicitProjectId: parseW1ProjectId(body),
                 w1JobCardId: w1JidNew,
                 machineId: ownership.machineId,
                 invoiceDate: invDate,
                 isInternal: ownership.isInternal,
+                user: req.user,
             });
             return { invoiceId, invoiceNo };
         });
@@ -784,15 +876,16 @@ router.post('/api/invoices/finalize', async (req, res) => {
                     );
                 }
                 const w1JidFin = parseW1JobCardId(body);
-                setInvoiceW1JobCard(invoiceId, w1JidFin);
-                stampInvoiceW1Project(invoiceId, {
+                await setInvoiceW1JobCard(invoiceId, w1JidFin);
+                await stampInvoiceW1Project(invoiceId, {
                     explicitProjectId: parseW1ProjectId(body),
                     w1JobCardId: w1JidFin,
                     machineId: ownership.machineId,
                     invoiceDate: invDate,
                     isInternal: ownership.isInternal,
+                    user: req.user,
                 });
-                markWarrantyOverheadStatus(invoiceId, warranty);
+                await markWarrantyOverheadStatus(invoiceId, warranty);
 
                 // Post the sale / warranty expense to the ledger (SQLite sync path).
                 if (connection._db) {
