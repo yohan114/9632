@@ -2673,4 +2673,1089 @@ router.get('/awaiting-price/export.xlsx', asyncHandler(async (req, res) => {
   }]);
 }));
 
+// ===========================================================================
+// PHASE 1 — SK ISSUE, ONGOING JOB ISSUES & MATERIAL ISSUE NOTES (MIN)
+// ===========================================================================
+
+router.get('/stock-items/search', read(async (repo, req, access) => {
+  const rows = await items(repo, req, access);
+  return rows.map((r) => ({
+    ...r,
+    item_key: identity(r).key,
+    section: identity(r).section,
+    code: r.part_number || r.code || '',
+  }));
+}));
+
+router.get('/issue-categories', read(async (repo) => {
+  const rows = await repo.all(`
+    SELECT DISTINCT COALESCE(NULLIF(TRIM(category), ''), 'general') AS category
+      FROM issues
+     WHERE NOT COALESCE(voided, FALSE)
+     ORDER BY 1
+  `);
+  const base = ['spare_parts', 'filters', 'lubricants', 'tyres', 'batteries', 'consumables', 'tools', 'general'];
+  const set = new Set([...base, ...rows.map((r) => r.category)]);
+  return [...set];
+}));
+
+router.get('/issues/kpis', read(async (repo, req, access) => {
+  const filter = storeFilter(access, askedStore(req), 'i.physical_store_id');
+  const w = filter.sql === 'TRUE' ? 'NOT COALESCE(i.voided, FALSE)' : `NOT COALESCE(i.voided, FALSE) AND ${filter.sql}`;
+  const todayStr = day();
+  const ym = todayStr.slice(0, 7);
+  const [agg, pendingMin] = await Promise.all([
+    repo.get(`
+      SELECT COUNT(*)::int AS total_issues,
+             COUNT(*) FILTER (WHERE CAST(i.issue_date AS TEXT) = ?)::int AS today_issues,
+             COUNT(*) FILTER (WHERE LEFT(CAST(i.issue_date AS TEXT), 7) = ?)::int AS month_issues,
+             COALESCE(SUM(CASE WHEN LEFT(CAST(i.issue_date AS TEXT), 7) = ? THEN COALESCE(i.line_total, i.qty * COALESCE(i.unit_price, 0)) ELSE 0 END), 0)::double precision AS month_value,
+             COUNT(*) FILTER (WHERE i.unit_price IS NULL)::int AS unpriced
+        FROM issues i
+       WHERE ${w}
+    `, todayStr, ym, ym, ...filter.args),
+    repo.get(`SELECT COUNT(*)::int AS c FROM min_notes WHERE status IN ('requested', 'pending_approval', 'approved')`),
+  ]);
+  return {
+    total_issues: Number(agg?.total_issues || 0),
+    today_issues: Number(agg?.today_issues || 0),
+    month_issues: Number(agg?.month_issues || 0),
+    month_value: Math.round(Number(agg?.month_value || 0) * 100) / 100,
+    unpriced: Number(agg?.unpriced || 0),
+    pending_min: Number(pendingMin?.c || 0),
+  };
+}));
+
+router.post('/stock-issue', requireCap('stores.stock_issue', 'stores.issue'), write('stock_issue', async (repo, req, access) => {
+  const b = req.body || {};
+  const lines = Array.isArray(b.lines) ? b.lines : (Array.isArray(b.items) ? b.items : []);
+  if (!lines.length) fail(400, 'Add at least one item to issue');
+
+  let jobId = idOf(b.job_id);
+  let assetId = idOf(b.asset_id);
+  let job = null;
+  let landedOn = null;
+  if (jobId) {
+    job = await jobFor(repo, req, jobId, 'issue');
+    if (!assetId && job.asset_id) assetId = Number(job.asset_id);
+  } else if (assetId) {
+    const open = await repo.get(`
+      SELECT id, job_no, asset_id, project_id, type, issue_store_location_id
+        FROM job_cards
+       WHERE asset_id = ? AND status NOT IN ('closed', 'cancelled')
+       ORDER BY id DESC LIMIT 1
+    `, assetId);
+    if (open) {
+      job = open;
+      jobId = Number(open.id);
+      landedOn = open.job_no;
+    } else {
+      const gw = await repo.get(`SELECT id, job_no, asset_id, project_id, type, issue_store_location_id FROM job_cards WHERE LOWER(COALESCE(job_no, '')) LIKE '%general%' OR LOWER(COALESCE(description, '')) LIKE '%general workshop%' ORDER BY id LIMIT 1`);
+      if (gw) { job = gw; jobId = Number(gw.id); landedOn = gw.job_no || 'General Workshop'; }
+    }
+  } else if (!idOf(b.project_id) && !clean(b.purpose)) {
+    fail(400, 'Choose the job card, vehicle, or project this issue is for');
+  }
+
+  const issueDate = /^\d{4}-\d{2}-\d{2}$/.test(String(b.issue_date || '')) ? String(b.issue_date) : day();
+  const issuedBy = clean(b.issued_by) || req.user?.fullName || req.user?.username || 'Storekeeper';
+  const receivedBy = clean(b.received_by) || clean(b.recipient_name) || issuedBy;
+  const minNo = clean(b.min_no) || await nextNo(repo, 'min_notes', 'min_no', 'MIN-');
+  const purposeText = clean(b.purpose) || landedOn || (job ? `Job Card ${job.job_no}` : 'Store Issue');
+  const isFab = job && job.type === 'fabrication';
+  const loc = await storeFor(repo, req, access, isFab ? (job.issue_store_location_id || 1) : idOf(b.physical_store_id || b.store_location_id), 'issue');
+  const legStore = await legacyStore(repo, loc);
+  const wsId = await workshopId(repo, req.user);
+  const projectId = idOf(b.project_id) || (job && job.project_id ? Number(job.project_id) : null) || loc.project_id || null;
+  const projectSource = idOf(b.project_id) ? 'explicit' : (job && job.project_id ? 'job_card' : (loc.project_id ? 'store_location' : null));
+
+  const minId = await repo.insert(`
+    INSERT INTO min_notes (min_no, issue_date, project_id, asset_id, job_id, workshop_id, purpose,
+                           requested_by, approved_by, received_by, status)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'issued')
+  `, minNo, issueDate, projectId, assetId || null, jobId || null, wsId, purposeText, issuedBy, 'Store Supervisor', receivedBy);
+
+  const done = [];
+  const warnings = [];
+  const skipped = [];
+  const createdIssues = [];
+
+  for (const ln of lines) {
+    const qty = Number(ln.qty || 0);
+    if (!(qty > 0)) continue;
+    const grnId = idOf(ln.grn_id);
+    const grn = grnId ? await repo.get('SELECT * FROM grn WHERE id = ?', grnId) : null;
+    if (grnId && !grn) { skipped.push(`Receipt #${grnId} not found`); continue; }
+
+    const item = await itemById(repo, ln.store_item_id || ln.stock_item_id || grn?.store_item_id);
+    const description = clean(ln.description) || clean(ln.name) || grn?.description || item?.name;
+    if (!description) continue;
+    const cat = await category(repo, { category: ln.category || grn?.category, category_id: ln.category_id }, item);
+    const unitPrice = price(ln.unit_price !== '' && ln.unit_price != null ? ln.unit_price : (grn?.unit_price != null ? grn.unit_price : item?.unit_cost));
+    const lineTotal = unitPrice != null ? Math.round(qty * Number(unitPrice) * 100) / 100 : null;
+    const unit = clean(ln.unit) || grn?.unit || item?.unit || 'nos';
+    const mrnLineId = idOf(ln.mrn_line_id) || (grn && grn.mrn_line_id ? Number(grn.mrn_line_id) : null);
+    const shelf = identity(item, description, cat.category);
+
+    if (!b.allow_negative_override) {
+      try {
+        await checkStock(repo, req, shelf, loc, qty, { always: isFab, counted: true });
+      } catch (e) {
+        if (isFab) throw e;
+        warnings.push(e.message);
+      }
+    }
+
+    const issueId = await repo.insert(`
+      INSERT INTO issues (asset_id, project_id, project_id_source, job_id, grn_id, mrn_line_id,
+                          store_item_id, part_number, description, unit, qty, unit_price, line_total,
+                          issue_date, issued_by, received_by, category, category_id, min_id, min_no,
+                          purpose, chain_no, physical_store_id, store_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `, assetId || null, idOf(ln.project_id) || projectId, projectSource, jobId || null, grn?.id || null, mrnLineId,
+      item?.id || null, item?.part_number || clean(ln.part_number) || null, description, unit, qty, unitPrice, lineTotal,
+      issueDate, issuedBy, receivedBy, cat.category, cat.category_id, minId, minNo,
+      clean(ln.note) || purposeText, grn?.chain_no || clean(b.chain_no) || null, loc.id, legStore);
+
+    if (mrnLineId) {
+      await repo.run('UPDATE mrn_lines SET qty_issued = COALESCE(qty_issued, 0) + ? WHERE id = ?', qty, mrnLineId);
+    }
+    if (jobId) {
+      const already = mrnLineId
+        ? await repo.get("SELECT 1 AS v FROM job_parts WHERE mrn_line_id = ? AND source_type = 'grn' LIMIT 1", mrnLineId)
+        : null;
+      if (!already) {
+        await repo.run(`
+          INSERT INTO job_parts (job_id, source_type, source_id, mrn_line_id, description, qty, unit_price, is_external_repair)
+          VALUES (?, 'issue', ?, ?, ?, ?, ?, FALSE)
+        `, jobId, issueId, mrnLineId, description, qty, unitPrice);
+      }
+    }
+
+    await move(repo, shelf, loc, {
+      kind: 'out', qty, price: unitPrice, date: issueDate, source: 'issues', id: issueId,
+      ref: minNo, asset: assetId || null, job: jobId || null, line: mrnLineId, grn: grn?.id || null,
+    });
+    const savedIss = await repo.get('SELECT * FROM issues WHERE id = ?', issueId);
+    if (savedIss) createdIssues.push(savedIss);
+    done.push({
+      issue_id: issueId,
+      part_number: item?.part_number || null,
+      code: item?.part_number || minNo,
+      name: description,
+      section: shelf.section,
+      qty,
+      unit_price: unitPrice,
+      line_total: lineTotal,
+      received_by: receivedBy,
+      from_receipt: Boolean(grn),
+    });
+  }
+
+  if (jobId && createdIssues.length) await refreshCosts(repo, [jobId], createdIssues);
+  await repo.audit(req.user, 'stock_issue', minId, 'create', { min_no: minNo, job_id: jobId, count: done.length });
+  return {
+    ...created({ ok: true, id: minId, min_id: minId, min_no: minNo, issued: done, count: done.length, warnings, skipped }),
+    event: 'stock_updated',
+    eventData: { min_id: minId, action: 'stock_issue' },
+  };
+}));
+
+router.get('/min', read(async (repo, req) => {
+  const clauses = [];
+  const params = [];
+  const q = clean(req.query.q);
+  if (q) {
+    const like = `%${q}%`;
+    clauses.push("(COALESCE(n.min_no,'') ILIKE ? OR COALESCE(n.purpose,'') ILIKE ? OR COALESCE(a.code,'') ILIKE ? OR COALESCE(a.registration,'') ILIKE ? OR COALESCE(j.job_no,'') ILIKE ? OR COALESCE(p.name,'') ILIKE ?)");
+    params.push(like, like, like, like, like, like);
+  }
+  if (req.query.date_from) { clauses.push('CAST(n.issue_date AS TEXT) >= ?'); params.push(String(req.query.date_from)); }
+  if (req.query.date_to) { clauses.push('CAST(n.issue_date AS TEXT) <= ?'); params.push(String(req.query.date_to)); }
+  const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+  return repo.all(`
+    SELECT n.*, a.code AS asset_code, a.registration AS asset_reg, j.job_no, p.name AS project_name,
+           (SELECT COUNT(*)::int FROM issues i WHERE i.min_id = n.id OR i.min_no = n.min_no) AS item_count,
+           (SELECT COALESCE(SUM(i.qty * COALESCE(i.unit_price, 0)), 0)::double precision FROM issues i WHERE i.min_id = n.id OR i.min_no = n.min_no) AS total_value
+      FROM min_notes n
+      LEFT JOIN core.assets a ON a.id = n.asset_id
+      LEFT JOIN job_cards j ON j.id = n.job_id
+      LEFT JOIN core.projects p ON p.id = n.project_id
+      ${where}
+     ORDER BY n.id DESC
+     LIMIT ?
+  `, ...params, limitOf(req));
+}));
+
+router.get('/min/:id', read(async (repo, req) => {
+  const raw = String(req.params.id || '');
+  const id = idOf(raw) || -1;
+  let note = await repo.get(`
+    SELECT n.*, a.code AS asset_code, a.registration AS asset_reg, j.job_no, p.name AS project_name
+      FROM min_notes n
+      LEFT JOIN core.assets a ON a.id = n.asset_id
+      LEFT JOIN job_cards j ON j.id = n.job_id
+      LEFT JOIN core.projects p ON p.id = n.project_id
+     WHERE n.id = ? OR n.min_no = ?
+     LIMIT 1
+  `, id, raw);
+  if (note) {
+    const [lines, approvals] = await Promise.all([
+      repo.all("SELECT i.*, COALESCE(i.unit, 'nos') AS unit_label FROM issues i WHERE i.min_id = ? OR i.min_no = ? ORDER BY i.id", note.id, note.min_no),
+      repo.all('SELECT a.*, u.username FROM min_approvals a LEFT JOIN core.users u ON u.id = a.approver_id WHERE a.min_id = ? ORDER BY a.id', note.id),
+    ]);
+    return { note, lines, approvals };
+  }
+  const issue = await repo.get(`
+    SELECT i.*, a.code AS asset_code, a.registration AS asset_reg, j.job_no
+      FROM issues i
+      LEFT JOIN core.assets a ON a.id = i.asset_id
+      LEFT JOIN job_cards j ON j.id = i.job_id
+     WHERE i.id = ? OR i.min_no = ?
+     LIMIT 1
+  `, id, raw);
+  if (!issue) fail(404, 'Material Issue Note not found');
+  return {
+    note: {
+      id: issue.id,
+      min_no: issue.min_no || `MIN-${String(issue.id).padStart(4, '0')}`,
+      issue_date: issue.issue_date,
+      asset_id: issue.asset_id,
+      job_id: issue.job_id,
+      asset_code: issue.asset_code,
+      asset_reg: issue.asset_reg,
+      job_no: issue.job_no,
+      purpose: issue.purpose,
+      requested_by: issue.issued_by || 'Store Clerk',
+      approved_by: 'Workshop Engineer',
+      received_by: issue.received_by || 'Mechanic',
+      status: 'issued',
+    },
+    lines: [{ ...issue, unit_label: issue.unit || 'nos' }],
+    approvals: [],
+  };
+}));
+
+router.post('/min', requireCap('stores.issue'), write('min_create', async (repo, req, access) => {
+  const b = req.body || {};
+  const itemsList = Array.isArray(b.items) ? b.items : (Array.isArray(b.lines) ? b.lines : []);
+  if (!itemsList.length) fail(400, 'A Material Issue Note requires at least one item');
+
+  let jobId = idOf(b.job_id);
+  let assetId = idOf(b.asset_id);
+  let job = null;
+  if (jobId) {
+    job = await jobFor(repo, req, jobId, 'issue');
+    if (!assetId && job.asset_id) assetId = Number(job.asset_id);
+  }
+  const isFab = job && job.type === 'fabrication';
+  const loc = await storeFor(repo, req, access, isFab ? (job.issue_store_location_id || 1) : idOf(b.physical_store_id || b.store_location_id), 'issue');
+  const legStore = await legacyStore(repo, loc);
+  const wsId = (job && job.workshop_id) || await workshopId(repo, req.user);
+  const projectId = idOf(b.project_id) || (job && job.project_id) || loc.project_id || null;
+  const issueDate = /^\d{4}-\d{2}-\d{2}$/.test(String(b.issue_date || '')) ? String(b.issue_date) : day();
+  const minNo = clean(b.min_no) || await nextNo(repo, 'min_notes', 'min_no', 'MIN-');
+  const purpose = clean(b.purpose) || (job ? `Job Card ${job.job_no}` : 'General Issue');
+  const actor = await signer(repo, req.user);
+  const reqBy = clean(b.requested_by) || actor.name;
+  const reqSig = clean(b.requested_sig) || actor.signature;
+  const reqDesig = clean(b.requested_designation) || 'Store Clerk / Requester';
+  const initialStatus = clean(b.status) || 'requested';
+  const chainNo = clean(b.chain_no) || null;
+
+  const minId = await repo.insert(`
+    INSERT INTO min_notes (min_no, issue_date, project_id, asset_id, job_id, workshop_id, purpose,
+                           requested_by, requested_sig, requested_at, requested_designation, status, chain_no)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), ?, ?, ?)
+  `, minNo, issueDate, projectId, assetId || null, jobId || null, wsId, purpose, reqBy, reqSig, reqDesig, initialStatus, chainNo);
+
+  await repo.run(`
+    INSERT INTO min_approvals (min_id, stage, role, approver_id, signed_name, signature, decision, reason)
+    VALUES (?, 'request', 'storekeeper', ?, ?, ?, 'approved', 'Material Issue requested for vehicle / job')
+  `, minId, req.user.id, reqBy, reqSig);
+
+  const createdIssues = [];
+  let sumCost = 0;
+  for (const it of itemsList) {
+    const qty = positiveQty(it.qty ?? 1);
+    const item = await itemById(repo, it.store_item_id || it.stock_item_id);
+    const desc = clean(it.description) || item?.name;
+    if (!desc) fail(400, 'Every item needs a description');
+    const unit = clean(it.unit) || item?.unit || 'nos';
+    const unitPrice = price(it.unit_price !== '' && it.unit_price != null ? it.unit_price : item?.unit_cost);
+    const cat = await category(repo, it, item);
+    const shelf = identity(item, desc, cat.category);
+    if (isFab) await checkStock(repo, req, shelf, loc, qty, { always: true });
+
+    const lineTotal = unitPrice != null ? Math.round(qty * Number(unitPrice) * 100) / 100 : null;
+    sumCost += lineTotal || 0;
+
+    const issueId = await repo.insert(`
+      INSERT INTO issues (asset_id, project_id, job_id, store_item_id, description, qty, unit, unit_price, line_total,
+                          issue_date, issued_by, category, category_id, min_id, min_no, purpose, chain_no, physical_store_id, store_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `, assetId || null, idOf(it.project_id) || projectId, jobId || null, item?.id || null, desc, qty, unit, unitPrice, lineTotal,
+      issueDate, reqBy, cat.category, cat.category_id, minId, minNo, clean(it.purpose) || purpose, chainNo, loc.id, legStore);
+
+    if (jobId) {
+      await repo.run(`
+        INSERT INTO job_parts (job_id, source_type, source_id, description, qty, unit_price, is_external_repair)
+        VALUES (?, 'issue', ?, ?, ?, ?, FALSE)
+      `, jobId, issueId, desc, qty, unitPrice);
+    }
+    await move(repo, shelf, loc, {
+      kind: 'out', qty, price: unitPrice, date: issueDate, source: 'issues', id: issueId,
+      ref: minNo, asset: assetId || null, job: jobId || null,
+    });
+    const savedIss = await repo.get('SELECT * FROM issues WHERE id = ?', issueId);
+    if (savedIss) createdIssues.push(savedIss);
+  }
+
+  if (jobId && createdIssues.length) await refreshCosts(repo, [jobId], createdIssues);
+  await repo.audit(req.user, 'min_notes', minId, 'create', { min_no: minNo, items: itemsList.length, total: sumCost, status: initialStatus });
+  return {
+    ...created({ ok: true, id: minId, min_no: minNo, chain_no: chainNo, items_count: itemsList.length, total_cost: Math.round(sumCost * 100) / 100, status: initialStatus }),
+    event: 'stock_updated',
+    eventData: { min_id: minId, action: 'create' },
+  };
+}));
+
+router.post('/min/:id/approve', requireCap('stores.min.approve'), write('min_approve', async (repo, req) => {
+  const raw = String(req.params.id || '');
+  const n = await repo.get('SELECT * FROM min_notes WHERE id = ? OR min_no = ? LIMIT 1', idOf(raw) || -1, raw);
+  if (!n) fail(404, 'Material Issue Note not found');
+  const actor = await signer(repo, req.user, 'stores.min.approve', req.body?.stand_in_for);
+  const sig = clean(req.body?.signature) || actor.signature;
+  const desig = clean(req.body?.approved_designation) || 'Workshop Foreman';
+  await repo.run(`UPDATE min_notes SET status = 'approved', approved_by = ?, approved_sig = ?, approved_at = NOW(), approved_designation = ? WHERE id = ?`,
+    actor.name, sig, desig, n.id);
+  await repo.run(`INSERT INTO min_approvals (min_id, stage, role, approver_id, signed_name, signature, decision, reason)
+    VALUES (?, 'approve', ?, ?, ?, ?, 'approved', ?)`, n.id, isAdmin(req.user) ? 'admin' : 'manager', req.user.id, actor.name, sig, clean(req.body?.reason));
+  await repo.audit(req.user, 'min_notes', n.id, 'approve', { approved_by: actor.name, status: 'approved' }, clean(req.body?.reason));
+  return { ...ok(await repo.get('SELECT * FROM min_notes WHERE id = ?', n.id)), event: 'stock_updated', eventData: { min_id: n.id, action: 'approve' } };
+}));
+
+router.post('/min/:id/receive', write('min_receive', async (repo, req) => {
+  const raw = String(req.params.id || '');
+  const n = await repo.get('SELECT * FROM min_notes WHERE id = ? OR min_no = ? LIMIT 1', idOf(raw) || -1, raw);
+  if (!n) fail(404, 'Material Issue Note not found');
+  const actor = await signer(repo, req.user);
+  const recName = clean(req.body?.received_by) || actor.name || 'Recipient Mechanic';
+  const sig = clean(req.body?.signature) || actor.signature;
+  const desig = clean(req.body?.received_designation) || 'Mechanic / Fitter';
+  await repo.run(`UPDATE min_notes SET status = 'issued', received_by = ?, received_sig = ?, received_at = NOW(), received_designation = ? WHERE id = ?`,
+    recName, sig, desig, n.id);
+  await repo.run('UPDATE issues SET received_by = ? WHERE min_id = ? OR min_no = ?', recName, n.id, n.min_no);
+  await repo.run(`INSERT INTO min_approvals (min_id, stage, role, approver_id, signed_name, signature, decision, reason)
+    VALUES (?, 'receive', 'mechanic', ?, ?, ?, 'approved', ?)`, n.id, req.user?.id || null, recName, sig, clean(req.body?.reason));
+  await repo.audit(req.user, 'min_notes', n.id, 'receive', { received_by: recName, status: 'issued' });
+  return { ...ok(await repo.get('SELECT * FROM min_notes WHERE id = ?', n.id)), event: 'stock_updated', eventData: { min_id: n.id, action: 'receive' } };
+}));
+
+router.post('/min/:id/reject', requireCap('stores.min.reject'), write('min_reject', async (repo, req) => {
+  const raw = String(req.params.id || '');
+  const n = await repo.get('SELECT * FROM min_notes WHERE id = ? OR min_no = ? LIMIT 1', idOf(raw) || -1, raw);
+  if (!n) fail(404, 'Material Issue Note not found');
+  const reason = clean(req.body?.reason);
+  if (!reason) fail(400, 'A reason is required to reject');
+  const actor = await signer(repo, req.user);
+  await repo.run(`UPDATE min_notes SET status = 'rejected', rejection_reason = ? WHERE id = ?`, reason, n.id);
+  await repo.run(`INSERT INTO min_approvals (min_id, stage, role, approver_id, signed_name, signature, decision, reason)
+    VALUES (?, 'approve', 'manager', ?, ?, ?, 'rejected', ?)`, n.id, req.user.id, actor.name, clean(req.body?.signature) || actor.signature, reason);
+  await repo.audit(req.user, 'min_notes', n.id, 'reject', { status: 'rejected' }, reason);
+  return { ...ok(await repo.get('SELECT * FROM min_notes WHERE id = ?', n.id)), event: 'stock_updated', eventData: { min_id: n.id, action: 'reject' } };
+}));
+
+router.post('/min/:id/sign', requireCap('stores.issue'), write('min_sign', async (repo, req) => {
+  const id = idOf(req.params.id);
+  const note = await repo.get('SELECT * FROM min_notes WHERE id = ?', id);
+  if (!note) fail(404, 'MIN note not found');
+  const sets = [];
+  const params = [];
+  if (req.body?.requested_by !== undefined) { sets.push('requested_by = ?'); params.push(clean(req.body.requested_by)); }
+  if (req.body?.requested_sig !== undefined) { sets.push('requested_sig = ?', 'requested_at = NOW()'); params.push(clean(req.body.requested_sig)); }
+  if (req.body?.approved_by !== undefined) { sets.push('approved_by = ?'); params.push(clean(req.body.approved_by)); }
+  if (req.body?.approved_sig !== undefined) { sets.push('approved_sig = ?', 'approved_at = NOW()'); params.push(clean(req.body.approved_sig)); }
+  if (req.body?.received_by !== undefined) { sets.push('received_by = ?'); params.push(clean(req.body.received_by)); }
+  if (req.body?.received_sig !== undefined) { sets.push('received_sig = ?', 'received_at = NOW()'); params.push(clean(req.body.received_sig)); }
+  if (sets.length) {
+    params.push(note.id);
+    await repo.run(`UPDATE min_notes SET ${sets.join(', ')} WHERE id = ?`, ...params);
+  }
+  return ok(await repo.get('SELECT * FROM min_notes WHERE id = ?', note.id));
+}));
+
+// ===========================================================================
+// PHASE 2 — GRN VOUCHERS, GRN APPROVE/REJECT, RECEIVED ITEMS & STOCK TXNS
+// ===========================================================================
+
+router.get('/grn-vouchers', read(async (repo, req, access) => {
+  const filter = storeFilter(access, askedStore(req), 'v.physical_store_id');
+  const clauses = [];
+  const params = [];
+  if (filter.sql !== 'TRUE') { clauses.push(filter.sql); params.push(...filter.args); }
+  const q = clean(req.query.q);
+  if (q) {
+    const like = `%${q}%`;
+    clauses.push("(COALESCE(v.grn_no,'') ILIKE ? OR COALESCE(v.supplier,'') ILIKE ? OR COALESCE(v.invoice_no,'') ILIKE ? OR COALESCE(v.po_no,'') ILIKE ? OR COALESCE(v.project_site,'') ILIKE ?)");
+    params.push(like, like, like, like, like);
+  }
+  if (req.query.status) { clauses.push('v.status = ?'); params.push(String(req.query.status)); }
+  const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+  return repo.all(`
+    SELECT v.*,
+           (SELECT COUNT(*)::int FROM grn g WHERE g.voucher_id = v.id) AS line_count,
+           (SELECT COALESCE(SUM(g.qty * COALESCE(g.unit_price, 0)), 0)::double precision FROM grn g WHERE g.voucher_id = v.id) AS total_value
+      FROM grn_vouchers v
+      ${where}
+     ORDER BY v.id DESC
+     LIMIT ?
+  `, ...params, limitOf(req));
+}));
+
+router.get('/grn-vouchers/:id', read(async (repo, req) => {
+  const raw = String(req.params.id || '');
+  const id = idOf(raw) || -1;
+  const voucher = await repo.get('SELECT * FROM grn_vouchers WHERE id = ? OR grn_no = ? LIMIT 1', id, raw);
+  if (!voucher) fail(404, 'GRN voucher not found');
+  const lines = await repo.all(`
+    SELECT g.*, m.mrn_no, a.code AS asset_code, a.registration AS asset_reg
+      FROM grn g
+      LEFT JOIN mrn m ON m.id = g.mrn_id
+      LEFT JOIN core.assets a ON a.id = m.asset_id
+     WHERE g.voucher_id = ?
+     ORDER BY g.id
+  `, voucher.id);
+  const approvals = await repo.all(`
+    SELECT a.*, u.username FROM grn_approvals a LEFT JOIN core.users u ON u.id = a.approver_id
+     WHERE a.voucher_id = ? ORDER BY a.id
+  `, voucher.id).catch(() => []);
+  return { voucher, lines, approvals };
+}));
+
+router.post('/grn-vouchers', requireCap('stores.grn.receive'), write('grn_voucher_create', async (repo, req, access) => {
+  const b = req.body || {};
+  const grnNo = clean(b.grn_no) || await nextNo(repo, 'grn_vouchers', 'grn_no', 'GRN-');
+  const receivedDate = /^\d{4}-\d{2}-\d{2}$/.test(String(b.received_date || '')) ? String(b.received_date) : day();
+  const supplier = clean(b.supplier);
+  const projectSite = clean(b.project_site) || 'Central Workshop';
+  const poNo = clean(b.po_no);
+  const invoiceNo = clean(b.invoice_no);
+  const deliveryNoteNo = clean(b.delivery_note_no);
+  const binCardPage = clean(b.bin_card_page);
+  const actor = await signer(repo, req.user);
+  const preparedBy = clean(b.prepared_by) || actor.name;
+  const preparedSig = clean(b.prepared_sig) || actor.signature;
+  const preparedDesig = clean(b.prepared_designation) || 'Receiving Storekeeper';
+  const grnIds = Array.isArray(b.grn_ids) ? b.grn_ids.map(idOf).filter(Boolean) : [];
+  const lines = Array.isArray(b.lines) ? b.lines : [];
+  const loc = await storeFor(repo, req, access, idOf(b.physical_store_id || b.store_location_id), 'receive');
+  const legStore = await legacyStore(repo, loc);
+
+  let chainNo = clean(b.chain_no);
+  if (!chainNo) {
+    for (const l of lines) {
+      if (idOf(l.mrn_id)) {
+        const m = await repo.get('SELECT chain_no FROM mrn WHERE id = ?', idOf(l.mrn_id));
+        if (m && m.chain_no) { chainNo = m.chain_no; break; }
+      }
+      if (idOf(l.mrn_line_id)) {
+        const ml = await repo.get('SELECT m.chain_no FROM mrn_lines ml JOIN mrn m ON m.id = ml.mrn_id WHERE ml.id = ?', idOf(l.mrn_line_id));
+        if (ml && ml.chain_no) { chainNo = ml.chain_no; break; }
+      }
+    }
+  }
+
+  const voucherId = await repo.insert(`
+    INSERT INTO grn_vouchers (grn_no, received_date, supplier, project_site, po_no, invoice_no, delivery_note_no, bin_card_page,
+                              prepared_by, prepared_sig, prepared_at, prepared_designation, status, chain_no, physical_store_id)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_approval', ?, ?)
+  `, grnNo, receivedDate, supplier, projectSite, poNo, invoiceNo, deliveryNoteNo, binCardPage,
+    preparedBy, preparedSig, new Date().toISOString(), preparedDesig, chainNo, loc.id);
+
+  await repo.run(`
+    INSERT INTO grn_approvals (voucher_id, stage, role, approver_id, signed_name, signature, decision, reason)
+    VALUES (?, 'prepare', 'storekeeper', ?, ?, ?, 'approved', 'Goods received, counted and inspected')
+  `, voucherId, req.user.id, preparedBy, preparedSig).catch(() => {});
+
+  const createdIds = [];
+  for (const ln of lines) {
+    const qty = Number(ln.qty || 0);
+    if (!(qty > 0)) continue;
+    const { mrn, line } = await requestLink(repo, access, ln.mrn_id, ln.mrn_line_id);
+    const item = await itemById(repo, ln.store_item_id || ln.stock_item_id || line?.store_item_id);
+    const desc = clean(ln.description) || line?.description || item?.name;
+    if (!desc) continue;
+    const unitPrice = price(ln.unit_price !== '' && ln.unit_price != null ? ln.unit_price : null);
+    const source = clean(ln.purchase_source || b.purchase_source);
+    const lineLoc = idOf(ln.physical_store_id || ln.store_location_id)
+      ? await storeFor(repo, req, access, idOf(ln.physical_store_id || ln.store_location_id), 'receive')
+      : loc;
+    const lineLeg = await legacyStore(repo, lineLoc);
+    const gid = await repo.insert(`
+      INSERT INTO grn (status, voucher_id, grn_no, grn_date, mrn_id, mrn_line_id, store_item_id, description, qty, unit,
+                       unit_price, supplier, po_no, invoice_no, invoice_date, delivery_note_no, delivery_date, bin_card_page,
+                       purchase_source, purchase_source_norm, project_site, prepared_by, prepared_sig, prepared_at,
+                       chain_no, store_id, physical_store_id)
+      VALUES ('pending_approval', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `, voucherId, grnNo, receivedDate, mrn?.id || null, line?.id || null, item?.id || null, desc, qty,
+      clean(ln.unit) || line?.unit || item?.unit || 'nos', unitPrice, clean(ln.supplier) || supplier,
+      poNo, clean(ln.invoice_no) || invoiceNo, ln.invoice_date || b.invoice_date || null, deliveryNoteNo,
+      receivedDate, binCardPage, source, source, projectSite, preparedBy, preparedSig, new Date().toISOString(),
+      chainNo || mrn?.chain_no || null, lineLeg, lineLoc.id);
+    createdIds.push(gid);
+
+    if (line) {
+      await repo.run('UPDATE mrn_lines SET qty_received = COALESCE(qty_received, 0) + ? WHERE id = ?', qty, line.id);
+      await repo.run(`
+        UPDATE mrn SET status = CASE WHEN EXISTS (
+          SELECT 1 FROM mrn_lines WHERE mrn_id = ? AND COALESCE(qty_received, 0) < qty AND NOT COALESCE(is_cancelled, FALSE)
+        ) THEN 'partially_received' ELSE 'received' END
+         WHERE id = ? AND status <> 'closed'
+      `, mrn.id, mrn.id);
+    }
+    await move(repo, identity(item, desc, line?.category || ln.category), lineLoc, {
+      kind: 'in', qty, price: unitPrice, date: receivedDate, source: 'grn', id: gid,
+      ref: grnNo, asset: mrn?.asset_id || null, job: mrn?.job_id || null, line: line?.id || null,
+    });
+    if (unitPrice != null) {
+      const rec = await document(repo, 'grn', gid, access);
+      await cascadePrice(repo, rec, unitPrice);
+    }
+  }
+
+  for (const gid of grnIds) {
+    await repo.run('UPDATE grn SET voucher_id = ?, grn_no = COALESCE(grn_no, ?) WHERE id = ?', voucherId, grnNo, gid);
+  }
+
+  await repo.audit(req.user, 'grn_voucher', voucherId, 'create', { grn_no: grnNo, lines: createdIds.length + grnIds.length });
+  const voucher = await repo.get('SELECT * FROM grn_vouchers WHERE id = ?', voucherId);
+  return { ...created({ ...voucher, id: voucherId, grn_no: grnNo, created_grn_ids: createdIds }), event: 'stock_updated', eventData: { voucher_id: voucherId, action: 'grn_voucher' } };
+}));
+
+router.post('/grn-vouchers/:id/approve', requireCap('stores.grn.approve'), write('grn_voucher_approve', async (repo, req) => {
+  const id = idOf(req.params.id);
+  const v = await repo.get('SELECT * FROM grn_vouchers WHERE id = ?', id);
+  if (!v) fail(404, 'GRN voucher not found');
+  const actor = await signer(repo, req.user, 'stores.grn.approve', req.body?.stand_in_for);
+  const sig = clean(req.body?.signature) || actor.signature;
+  const desig = clean(req.body?.approved_designation) || 'Store In-Charge';
+  await repo.run(`UPDATE grn_vouchers SET status = 'approved', approved_by = ?, approved_sig = ?, approved_at = NOW(), approved_designation = ? WHERE id = ?`,
+    actor.name, sig, desig, v.id);
+  await repo.run(`UPDATE grn SET status = 'approved', approved_by = ?, approved_sig = ?, approved_at = NOW() WHERE voucher_id = ?`,
+    actor.name, sig, v.id);
+  await repo.run(`INSERT INTO grn_approvals (voucher_id, stage, role, approver_id, signed_name, signature, decision, reason)
+    VALUES (?, 'approve', 'manager', ?, ?, ?, 'approved', ?)`, v.id, req.user.id, actor.name, sig, clean(req.body?.reason)).catch(() => {});
+  await repo.audit(req.user, 'grn_voucher', v.id, 'approve', { approved_by: actor.name });
+  return { ...ok(await repo.get('SELECT * FROM grn_vouchers WHERE id = ?', v.id)), event: 'stock_updated', eventData: { voucher_id: v.id, action: 'approve' } };
+}));
+
+router.post('/grn-vouchers/:id/reject', requireCap('stores.grn.reject', 'stores.grn.approve'), write('grn_voucher_reject', async (repo, req) => {
+  const id = idOf(req.params.id);
+  const v = await repo.get('SELECT * FROM grn_vouchers WHERE id = ?', id);
+  if (!v) fail(404, 'GRN voucher not found');
+  const reason = clean(req.body?.reason) || 'Rejected';
+  const actor = await signer(repo, req.user);
+  await repo.run(`UPDATE grn_vouchers SET status = 'rejected', rejection_reason = ? WHERE id = ?`, reason, v.id);
+  await repo.run(`UPDATE grn SET status = 'rejected', rejection_reason = ? WHERE voucher_id = ?`, reason, v.id);
+  await repo.run(`INSERT INTO grn_approvals (voucher_id, stage, role, approver_id, signed_name, signature, decision, reason)
+    VALUES (?, 'approve', 'manager', ?, ?, ?, 'rejected', ?)`, v.id, req.user.id, actor.name, clean(req.body?.signature) || actor.signature, reason).catch(() => {});
+  await repo.audit(req.user, 'grn_voucher', v.id, 'reject', { reason });
+  return ok(await repo.get('SELECT * FROM grn_vouchers WHERE id = ?', v.id));
+}));
+
+router.post('/grn-vouchers/:id/sign', requireCap('stores.grn.receive', 'stores.grn.approve'), write('grn_voucher_sign', async (repo, req) => {
+  const id = idOf(req.params.id);
+  const v = await repo.get('SELECT * FROM grn_vouchers WHERE id = ?', id);
+  if (!v) fail(404, 'GRN voucher not found');
+  const sets = [];
+  const params = [];
+  if (req.body?.prepared_by !== undefined) { sets.push('prepared_by = ?'); params.push(clean(req.body.prepared_by)); }
+  if (req.body?.prepared_sig !== undefined) { sets.push('prepared_sig = ?', 'prepared_at = ?'); params.push(clean(req.body.prepared_sig), new Date().toISOString()); }
+  if (req.body?.approved_by !== undefined) { sets.push('approved_by = ?'); params.push(clean(req.body.approved_by)); }
+  if (req.body?.approved_sig !== undefined) { sets.push('approved_sig = ?', 'approved_at = NOW()'); params.push(clean(req.body.approved_sig)); }
+  if (sets.length) {
+    params.push(v.id);
+    await repo.run(`UPDATE grn_vouchers SET ${sets.join(', ')} WHERE id = ?`, ...params);
+  }
+  return ok(await repo.get('SELECT * FROM grn_vouchers WHERE id = ?', v.id));
+}));
+
+router.post('/grn/:id/approve', requireCap('stores.grn.approve'), write('grn_approve', async (repo, req, access) => {
+  const g = await document(repo, 'grn', req.params.id, access);
+  const actor = await signer(repo, req.user, 'stores.grn.approve', req.body?.stand_in_for);
+  const sig = clean(req.body?.signature) || actor.signature;
+  await repo.run(`UPDATE grn SET status = 'approved', approved_by = ?, approved_sig = ?, approved_at = NOW() WHERE id = ?`, actor.name, sig, g.id);
+  await repo.audit(req.user, 'grn', g.id, 'approve', { approved_by: actor.name });
+  return { ...ok(await document(repo, 'grn', g.id, access)), event: 'stock_updated', eventData: { grn_id: g.id, action: 'approve' } };
+}));
+
+router.post('/grn/:id/reject', requireCap('stores.grn.reject', 'stores.grn.approve'), write('grn_reject', async (repo, req, access) => {
+  const g = await document(repo, 'grn', req.params.id, access);
+  const reason = clean(req.body?.reason) || 'Rejected';
+  await repo.run(`UPDATE grn SET status = 'rejected', rejection_reason = ? WHERE id = ?`, reason, g.id);
+  await repo.audit(req.user, 'grn', g.id, 'reject', { reason });
+  return ok(await document(repo, 'grn', g.id, access));
+}));
+
+router.get('/received', read(async (repo, req, access) => {
+  const filter = storeFilter(access, askedStore(req), 'g.physical_store_id');
+  const clauses = ["COALESCE(g.status, 'received') <> 'rejected'"];
+  const params = [];
+  if (filter.sql !== 'TRUE') { clauses.push(filter.sql); params.push(...filter.args); }
+  if (req.query.asset_id) { clauses.push('m.asset_id = ?'); params.push(idOf(req.query.asset_id)); }
+  if (req.query.job_id) { clauses.push('m.job_id = ?'); params.push(idOf(req.query.job_id)); }
+  if (req.query.mrn) { clauses.push('COALESCE(m.mrn_no, \'\') ILIKE ?'); params.push(`%${clean(req.query.mrn)}%`); }
+  const q = clean(req.query.q);
+  if (q) {
+    const like = `%${q}%`;
+    clauses.push("(COALESCE(g.description,'') ILIKE ? OR COALESCE(g.grn_no,'') ILIKE ? OR COALESCE(m.mrn_no,'') ILIKE ? OR COALESCE(g.supplier,'') ILIKE ? OR COALESCE(a.code,'') ILIKE ? OR COALESCE(a.registration,'') ILIKE ?)");
+    params.push(like, like, like, like, like, like);
+  }
+  const rows = await repo.all(`
+    SELECT g.id AS grn_id, g.id, g.grn_no, g.voucher_id, g.mrn_id, g.mrn_line_id, g.store_item_id, g.stock_item_id,
+           g.part_number, g.mapping_status, g.description, g.qty, g.unit, g.unit_price, g.supplier,
+           g.invoice_no, CAST(COALESCE(g.delivery_date, g.grn_date) AS TEXT) AS delivery_date,
+           g.status, g.physical_store_id, g.store_id, g.chain_no,
+           m.mrn_no, m.asset_id, m.job_id, ml.category,
+           a.code AS asset_code, a.registration AS asset_reg, j.job_no,
+           COALESCE(iss.issued_qty, 0)::double precision AS issued_qty,
+           GREATEST(0, COALESCE(g.qty, 0) - COALESCE(iss.issued_qty, 0))::double precision AS remaining
+      FROM grn g
+      LEFT JOIN mrn m ON m.id = g.mrn_id
+      LEFT JOIN mrn_lines ml ON ml.id = g.mrn_line_id
+      LEFT JOIN core.assets a ON a.id = m.asset_id
+      LEFT JOIN job_cards j ON j.id = m.job_id
+      LEFT JOIN (
+        SELECT grn_id, COALESCE(SUM(qty), 0)::double precision AS issued_qty
+          FROM issues
+         WHERE grn_id IS NOT NULL AND NOT COALESCE(voided, FALSE)
+         GROUP BY grn_id
+      ) iss ON iss.grn_id = g.id
+     WHERE ${clauses.join(' AND ')}
+     ORDER BY g.id DESC
+     LIMIT ?
+  `, ...params, limitOf(req, 200));
+  const includeDone = req.query.include_done === '1';
+  return includeDone ? rows : rows.filter((r) => Number(r.remaining) > 0.0001);
+}));
+
+router.post('/grn/bulk-receive', requireCap('stores.grn.receive'), write('grn_bulk_receive', async (repo, req, access) => {
+  const b = req.body || {};
+  const rows = Array.isArray(b.rows) ? b.rows : [];
+  if (!rows.length) fail(400, 'Nothing to receive');
+  const bulkLoc = await storeFor(repo, req, access, idOf(b.physical_store_id || b.store_location_id), 'receive');
+  const bulkLeg = await legacyStore(repo, bulkLoc);
+  const createdIds = [];
+  const skipped = [];
+
+  for (const r of rows) {
+    const lineId = idOf(r.mrn_line_id);
+    const qty = Number(r.qty || 0);
+    if (!lineId || !(qty > 0)) continue;
+    const { mrn, line } = await requestLink(repo, access, r.mrn_id, lineId);
+    if (!line) { skipped.push(`Line #${lineId} not found`); continue; }
+    const item = await itemById(repo, r.store_item_id || line.store_item_id);
+    const desc = clean(r.description) || line.description || item?.name;
+    const unitPrice = price(r.unit_price !== '' && r.unit_price != null ? r.unit_price : null);
+    const source = clean(r.purchase_source || b.purchase_source || line.purchase_source);
+    const date = /^\d{4}-\d{2}-\d{2}$/.test(String(r.delivery_date || b.delivery_date || '')) ? String(r.delivery_date || b.delivery_date) : day();
+    const grnNo = clean(r.grn_no || b.grn_no) || await nextNo(repo, 'grn', 'grn_no', 'GRN-');
+    const gid = await repo.insert(`
+      INSERT INTO grn (status, grn_no, grn_date, mrn_id, mrn_line_id, store_item_id, description, qty, unit,
+                       unit_price, supplier, invoice_no, invoice_date, delivery_date, purchase_source, purchase_source_norm,
+                       chain_no, store_id, physical_store_id)
+      VALUES ('pending_approval', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `, grnNo, date, mrn.id, line.id, item?.id || null, desc, qty, clean(r.unit) || line.unit || item?.unit || 'nos',
+      unitPrice, clean(r.supplier || b.supplier), clean(r.invoice_no || b.invoice_no), r.invoice_date || b.invoice_date || null,
+      date, source, source, mrn.chain_no || null, bulkLeg, bulkLoc.id);
+    createdIds.push(gid);
+
+    await repo.run('UPDATE mrn_lines SET qty_received = COALESCE(qty_received, 0) + ? WHERE id = ?', qty, line.id);
+    await repo.run(`
+      UPDATE mrn SET status = CASE WHEN EXISTS (
+        SELECT 1 FROM mrn_lines WHERE mrn_id = ? AND COALESCE(qty_received, 0) < qty AND NOT COALESCE(is_cancelled, FALSE)
+      ) THEN 'partially_received' ELSE 'received' END
+       WHERE id = ? AND status <> 'closed'
+    `, mrn.id, mrn.id);
+    await move(repo, identity(item, desc, line.category), bulkLoc, {
+      kind: 'in', qty, price: unitPrice, date, source: 'grn', id: gid,
+      ref: grnNo, asset: mrn.asset_id || null, job: mrn.job_id || null, line: line.id,
+    });
+    if (unitPrice != null) {
+      const rec = await document(repo, 'grn', gid, access);
+      await cascadePrice(repo, rec, unitPrice);
+    }
+  }
+  await repo.audit(req.user, 'grn', null, 'bulk_receive', { count: createdIds.length });
+  return { ...created({ ok: true, count: createdIds.length, created: createdIds, skipped }), event: 'stock_updated', eventData: { action: 'bulk_receive', count: createdIds.length } };
+}));
+
+router.post('/grn/bulk-price', requireCap('stores.grn.edit'), write('grn_bulk_price', async (repo, req, access) => {
+  const rows = Array.isArray(req.body?.rows) ? req.body.rows : [];
+  if (!rows.length) fail(400, 'Nothing to save');
+  let saved = 0;
+  for (const r of rows) {
+    const id = idOf(r.id);
+    if (!id || r.unit_price === '' || r.unit_price == null) continue;
+    const amt = price(r.unit_price);
+    const rec = await document(repo, 'grn', id, access);
+    await repo.run('UPDATE grn SET unit_price = ?, priced_at = ? WHERE id = ?', amt, new Date().toISOString(), rec.id);
+    await cascadePrice(repo, rec, amt);
+    saved++;
+  }
+  await repo.audit(req.user, 'grn', null, 'bulk_price', { saved });
+  return ok({ ok: true, saved });
+}));
+
+router.post('/job-parts/bulk-price', requireCap('stores.grn.edit'), write('job_parts_bulk_price', async (repo, req) => {
+  const rows = Array.isArray(req.body?.rows) ? req.body.rows : [];
+  if (!rows.length) fail(400, 'Nothing to save');
+  let saved = 0;
+  const touchedJobs = new Set();
+  for (const r of rows) {
+    const id = idOf(r.id);
+    if (!id || r.unit_price === '' || r.unit_price == null) continue;
+    const amt = price(r.unit_price);
+    const jp = await repo.get('SELECT * FROM job_parts WHERE id = ?', id);
+    if (!jp) continue;
+    await repo.run('UPDATE job_parts SET unit_price = ? WHERE id = ?', amt, jp.id);
+    if (jp.source_type === 'issue' && jp.source_id) {
+      await repo.run('UPDATE issues SET unit_price = ?, line_total = ROUND((qty * ?)::numeric, 2) WHERE id = ?', amt, amt, jp.source_id);
+    }
+    if (jp.job_id) touchedJobs.add(Number(jp.job_id));
+    saved++;
+  }
+  if (touchedJobs.size) await refreshCosts(repo, [...touchedJobs], []);
+  return ok({ ok: true, saved, jobs_refreshed: touchedJobs.size });
+}));
+
+router.post('/items/:id/txn', requireCap('stores.items.txn', 'stores.items.edit'), write('item_txn', async (repo, req, access) => {
+  const itemId = idOf(req.params.id);
+  const item = await itemById(repo, itemId);
+  if (!item) fail(404, 'Item not found');
+  const b = req.body || {};
+  require_(b, ['txn_type', 'qty']);
+  const loc = await storeFor(repo, req, access, idOf(b.physical_store_id || b.store_location_id), 'receive');
+  const qtyMag = Math.abs(Number(b.qty || 0));
+  if (!Number.isFinite(qtyMag) || qtyMag < 0) fail(400, 'Invalid qty');
+  const shelf = identity(item);
+  const txnType = String(b.txn_type).toLowerCase();
+  const kind = txnType === 'receipt' ? 'in' : txnType === 'issue' ? 'out' : txnType === 'opening' ? 'opening' : 'adjust';
+  const unitPrice = price(b.unit_price != null && b.unit_price !== '' ? b.unit_price : item.unit_cost);
+  const date = /^\d{4}-\d{2}-\d{2}$/.test(String(b.txn_date || '')) ? String(b.txn_date) : day();
+  await move(repo, shelf, loc, {
+    kind, qty: qtyMag, price: unitPrice, date, source: 'store_items', id: item.id,
+    ref: clean(b.ref) || clean(b.reference) || txnType.toUpperCase(), note: clean(b.note) || clean(b.reason) || null,
+  });
+  await repo.audit(req.user, 'store_item', item.id, `txn_${txnType}`, { qty: qtyMag, physical_store_id: loc.id });
+  return { ...created({ ok: true, item_id: item.id, txn_type: txnType, qty: qtyMag }), event: 'stock_updated', eventData: { store_item_id: item.id, action: txnType } };
+}));
+
+router.post('/stock-master/quick-create', requireCap('stores.items.edit', 'stores.items.create', 'stores.issue', 'stores.stock_issue'), write('item_quick_create', async (repo, req, access) => {
+  const b = req.body || {};
+  require_(b, 'name');
+  const loc = await storeFor(repo, req, access, idOf(b.store_id || b.physical_store_id), 'request');
+  const cat = await category(repo, b);
+  const openingQty = Number(b.opening_qty ?? b.balance ?? 0);
+  const unitCost = price(b.unit_cost) || '0.00';
+  const id = await repo.insert(`
+    INSERT INTO store_items (name, part_number, category, category_id, unit, rack, min_stock, is_general, unit_cost)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `, clean(b.name), clean(b.part_number), cat.category, cat.category_id, clean(b.unit) || 'nos',
+    clean(b.rack), Number(b.min_stock || 0), !!b.is_general, unitCost);
+  const item = await itemById(repo, id);
+  if (openingQty > 0) {
+    await move(repo, identity(item), loc, { kind: 'opening', qty: openingQty, source: 'store_items', id, date: day(), price: unitCost });
+  }
+  await repo.audit(req.user, 'store_item', id, 'quick_create', { name: item.name, part_number: item.part_number });
+  return { ...created({ ...item, balance: openingQty }), event: 'stock_updated', eventData: { store_item_id: id, action: 'quick_create' } };
+}));
+
+router.get('/stock-master/next-part-number', read(async (repo, req) => {
+  const prefix = clean(req.query.prefix) || 'SP';
+  const rows = await repo.all('SELECT part_number FROM store_items WHERE part_number ILIKE ?', `${prefix}-%`);
+  let max = 0;
+  for (const r of rows) {
+    const m = String(r.part_number || '').match(/(\d+)$/);
+    if (m) max = Math.max(max, Number(m[1]));
+  }
+  return { prefix, next_part_number: `${prefix}-${String(max + 1).padStart(4, '0')}` };
+}));
+
+router.get('/stock-master/check-part-number', read(async (repo, req) => {
+  const pn = clean(req.query.part_number || req.query.q);
+  if (!pn) return { exists: false };
+  const row = await repo.get('SELECT id, name, part_number FROM store_items WHERE LOWER(TRIM(part_number)) = LOWER(TRIM(?)) LIMIT 1', pn);
+  return { exists: Boolean(row), item: row || null };
+}));
+
+router.get('/stock-master/:id/bin-card', read(async (repo, req, access) => {
+  const id = idOf(req.params.id);
+  const item = await itemById(repo, id);
+  if (!item) fail(404, 'Stock item not found');
+  const filter = storeFilter(access, req.query.store_id === 'all' ? null : askedStore(req), 'physical_store_id');
+  const shelf = identity(item);
+  const moves = await repo.all(`
+    SELECT * FROM stock_moves
+     WHERE (store_item_id = ? OR (section = ? AND item_key = ?))
+       AND ${filter.sql}
+     ORDER BY txn_date DESC, id DESC
+     LIMIT ?
+  `, id, shelf.section, shelf.key, ...filter.args, limitOf(req, 100));
+  return { item, moves, transactions: moves };
+}));
+
+// ===========================================================================
+// PHASE 3 — TRANSFERS (MTN EDIT/LINES/SIGN), REBALANCE & MRN LINE ACTIONS
+// ===========================================================================
+
+async function refreshMtnHeader(repo, mtnId) {
+  const saved = await mtnLines(repo, mtnId);
+  if (!saved.length) {
+    await repo.run('UPDATE mtn SET description = NULL, qty = 0, store_item_id = NULL, category = NULL, category_id = NULL WHERE id = ?', mtnId);
+    return saved;
+  }
+  const first = saved[0];
+  const categories = new Set(saved.map((l) => l.category).filter(Boolean));
+  await repo.run(
+    'UPDATE mtn SET description = ?, qty = ?, store_item_id = ?, category = ?, category_id = ? WHERE id = ?',
+    saved.length === 1 ? first.description : `${first.description} + ${saved.length - 1} more`,
+    saved.reduce((t, l) => t + Number(l.qty || 0), 0),
+    saved.length === 1 ? first.store_item_id : null,
+    categories.size > 1 ? 'Mixed' : ([...categories][0] || null),
+    saved.length === 1 ? first.category_id : null,
+    mtnId
+  );
+  return saved;
+}
+
+router.patch('/mtn/:id', requireCap('stores.mtn.edit'), write('mtn_edit', async (repo, req, access) => {
+  const mtn = await document(repo, 'mtn', req.params.id, access);
+  if (['dispatched', 'in_transit', 'received', 'accepted'].includes(mtn.status)) {
+    fail(409, 'Cannot edit a transfer after dispatch');
+  }
+  const b = req.body || {};
+  const from = (b.from_store_location_id !== undefined || b.from_store_id !== undefined) ? await endpoint(repo, b, 'from') : null;
+  const to = (b.to_store_location_id !== undefined || b.to_store_id !== undefined) ? await endpoint(repo, b, 'to') : null;
+  const sets = [];
+  const params = [];
+  if (b.txn_date !== undefined && /^\d{4}-\d{2}-\d{2}$/.test(String(b.txn_date))) { sets.push('txn_date = ?'); params.push(b.txn_date); }
+  if (b.from_location !== undefined) { sets.push('from_location = ?'); params.push(clean(b.from_location)); }
+  if (b.to_location !== undefined) { sets.push('to_location = ?'); params.push(clean(b.to_location)); }
+  if (b.from_place !== undefined) { sets.push('from_place = ?'); params.push(clean(b.from_place)); }
+  if (b.to_place !== undefined) { sets.push('to_place = ?'); params.push(clean(b.to_place)); }
+  if (b.transferred_by !== undefined) { sets.push('transferred_by = ?'); params.push(clean(b.transferred_by)); }
+  if (b.received_by !== undefined) { sets.push('received_by = ?'); params.push(clean(b.received_by)); }
+  if (b.reason !== undefined) { sets.push('reason = ?'); params.push(clean(b.reason)); }
+  if (from) { sets.push('from_store_location_id = ?', 'from_store_id = ?'); params.push(from.id, await legacyStore(repo, from)); }
+  if (to) { sets.push('to_store_location_id = ?', 'to_store_id = ?'); params.push(to.id, await legacyStore(repo, to)); }
+  if (sets.length) {
+    params.push(mtn.id);
+    await repo.run(`UPDATE mtn SET ${sets.join(', ')} WHERE id = ?`, ...params);
+  }
+  await repo.audit(req.user, 'mtn', mtn.id, 'update', b);
+  return ok({ ...await document(repo, 'mtn', mtn.id, access), lines: await mtnLines(repo, mtn.id) });
+}));
+
+router.post('/mtn/:id/lines', requireCap('stores.mtn.edit'), write('mtn_line_add', async (repo, req, access) => {
+  const mtn = await document(repo, 'mtn', req.params.id, access);
+  if (['dispatched', 'in_transit', 'received', 'accepted'].includes(mtn.status)) {
+    fail(409, 'Cannot add lines after dispatch');
+  }
+  const b = req.body || {};
+  const item = await itemById(repo, b.store_item_id || b.stock_item_id);
+  const desc = clean(b.description) || item?.name;
+  if (!desc) fail(400, 'A transfer line needs a description');
+  const cat = await category(repo, b, item);
+  const existing = await mtnLines(repo, mtn.id);
+  const lineNo = existing.length + 1;
+  await repo.run(`
+    INSERT INTO mtn_lines (mtn_id, line_no, store_item_id, description, qty, unit, category, category_id,
+                           from_store_location_id, to_store_location_id, from_store_id, to_store_id,
+                           from_location, to_location, reason, remarks)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `, mtn.id, lineNo, item?.id || null, desc, positiveQty(b.qty ?? 1), clean(b.unit) || item?.unit || 'nos',
+    cat.category, cat.category_id, mtn.from_store_location_id || null, mtn.to_store_location_id || null,
+    mtn.from_store_id || null, mtn.to_store_id || null, mtn.from_location || null, mtn.to_location || null,
+    clean(b.reason) || mtn.reason || null, clean(b.remarks) || null);
+  const saved = await refreshMtnHeader(repo, mtn.id);
+  await repo.audit(req.user, 'mtn', mtn.id, 'add_line', { description: desc, qty: b.qty });
+  return created({ ...await document(repo, 'mtn', mtn.id, access), lines: saved });
+}));
+
+router.patch('/mtn/line/:id', requireCap('stores.mtn.edit'), write('mtn_line_edit', async (repo, req, access) => {
+  const lineId = idOf(req.params.id);
+  const line = await repo.get('SELECT * FROM mtn_lines WHERE id = ?', lineId);
+  if (!line) fail(404, 'Transfer line not found');
+  const mtn = await document(repo, 'mtn', line.mtn_id, access);
+  if (['dispatched', 'in_transit', 'received', 'accepted'].includes(mtn.status)) {
+    fail(409, 'Cannot edit lines after dispatch');
+  }
+  const b = req.body || {};
+  const sets = [];
+  const params = [];
+  if (b.description !== undefined) { sets.push('description = ?'); params.push(clean(b.description)); }
+  if (b.qty !== undefined) { sets.push('qty = ?'); params.push(positiveQty(b.qty)); }
+  if (b.unit !== undefined) { sets.push('unit = ?'); params.push(clean(b.unit) || 'nos'); }
+  if (b.reason !== undefined) { sets.push('reason = ?'); params.push(clean(b.reason)); }
+  if (b.remarks !== undefined) { sets.push('remarks = ?'); params.push(clean(b.remarks)); }
+  if (sets.length) {
+    params.push(line.id);
+    await repo.run(`UPDATE mtn_lines SET ${sets.join(', ')} WHERE id = ?`, ...params);
+  }
+  const saved = await refreshMtnHeader(repo, mtn.id);
+  return ok({ ...await document(repo, 'mtn', mtn.id, access), lines: saved });
+}));
+
+router.delete('/mtn/line/:id', requireCap('stores.mtn.edit'), write('mtn_line_delete', async (repo, req, access) => {
+  const lineId = idOf(req.params.id);
+  const line = await repo.get('SELECT * FROM mtn_lines WHERE id = ?', lineId);
+  if (!line) fail(404, 'Transfer line not found');
+  const mtn = await document(repo, 'mtn', line.mtn_id, access);
+  if (['dispatched', 'in_transit', 'received', 'accepted'].includes(mtn.status)) {
+    fail(409, 'Cannot delete lines after dispatch');
+  }
+  await repo.run('DELETE FROM mtn_lines WHERE id = ?', line.id);
+  const saved = await refreshMtnHeader(repo, mtn.id);
+  return ok({ ok: true, lines: saved });
+}));
+
+router.post('/mtn/:id/sign', requireCap('stores.mtn.edit', 'stores.mtn.approve'), write('mtn_sign', async (repo, req, access) => {
+  const mtn = await document(repo, 'mtn', req.params.id, access);
+  const b = req.body || {};
+  const sets = [];
+  const params = [];
+  if (b.prepared_by !== undefined) { sets.push('prepared_by = ?'); params.push(clean(b.prepared_by)); }
+  if (b.prepared_sig !== undefined) { sets.push('prepared_sig = ?', 'prepared_at = ?'); params.push(clean(b.prepared_sig), new Date().toISOString()); }
+  if (b.approved_by !== undefined) { sets.push('approved_by = ?'); params.push(clean(b.approved_by)); }
+  if (b.approved_sig !== undefined) { sets.push('approved_sig = ?', 'approved_at = NOW()'); params.push(clean(b.approved_sig)); }
+  if (b.received_by !== undefined) { sets.push('received_by = ?'); params.push(clean(b.received_by)); }
+  if (b.received_sig !== undefined) { sets.push('received_sig = ?', 'received_at = NOW()'); params.push(clean(b.received_sig)); }
+  if (b.accepted_by !== undefined) { sets.push('accepted_by = ?'); params.push(clean(b.accepted_by)); }
+  if (b.accepted_sig !== undefined) { sets.push('accepted_sig = ?', 'accepted_at = ?'); params.push(clean(b.accepted_sig), new Date().toISOString()); }
+  if (sets.length) {
+    params.push(mtn.id);
+    await repo.run(`UPDATE mtn SET ${sets.join(', ')} WHERE id = ?`, ...params);
+  }
+  return ok(await document(repo, 'mtn', mtn.id, access));
+}));
+
+router.post('/rebalance/apply-rop', requireCap('stores.items.edit'), write('rebalance_apply_rop', async (repo, req) => {
+  const rows = Array.isArray(req.body?.items) ? req.body.items : (req.body?.store_item_id ? [req.body] : []);
+  let updated = 0;
+  for (const r of rows) {
+    const id = idOf(r.store_item_id || r.id);
+    const rop = Number(r.min_stock ?? r.rop);
+    if (!id || !Number.isFinite(rop) || rop < 0) continue;
+    await repo.run('UPDATE store_items SET min_stock = ? WHERE id = ?', rop, id);
+    updated++;
+  }
+  return ok({ ok: true, updated });
+}));
+
+router.post('/rebalance/create-mtn', requireCap('stores.mtn.edit'), write('rebalance_create_mtn', async (repo, req, access) => {
+  const b = req.body || {};
+  const lines = Array.isArray(b.lines) ? b.lines : (Array.isArray(b.items) ? b.items : []);
+  if (!lines.length) fail(400, 'Select at least one rebalance item');
+  const from = await endpoint(repo, b, 'from');
+  const to = await endpoint(repo, b, 'to');
+  if (from && to && from.id === to.id) fail(400, 'Origin and destination store locations cannot be the same');
+  const ws = await workshopId(repo, req.user);
+  const no = await nextNo(repo, 'mtn', 'mtn_no', 'MTN-');
+  const id = await repo.insert(`
+    INSERT INTO mtn (mtn_no, txn_date, from_location, to_location, reason, workshop_id, raised_by_user,
+                     from_store_location_id, to_store_location_id, from_store_id, to_store_id, auto_generated)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, TRUE)
+  `, no, day(), from?.name || clean(b.from_location) || null, to?.name || clean(b.to_location) || null,
+    clean(b.reason) || 'Stock rebalance transfer', ws, req.user.id,
+    from?.id || null, to?.id || null, from && await legacyStore(repo, from), to && await legacyStore(repo, to));
+  for (const [idx, ln] of lines.entries()) {
+    const item = await itemById(repo, ln.store_item_id || ln.id);
+    const desc = clean(ln.description || ln.name) || item?.name;
+    if (!desc) continue;
+    const cat = await category(repo, ln, item);
+    await repo.run(`
+      INSERT INTO mtn_lines (mtn_id, line_no, store_item_id, description, qty, unit, category, category_id,
+                             from_store_location_id, to_store_location_id, from_store_id, to_store_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `, id, idx + 1, item?.id || null, desc, positiveQty(ln.qty || ln.transfer_qty || 1), clean(ln.unit) || item?.unit || 'nos',
+      cat.category, cat.category_id, from?.id || null, to?.id || null,
+      from && await legacyStore(repo, from), to && await legacyStore(repo, to));
+  }
+  const saved = await refreshMtnHeader(repo, id);
+  await repo.audit(req.user, 'mtn', id, 'rebalance_create', { mtn_no: no, lines: saved.length });
+  return created({ ...await document(repo, 'mtn', id, access), lines: saved });
+}));
+
+router.post('/mrn/line/:id/map-stock', requireCap('stores.mrn.edit', 'stores.issue', 'stores.stock_issue'), write('mrn_line_map_stock', async (repo, req) => {
+  const lineId = idOf(req.params.id);
+  const line = await repo.get('SELECT * FROM mrn_lines WHERE id = ?', lineId);
+  if (!line) fail(404, 'MRN line not found');
+  const b = req.body || {};
+  const status = clean(b.mapping_status) || (idOf(b.stock_item_id || b.store_item_id) ? 'MAPPED' : 'NON_STOCK');
+  const item = idOf(b.stock_item_id || b.store_item_id) ? await itemById(repo, b.stock_item_id || b.store_item_id) : null;
+  await repo.run(`
+    UPDATE mrn_lines
+       SET store_item_id = COALESCE(?, store_item_id),
+           stock_item_id = ?,
+           part_number = COALESCE(?, part_number),
+           mapping_status = ?,
+           non_stock_reason = ?,
+           mapped_by = ?,
+           mapped_at = ?
+     WHERE id = ?
+  `, item?.id || null, item?.id || null, item?.part_number || clean(b.part_number) || null, status,
+    clean(b.non_stock_reason) || null, req.user.id, new Date().toISOString(), line.id);
+  return ok(await repo.get('SELECT * FROM mrn_lines WHERE id = ?', line.id));
+}));
+
+router.patch('/mrn/line/:id/route', requireCap('stores.mrn.edit', 'stores.mrn.approve'), write('mrn_line_route', async (repo, req) => {
+  const lineId = idOf(req.params.id);
+  const line = await repo.get('SELECT * FROM mrn_lines WHERE id = ?', lineId);
+  if (!line) fail(404, 'MRN line not found');
+  const b = req.body || {};
+  const routeVal = clean(b.supply_route) || 'main_store';
+  const actor = req.user?.fullName || req.user?.username || 'User';
+  await repo.run(`
+    UPDATE mrn_lines
+       SET supply_route = ?,
+           source_store_location_id = ?,
+           purchase_source = COALESCE(?, purchase_source),
+           route_assigned_by = ?,
+           route_assigned_at = ?,
+           route_assigned_reason = ?
+     WHERE id = ?
+  `, routeVal, idOf(b.source_store_location_id) || null, clean(b.purchase_source) || null,
+    actor, new Date().toISOString(), clean(b.reason || b.route_assigned_reason) || null, line.id);
+  return ok(await repo.get('SELECT * FROM mrn_lines WHERE id = ?', line.id));
+}));
+
+const cancelMrnLineHandler = write('mrn_line_cancel', async (repo, req) => {
+  const lineId = idOf(req.params.id);
+  const line = await repo.get('SELECT * FROM mrn_lines WHERE id = ?', lineId);
+  if (!line) fail(404, 'MRN line not found');
+  const reason = clean(req.body?.reason || req.body?.cancellation_reason) || 'Cancelled';
+  const actor = req.user?.fullName || req.user?.username || 'User';
+  await repo.run(`
+    UPDATE mrn_lines
+       SET is_cancelled = TRUE, cancellation_reason = ?, cancelled_by = ?, cancelled_at = NOW()
+     WHERE id = ?
+  `, reason, actor, line.id);
+  await repo.audit(req.user, 'mrn_line', line.id, 'cancel', { reason });
+  return ok(await repo.get('SELECT * FROM mrn_lines WHERE id = ?', line.id));
+});
+router.post('/mrn/line/:id/cancel', requireCap('stores.mrn.edit', 'stores.mrn.approve'), cancelMrnLineHandler);
+router.post('/mrn-lines/:id/cancel', requireCap('stores.mrn.edit', 'stores.mrn.approve'), cancelMrnLineHandler);
+
+router.post('/mrn/:id/site-authority-review', requireCap('stores.mrn.approve', 'stores.mrn.certify'), write('mrn_site_review', async (repo, req, access) => {
+  const mrn = await document(repo, 'mrn', req.params.id, access);
+  const decision = String(req.body?.decision || 'approved').toLowerCase();
+  const reason = clean(req.body?.reason || req.body?.note);
+  const nextStatus = decision === 'rejected' ? 'rejected' : 'approved';
+  await repo.run('UPDATE mrn SET approval_status = ?, status = CASE WHEN ? = \'rejected\' THEN \'rejected\' ELSE status END WHERE id = ?', nextStatus, nextStatus, mrn.id);
+  await repo.audit(req.user, 'mrn', mrn.id, 'site_authority_review', { decision: nextStatus }, reason);
+  return ok(await document(repo, 'mrn', mrn.id, access));
+}));
+
 module.exports = router;

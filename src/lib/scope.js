@@ -386,7 +386,12 @@ function ownStore(user) {
 
 
 /** A row filed with no store is the main store's — everything recorded before Stage 4 is. */
-const storeOfRow = (column) => `COALESCE(${column}, (SELECT id FROM workshops WHERE is_default = 1 ORDER BY id LIMIT 1))`;
+const storeOfRow = (column) => {
+  const { clientName } = require('../db/adapter');
+  return clientName === 'postgres'
+    ? `COALESCE(${column}, (SELECT id FROM core.workshops WHERE is_default = TRUE ORDER BY id LIMIT 1))`
+    : `COALESCE(${column}, (SELECT id FROM workshops WHERE is_default = 1 ORDER BY id LIMIT 1))`;
+};
 
 /** A WHERE fragment keeping store-filed rows to the person's store: { sql, params }, '' for all. */
 function storeFilter(user, column) {
@@ -417,7 +422,10 @@ const reportWs = (user, asked) => reportWorkshop(user, asked).ws;
 function wsSql(column, ws) {
   if (ws == null) return '';
   const ids = [].concat(ws).map(Number).filter(Number.isInteger);
-  if (!ids.length) return ' AND 0';
+  if (!ids.length) {
+    const { clientName } = require('../db/adapter');
+    return clientName === 'postgres' ? ' AND FALSE' : ' AND 0';
+  }
   return ` AND ${storeOfRow(column)} ${ids.length === 1 ? `= ${ids[0]}` : `IN (${ids.join(',')})`}`;
 }
 
