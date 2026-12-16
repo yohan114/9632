@@ -96,7 +96,7 @@ router.get('/', asyncHandler(async (req, res) => {
 
 // Single mechanic details with transfer history and labour rate history
 
-router.post('/', requireCap('mechanics.create'), asyncHandler(async (req, res) => {
+router.post('/', requireCap('mechanics.create', 'attendance.record'), asyncHandler(async (req, res) => {
   require_(req.body, ['name']);
   if (clientName === 'postgres') return res.status(201).json(await fmmPg.createMechanic(req.user, req.body));
   const m = mechanics.findOrCreateMechanic(req.body.name);
@@ -174,7 +174,7 @@ router.post('/:id/transfer', requireCap('mechanics.move', 'workshops.manage'), a
 }));
 
 // Update mechanic profile fields
-router.patch('/:id', requireCap('mechanics.create', 'mechanics.edit', 'labour.rates.edit'), asyncHandler(async (req, res) => {
+router.patch('/:id', requireCap('mechanics.create', 'mechanics.edit', 'labour.rates.edit', 'attendance.record'), asyncHandler(async (req, res) => {
   const id = toInt(req.params.id);
   if (clientName === 'postgres') {
     const out = await fmmPg.updateMechanic(req.user, id, req.body);

@@ -265,3 +265,80 @@ test('attendanceDay calculates month_working_days, month_ot_hours, and month_tot
   assert.equal(res.month_summary.total_ot_wages, 1900);
   assert.equal(res.month_summary.total_wages, 11150);
 });
+
+test('attendanceMonthGrid builds Staff & Labour 1..31 matrix with working days, OT, and wages', async (t) => {
+  const root = path.resolve(__dirname, '..');
+  const opsPath = require.resolve(path.join(root, 'src/db/repos/operationsRepo.js'));
+  const runtimePath = require.resolve(path.join(root, 'src/db/runtime.js'));
+  const adapterPath = require.resolve(path.join(root, 'src/db/adapter.js'));
+
+  const saved = new Map();
+  for (const p of [opsPath, runtimePath, adapterPath]) {
+    saved.set(p, require.cache[p]);
+    delete require.cache[p];
+  }
+  t.after(() => {
+    for (const [p, entry] of saved.entries()) {
+      if (entry) require.cache[p] = entry;
+      else delete require.cache[p];
+    }
+  });
+
+  const workshopDbStub = {
+    schema: 'cw',
+    async all(sql) {
+      if (/FROM cw\.mechanics/i.test(sql)) {
+        return [
+          { id: 10, name: 'Malinga', active: true, worker_type: 'staff', designation: 'ME', salary_basis: 'daily', daily_rate: 4000, ot_rate: 600 },
+          { id: 11, name: 'Anura', active: true, worker_type: 'labour', designation: 'M', salary_basis: 'daily', daily_rate: 3000, ot_rate: 500 },
+        ];
+      }
+      if (/FROM cw\.mechanic_attendance/i.test(sql)) {
+        return [
+          { mechanic_id: 10, work_date: '2026-12-01', status: 'present', ot_hours: 2 },
+          { mechanic_id: 10, work_date: '2026-12-02', status: 'half_day', ot_hours: 0 },
+          { mechanic_id: 11, work_date: '2026-12-01', status: 'present', ot_hours: 1 },
+          { mechanic_id: 11, work_date: '2026-12-02', status: 'absent', ot_hours: 0 },
+        ];
+      }
+      return [];
+    },
+    async get() { return null; },
+  };
+
+  require.cache[adapterPath] = { id: adapterPath, filename: adapterPath, loaded: true, exports: { clientName: 'postgres' } };
+  require.cache[runtimePath] = {
+    id: runtimePath,
+    filename: runtimePath,
+    loaded: true,
+    exports: { coreDb: () => ({ async all() { return []; }, async get() { return null; } }), workshopDb: async () => workshopDbStub },
+  };
+
+  const ops = require(opsPath);
+  const grid = await ops.attendanceMonthGrid({ id: 1, username: 'admin', roles: ['admin'] }, '2026-12');
+  assert.equal(grid.month, '2026-12');
+  assert.equal(grid.days_in_month, 31);
+  assert.equal(grid.rows.length, 2);
+
+  const staff = grid.rows.find((r) => r.name === 'Malinga');
+  assert.equal(staff.worker_type, 'staff');
+  assert.equal(staff.designation, 'ME');
+  assert.equal(staff.days['1'].status, 'present');
+  assert.equal(staff.days['2'].status, 'half_day');
+  assert.equal(staff.month_working_days, 1.5);
+  assert.equal(staff.month_ot_hours, 2);
+  assert.equal(staff.month_total_wages, 7200);
+
+  const labour = grid.rows.find((r) => r.name === 'Anura');
+  assert.equal(labour.worker_type, 'labour');
+  assert.equal(labour.days['1'].status, 'present');
+  assert.equal(labour.days['2'].status, 'absent');
+  assert.equal(labour.month_working_days, 1);
+  assert.equal(labour.month_total_wages, 3500);
+
+  assert.equal(grid.month_summary.staff_days, 1.5);
+  assert.equal(grid.month_summary.staff_wages, 7200);
+  assert.equal(grid.month_summary.labour_days, 1);
+  assert.equal(grid.month_summary.labour_wages, 3500);
+  assert.equal(grid.month_summary.total_wages, 10700);
+});

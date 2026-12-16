@@ -4467,8 +4467,11 @@ function workerPayLabel(r) {
 
 function addWorkerModal(defaultType, onSaved) {
   const wt = defaultType === 'staff' ? 'staff' : 'labour';
+  const staffPresets = ['ME', 'PO', 'AME', 'SK', 'ASK', 'CO', 'F', 'Supervisor', 'Clerk'];
+  const labourPresets = ['M', 'AM', 'TM', 'E', 'AE', 'L', 'T', 'AT', 'S', 'SH', 'MH'];
+  const chipsHtml = (arr) => arr.map((p) => `<button type="button" class="sm aw-desig-chip" data-val="${esc(p)}" style="padding:1px 7px;font-size:11px">${esc(p)}</button>`).join(' ');
   modal(wt === 'staff' ? 'Add Staff Member' : 'Add Worker / Staff', `
-    ${field('Full Name *', 'name', { placeholder: 'e.g. Malinga or Anura' })}
+    ${field('Full Name *', 'name', { placeholder: wt === 'staff' ? 'e.g. Malinga, Mahesh, Bandula' : 'e.g. Anura, Ruwan' })}
     <div class="row">
       <div>
         <label>Worker Group *</label>
@@ -4477,7 +4480,13 @@ function addWorkerModal(defaultType, onSaved) {
           <option value="staff" ${wt === 'staff' ? 'selected' : ''}>👔 Staff (Attendance &amp; Section 9 Salary only)</option>
         </select>
       </div>
-      ${field('Designation / Role', 'designation', { placeholder: 'e.g. Foreman, Storekeeper, Mechanic' })}
+      <div>
+        ${field('Designation / Role', 'designation', { placeholder: wt === 'staff' ? 'e.g. ME, PO, SK, F, Supervisor' : 'e.g. M, AM, E, L, Welder' })}
+      </div>
+    </div>
+    <div id="aw-desig-presets" style="display:flex;gap:4px;flex-wrap:wrap;margin:-4px 0 8px">
+      <span class="muted" style="font-size:11px;align-self:center;margin-right:4px">Quick designation:</span>
+      ${chipsHtml(wt === 'staff' ? staffPresets : labourPresets)}
     </div>
     <div class="row">
       ${field('Normal Daily Payment (Rs/day)', 'daily_rate', { type: 'number', placeholder: 'e.g. 3500' })}
@@ -4488,8 +4497,27 @@ function addWorkerModal(defaultType, onSaved) {
       ${field('Job Hourly Rate (Rs/h, optional)', 'hourly_rate', { type: 'number', placeholder: 'For Daily Work job costing' })}
     </div>
     ${field('Notes (Optional)', 'notes', { placeholder: 'Optional remarks' })}
-    <div style="margin-top:12px;text-align:right"><button class="primary" id="aw-save">Save Worker</button></div>
+    <div style="margin-top:12px;text-align:right"><button class="primary" id="aw-save">Save ${wt === 'staff' ? 'Staff Member' : 'Worker'}</button></div>
   `, (body, close) => {
+    const bindChips = () => {
+      qsa('.aw-desig-chip', body).forEach((btn) => {
+        btn.onclick = () => {
+          const inp = qs('input[name="designation"]', body);
+          if (inp) inp.value = btn.dataset.val;
+        };
+      });
+    };
+    bindChips();
+    qs('#aw-type', body).onchange = (e) => {
+      const isSt = e.target.value === 'staff';
+      const box = qs('#aw-desig-presets', body);
+      if (box) {
+        box.innerHTML = `<span class="muted" style="font-size:11px;align-self:center;margin-right:4px">Quick designation:</span>${chipsHtml(isSt ? staffPresets : labourPresets)}`;
+        bindChips();
+      }
+      const saveBtn = qs('#aw-save', body);
+      if (saveBtn) saveBtn.textContent = isSt ? 'Save Staff Member' : 'Save Worker';
+    };
     qs('#aw-save', body).onclick = async () => {
       const f = formData(body);
       if (!String(f.name || '').trim()) { toast('Name is required', 'err'); return; }
@@ -4497,6 +4525,66 @@ function addWorkerModal(defaultType, onSaved) {
       try {
         await api('/mechanics', { method: 'POST', body: f });
         toast(`Added ${f.name} (${f.worker_type === 'staff' ? 'Staff' : 'Labour Mechanic'})`);
+        close();
+        if (onSaved) onSaved();
+      } catch (err) { toast(err.message, 'err'); }
+    };
+  });
+}
+
+function editWorkerModal(worker, onSaved) {
+  const id = worker.mechanic_id || worker.id;
+  const wt = String(worker.worker_type || 'labour').toLowerCase() === 'staff' ? 'staff' : 'labour';
+  modal(`Edit ${wt === 'staff' ? 'Staff Member' : 'Worker'} — ${esc(worker.name)}`, `
+    <div class="row">
+      <div>
+        <label>Worker Group *</label>
+        <select name="worker_type">
+          <option value="labour" ${wt === 'labour' ? 'selected' : ''}>🔧 Labour Mechanic (goes to Daily Work)</option>
+          <option value="staff" ${wt === 'staff' ? 'selected' : ''}>👔 Staff (Attendance &amp; Section 9 Salary only)</option>
+        </select>
+      </div>
+      ${field('Designation / Role', 'designation', { value: worker.designation || '', placeholder: 'e.g. ME, PO, SK, F, M, AM' })}
+    </div>
+    <div class="row">
+      ${field('Normal Daily Payment (Rs/day)', 'daily_rate', { type: 'number', value: worker.daily_rate != null ? worker.daily_rate : '', placeholder: 'e.g. 3500' })}
+      ${field('OT Rate (Rs/hour)', 'ot_rate', { type: 'number', value: worker.ot_rate != null ? worker.ot_rate : '', placeholder: 'e.g. 500' })}
+    </div>
+    <div class="row">
+      ${field('Monthly Salary (Rs/mo, optional)', 'monthly_salary', { type: 'number', value: worker.monthly_salary != null ? worker.monthly_salary : '', placeholder: 'Leave blank if daily-paid' })}
+      <div>
+        <label>Status</label>
+        <select name="active">
+          <option value="1" ${worker.active !== false ? 'selected' : ''}>Active</option>
+          <option value="0" ${worker.active === false ? 'selected' : ''}>Resigned / Inactive</option>
+        </select>
+      </div>
+    </div>
+    <div style="margin-top:12px;text-align:right"><button class="primary" id="ew-save">Save Changes</button></div>
+  `, (body, close) => {
+    qs('#ew-save', body).onclick = async () => {
+      const f = formData(body);
+      const dailyRate = f.daily_rate === '' || f.daily_rate == null ? null : Number(f.daily_rate);
+      const otRate = f.ot_rate === '' || f.ot_rate == null ? null : Number(f.ot_rate);
+      const monthlySalary = f.monthly_salary === '' || f.monthly_salary == null ? null : Number(f.monthly_salary);
+      const salaryBasis = dailyRate != null ? 'daily' : (monthlySalary != null ? 'monthly' : (worker.salary_basis || 'hourly'));
+      try {
+        await api('/mechanics/' + id, {
+          method: 'PATCH',
+          body: {
+            worker_type: f.worker_type,
+            designation: f.designation || null,
+            daily_rate: dailyRate,
+            ot_rate: otRate,
+            monthly_salary: monthlySalary,
+            salary_basis: salaryBasis,
+          },
+        });
+        const wantActive = f.active === '1';
+        if (wantActive !== (worker.active !== false)) {
+          await api(`/mechanics/${id}/${wantActive ? 'reinstate' : 'resign'}`, { method: 'POST', body: {} });
+        }
+        toast(`Updated ${worker.name}`);
         close();
         if (onSaved) onSaved();
       } catch (err) { toast(err.message, 'err'); }
@@ -4683,8 +4771,12 @@ function importAttendanceExcelModal(onImported) {
 routes.attendance = async (c) => {
   const sp = new URLSearchParams(location.hash.split('?')[1] || '');
   let date = /^\d{4}-\d{2}-\d{2}$/.test(sp.get('date') || '') ? sp.get('date') : localDay();
+  let view = sp.get('view') === 'monthly' ? 'monthly' : 'daily';
+  let month = /^\d{4}-\d{2}$/.test(sp.get('month') || '') ? sp.get('month') : date.slice(0, 7);
   let d = null;
-  const draft = new Map(); // mechanic_id -> { status, ot_hours, note, clear? }
+  let mg = null;
+  const draft = new Map(); // daily: mechanic_id -> { status, ot_hours, note, clear? }
+  const monthDraft = new Map(); // monthly: `${mechanic_id}|${YYYY-MM-DD}` -> { mechanic_id, date, status, clear? }
 
   const loadDay = async () => {
     c.innerHTML = `${pageHeader('Attendance Mark')}<div class="card"><div class="muted">Loading attendance for ${esc(date)}…</div></div>`;
@@ -4698,10 +4790,24 @@ routes.attendance = async (c) => {
     paint();
   };
 
+  const loadMonth = async () => {
+    c.innerHTML = `${pageHeader('Attendance Mark')}<div class="card"><div class="muted">Loading monthly attendance sheet for ${esc(month)}…</div></div>`;
+    try {
+      mg = await api('/attendance/month-grid?month=' + encodeURIComponent(month) + attWsQ());
+    } catch (e) {
+      c.innerHTML = `${pageHeader('Attendance Mark')}<div class="card"><p class="err">${esc(e.message)}</p></div>`;
+      return;
+    }
+    monthDraft.clear();
+    paintMonthly();
+  };
+
+  const reloadCurrent = () => (view === 'monthly' ? loadMonth() : loadDay());
+
   const curRowState = (r) => draft.get(r.mechanic_id) || r.attendance || { status: '', ot_hours: 0, note: '' };
   const isAvailStatus = (st) => st === 'present' || st === 'half_day';
 
-  const renderGroupCard = (title, subtitle, groupKey, list, badgeColor) => {
+  const renderGroupCard = (title, subtitle, groupKey, list, badgeColor, canAddWorker) => {
     const edit = d.can && d.can.edit;
     const presentCount = list.filter((r) => isAvailStatus(curRowState(r).status)).length;
     const grpDays = Math.round(list.reduce((s, r) => s + (Number(r.month_working_days) || 0), 0) * 100) / 100;
@@ -4719,9 +4825,12 @@ routes.attendance = async (c) => {
           <input type="checkbox" class="att-tick" data-mid="${r.mechanic_id}" ${isChecked ? 'checked' : ''} ${edit ? '' : 'disabled'} style="width:18px;height:18px;cursor:pointer;accent-color:#16a34a">
         </td>
         <td>
-          <b>${esc(r.name)}</b>
-          ${r.designation ? `<span class="muted" style="font-size:11px;margin-left:5px">${esc(r.designation)}</span>` : ''}
-          ${r.active ? '' : ' <span class="badge">inactive</span>'}
+          <div style="display:flex;align-items:center;gap:5px">
+            <b>${esc(r.name)}</b>
+            ${r.designation ? `<span class="badge" style="font-size:10px;padding:1px 5px">${esc(r.designation)}</span>` : ''}
+            ${r.active ? '' : '<span class="badge">inactive</span>'}
+            ${canAddWorker ? `<button type="button" class="sm att-edit-w" data-mid="${r.mechanic_id}" title="Edit worker & rates" style="padding:1px 5px;font-size:11px;margin-left:auto">✏️</button>` : ''}
+          </div>
           <div class="muted" style="font-size:11px">${workerPayLabel(r)}</div>
         </td>
         <td>
@@ -4746,7 +4855,7 @@ routes.attendance = async (c) => {
         </td>
         <td><input type="text" class="att-note-t" data-mid="${r.mechanic_id}" value="${esc(a.note || '')}" ${edit ? '' : 'disabled'} placeholder="Note…" style="min-width:105px"></td>
       </tr>`;
-    }).join('') : `<tr><td colspan="7" class="muted" style="text-align:center;padding:16px">No ${groupKey === 'staff' ? 'Staff members' : 'Labour Mechanics'} configured yet. Use <b>+ Add Staff / Worker</b> or <b>⚙ Daily Pay &amp; OT Rates</b> above.</td></tr>`;
+    }).join('') : `<tr><td colspan="7" class="muted" style="text-align:center;padding:16px">No ${groupKey === 'staff' ? 'Staff members' : 'Labour Mechanics'} configured yet. Click <b>+ Add ${groupKey === 'staff' ? 'Staff Member' : 'Mechanic'}</b> above or use <b>📤 Import Excel</b>.</td></tr>`;
 
     return `<div class="card section">
       <div class="toolbar" style="margin-top:0;flex-wrap:wrap;gap:8px">
@@ -4759,6 +4868,7 @@ routes.attendance = async (c) => {
           <div class="muted" style="font-size:12px;margin-top:2px">${subtitle}</div>
         </div>
         <div class="spacer"></div>
+        ${canAddWorker ? `<button class="sm" data-add-grp="${groupKey}" style="${groupKey === 'staff' ? 'background:#eff6ff;color:#1d4ed8;border-color:#93c5fd;font-weight:600' : ''}">+ Add ${groupKey === 'staff' ? 'Staff Member' : 'Mechanic'}</button>` : ''}
         ${edit ? `
           <button class="sm" data-tick-all="${groupKey}">✓ Tick All Present</button>
           <button class="sm" data-copy-yest="${groupKey}">Copy Yesterday</button>
@@ -4781,12 +4891,211 @@ routes.attendance = async (c) => {
     </div>`;
   };
 
+  const paintMonthly = () => {
+    const allRows = (mg && mg.rows) || [];
+    const staffRows = allRows.filter((r) => String(r.worker_type || 'labour').toLowerCase() === 'staff');
+    const labourRows = allRows.filter((r) => String(r.worker_type || 'labour').toLowerCase() !== 'staff');
+    const daysInMonth = (mg && mg.days_in_month) || 31;
+    const canManage = canDo('mechanics.create', 'mechanics.edit', 'labour.rates.edit', 'attendance.record') || isAdmin();
+    const canEditAtt = canDo('attendance.record', 'attendance.unlock') || isAdmin();
+    const ms = (mg && mg.month_summary) || {
+      month, staff_days: 0, staff_ot_hours: 0, staff_wages: 0,
+      labour_days: 0, labour_ot_hours: 0, labour_wages: 0,
+      total_ot_hours: 0, total_ot_wages: 0, total_wages: 0,
+    };
+
+    const statusBadgeCell = (st) => {
+      if (st === 'present') return { txt: '1', bg: '#dcfce7', fg: '#166534' };
+      if (st === 'half_day') return { txt: '½', bg: '#fef9c3', fg: '#854d0e' };
+      if (st === 'absent') return { txt: '0', bg: '#fee2e2', fg: '#991b1b' };
+      if (st === 'leave') return { txt: 'L', bg: '#e0e7ff', fg: '#3730a3' };
+      if (st === 'holiday') return { txt: 'H', bg: '#f3e8ff', fg: '#6b21a8' };
+      return { txt: '·', bg: 'transparent', fg: '#9ca3af' };
+    };
+
+    const renderMonthTable = (title, groupKey, list, badgeColor) => {
+      const dayHeaders = [];
+      for (let day = 1; day <= daysInMonth; day++) {
+        const dtStr = `${month}-${String(day).padStart(2, '0')}`;
+        dayHeaders.push(`<th style="text-align:center;padding:4px 2px;min-width:26px;cursor:pointer" class="mg-day-hdr" data-dt="${dtStr}" title="Open Daily Mark for ${dtStr}">${day}</th>`);
+      }
+      const rowsHtml = list.length ? list.map((r) => {
+        const cells = [];
+        for (let day = 1; day <= daysInMonth; day++) {
+          const dtStr = `${month}-${String(day).padStart(2, '0')}`;
+          const key = `${r.mechanic_id}|${dtStr}`;
+          const patched = monthDraft.get(key);
+          const orig = r.days && r.days[String(day)];
+          const st = patched ? (patched.clear ? '' : patched.status) : (orig ? orig.status : '');
+          const cell = statusBadgeCell(st);
+          const dirty = patched ? 'outline:2px solid #2563eb;outline-offset:-2px;' : '';
+          cells.push(`<td class="mg-cell" data-mid="${r.mechanic_id}" data-dt="${dtStr}" style="text-align:center;padding:3px 2px;font-size:11px;font-weight:700;background:${cell.bg};color:${cell.fg};${dirty}${canEditAtt ? 'cursor:pointer;' : ''}" title="${esc(r.name)} · ${dtStr}: ${st || 'unmarked'} (click to cycle)">${cell.txt}</td>`);
+        }
+        return `<tr>
+          <td style="position:sticky;left:0;background:var(--card,#fff);z-index:1;white-space:nowrap;border-right:1px solid var(--border,#e5e7eb)">
+            <div style="display:flex;align-items:center;gap:4px">
+              <b>${esc(r.name)}</b>
+              ${r.designation ? `<span class="badge" style="font-size:10px;padding:1px 4px">${esc(r.designation)}</span>` : ''}
+              ${canManage ? `<button type="button" class="sm att-edit-w" data-mid="${r.mechanic_id}" title="Edit worker & rates" style="padding:0 4px;font-size:10px;margin-left:auto">✏️</button>` : ''}
+            </div>
+          </td>
+          ${cells.join('')}
+          <td class="num" style="white-space:nowrap;font-weight:700">${num(r.month_working_days || 0)}</td>
+          <td class="num" style="white-space:nowrap">${num(r.month_ot_hours || 0)}</td>
+          <td class="num" style="white-space:nowrap;font-weight:700">${money(r.month_total_wages || 0)}</td>
+        </tr>`;
+      }).join('') : `<tr><td colspan="${daysInMonth + 4}" class="muted" style="text-align:center;padding:16px">No ${groupKey === 'staff' ? 'Staff members' : 'Labour Mechanics'} yet. Click <b>+ Add ${groupKey === 'staff' ? 'Staff Member' : 'Mechanic'}</b> above.</td></tr>`;
+
+      return `<div class="card section">
+        <div class="toolbar" style="margin-top:0;flex-wrap:wrap;gap:8px">
+          <h3 style="margin:0;display:inline-flex;align-items:center;gap:8px">
+            ${title} <span class="badge ${badgeColor}">${list.length}</span>
+          </h3>
+          <span class="muted" style="font-size:12px">Click any day cell to cycle: <b>1</b> (Present) → <b>½</b> (Half) → <b>0</b> (Absent) → <b>·</b> (Clear). Click a day number to open Daily Mark.</span>
+          <div class="spacer"></div>
+          ${canManage ? `<button class="sm" data-add-grp="${groupKey}" style="${groupKey === 'staff' ? 'background:#eff6ff;color:#1d4ed8;border-color:#93c5fd;font-weight:600' : ''}">+ Add ${groupKey === 'staff' ? 'Staff Member' : 'Mechanic'}</button>` : ''}
+        </div>
+        <div style="overflow-x:auto">
+          <table class="data-table" style="width:100%;margin:0;font-size:12px">
+            <thead><tr>
+              <th style="position:sticky;left:0;background:var(--card,#fff);z-index:2;min-width:155px">Worker</th>
+              ${dayHeaders.join('')}
+              <th class="num">Days</th>
+              <th class="num">OT</th>
+              <th class="num">Wages</th>
+            </tr></thead>
+            <tbody>${rowsHtml}</tbody>
+          </table>
+        </div>
+      </div>`;
+    };
+
+    c.innerHTML = `${pageHeader('Attendance Mark', 'Monthly Attendance Sheet — Staff & Labour Mechanics (click any cell to mark)')}
+      <div class="card section" style="padding:12px 14px">
+        <div class="toolbar" style="margin:0;flex-wrap:wrap;gap:8px">
+          <button class="sm" id="attm-view-daily">📅 Daily Mark</button>
+          <button class="sm primary" id="attm-view-monthly">📊 Monthly Sheet</button>
+          <input id="attm-month" type="month" value="${esc(month)}" style="max-width:165px">
+          <span class="badge blue">👔 Staff: ${staffRows.length}</span>
+          <span class="badge green">🔧 Labour: ${labourRows.length}</span>
+          <div class="spacer"></div>
+          ${canManage ? `<button class="sm" id="attm-import" style="background:#fefce8;color:#854d0e;border-color:#fde047;font-weight:600">📤 Import Excel</button>
+            <button class="sm" id="attm-classify" style="background:#eff6ff;color:#1d4ed8;border-color:#bfdbfe;font-weight:600">⚙ Daily Pay &amp; OT Rates</button>` : ''}
+          ${canEditAtt ? `<button class="primary sm" id="mg-save" ${monthDraft.size ? '' : 'disabled'}>💾 Save Month Changes${monthDraft.size ? ` (${monthDraft.size})` : ''}</button>` : ''}
+        </div>
+      </div>
+
+      <div class="grid section" style="margin-bottom:12px">
+        <div class="card stat">
+          <span class="n">${num(ms.staff_days)} days</span>
+          <span class="l">Staff Working Days (${esc(ms.month)}) · ${money(ms.staff_wages)}</span>
+        </div>
+        <div class="card stat">
+          <span class="n">${num(ms.labour_days)} days</span>
+          <span class="l">Labour Working Days (${esc(ms.month)}) · ${money(ms.labour_wages)}</span>
+        </div>
+        <div class="card stat" style="border-left:3px solid #d97706">
+          <span class="n">${num(ms.total_ot_hours)} hrs</span>
+          <span class="l">Total Month OT · ${money(ms.total_ot_wages)}</span>
+        </div>
+        <div class="card stat" style="border-left:3px solid #16a34a">
+          <span class="n">${moneyC(ms.total_wages)}</span>
+          <span class="l">Total Monthly Wages (${esc(ms.month)}) → Section 9</span>
+        </div>
+      </div>
+
+      ${renderMonthTable('👔 Staff (Supervisors / Office / Store)', 'staff', staffRows, 'blue')}
+      ${renderMonthTable('🔧 Labour Mechanics', 'labour', labourRows, 'green')}`;
+
+    qs('#attm-view-daily', c).onclick = () => {
+      if (monthDraft.size && !confirm('Discard unsaved monthly sheet edits?')) return;
+      view = 'daily';
+      history.replaceState(null, '', '#/attendance?date=' + date);
+      loadDay();
+    };
+    qs('#attm-month', c).onchange = (e) => {
+      if (!/^\d{4}-\d{2}$/.test(e.target.value || '')) return;
+      if (monthDraft.size && !confirm('Discard unsaved monthly sheet edits?')) { e.target.value = month; return; }
+      month = e.target.value;
+      history.replaceState(null, '', '#/attendance?view=monthly&month=' + month);
+      loadMonth();
+    };
+    if (qs('#attm-import', c)) qs('#attm-import', c).onclick = () => importAttendanceExcelModal(loadMonth);
+    if (qs('#attm-classify', c)) qs('#attm-classify', c).onclick = () => manageWorkersModal(loadMonth);
+    qsa('[data-add-grp]', c).forEach((btn) => {
+      btn.onclick = () => addWorkerModal(btn.dataset.addGrp, loadMonth);
+    });
+    const byId = new Map(allRows.map((r) => [r.mechanic_id, r]));
+    qsa('.att-edit-w', c).forEach((btn) => {
+      btn.onclick = () => {
+        const w = byId.get(Number(btn.dataset.mid));
+        if (w) editWorkerModal(w, loadMonth);
+      };
+    });
+    qsa('.mg-day-hdr', c).forEach((th) => {
+      th.onclick = () => {
+        if (monthDraft.size && !confirm('Discard unsaved monthly sheet edits and open Daily Mark?')) return;
+        date = th.dataset.dt;
+        view = 'daily';
+        history.replaceState(null, '', '#/attendance?date=' + date);
+        loadDay();
+      };
+    });
+    if (canEditAtt) {
+      const cycle = ['present', 'half_day', 'absent', ''];
+      qsa('.mg-cell', c).forEach((td) => {
+        td.onclick = () => {
+          const mid = Number(td.dataset.mid);
+          const dtStr = td.dataset.dt;
+          const key = `${mid}|${dtStr}`;
+          const r = byId.get(mid);
+          const dayNum = String(Number(dtStr.slice(8, 10)));
+          const orig = r && r.days && r.days[dayNum];
+          const cur = monthDraft.has(key)
+            ? (monthDraft.get(key).clear ? '' : monthDraft.get(key).status)
+            : (orig ? orig.status : '');
+          const idx = cycle.indexOf(cur);
+          const next = cycle[(idx + 1) % cycle.length];
+          if (!next) monthDraft.set(key, { mechanic_id: mid, date: dtStr, clear: true });
+          else monthDraft.set(key, { mechanic_id: mid, date: dtStr, status: next });
+          paintMonthly();
+        };
+      });
+    }
+    if (qs('#mg-save', c)) {
+      qs('#mg-save', c).onclick = async () => {
+        if (!monthDraft.size) return;
+        const btn = qs('#mg-save', c);
+        btn.disabled = true;
+        btn.textContent = 'Saving…';
+        try {
+          const byDate = new Map();
+          for (const v of monthDraft.values()) {
+            if (!byDate.has(v.date)) byDate.set(v.date, []);
+            byDate.get(v.date).push(v.clear ? { mechanic_id: v.mechanic_id, clear: true } : { mechanic_id: v.mechanic_id, status: v.status });
+          }
+          let saved = 0;
+          for (const [dtStr, rowsPayload] of byDate.entries()) {
+            await api('/attendance/day', { method: 'POST', body: { date: dtStr, rows: rowsPayload, ...attWsB() } });
+            saved += rowsPayload.length;
+          }
+          toast(`✓ Saved ${saved} attendance cell(s)`);
+          await loadMonth();
+        } catch (err) {
+          toast(err.message, 'err');
+          btn.disabled = false;
+          btn.textContent = `💾 Save Month Changes (${monthDraft.size})`;
+        }
+      };
+    }
+  };
+
   const paint = () => {
     const allRows = d.rows || [];
     const labourRows = allRows.filter((r) => String(r.worker_type || 'labour').toLowerCase() !== 'staff');
     const staffRows = allRows.filter((r) => String(r.worker_type || 'labour').toLowerCase() === 'staff');
     const edit = d.can && d.can.edit;
-    const canManage = canDo('mechanics.create', 'mechanics.edit', 'labour.rates.edit') || isAdmin();
+    const canManage = canDo('mechanics.create', 'mechanics.edit', 'labour.rates.edit', 'attendance.record') || isAdmin() || edit;
     const availLabour = labourRows.filter((r) => isAvailStatus(curRowState(r).status)).length;
     const availStaff = staffRows.filter((r) => isAvailStatus(curRowState(r).status)).length;
     const ms = d.month_summary || {
@@ -4799,17 +5108,19 @@ routes.attendance = async (c) => {
     c.innerHTML = `${pageHeader('Attendance Mark', 'Head Office actual attendance & wages — Tick Present + OT Hours (In/Out time is tracked in Daily Work)')}
       <div class="card section" style="padding:12px 14px">
         <div class="toolbar" style="margin:0;flex-wrap:wrap;gap:8px">
+          <button class="sm primary" id="attm-view-daily">📅 Daily Mark</button>
+          <button class="sm" id="attm-view-monthly">📊 Monthly Sheet</button>
           <button class="sm" id="attm-prev">← Prev</button>
           <input id="attm-date" type="date" value="${esc(date)}" max="${esc(d.today || localDay())}" style="max-width:165px">
           <button class="sm" id="attm-next" ${date >= (d.today || localDay()) ? 'disabled' : ''}>Next →</button>
           <button class="sm" id="attm-today">Today</button>
-          <span class="badge green">🔧 Labour: ${availLabour} / ${labourRows.length}</span>
           <span class="badge blue">👔 Staff: ${availStaff} / ${staffRows.length}</span>
+          <span class="badge green">🔧 Labour: ${availLabour} / ${labourRows.length}</span>
           ${d.locked ? `<span class="badge green">🔒 Signed off</span>` : ''}
           <div class="spacer"></div>
           ${canManage ? `<button class="sm" id="attm-import" style="background:#fefce8;color:#854d0e;border-color:#fde047;font-weight:600">📤 Import Excel</button>
-            <button class="sm" id="attm-add-worker">+ Add Staff / Worker</button>
-            <button class="sm" id="attm-classify" style="background:#eff6ff;color:#1d4ed8;border-color:#bfdbfe;font-weight:600">⚙ Daily Pay &amp; OT Rates</button>` : ''}
+            <button class="sm" id="attm-add-worker" style="background:#eff6ff;color:#1d4ed8;border-color:#93c5fd;font-weight:600">+ Add Staff Member</button>
+            <button class="sm" id="attm-classify">⚙ Daily Pay &amp; OT Rates</button>` : ''}
           <a class="btn sm" href="#/dailywork?date=${esc(date)}">📅 Daily Work (In/Out) →</a>
           ${d.can && d.can.settings ? '<button class="sm" id="attm-settings" title="Attendance settings">⚙</button>' : ''}
           ${edit ? `<button class="primary sm" id="attm-save" ${draft.size ? '' : 'disabled'}>💾 Save Attendance${draft.size ? ` (${draft.size})` : ''}</button>` : ''}
@@ -4819,12 +5130,12 @@ routes.attendance = async (c) => {
 
       <div class="grid section" style="margin-bottom:12px">
         <div class="card stat">
-          <span class="n">${num(ms.labour_days)} days</span>
-          <span class="l">Labour Working Days (${esc(ms.month)}) · ${money(ms.labour_wages)}</span>
-        </div>
-        <div class="card stat">
           <span class="n">${num(ms.staff_days)} days</span>
           <span class="l">Staff Working Days (${esc(ms.month)}) · ${money(ms.staff_wages)}</span>
+        </div>
+        <div class="card stat">
+          <span class="n">${num(ms.labour_days)} days</span>
+          <span class="l">Labour Working Days (${esc(ms.month)}) · ${money(ms.labour_wages)}</span>
         </div>
         <div class="card stat" style="border-left:3px solid #d97706">
           <span class="n">${num(ms.total_ot_hours)} hrs</span>
@@ -4837,26 +5148,36 @@ routes.attendance = async (c) => {
       </div>
 
       ${renderGroupCard(
-        '🔧 Labour Mechanics',
-        'Ticked Present / Half-Day Labour Mechanics automatically appear as available workers in Daily Work.',
-        'labour',
-        labourRows,
-        'green'
-      )}
-      ${renderGroupCard(
         '👔 Staff (Supervisors / Office / Store)',
         'Staff do NOT appear in Daily Work. Their days & OT automatically calculate into Report Section [9. Salaries Cost].',
         'staff',
         staffRows,
-        'blue'
+        'blue',
+        canManage
+      )}
+      ${renderGroupCard(
+        '🔧 Labour Mechanics',
+        'Ticked Present / Half-Day Labour Mechanics automatically appear as available workers in Daily Work.',
+        'labour',
+        labourRows,
+        'green',
+        canManage
       )}`;
 
     const goDate = (dt) => {
       if (!/^\d{4}-\d{2}-\d{2}$/.test(dt || '')) return;
       if (draft.size && !confirm('You have unsaved attendance ticks. Discard and switch date?')) return;
       date = dt;
+      month = date.slice(0, 7);
       history.replaceState(null, '', '#/attendance?date=' + date);
       loadDay();
+    };
+    qs('#attm-view-monthly', c).onclick = () => {
+      if (draft.size && !confirm('You have unsaved attendance ticks. Discard and switch to Monthly Sheet?')) return;
+      view = 'monthly';
+      month = date.slice(0, 7);
+      history.replaceState(null, '', '#/attendance?view=monthly&month=' + month);
+      loadMonth();
     };
     qs('#attm-prev', c).onclick = () => goDate(shiftDay(date, -1));
     qs('#attm-next', c).onclick = () => goDate(shiftDay(date, 1));
@@ -4866,8 +5187,17 @@ routes.attendance = async (c) => {
     if (qs('#attm-add-worker', c)) qs('#attm-add-worker', c).onclick = () => addWorkerModal('staff', loadDay);
     if (qs('#attm-classify', c)) qs('#attm-classify', c).onclick = () => manageWorkersModal(loadDay);
     if (qs('#attm-settings', c)) qs('#attm-settings', c).onclick = () => attendanceSettingsModal(d.settings);
+    qsa('[data-add-grp]', c).forEach((btn) => {
+      btn.onclick = () => addWorkerModal(btn.dataset.addGrp, loadDay);
+    });
 
     const byId = new Map(allRows.map((r) => [r.mechanic_id, r]));
+    qsa('.att-edit-w', c).forEach((btn) => {
+      btn.onclick = () => {
+        const w = byId.get(Number(btn.dataset.mid));
+        if (w) editWorkerModal(w, loadDay);
+      };
+    });
 
     const setStatus = (mid, nextStatus) => {
       const r = byId.get(mid);
@@ -4986,7 +5316,7 @@ routes.attendance = async (c) => {
     }
   };
 
-  await loadDay();
+  await (view === 'monthly' ? loadMonth() : loadDay());
 };
 
 // ---- Daily Work (day-by-day review of job_daily_work)
@@ -6216,6 +6546,8 @@ routes.labour = async (c) => {
     return mechs.filter((m) => {
       // Tab filtering
       if (activeTab === 'active' && (!m.active || m.status === 'resigned')) return false;
+      if (activeTab === 'staff' && (String(m.worker_type || 'labour').toLowerCase() !== 'staff' || !m.active || m.status === 'resigned')) return false;
+      if (activeTab === 'labour' && (String(m.worker_type || 'labour').toLowerCase() === 'staff' || !m.active || m.status === 'resigned')) return false;
       if (activeTab === 'resigned' && (m.active && m.status !== 'resigned')) return false;
       if (activeTab === 'transfers' && !m.last_move) return false;
 
@@ -6236,6 +6568,8 @@ routes.labour = async (c) => {
 
   const counts = {
     active: mechs.filter((m) => m.active && m.status !== 'resigned').length,
+    staff: mechs.filter((m) => m.active && m.status !== 'resigned' && String(m.worker_type || 'labour').toLowerCase() === 'staff').length,
+    labour: mechs.filter((m) => m.active && m.status !== 'resigned' && String(m.worker_type || 'labour').toLowerCase() !== 'staff').length,
     resigned: mechs.filter((m) => !m.active || m.status === 'resigned').length,
     transfers: mechs.filter((m) => m.last_move != null).length,
     unassigned: unassigned.length,
@@ -6249,6 +6583,8 @@ routes.labour = async (c) => {
     const tabsHtml = `
       <div style="display:flex;gap:4px;flex-wrap:wrap">
         <button class="sm ${activeTab === 'active' ? 'primary' : ''}" data-tab="active">Active (${counts.active})</button>
+        <button class="sm ${activeTab === 'staff' ? 'primary' : ''}" data-tab="staff">👔 Staff (${counts.staff})</button>
+        <button class="sm ${activeTab === 'labour' ? 'primary' : ''}" data-tab="labour">🔧 Labour (${counts.labour})</button>
         <button class="sm ${activeTab === 'resigned' ? 'primary' : ''}" data-tab="resigned">Resigned / Left (${counts.resigned})</button>
         <button class="sm ${activeTab === 'transfers' ? 'primary' : ''}" data-tab="transfers">Site Transfers (${counts.transfers})</button>
         <button class="sm ${activeTab === 'unassigned' ? 'primary' : ''}" data-tab="unassigned">Unassigned Names (${counts.unassigned})</button>
@@ -6320,19 +6656,28 @@ routes.labour = async (c) => {
       return;
     }
 
-    // Default / Active / All tab
+    // Default / Active / Staff / Labour / All tab
     const rows = list.map((m) => {
       const isActive = m.active && m.status !== 'resigned';
+      const isStaff = String(m.worker_type || 'labour').toLowerCase() === 'staff';
+      const groupBadge = isStaff
+        ? '<span class="badge blue">👔 Staff</span>'
+        : '<span class="badge green">🔧 Labour</span>';
       const statusBadge = isActive
         ? '<span class="badge green">Active</span>'
         : `<span class="badge red" title="Left on ${esc(m.left_date || '')}">Resigned${m.left_date ? ' · ' + esc(m.left_date.slice(5)) : ''}</span>`;
       return `<tr>
-        <td><b>${esc(m.name)}</b></td>
+        <td>
+          <b>${esc(m.name)}</b>
+          ${m.designation ? ` <span class="badge" style="font-size:10px">${esc(m.designation)}</span>` : ''}
+        </td>
+        <td>${groupBadge}</td>
         <td>${m.workshop_name ? `<span class="badge blue">${esc(m.workshop_name)}</span>` : '<span class="muted">Unassigned Site</span>'}</td>
-        <td class="num">${m.rate === 0 ? '<span class="badge blue">Staff / Foreman (Rs 0/h)</span>' : (m.rate != null ? money(m.rate) + '/hr' : '<span class="badge amber">no rate</span>')}</td>
-        <td>${m.last_move ? esc(m.last_move) : '—'}</td>
+        <td class="num" style="font-size:12px">${workerPayLabel(m)}</td>
+        <td class="num">${m.rate === 0 ? '<span class="badge blue">Rs 0/h</span>' : (m.rate != null ? money(m.rate) + '/hr' : '<span class="muted">—</span>')}</td>
         <td>${statusBadge}</td>
         <td class="num" style="white-space:nowrap">
+          ${canEditMechanics ? `<button class="sm" data-act="editworker" data-id="${m.id}" title="Edit Staff/Labour group, designation & daily/OT pay">✏️ Edit</button> ` : ''}
           ${isActive && canMoveMechanics ? `<button class="sm" data-act="transfer" data-id="${m.id}" title="Transfer to another site workshop">🏢 Transfer</button> ` : ''}
           ${isActive && canEditMechanics ? `<button class="sm danger" data-act="resign" data-id="${m.id}" title="Mark as resigned / departed">🚪 Resign</button> ` : ''}
           ${!isActive && canEditMechanics ? `<button class="sm primary" data-act="reinstate" data-id="${m.id}" title="Reinstate worker">↩ Reinstate</button> ` : ''}
@@ -6343,12 +6688,13 @@ routes.labour = async (c) => {
     });
 
     const heads = [
-      { label: 'Labourer / Mechanic' }, { label: 'Workshop / Site' }, { label: 'Hourly Rate', num: true },
-      { label: 'Last Move' }, { label: 'Status' }, { label: 'Actions', num: true }
+      { label: 'Worker / Staff' }, { label: 'Group' }, { label: 'Workshop / Site' },
+      { label: 'Daily / OT / Monthly Pay', num: true }, { label: 'Job Hourly Rate', num: true },
+      { label: 'Status' }, { label: 'Actions', num: true }
     ];
     container.innerHTML = list.length
       ? tableWrap(heads, rows, { scroll: true })
-      : `<p class="muted">No labourers match "${esc(searchQuery || 'selected criteria')}".</p>`;
+      : `<p class="muted">No workers match "${esc(searchQuery || 'selected criteria')}".</p>`;
     bindRowActions();
   };
 
@@ -6359,7 +6705,8 @@ routes.labour = async (c) => {
         const id = Number(btn.dataset.id);
         const m = mechs.find((x) => x.id === id);
 
-        if (act === 'resign' && m) resignModal(m);
+        if (act === 'editworker' && m) editWorkerModal(m, () => render());
+        else if (act === 'resign' && m) resignModal(m);
         else if (act === 'transfer' && m) transferModal(m);
         else if (act === 'reinstate' && m) reinstateModal(m);
         else if (act === 'history' && m) historyModal(m);
@@ -6603,7 +6950,9 @@ routes.labour = async (c) => {
           <option value="">All Sites / Workshops</option>
           ${workshops.map((w) => `<option value="${w.id}">${esc(w.name)} (${esc(w.code)})</option>`).join('')}
         </select>
+        ${canCreate ? '<button class="sm" id="btn-add-staff" style="background:#eff6ff;color:#1d4ed8;border-color:#93c5fd;font-weight:600">+ Add Staff Member</button>' : ''}
         ${canCreate ? '<button class="primary sm" id="btn-add-mech">+ Register Labourer</button>' : ''}
+        <a class="btn sm" href="#/attendance" style="background:#f0fdf4;color:#15803d;border-color:#bbf7d0;font-weight:700">✅ Attendance Mark</a>
         ${canEditRates ? '<button class="sm" id="btn-add-rate">+ Set Hourly Rate</button>' : ''}
         <a class="btn sm" href="#/mechanics-kpi" style="background:#eff6ff;color:#1d4ed8;border-color:#bfdbfe;font-weight:700">👷 Mechanics KPI &amp; Cost Efficiency</a>
       </div>
@@ -6617,7 +6966,8 @@ routes.labour = async (c) => {
   if (qs('#stat-unassigned', c)) qs('#stat-unassigned', c).onclick = () => { activeTab = 'unassigned'; renderContent(); };
 
   // Bind top actions
-  if (qs('#btn-add-mech', c)) qs('#btn-add-mech', c).onclick = addMechanicModal;
+  if (qs('#btn-add-staff', c)) qs('#btn-add-staff', c).onclick = () => addWorkerModal('staff', () => render());
+  if (qs('#btn-add-mech', c)) qs('#btn-add-mech', c).onclick = () => addWorkerModal('labour', () => render());
   if (qs('#btn-add-rate', c)) qs('#btn-add-rate', c).onclick = () => setRateModal('', '');
 
   // Bind search and filter

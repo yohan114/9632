@@ -383,6 +383,155 @@ async function attendanceMonth(user, ym) {
   return { month: ym, mechanics, days: [] };
 }
 
+async function attendanceMonthGrid(user, ym) {
+  const db = await workshopDb(user);
+  const s = db.schema;
+  const safeYm = /^\d{4}-\d{2}$/.test(String(ym || '')) ? String(ym) : todayIso().slice(0, 7);
+  const [yNum, mNum] = safeYm.split('-').map(Number);
+  const daysInMonth = new Date(Date.UTC(yNum, mNum, 0)).getUTCDate();
+  const monthStart = `${safeYm}-01`;
+  const monthEnd = `${safeYm}-${String(daysInMonth).padStart(2, '0')}`;
+
+  const [mechs, attRows] = await Promise.all([
+    db.all(`
+      SELECT m.id, m.name, m.active,
+             COALESCE(m.worker_type, 'labour') AS worker_type,
+             m.designation,
+             COALESCE(m.salary_basis, 'hourly') AS salary_basis,
+             m.monthly_salary, m.daily_rate, m.ot_rate,
+             (SELECT r.rate FROM ${s}.labour_rates r
+               WHERE LOWER(TRIM(r.mechanic)) = LOWER(TRIM(m.name))
+                 AND r.effective_from <= ?
+               ORDER BY r.effective_from DESC, r.id DESC LIMIT 1) AS hourly_rate
+        FROM ${s}.mechanics m
+       WHERE m.active = TRUE
+          OR m.id IN (SELECT DISTINCT mechanic_id FROM ${s}.mechanic_attendance WHERE work_date >= ? AND work_date <= ?)
+       ORDER BY COALESCE(m.worker_type, 'labour') DESC, m.name
+    `, [monthEnd, monthStart, monthEnd]),
+    db.all(`
+      SELECT mechanic_id, CAST(work_date AS TEXT) AS work_date, status, time_in, time_out,
+             COALESCE(break_minutes, 0) AS break_minutes,
+             COALESCE(ot_hours, 0) AS ot_hours, note
+        FROM ${s}.mechanic_attendance
+       WHERE work_date >= ? AND work_date <= ?
+       ORDER BY work_date, mechanic_id
+    `, [monthStart, monthEnd]),
+  ]);
+
+  const daysByMech = new Map();
+  const aggByMech = new Map();
+  for (const a of (attRows || [])) {
+    const mid = Number(a.mechanic_id);
+    const dayNum = Number(String(a.work_date || '').slice(8, 10));
+    if (dayNum >= 1 && dayNum <= daysInMonth) {
+      if (!daysByMech.has(mid)) daysByMech.set(mid, {});
+      daysByMech.get(mid)[String(dayNum)] = {
+        status: a.status,
+        ot_hours: Number(a.ot_hours) || 0,
+        note: a.note || null,
+      };
+    }
+    const cur = aggByMech.get(mid) || { working_days: 0, present_days: 0, half_days: 0, absent_days: 0, ot_hours: 0, attended_hours: 0 };
+    const st = String(a.status || '').toLowerCase();
+    cur.ot_hours += Number(a.ot_hours) || 0;
+    if (st === 'present') {
+      cur.working_days += 1;
+      cur.present_days += 1;
+      let hrs = 8;
+      if (a.time_in && a.time_out && /^\d{2}:\d{2}/.test(a.time_in) && /^\d{2}:\d{2}/.test(a.time_out)) {
+        const [h1, m1] = String(a.time_in).split(':').map(Number);
+        const [h2, m2] = String(a.time_out).split(':').map(Number);
+        let span = (h2 * 60 + m2) - (h1 * 60 + m1);
+        if (span < 0) span += 1440;
+        const mins = span - (Number(a.break_minutes) || 0);
+        if (mins > 0) hrs = mins / 60;
+      }
+      cur.attended_hours += hrs;
+    } else if (st === 'half_day') {
+      cur.working_days += 0.5;
+      cur.half_days += 1;
+      cur.attended_hours += 4;
+    } else if (st === 'holiday' || st === 'leave') {
+      cur.working_days += 1;
+    } else if (st === 'absent') {
+      cur.absent_days += 1;
+    }
+    aggByMech.set(mid, cur);
+  }
+
+  const rows = (mechs || []).map((m) => {
+    const mid = Number(m.id);
+    const agg = aggByMech.get(mid) || { working_days: 0, present_days: 0, half_days: 0, absent_days: 0, ot_hours: 0, attended_hours: 0 };
+    const days = r2(agg.working_days);
+    const otHrs = r2(agg.ot_hours);
+    const dailyRate = m.daily_rate != null ? Number(m.daily_rate) : 0;
+    const monthlySal = m.monthly_salary != null ? Number(m.monthly_salary) : 0;
+    const hourlyRate = m.hourly_rate != null ? Number(m.hourly_rate) : 0;
+    const otRate = m.ot_rate != null ? Number(m.ot_rate) : 0;
+    const basis = String(m.salary_basis || 'hourly').toLowerCase();
+    let normalWages = 0;
+    if (days > 0) {
+      if ((basis === 'daily' || dailyRate > 0) && dailyRate > 0) normalWages = r2(days * dailyRate);
+      else if (monthlySal > 0) normalWages = r2(Math.max(0, monthlySal - agg.absent_days * (monthlySal / 30)));
+      else if (hourlyRate > 0) normalWages = r2(agg.attended_hours * hourlyRate);
+    }
+    const otWages = r2(otHrs * otRate);
+    return {
+      mechanic_id: mid,
+      name: m.name,
+      active: Boolean(m.active),
+      worker_type: String(m.worker_type || 'labour').toLowerCase(),
+      designation: m.designation || null,
+      salary_basis: basis,
+      daily_rate: m.daily_rate != null ? Number(m.daily_rate) : null,
+      ot_rate: m.ot_rate != null ? Number(m.ot_rate) : null,
+      monthly_salary: m.monthly_salary != null ? Number(m.monthly_salary) : null,
+      hourly_rate: m.hourly_rate != null ? Number(m.hourly_rate) : null,
+      days: daysByMech.get(mid) || {},
+      month_working_days: days,
+      month_present_days: r2(agg.present_days),
+      month_half_days: agg.half_days,
+      month_absent_days: agg.absent_days,
+      month_ot_hours: otHrs,
+      month_normal_wages: normalWages,
+      month_ot_wages: otWages,
+      month_total_wages: r2(normalWages + otWages),
+    };
+  });
+
+  const monthSummary = {
+    month: safeYm,
+    staff_days: 0, staff_ot_hours: 0, staff_wages: 0,
+    labour_days: 0, labour_ot_hours: 0, labour_wages: 0,
+    total_ot_hours: 0, total_ot_wages: 0, total_wages: 0,
+  };
+  for (const r of rows) {
+    if (r.worker_type === 'staff') {
+      monthSummary.staff_days += r.month_working_days;
+      monthSummary.staff_ot_hours += r.month_ot_hours;
+      monthSummary.staff_wages += r.month_total_wages;
+    } else {
+      monthSummary.labour_days += r.month_working_days;
+      monthSummary.labour_ot_hours += r.month_ot_hours;
+      monthSummary.labour_wages += r.month_total_wages;
+    }
+    monthSummary.total_ot_hours += r.month_ot_hours;
+    monthSummary.total_ot_wages += r.month_ot_wages;
+    monthSummary.total_wages += r.month_total_wages;
+  }
+  for (const k of Object.keys(monthSummary)) {
+    if (k !== 'month') monthSummary[k] = r2(monthSummary[k]);
+  }
+
+  return {
+    month: safeYm,
+    days_in_month: daysInMonth,
+    today: todayIso(),
+    rows,
+    month_summary: monthSummary,
+  };
+}
+
 async function fieldSettings() {
   const rate = Number(await getSetting('field.km_rate', '0')) || 0;
   return { km_rate: rate };
@@ -1914,6 +2063,7 @@ module.exports = {
   unlockAttendanceDay,
   bookRestAttendanceDay,
   attendanceMonth,
+  attendanceMonthGrid,
   fieldSettings,
   saveFieldSettings,
   fieldPlaces,
