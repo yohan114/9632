@@ -110,6 +110,13 @@ async function postgresWorkshopFields(user) {
   const contextWorkshop = !user.isAllSitesMode && user.activeStoreId && user.activeWorkshopId;
   const workshopsSeen = contextWorkshop ? [contextWorkshop]
     : (workshopsMulti && separation?.value === '1' && !headOffice ? (workshop ? [workshop.id] : []) : null);
+  let fuelScope = null;
+  try {
+    const fuelRepo = require('../db/repos/fuelRepo');
+    const fuelOps = require('../lib/fuel/async_operations');
+    const fRepo = await fuelRepo.forUser(user);
+    fuelScope = await fuelOps.scopeOperations(fRepo).getFuelScope(user);
+  } catch (_) {}
   return {
     isMainStore: headOffice || user.caps.includes('stores.all'),
     storeType: null,
@@ -119,7 +126,7 @@ async function postgresWorkshopFields(user) {
     assignedTankId: user.bulk_tank_id ?? null,
     hideStock: !!user.hide_stock,
     fuelRole: user.fuel_role || null,
-    fuelScope: null,
+    fuelScope,
     workshop,
     workshopsMulti,
     storeLocations: [],

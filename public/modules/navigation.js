@@ -44,19 +44,19 @@
   };
 
   const PUMP_CONSOLE_SECTIONS = [
-    { key: 'issue-queue', icon: '⛽', label: 'Fuel Issue — Approved Queue', shortLabel: '1. Fuel Issue Queue', sub: 'Dispense approved requests', hash: '#/fuel?tab=site-console&section=issue-queue', keywords: 'pump issue dispense approved queue fuel request' },
-    { key: 'fuel-add', icon: '🚛', label: 'Fuel Add — Receive to Tank', shortLabel: '2. Fuel Add to Tank', sub: 'Receive bulk fuel deliveries', hash: '#/fuel?tab=site-console&section=fuel-add', keywords: 'pump add receive delivery bowser tank refill' },
-    { key: 'issue-history', icon: '📋', label: 'Fuel Issue History', shortLabel: '3. Fuel Issue History', sub: 'Past slips & change requests', hash: '#/fuel?tab=site-console&section=issue-history', keywords: 'pump issue history slips change correction' },
-    { key: 'add-history', icon: '📜', label: 'Fuel Add History', shortLabel: '4. Fuel Add History', sub: 'Tank bulk deliveries log', hash: '#/fuel?tab=site-console&section=add-history', keywords: 'pump add history tank deliveries log' },
-    { key: 'tank-transfers', icon: '🔄', label: 'Tank Transfers — Bulk Transfer', shortLabel: '5. Tank Transfers', sub: 'Request, dispatch & receive tank transfers', hash: '#/fuel?tab=site-console&section=tank-transfers', keywords: 'tank transfer bowser dispatch receive pdf request' },
+    { key: 'issue-queue', icon: '⛽', label: 'Fuel Issues — Approved Queue', shortLabel: 'Fuel Issues', sub: 'Dispense approved requests', hash: '#/fuel?tab=site-console&section=issue-queue', keywords: 'pump issue dispense approved queue fuel request' },
+    { key: 'fuel-add', icon: '🚛', label: 'Fuel Add — Receive to Tank', shortLabel: 'Fuel Add', sub: 'Receive bulk fuel deliveries', hash: '#/fuel?tab=site-console&section=fuel-add', keywords: 'pump add receive delivery bowser tank refill' },
+    { key: 'issue-history', icon: '📋', label: 'Fuel Issue History', shortLabel: 'Fuel Issue History', sub: 'Past slips & change requests', hash: '#/fuel?tab=site-console&section=issue-history', keywords: 'pump issue history slips change correction' },
+    { key: 'add-history', icon: '📜', label: 'Fuel Add History', shortLabel: 'Fuel Add History', sub: 'Tank bulk deliveries log', hash: '#/fuel?tab=site-console&section=add-history', keywords: 'pump add history tank deliveries log' },
+    { key: 'tank-transfers', icon: '🔄', label: 'Tank Transfers — Bulk Transfer', shortLabel: 'Tank Transfers', sub: 'Request, dispatch & receive tank transfers', hash: '#/fuel?tab=site-console&section=tank-transfers', keywords: 'tank transfer bowser dispatch receive pdf request' },
   ];
 
   const SECTION_LABELS = {
-    'issue-queue': '1. Fuel Issue — Approved Queue',
-    'fuel-add': '2. Fuel Add — Receive to Tank',
-    'issue-history': '3. Fuel Issue History',
-    'add-history': '4. Fuel Add History',
-    'tank-transfers': '5. Tank Transfers',
+    'issue-queue': 'Fuel Issues',
+    'fuel-add': 'Fuel Add',
+    'issue-history': 'Fuel Issue History',
+    'add-history': 'Fuel Add History',
+    'tank-transfers': 'Tank Transfers',
   };
 
   const QUICK_SUBTABS = [
@@ -321,7 +321,12 @@
   }
 
   function isPumpOnlyUser(me) {
-    return !!(me && me.fuelScope && me.fuelScope.isPumpOnly);
+    if (!me) return false;
+    if (me.fuelScope && me.fuelScope.isPumpOnly) return true;
+    const roles = Array.isArray(me.roles) ? me.roles : [];
+    const caps = Array.isArray(me.caps) ? me.caps : [];
+    if (roles.includes('admin') || caps.includes('fuel.all_sites')) return false;
+    return roles.includes('pump_operator') || me.fuelRole === 'SITE_OPERATOR';
   }
 
   function currentConsoleSectionFromHash(rawHash) {
