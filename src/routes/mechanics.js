@@ -30,6 +30,11 @@ router.get('/', asyncHandler(async (req, res) => {
   const statusFilter = req.query.status ? String(req.query.status).toLowerCase() : null;
   const activeParam = req.query.active !== undefined ? req.query.active : null;
   const includeInactive = req.query.include_inactive === '1' || req.query.all === '1';
+  const workerTypeFilter = ['labour', 'staff'].includes(String(req.query.worker_type || '').toLowerCase())
+    ? String(req.query.worker_type).toLowerCase()
+    : null;
+  const availDate = /^\d{4}-\d{2}-\d{2}$/.test(String(req.query.available_on || '')) ? String(req.query.available_on) : null;
+  const strictAvail = req.query.strict_available === '1' || req.query.strict_available === 'true';
 
   const whereClauses = [];
   const params = [];
@@ -37,6 +42,10 @@ router.get('/', asyncHandler(async (req, res) => {
   if (only) {
     whereClauses.push('x.workshop_id = ?');
     params.push(only);
+  }
+  if (workerTypeFilter) {
+    whereClauses.push("COALESCE(x.worker_type, 'labour') = ?");
+    params.push(workerTypeFilter);
   }
 
   // Active / Resigned / Transferred filter logic
@@ -63,13 +72,21 @@ router.get('/', asyncHandler(async (req, res) => {
     `SELECT x.*,
             (SELECT w.name FROM workshops w WHERE w.id = x.workshop_id) AS workshop_name,
             (SELECT w.code FROM workshops w WHERE w.id = x.workshop_id) AS workshop_code
+            ${availDate ? ', (SELECT ma.status FROM mechanic_attendance ma WHERE ma.mechanic_id = x.id AND ma.work_date = ? LIMIT 1) AS attendance_status' : ''}
        FROM (SELECT m.*,
                     ${rateSql},
                     ${wsOn} AS workshop_id,
                     (SELECT MAX(mw.from_date) FROM mechanic_workshops mw WHERE mw.mechanic_id = m.id AND mw.from_date > '2000-01-01') AS last_move
                FROM mechanics m) x ${whereSql} ORDER BY x.active DESC, x.name`,
+    ...(availDate ? [availDate] : []),
     ...params
   );
+  if (availDate) {
+    const anyMarked = rows.some((r) => Boolean(r.attendance_status));
+    if (anyMarked || strictAvail) {
+      return res.json(rows.filter((r) => r.attendance_status === 'present' || r.attendance_status === 'half_day'));
+    }
+  }
   // Without Labour the rate comes back null rather than being dropped: this tree's own
   // "sanitize financial and rate data" test pins that shape, and the lineage that wanted the key
   // absent entirely is not the one being kept. The list stays open either way, because the names
@@ -83,8 +100,19 @@ router.post('/', requireCap('mechanics.create'), asyncHandler(async (req, res) =
   require_(req.body, ['name']);
   if (clientName === 'postgres') return res.status(201).json(await fmmPg.createMechanic(req.user, req.body));
   const m = mechanics.findOrCreateMechanic(req.body.name);
+  const b = req.body || {};
+  const wt = ['labour', 'staff'].includes(String(b.worker_type || '').toLowerCase()) ? String(b.worker_type).toLowerCase() : null;
+  const sb = ['hourly', 'daily', 'monthly'].includes(String(b.salary_basis || '').toLowerCase()) ? String(b.salary_basis).toLowerCase() : null;
+  if (wt) run('UPDATE mechanics SET worker_type = ? WHERE id = ?', wt, m.id);
+  if (b.designation !== undefined) run('UPDATE mechanics SET designation = ? WHERE id = ?', b.designation || null, m.id);
+  if (sb) run('UPDATE mechanics SET salary_basis = ? WHERE id = ?', sb, m.id);
+  if (b.monthly_salary !== undefined) run('UPDATE mechanics SET monthly_salary = ? WHERE id = ?', b.monthly_salary === '' || b.monthly_salary == null ? null : Number(b.monthly_salary), m.id);
+  if (b.daily_rate !== undefined) run('UPDATE mechanics SET daily_rate = ? WHERE id = ?', b.daily_rate === '' || b.daily_rate == null ? null : Number(b.daily_rate), m.id);
+  if (b.hourly_rate != null && b.hourly_rate !== '' && Number.isFinite(Number(b.hourly_rate))) {
+    run("INSERT INTO labour_rates (mechanic, rate, effective_from) VALUES (?, ?, date('now'))", m.name, Number(b.hourly_rate));
+  }
   audit.record({ userId: req.user.id, entity: 'mechanic', entityId: m.id, action: 'create' });
-  res.status(201).json(m);
+  res.status(201).json(get('SELECT * FROM mechanics WHERE id = ?', m.id));
 }));
 
 // Mark a labourer as Resigned / Left (hides from future daily workdone & attendance)
@@ -164,6 +192,19 @@ router.patch('/:id', requireCap('mechanics.create', 'mechanics.edit', 'labour.ra
   if (b.left_reason !== undefined) run('UPDATE mechanics SET left_reason = ? WHERE id = ?', b.left_reason, id);
   if (b.notes !== undefined) run('UPDATE mechanics SET notes = ? WHERE id = ?', b.notes, id);
   if (b.active !== undefined) run('UPDATE mechanics SET active = ? WHERE id = ?', b.active ? 1 : 0, id);
+  if (['labour', 'staff'].includes(String(b.worker_type || '').toLowerCase())) {
+    run('UPDATE mechanics SET worker_type = ? WHERE id = ?', String(b.worker_type).toLowerCase(), id);
+  }
+  if (b.designation !== undefined) run('UPDATE mechanics SET designation = ? WHERE id = ?', b.designation || null, id);
+  if (['hourly', 'daily', 'monthly'].includes(String(b.salary_basis || '').toLowerCase())) {
+    run('UPDATE mechanics SET salary_basis = ? WHERE id = ?', String(b.salary_basis).toLowerCase(), id);
+  }
+  if (b.monthly_salary !== undefined) run('UPDATE mechanics SET monthly_salary = ? WHERE id = ?', b.monthly_salary === '' || b.monthly_salary == null ? null : Number(b.monthly_salary), id);
+  if (b.daily_rate !== undefined) run('UPDATE mechanics SET daily_rate = ? WHERE id = ?', b.daily_rate === '' || b.daily_rate == null ? null : Number(b.daily_rate), id);
+  if (b.hourly_rate != null && b.hourly_rate !== '' && Number.isFinite(Number(b.hourly_rate))) {
+    const targetName = b.name ? String(b.name).trim() : m.name;
+    run("INSERT INTO labour_rates (mechanic, rate, effective_from) VALUES (?, ?, date('now'))", targetName, Number(b.hourly_rate));
+  }
   audit.record({ userId: req.user.id, entity: 'mechanic', entityId: id, action: 'update', details: b });
   res.json(get('SELECT * FROM mechanics WHERE id = ?', id));
 }));

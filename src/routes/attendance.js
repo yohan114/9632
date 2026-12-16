@@ -106,8 +106,9 @@ function dayFor(req, date, opts) {
 router.get('/day', asyncHandler(async (req, res) => {
   const date = String(req.query.date || (operationsRepo.isPg() ? operationsRepo.todayIso() : attendance.today())).slice(0, 10);
   if (!attendance.isDate(date)) return fail(res, 400, 'A valid ?date=YYYY-MM-DD is required');
-  if (operationsRepo.isPg()) return res.json(await operationsRepo.attendanceDay(req.user, date));
-  res.json(dayFor(req, date, { queue: true }));
+  const workerType = req.query.worker_type ? String(req.query.worker_type).toLowerCase() : null;
+  if (operationsRepo.isPg()) return res.json(await operationsRepo.attendanceDay(req.user, date, { workerType }));
+  res.json(dayFor(req, date, { queue: true, workerType }));
 }));
 
 router.post('/day', requireCap('attendance.record', 'attendance.unlock'), asyncHandler(async (req, res) => {

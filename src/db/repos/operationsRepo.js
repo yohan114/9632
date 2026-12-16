@@ -41,14 +41,24 @@ async function attendanceSettings() {
   };
 }
 
-async function attendanceDay(user, date) {
+async function attendanceDay(user, date, optsArg = {}) {
   const db = await workshopDb(user);
   const s = db.schema;
   const mechanics = require('../../lib/mechanics');
   const { tallyOne } = require('../../lib/attendance');
+  const wtFilter = ['labour', 'staff'].includes(String(optsArg.workerType || '').toLowerCase())
+    ? String(optsArg.workerType).toLowerCase()
+    : null;
   const [cfg, allMechs, attRows, workLines, aliasRows, signoff] = await Promise.all([
     attendanceSettings(),
-    db.all(`SELECT id, name, COALESCE(active, TRUE) AS active, CAST(left_date AS TEXT) AS left_date FROM ${s}.mechanics ORDER BY LOWER(name), id`),
+    db.all(`
+      SELECT id, name, COALESCE(active, TRUE) AS active, CAST(left_date AS TEXT) AS left_date,
+             COALESCE(worker_type, 'labour') AS worker_type, designation,
+             COALESCE(salary_basis, 'hourly') AS salary_basis, monthly_salary, daily_rate,
+             (SELECT lr.rate FROM ${s}.labour_rates lr WHERE lr.mechanic = m.name ORDER BY lr.effective_from DESC, lr.id DESC LIMIT 1) AS hourly_rate
+        FROM ${s}.mechanics m
+       ORDER BY LOWER(name), id
+    `),
     db.all(`SELECT * FROM ${s}.mechanic_attendance WHERE work_date = ?`, [date]),
     db.all(
       `SELECT w.id, w.job_id, w.mechanic, w.hours, w.description, j.job_no, j.workshop_id
@@ -121,6 +131,8 @@ async function attendanceDay(user, date) {
 
   const attByMech = new Map(attRows.map((r) => [Number(r.mechanic_id), r]));
   const mechs = allMechs.filter((m) => {
+    const wt = String(m.worker_type || 'labour').toLowerCase();
+    if (wtFilter && wt !== wtFilter) return false;
     const id = Number(m.id);
     const leftDate = m.left_date ? String(m.left_date).slice(0, 10) : null;
     if (attByMech.has(id) || byMech.has(id)) return true;
@@ -140,6 +152,12 @@ async function attendanceDay(user, date) {
       mechanic_id: mid,
       name: m.name,
       active: Boolean(m.active),
+      worker_type: String(m.worker_type || 'labour').toLowerCase(),
+      designation: m.designation || null,
+      salary_basis: String(m.salary_basis || 'hourly').toLowerCase(),
+      monthly_salary: m.monthly_salary != null ? Number(m.monthly_salary) : null,
+      daily_rate: m.daily_rate != null ? Number(m.daily_rate) : null,
+      hourly_rate: m.hourly_rate != null ? Number(m.hourly_rate) : null,
       attendance: a ? {
         id: Number(a.id),
         status: a.status,
@@ -1018,14 +1036,21 @@ async function saveAttendanceDay(user, date, rows = []) {
   );
   if (locked) throw Object.assign(new Error(`Day ${date} is signed off and locked`), { status: 409 });
   const list = Array.isArray(rows) ? rows : [];
+  const OFF = new Set(['absent', 'leave', 'holiday']);
   let saved = 0;
   for (const r of list) {
     const mid = Number(r && r.mechanic_id);
     if (!mid) continue;
+    if (r.clear || r.status === '') {
+      await db.run(`DELETE FROM ${s}.mechanic_attendance WHERE mechanic_id = ? AND work_date = ?`, [mid, date]);
+      saved++;
+      continue;
+    }
     const status = String(r.status || 'present').trim().toLowerCase();
-    const timeIn = r.time_in != null ? String(r.time_in).slice(0, 5) : (status === 'present' ? cfg.shift_start : null);
-    const timeOut = r.time_out != null ? String(r.time_out).slice(0, 5) : (status === 'present' ? cfg.shift_end : null);
-    const breakMins = r.break_minutes != null && Number.isFinite(Number(r.break_minutes)) ? Number(r.break_minutes) : cfg.break_minutes;
+    const isOff = OFF.has(status);
+    const timeIn = isOff ? null : (r.time_in != null && String(r.time_in).trim() !== '' ? String(r.time_in).slice(0, 5) : cfg.shift_start);
+    const timeOut = isOff ? null : (r.time_out != null && String(r.time_out).trim() !== '' ? String(r.time_out).slice(0, 5) : (status === 'half_day' ? '12:30' : cfg.shift_end));
+    const breakMins = isOff ? 0 : (r.break_minutes != null && r.break_minutes !== '' && Number.isFinite(Number(r.break_minutes)) ? Number(r.break_minutes) : (status === 'half_day' ? 0 : cfg.break_minutes));
     const note = r.note != null ? String(r.note).trim().slice(0, 300) || null : null;
     const unbookedReason = r.unbooked_reason != null ? String(r.unbooked_reason).trim().slice(0, 300) || null : null;
     await db.run(

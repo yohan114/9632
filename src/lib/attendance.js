@@ -339,7 +339,7 @@ function assertDaysOpen(dates, ws = null) {
  * The attendance grid and tally for one day: one row per ACTIVE mechanic, plus anyone inactive who
  * has attendance or booked work that day (so nothing hides).
  */
-function day(date, { queue = false, ws = null, split = false } = {}) {
+function day(date, { queue = false, ws = null, split = false, workerType = null } = {}) {
   if (!isDate(date)) throw bad('A valid date (YYYY-MM-DD) is required');
   const s = settings();
   const w = listWs(ws, split);
@@ -358,11 +358,19 @@ function day(date, { queue = false, ws = null, split = false } = {}) {
   const atts = new Map(all('SELECT * FROM mechanic_attendance WHERE work_date = ?', date).map((a) => [a.mechanic_id, a]));
   const extra = [...new Set([...atts.keys(), ...booked.byMech.keys()])];
   let mechs = all(
-    `SELECT id, name, active FROM mechanics
+    `SELECT id, name, active,
+            COALESCE(worker_type, 'labour') AS worker_type, designation,
+            COALESCE(salary_basis, 'hourly') AS salary_basis, monthly_salary, daily_rate,
+            (SELECT lr.rate FROM labour_rates lr WHERE lr.mechanic = mechanics.name ORDER BY lr.effective_from DESC, lr.id DESC LIMIT 1) AS hourly_rate
+       FROM mechanics
       WHERE ((active = 1 AND (left_date IS NULL OR left_date > ?))
              OR (left_date IS NOT NULL AND left_date > ?))
             ${extra.length ? `OR id IN (${extra.map(() => '?').join(',')})` : ''}
       ORDER BY name COLLATE NOCASE`, date, date, ...extra);
+  if (['labour', 'staff'].includes(String(workerType || '').toLowerCase())) {
+    const wt = String(workerType).toLowerCase();
+    mechs = mechs.filter((m) => String(m.worker_type || 'labour').toLowerCase() === wt);
+  }
   // One workshop: its mechanics on that day (where each belonged on the date, Stage 2).
   if (w) mechs = mechs.filter((m) => workshops().mechanicWorkshop(m.id, date) === w);
 
@@ -370,7 +378,20 @@ function day(date, { queue = false, ws = null, split = false } = {}) {
   const rows = mechs.map((m) => {
     const b = booked.byMech.get(m.id) || { hours: 0, lines: [] };
     const a = atts.get(m.id) || null;
-    return { mechanic_id: m.id, name: m.name, active: !!m.active, attendance: attRow(a), lines: b.lines, ...tallyOne(a, b.hours, opts) };
+    return {
+      mechanic_id: m.id,
+      name: m.name,
+      active: !!m.active,
+      worker_type: String(m.worker_type || 'labour').toLowerCase(),
+      designation: m.designation || null,
+      salary_basis: String(m.salary_basis || 'hourly').toLowerCase(),
+      monthly_salary: m.monthly_salary != null ? Number(m.monthly_salary) : null,
+      daily_rate: m.daily_rate != null ? Number(m.daily_rate) : null,
+      hourly_rate: m.hourly_rate != null ? Number(m.hourly_rate) : null,
+      attendance: attRow(a),
+      lines: b.lines,
+      ...tallyOne(a, b.hours, opts),
+    };
   });
   const unmatched = [...booked.unmatched.values()].map((u) => ({ name: u.name, hours: round2(u.hours), lines: u.lines }));
   const counts = {};

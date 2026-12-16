@@ -145,18 +145,67 @@ async function receiveFilterStock(user, id, body = {}) {
 // ===========================================================================
 // 2. Mechanics
 // ===========================================================================
+const VALID_WORKER_TYPES = new Set(['labour', 'staff']);
+const VALID_SALARY_BASES = new Set(['hourly', 'daily', 'monthly']);
+
+function normWorkerType(v, fb = 'labour') {
+  const s = String(v || '').trim().toLowerCase();
+  return VALID_WORKER_TYPES.has(s) ? s : fb;
+}
+
+function normSalaryBasis(v, fb = 'hourly') {
+  const s = String(v || '').trim().toLowerCase();
+  return VALID_SALARY_BASES.has(s) ? s : fb;
+}
+
+function numOrNull(v) {
+  if (v === '' || v === null || v === undefined) return null;
+  const n = Number(v);
+  return Number.isFinite(n) && n >= 0 ? Math.round(n * 100) / 100 : null;
+}
+
 async function listMechanics(user, query = {}) {
   const ws = await workshopDb(user);
   const s = ws.schema;
   const activeOnly = query.active === '1' || query.active === 'true';
-  const where = activeOnly ? 'WHERE COALESCE(m.active, TRUE) IS TRUE' : '';
-  return safeAll(ws, `
+  const wt = query.worker_type ? normWorkerType(query.worker_type, '') : '';
+  const availDate = /^\d{4}-\d{2}-\d{2}$/.test(String(query.available_on || '')) ? String(query.available_on) : null;
+  const strictAvail = query.strict_available === '1' || query.strict_available === 'true';
+
+  const conds = [];
+  const params = [];
+  if (activeOnly) conds.push('COALESCE(m.active, TRUE) IS TRUE');
+  if (wt) {
+    conds.push("COALESCE(m.worker_type, 'labour') = ?");
+    params.push(wt);
+  }
+  const where = conds.length ? `WHERE ${conds.join(' AND ')}` : '';
+  const attJoin = availDate
+    ? `LEFT JOIN ${s}.mechanic_attendance ma ON ma.mechanic_id = m.id AND ma.work_date = ?`
+    : '';
+  const attSelect = availDate ? ', ma.status AS attendance_status' : '';
+  const allParams = availDate ? [availDate, ...params] : params;
+
+  const rows = await safeAll(ws, `
     SELECT m.*,
+           COALESCE(m.worker_type, 'labour') AS worker_type,
+           COALESCE(m.salary_basis, 'hourly') AS salary_basis,
            (SELECT lr.rate FROM ${s}.labour_rates lr WHERE lr.mechanic = m.name ORDER BY lr.effective_from DESC, lr.id DESC LIMIT 1) AS current_rate,
            (SELECT lr.rate FROM ${s}.labour_rates lr WHERE lr.mechanic = m.name ORDER BY lr.effective_from DESC, lr.id DESC LIMIT 1) AS rate
-      FROM ${s}.mechanics m ${where}
+           ${attSelect}
+      FROM ${s}.mechanics m
+      ${attJoin}
+      ${where}
      ORDER BY m.name ASC
-  `);
+  `, allParams);
+
+  if (availDate) {
+    const anyMarked = rows.some((r) => Boolean(r.attendance_status));
+    if (anyMarked || strictAvail) {
+      return rows.filter((r) => r.attendance_status === 'present' || r.attendance_status === 'half_day');
+    }
+  }
+  return rows;
 }
 
 async function createMechanic(user, body = {}) {
@@ -165,12 +214,24 @@ async function createMechanic(user, body = {}) {
   const name = String(body.name || '').trim();
   if (!name) { const e = new Error('Mechanic name is required'); e.status = 400; throw e; }
   const nameNorm = name.toUpperCase().replace(/[^A-Z0-9]+/g, ' ').trim();
+  const workerType = normWorkerType(body.worker_type, 'labour');
+  const designation = body.designation != null ? (String(body.designation).trim() || null) : null;
+  const salaryBasis = normSalaryBasis(body.salary_basis, workerType === 'staff' ? 'monthly' : 'hourly');
+  const monthlySalary = numOrNull(body.monthly_salary);
+  const dailyRate = numOrNull(body.daily_rate);
   const res = await ws.run(
-    `INSERT INTO ${s}.mechanics (name, name_norm, active, status, notes) VALUES (?, ?, TRUE, 'active', ?)`,
-    [name, nameNorm, body.notes || null],
+    `INSERT INTO ${s}.mechanics (name, name_norm, active, status, notes, worker_type, designation, salary_basis, monthly_salary, daily_rate)
+     VALUES (?, ?, TRUE, 'active', ?, ?, ?, ?, ?, ?)`,
+    [name, nameNorm, body.notes || null, workerType, designation, salaryBasis, monthlySalary, dailyRate],
     { returning: 'id' }
   );
   const id = Number(res.lastInsertRowid);
+  if (body.hourly_rate != null && body.hourly_rate !== '' && Number.isFinite(Number(body.hourly_rate))) {
+    await ws.run(
+      `INSERT INTO ${s}.labour_rates (mechanic, rate, effective_from) VALUES (?, ?, CURRENT_DATE)`,
+      [name, Number(body.hourly_rate)]
+    );
+  }
   return safeGet(ws, `SELECT * FROM ${s}.mechanics WHERE id = ?`, [id]);
 }
 
@@ -190,11 +251,45 @@ async function updateMechanic(user, id, body = {}) {
   if (!m) return null;
   const sets = [];
   const params = [];
-  for (const field of ['name', 'status', 'left_date', 'left_reason', 'notes']) {
-    if (body[field] !== undefined) { sets.push(`${field} = ?`); params.push(body[field]); }
+  for (const field of ['name', 'status', 'left_date', 'left_reason', 'notes', 'designation']) {
+    if (body[field] !== undefined) {
+      sets.push(`${field} = ?`);
+      params.push(body[field] === '' ? null : body[field]);
+    }
+  }
+  if (body.name) {
+    sets.push('name_norm = ?');
+    params.push(String(body.name).trim().toUpperCase().replace(/[^A-Z0-9]+/g, ' ').trim());
+  }
+  if (body.worker_type !== undefined) {
+    sets.push('worker_type = ?');
+    params.push(normWorkerType(body.worker_type, 'labour'));
+  }
+  if (body.salary_basis !== undefined) {
+    sets.push('salary_basis = ?');
+    params.push(normSalaryBasis(body.salary_basis, 'hourly'));
+  }
+  if (body.monthly_salary !== undefined) {
+    sets.push('monthly_salary = ?');
+    params.push(numOrNull(body.monthly_salary));
+  }
+  if (body.daily_rate !== undefined) {
+    sets.push('daily_rate = ?');
+    params.push(numOrNull(body.daily_rate));
+  }
+  if (body.active !== undefined) {
+    sets.push('active = ?');
+    params.push(Boolean(body.active));
   }
   if (sets.length) {
     await ws.run(`UPDATE ${s}.mechanics SET ${sets.join(', ')} WHERE id = ?`, [...params, Number(id)]);
+  }
+  if (body.hourly_rate != null && body.hourly_rate !== '' && Number.isFinite(Number(body.hourly_rate))) {
+    const targetName = body.name ? String(body.name).trim() : m.name;
+    await ws.run(
+      `INSERT INTO ${s}.labour_rates (mechanic, rate, effective_from) VALUES (?, ?, CURRENT_DATE)`,
+      [targetName, Number(body.hourly_rate)]
+    );
   }
   return safeGet(ws, `SELECT * FROM ${s}.mechanics WHERE id = ?`, [Number(id)]);
 }

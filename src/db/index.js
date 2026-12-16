@@ -2242,6 +2242,11 @@ function labourLifecycleProcess() {
   ensureColumn('mechanics', 'left_date', 'TEXT');
   ensureColumn('mechanics', 'left_reason', 'TEXT');
   ensureColumn('mechanics', 'notes', 'TEXT');
+  ensureColumn('mechanics', 'worker_type', "TEXT NOT NULL DEFAULT 'labour'");
+  ensureColumn('mechanics', 'designation', 'TEXT');
+  ensureColumn('mechanics', 'salary_basis', "TEXT NOT NULL DEFAULT 'hourly'");
+  ensureColumn('mechanics', 'monthly_salary', 'REAL');
+  ensureColumn('mechanics', 'daily_rate', 'REAL');
 
   db.exec("UPDATE mechanics SET status = 'resigned' WHERE active = 0 AND status = 'active';");
 }
