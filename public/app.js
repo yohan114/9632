@@ -4575,6 +4575,111 @@ async function manageWorkersModal(onSaved) {
   }, { wide: true });
 }
 
+function importAttendanceExcelModal(onImported) {
+  let selectedFile = null;
+  modal('Import Old Attendance Excel (.xlsx)', `
+    <p class="muted" style="margin-top:0">
+      Upload your monthly attendance workbook (e.g. <b>Aug24 → DEC26</b>). Step 1 previews every detected month and worker mapping
+      (<b>Staff</b> vs <b>Labour Mechanics</b>) without changing the database. Step 2 confirms and imports safely without overwriting existing In/Out times or OT hours.
+    </p>
+    <div style="display:flex;gap:8px;align-items:center;margin-bottom:10px;flex-wrap:wrap">
+      <input type="file" id="att-xlsx-file" accept=".xlsx,.xls" style="flex:1;min-width:220px">
+      <button class="primary sm" id="att-xlsx-preview" disabled>1. Preview Workbook</button>
+      <button class="primary sm" id="att-xlsx-commit" style="display:none;background:#16a34a;border-color:#15803d">2. Confirm &amp; Import All</button>
+    </div>
+    <div id="att-xlsx-out"><div class="muted">Choose an Excel file to begin.</div></div>
+  `, (body, close) => {
+    const fileInp = qs('#att-xlsx-file', body);
+    const prevBtn = qs('#att-xlsx-preview', body);
+    const commitBtn = qs('#att-xlsx-commit', body);
+    const outEl = qs('#att-xlsx-out', body);
+
+    const upload = async (dryRun) => {
+      if (!selectedFile) return null;
+      const fd = new FormData();
+      fd.append('file', selectedFile);
+      const baseUrl = (window.WORKSHOPONE_API_BASE || '').replace(/\/+$/, '');
+      const headers = { 'X-WO-Idle-Ms': String(idleMs()) };
+      if (typeof ME !== 'undefined' && ME && ME.activeWorkshopId) headers['X-Workshop-Id'] = String(ME.activeWorkshopId);
+      const res = await fetch(`${baseUrl}/api/attendance/import-xlsx?dry_run=${dryRun ? '1' : '0'}`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers,
+        body: fd,
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      return data;
+    };
+
+    fileInp.onchange = () => {
+      selectedFile = fileInp.files && fileInp.files[0] ? fileInp.files[0] : null;
+      prevBtn.disabled = !selectedFile;
+      commitBtn.style.display = 'none';
+      if (selectedFile) outEl.innerHTML = `<div class="muted">Selected: <b>${esc(selectedFile.name)}</b> — click <b>1. Preview Workbook</b>.</div>`;
+    };
+
+    prevBtn.onclick = async () => {
+      if (!selectedFile) return;
+      prevBtn.disabled = true;
+      prevBtn.textContent = 'Scanning…';
+      commitBtn.style.display = 'none';
+      outEl.innerHTML = '<div class="muted">Reading sheets and matching Staff &amp; Labour Mechanics…</div>';
+      try {
+        const p = await upload(true);
+        const st = p.stats || {};
+        const monthsChips = (p.months || []).map((m) => `<span class="badge">${esc(m.ym)} (${esc(m.sheet)}: ${m.records})</span>`).join(' ');
+        const newRows = (p.new_workers || []).map((w) => `<tr>
+          <td><b>${esc(w.canonical)}</b></td>
+          <td><span class="badge ${w.worker_type === 'staff' ? 'blue' : 'green'}">${w.worker_type === 'staff' ? '👔 Staff' : '🔧 Labour'}</span></td>
+          <td>${esc(w.designation || '—')}</td>
+          <td>${w.active ? '<span class="badge green">Active</span>' : '<span class="badge">Historical / Resigned</span>'}</td>
+          <td class="num">${num(w.presentDays)} d</td>
+        </tr>`).join('');
+        outEl.innerHTML = `
+          <div class="grid" style="margin-bottom:10px">
+            <div class="card stat"><span class="n">${st.sheets_parsed || 0}</span><span class="l">Monthly Sheets</span></div>
+            <div class="card stat"><span class="n">${num(st.total_records || 0)}</span><span class="l">Attendance Records (${num(st.present || 0)} P · ${num(st.half_day || 0)} ½ · ${num(st.absent || 0)} A)</span></div>
+            <div class="card stat"><span class="n">${(p.matched_workers || []).length}</span><span class="l">Matched Existing Workers</span></div>
+            <div class="card stat"><span class="n">${(p.new_workers || []).length}</span><span class="l">New Workers (Staff &amp; Historical)</span></div>
+          </div>
+          <div style="margin-bottom:8px"><b>Detected Months:</b><div style="display:flex;flex-wrap:wrap;gap:4px;margin-top:4px">${monthsChips}</div></div>
+          ${newRows ? `<div><b>New Workers to Create (${p.new_workers.length}):</b>
+            <div style="max-height:200px;overflow:auto;border:1px solid var(--border);border-radius:6px;margin-top:4px">
+              <table class="data-table" style="width:100%;margin:0">
+                <thead><tr><th>Name</th><th>Group</th><th>Role</th><th>Status</th><th class="num">Total Days</th></tr></thead>
+                <tbody>${newRows}</tbody>
+              </table>
+            </div></div>` : ''}
+        `;
+        commitBtn.style.display = 'inline-block';
+      } catch (err) {
+        outEl.innerHTML = `<p class="err">${esc(err.message)}</p>`;
+      } finally {
+        prevBtn.disabled = false;
+        prevBtn.textContent = '1. Preview Workbook';
+      }
+    };
+
+    commitBtn.onclick = async () => {
+      if (!selectedFile) return;
+      commitBtn.disabled = true;
+      commitBtn.textContent = 'Importing…';
+      try {
+        const res = await upload(false);
+        clearRefCache();
+        toast(`✓ Imported ${res.upserted_records} attendance records across ${res.months.length} months (${res.created_workers} new workers added)!`);
+        close();
+        if (onImported) onImported();
+      } catch (err) {
+        toast(err.message, 'err');
+        commitBtn.disabled = false;
+        commitBtn.textContent = '2. Confirm & Import All';
+      }
+    };
+  }, { wide: true });
+}
+
 routes.attendance = async (c) => {
   const sp = new URLSearchParams(location.hash.split('?')[1] || '');
   let date = /^\d{4}-\d{2}-\d{2}$/.test(sp.get('date') || '') ? sp.get('date') : localDay();
@@ -4702,7 +4807,8 @@ routes.attendance = async (c) => {
           <span class="badge blue">👔 Staff: ${availStaff} / ${staffRows.length}</span>
           ${d.locked ? `<span class="badge green">🔒 Signed off</span>` : ''}
           <div class="spacer"></div>
-          ${canManage ? `<button class="sm" id="attm-add-worker">+ Add Staff / Worker</button>
+          ${canManage ? `<button class="sm" id="attm-import" style="background:#fefce8;color:#854d0e;border-color:#fde047;font-weight:600">📤 Import Excel</button>
+            <button class="sm" id="attm-add-worker">+ Add Staff / Worker</button>
             <button class="sm" id="attm-classify" style="background:#eff6ff;color:#1d4ed8;border-color:#bfdbfe;font-weight:600">⚙ Daily Pay &amp; OT Rates</button>` : ''}
           <a class="btn sm" href="#/dailywork?date=${esc(date)}">📅 Daily Work (In/Out) →</a>
           ${d.can && d.can.settings ? '<button class="sm" id="attm-settings" title="Attendance settings">⚙</button>' : ''}
@@ -4756,6 +4862,7 @@ routes.attendance = async (c) => {
     qs('#attm-next', c).onclick = () => goDate(shiftDay(date, 1));
     qs('#attm-today', c).onclick = () => goDate(d.today || localDay());
     qs('#attm-date', c).onchange = (e) => goDate(e.target.value);
+    if (qs('#attm-import', c)) qs('#attm-import', c).onclick = () => importAttendanceExcelModal(loadDay);
     if (qs('#attm-add-worker', c)) qs('#attm-add-worker', c).onclick = () => addWorkerModal('staff', loadDay);
     if (qs('#attm-classify', c)) qs('#attm-classify', c).onclick = () => manageWorkersModal(loadDay);
     if (qs('#attm-settings', c)) qs('#attm-settings', c).onclick = () => attendanceSettingsModal(d.settings);

@@ -21,6 +21,7 @@
 // by the section's EDIT level: a manager holds Daily Work at view and still signs off and unlocks.
 
 const express = require('express');
+const multer = require('multer');
 const { get, run } = require('../db');
 const { requireCap } = require('../lib/auth');
 const { asyncHandler, toInt } = require('../lib/http');
@@ -248,6 +249,40 @@ router.get('/hours-left', asyncHandler(async (req, res) => {
     return res.json(Object.fromEntries(names.map((n) => [n, { attended: 8, booked: 0, left: 8 }])));
   }
   res.json(attendance.hoursLeft(date, names, { excludeLineId: toInt(req.query.exclude_line), ws: wsFor(req) }));
+}));
+
+const xlsxUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 15 * 1024 * 1024 },
+});
+
+router.post('/import-xlsx', requireCap('attendance.record', 'attendance.unlock', 'attendance.settings'), xlsxUpload.single('file'), asyncHandler(async (req, res) => {
+  if (!req.file || !req.file.buffer) {
+    return fail(res, 400, 'Please upload an Excel (.xlsx / .xls) file.');
+  }
+  const dryRun = String(req.query.dry_run || req.body?.dry_run || '') === '1' || String(req.query.dry_run || req.body?.dry_run || '') === 'true';
+  const importer = require('../lib/attendance_excel_import');
+  const out = operationsRepo.isPg()
+    ? await importer.importAttendanceWorkbookPg(req.user, req.file.buffer, { dryRun })
+    : importer.importAttendanceWorkbookSqlite(req.user, req.file.buffer, { dryRun });
+  if (!dryRun) {
+    if (operationsRepo.isPg()) {
+      await audit.recordAsync({
+        userId: req.user.id,
+        entity: 'mechanic_attendance',
+        action: 'import_xlsx',
+        after: { months: out.months.length, created_workers: out.created_workers, upserted_records: out.upserted_records },
+      });
+    } else {
+      audit.record({
+        userId: req.user.id,
+        entity: 'mechanic_attendance',
+        action: 'import_xlsx',
+        after: { months: out.months.length, created_workers: out.created_workers, upserted_records: out.upserted_records },
+      });
+    }
+  }
+  res.json(out);
 }));
 
 module.exports = router;
