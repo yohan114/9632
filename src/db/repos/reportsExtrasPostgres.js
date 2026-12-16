@@ -707,6 +707,7 @@ async function monthlyInputsPg(req, year, month) {
     inputs: d.inputs,
     daily_work: d.daily_work,
     service_jobs: d.service_jobs,
+    attendance_staff: d.salaries ? (d.salaries.staff || []).filter((x) => x.source === 'attendance') : [],
     mechanics: d.salaries ? d.salaries.mechanics : [],
     preview: d.preview,
     general: d.preview.general,

@@ -21904,11 +21904,26 @@ async function openMonthlyInputs(year, month, onSaved, initialTab = 'fuel') {
   const wsLabel = rawWs && rawWs !== '—' ? ' — ' + rawWs : '';
   const state = {};
   for (const [k] of MRI_SHEETS) state[k] = (data.inputs[k] || []).map((r) => ({ ...r }));
+  const attStaffRows = (data.attendance_staff || []).map((s) => ({
+    mechanic_id: s.mechanic_id || null,
+    label: s.label || '',
+    project: s.project || 'Workshop Staff',
+    days_present: Number(s.days_present ?? s.qty ?? 0),
+    daily_rate: Number(s.daily_rate || 0),
+    ot_hours: Number(s.ot_hours || 0),
+    ot_rate: Number(s.ot_rate || 0),
+    ot_wages: Number(s.ot_wages || 0),
+    amount1: Number(s.amount1 || 0),
+  }));
   let mechRows = (data.mechanics || []).map((m) => ({
+    mechanic_id: m.mechanic_id || null,
     mechanic: m.mechanic || '',
     hours: Number(m.hours || 0),
     days_present: Number(m.days_present || 0),
     daily_rate: Number(m.daily_rate || 0),
+    ot_hours: Number(m.ot_hours || 0),
+    ot_rate: Number(m.ot_rate || 0),
+    ot_wages: Number(m.ot_wages || 0),
     workdone_price: Number(m.workdone_price || 0),
     rate: Number(m.rate || 0),
     calc_amount: Number(m.calc_amount != null ? m.calc_amount : m.amount || 0),
@@ -22025,10 +22040,10 @@ async function openMonthlyInputs(year, month, onSaved, initialTab = 'fuel') {
         const tot = rows.reduce((a, r) => a + (Number(r.amount1) || 0), 0);
         qs('#mri-note', body).textContent = `${rows.length} row(s) · Total ${money(tot)}`;
       } else if (active === 'salary') {
-        const sal = rows.reduce((a, r) => a + (Number(r.amount1) || 0), 0);
-        const oth = rows.reduce((a, r) => a + (Number(r.amount2) || 0), 0);
+        const manualSal = rows.reduce((a, r) => a + (Number(r.amount1) || 0), 0);
+        const attStaffSal = attStaffRows.reduce((a, s) => a + (Number(s.amount1) || 0), 0);
         const mechTot = mechRows.reduce((a, m) => a + (m.override_amount !== '' && m.override_amount != null ? (Number(m.override_amount) || 0) : (Number(m.calc_amount) || 0)), 0);
-        qs('#mri-note', body).textContent = `${rows.length} staff (${money(sal + oth)}) · ${mechRows.length} mechanic(s) (${money(mechTot)}) · Combined Sheet 9: ${money(sal + mechTot)}`;
+        qs('#mri-note', body).textContent = `Staff: ${attStaffRows.length + rows.length} (${money(attStaffSal + manualSal)}) · Mechanics: ${mechRows.length} (${money(mechTot)}) · Combined Sheet 9: ${money(attStaffSal + manualSal + mechTot)}`;
       } else if (active === 'daily_outside' || active === 'service_outside') {
         const lab = rows.reduce((a, r) => a + (Number(r.labour) || 0), 0);
         const out = rows.reduce((a, r) => a + (Number(r.amount1) || 0), 0);
@@ -22074,13 +22089,49 @@ async function openMonthlyInputs(year, month, onSaved, initialTab = 'fuel') {
       const cols = MRI_COLS[active], rows = state[active], seeded = MRI_SEEDED.has(active);
       let mechSectionHtml = '';
       if (active === 'salary') {
+        const attStaffSum = attStaffRows.reduce((a, s) => a + (Number(s.amount1) || 0), 0);
         const mechSum = mechRows.reduce((a, m) => a + (m.override_amount !== '' && m.override_amount != null ? (Number(m.override_amount) || 0) : (Number(m.calc_amount) || 0)), 0);
-        mechSectionHtml = `
+        const attStaffHtml = `
+          <div style="margin-top:14px;padding-top:12px;border-top:2px solid var(--line,#e2e8f0)">
+            <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:6px">
+              <div>
+                <b style="font-size:13px;color:#047857">👔 Staff Salaries from Attendance (${attStaffRows.length} staff · <span id="mri-att-staff-total">${money(attStaffSum)}</span>)</b>
+                <div class="muted" style="font-size:11.5px">Calculated automatically as <b>Real Day Rate × Working Days (+ OT)</b>. Edit Real Day Rate inline to fix &amp; recalculate immediately.</div>
+              </div>
+            </div>
+            <div style="overflow-x:auto;max-height:24vh;overflow-y:auto">
+              <table style="border-collapse:collapse;font-size:12px;width:100%">
+                <thead>
+                  <tr>
+                    <th style="text-align:left;padding:4px 6px;border-bottom:2px solid var(--line,#ccc)">Staff Member</th>
+                    <th style="text-align:left;padding:4px 6px;border-bottom:2px solid var(--line,#ccc)">Designation</th>
+                    <th style="text-align:right;padding:4px 6px;border-bottom:2px solid var(--line,#ccc)">Working Days</th>
+                    <th style="text-align:right;padding:4px 6px;border-bottom:2px solid var(--line,#ccc)">Real Day Rate (Rs/day)</th>
+                    <th style="text-align:right;padding:4px 6px;border-bottom:2px solid var(--line,#ccc)">OT Hrs</th>
+                    <th style="text-align:right;padding:4px 6px;border-bottom:2px solid var(--line,#ccc)">Total Salary Wages (Rs)</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${attStaffRows.length ? attStaffRows.map((s, si) => `<tr data-si="${si}">
+                    <td style="padding:3px 6px;white-space:nowrap"><b>${esc(s.label)}</b></td>
+                    <td style="padding:3px 6px;white-space:nowrap"><span class="badge">${esc(s.project)}</span></td>
+                    <td style="padding:3px 6px;text-align:right;white-space:nowrap"><b>${num(s.days_present)} d</b></td>
+                    <td style="padding:2px 4px;text-align:right;white-space:nowrap">
+                      <input type="number" step="any" min="0" class="mri-staff-dayrate" data-si="${si}" value="${s.daily_rate ? esc(s.daily_rate) : ''}" placeholder="Rs/day" style="width:92px;text-align:right;font-size:12px;font-weight:600">
+                    </td>
+                    <td style="padding:3px 6px;text-align:right;white-space:nowrap">${s.ot_hours ? num(s.ot_hours) + ' h' : '—'}</td>
+                    <td class="mri-staff-final" style="padding:3px 6px;text-align:right;font-weight:700;color:#047857;white-space:nowrap">${money(s.amount1)}</td>
+                  </tr>`).join('') : '<tr><td colspan="6" class="muted" style="padding:8px">No Staff attendance logged for this month yet.</td></tr>'}
+                </tbody>
+              </table>
+            </div>
+          </div>`;
+        mechSectionHtml = `${attStaffHtml}
           <div style="margin-top:16px;padding-top:12px;border-top:2px solid var(--line,#e2e8f0)">
             <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:6px">
               <div>
-                <b style="font-size:13px;color:#1e3a8a">Mechanics Labour Already Included (${mechRows.length} mechanic${mechRows.length === 1 ? '' : 's'} · <span id="mri-mech-total">${money(mechSum)}</span>)</b>
-                <div class="muted" style="font-size:11.5px">Pulled live from this month's job labour. Edit a mechanic's hourly rate (and click Sync) OR type a Manual Override (Rs) to directly override their Sheet 9 total.</div>
+                <b style="font-size:13px;color:#1e3a8a">🔧 Labour Mechanics Salaries (${mechRows.length} mechanic${mechRows.length === 1 ? '' : 's'} · <span id="mri-mech-total">${money(mechSum)}</span>)</b>
+                <div class="muted" style="font-size:11.5px">Calculated as <b>Real Day Rate × Working Days (+ OT)</b> from Attendance. Edit Real Day Rate inline or enter a Manual Override (Rs).</div>
               </div>
               <div style="display:flex;gap:6px">
                 <button type="button" class="sm" id="mri-mech-sync">⚡ Sync Month Labour</button>
@@ -22091,12 +22142,11 @@ async function openMonthlyInputs(year, month, onSaved, initialTab = 'fuel') {
                 <thead>
                   <tr>
                     <th style="text-align:left;padding:4px 6px;border-bottom:2px solid var(--line,#ccc)">Mechanic</th>
-                    <th style="text-align:right;padding:4px 6px;border-bottom:2px solid var(--line,#ccc)">Work Days</th>
-                    <th style="text-align:right;padding:4px 6px;border-bottom:2px solid var(--line,#ccc)">Real Day Rate</th>
-                    <th style="text-align:right;padding:4px 6px;border-bottom:2px solid var(--line,#ccc)">Booked Hrs</th>
+                    <th style="text-align:right;padding:4px 6px;border-bottom:2px solid var(--line,#ccc)">Working Days</th>
+                    <th style="text-align:right;padding:4px 6px;border-bottom:2px solid var(--line,#ccc)">Real Day Rate (Rs/day)</th>
+                    <th style="text-align:right;padding:4px 6px;border-bottom:2px solid var(--line,#ccc)">OT Hrs</th>
                     <th style="text-align:right;padding:4px 6px;border-bottom:2px solid var(--line,#ccc)">Actual Work Done</th>
-                    <th style="text-align:right;padding:4px 6px;border-bottom:2px solid var(--line,#ccc)">Hourly Rate (Rs/hr)</th>
-                    <th style="text-align:right;padding:4px 6px;border-bottom:2px solid var(--line,#ccc)">Monthly Wages (Rs)</th>
+                    <th style="text-align:right;padding:4px 6px;border-bottom:2px solid var(--line,#ccc)">Total Salary Wages (Rs)</th>
                     <th style="text-align:right;padding:4px 6px;border-bottom:2px solid var(--line,#ccc)">Manual Override (Rs)</th>
                     <th style="text-align:left;padding:4px 6px;border-bottom:2px solid var(--line,#ccc)">Note</th>
                     <th style="text-align:right;padding:4px 6px;border-bottom:2px solid var(--line,#ccc)">Final Sheet 9 (Rs)</th>
@@ -22107,24 +22157,24 @@ async function openMonthlyInputs(year, month, onSaved, initialTab = 'fuel') {
                     const effAmt = m.override_amount !== '' && m.override_amount != null ? (Number(m.override_amount) || 0) : (Number(m.calc_amount) || 0);
                     return `<tr data-mi="${mi}">
                       <td style="padding:3px 6px;white-space:nowrap"><b>${esc(m.mechanic)}</b></td>
-                      <td style="padding:3px 6px;text-align:right;white-space:nowrap">${m.days_present ? num(m.days_present) + ' d' : '—'}</td>
-                      <td style="padding:3px 6px;text-align:right;white-space:nowrap">${m.daily_rate ? money(m.daily_rate) : '—'}</td>
-                      <td style="padding:3px 6px;text-align:right;white-space:nowrap">${num(m.hours)}</td>
-                      <td style="padding:3px 6px;text-align:right;white-space:nowrap;color:#1d4ed8;font-weight:600">${money(m.workdone_price || 0)}</td>
+                      <td style="padding:3px 6px;text-align:right;white-space:nowrap"><b>${m.days_present ? num(m.days_present) + ' d' : '—'}</b></td>
                       <td style="padding:2px 4px;text-align:right;white-space:nowrap">
-                        <input type="number" step="any" class="mri-mech-rate" data-mi="${mi}" value="${esc(m.rate)}" style="width:82px;text-align:right;font-size:12px">
-                        <button type="button" class="sm mri-mech-rate-save" data-mi="${mi}" title="Save new hourly rate for ${esc(m.mechanic)}" style="padding:2px 6px;font-size:11px">Save</button>
+                        ${m.mechanic_id
+                          ? `<input type="number" step="any" min="0" class="mri-mech-dayrate" data-mi="${mi}" value="${m.daily_rate ? esc(m.daily_rate) : ''}" placeholder="Rs/day" style="width:92px;text-align:right;font-size:12px;font-weight:600">`
+                          : (m.daily_rate ? money(m.daily_rate) : '—')}
                       </td>
-                      <td style="padding:3px 6px;text-align:right;color:#555;white-space:nowrap">${money(m.calc_amount)}</td>
+                      <td style="padding:3px 6px;text-align:right;white-space:nowrap">${m.ot_hours ? num(m.ot_hours) + ' h' : '—'}</td>
+                      <td style="padding:3px 6px;text-align:right;white-space:nowrap;color:#1d4ed8;font-weight:600">${money(m.workdone_price || 0)}<div class="muted" style="font-size:10px">${num(m.hours)}h</div></td>
+                      <td class="mri-mech-calc" style="padding:3px 6px;text-align:right;color:#555;white-space:nowrap">${money(m.calc_amount)}</td>
                       <td style="padding:2px 4px;text-align:right">
-                        <input type="number" step="any" class="mri-mech-ov" data-mi="${mi}" value="${m.override_amount !== '' && m.override_amount != null ? esc(m.override_amount) : ''}" placeholder="auto" style="width:108px;text-align:right;font-size:12px">
+                        <input type="number" step="any" class="mri-mech-ov" data-mi="${mi}" value="${m.override_amount !== '' && m.override_amount != null ? esc(m.override_amount) : ''}" placeholder="auto" style="width:100px;text-align:right;font-size:12px">
                       </td>
                       <td style="padding:2px 4px">
-                        <input type="text" class="mri-mech-note" data-mi="${mi}" value="${esc(m.note || '')}" placeholder="optional note" style="width:130px;font-size:12px">
+                        <input type="text" class="mri-mech-note" data-mi="${mi}" value="${esc(m.note || '')}" placeholder="optional note" style="width:120px;font-size:12px">
                       </td>
                       <td class="mri-mech-final" style="padding:3px 6px;text-align:right;font-weight:700;color:#1e3a8a;white-space:nowrap">${money(effAmt)}</td>
                     </tr>`;
-                  }).join('') : '<tr><td colspan="10" class="muted" style="padding:8px">No live mechanic hours logged for this month yet.</td></tr>'}
+                  }).join('') : '<tr><td colspan="9" class="muted" style="padding:8px">No live mechanic attendance or hours logged for this month yet.</td></tr>'}
                 </tbody>
               </table>
             </div>
@@ -22161,8 +22211,58 @@ async function openMonthlyInputs(year, month, onSaved, initialTab = 'fuel') {
           const sum = mechRows.reduce((a, m) => a + (m.override_amount !== '' && m.override_amount != null ? (Number(m.override_amount) || 0) : (Number(m.calc_amount) || 0)), 0);
           const totEl = qs('#mri-mech-total', grid);
           if (totEl) totEl.textContent = money(sum);
+          const sSum = attStaffRows.reduce((a, s) => a + (Number(s.amount1) || 0), 0);
+          const sTotEl = qs('#mri-att-staff-total', grid);
+          if (sTotEl) sTotEl.textContent = money(sSum);
           updateNote();
         };
+        qsa('.mri-staff-dayrate', grid).forEach((inp) => {
+          inp.onchange = async () => {
+            const si = +inp.dataset.si;
+            const s = attStaffRows[si];
+            if (!s || !s.mechanic_id) return;
+            const val = inp.value === '' ? null : Number(inp.value);
+            if (val != null && (!Number.isFinite(val) || val < 0)) { toast('Invalid Real Day Rate', 'err'); return; }
+            inp.disabled = true;
+            try {
+              await api('/mechanics/' + s.mechanic_id, { method: 'PATCH', body: { daily_rate: val, salary_basis: val != null ? 'daily' : 'monthly' } });
+              s.daily_rate = val || 0;
+              s.amount1 = Math.round(((s.days_present * s.daily_rate) + (s.ot_wages || 0)) * 100) / 100;
+              const fCell = qs('.mri-staff-final', inp.closest('tr'));
+              if (fCell) fCell.textContent = money(s.amount1);
+              refreshMechTotal();
+              toast(`✓ Saved ${s.label}: Rs ${s.daily_rate}/day → ${money(s.amount1)}`);
+              if (onSaved) onSaved();
+            } catch (err) { toast(err.message, 'err'); }
+            finally { inp.disabled = false; }
+          };
+        });
+        qsa('.mri-mech-dayrate', grid).forEach((inp) => {
+          inp.onchange = async () => {
+            const mi = +inp.dataset.mi;
+            const m = mechRows[mi];
+            if (!m || !m.mechanic_id) return;
+            const val = inp.value === '' ? null : Number(inp.value);
+            if (val != null && (!Number.isFinite(val) || val < 0)) { toast('Invalid Real Day Rate', 'err'); return; }
+            inp.disabled = true;
+            try {
+              await api('/mechanics/' + m.mechanic_id, { method: 'PATCH', body: { daily_rate: val, salary_basis: val != null ? 'daily' : 'hourly' } });
+              m.daily_rate = val || 0;
+              m.calc_amount = m.daily_rate > 0
+                ? Math.round(((m.days_present * m.daily_rate) + (m.ot_wages || 0)) * 100) / 100
+                : Math.round(((m.workdone_price || 0) + (m.ot_wages || 0)) * 100) / 100;
+              const cCell = qs('.mri-mech-calc', inp.closest('tr'));
+              if (cCell) cCell.textContent = money(m.calc_amount);
+              const effAmt = m.override_amount !== '' && m.override_amount != null ? (Number(m.override_amount) || 0) : m.calc_amount;
+              const fCell = qs('.mri-mech-final', inp.closest('tr'));
+              if (fCell) fCell.textContent = money(effAmt);
+              refreshMechTotal();
+              toast(`✓ Saved ${m.mechanic}: Rs ${m.daily_rate}/day → ${money(m.calc_amount)}`);
+              if (onSaved) onSaved();
+            } catch (err) { toast(err.message, 'err'); }
+            finally { inp.disabled = false; }
+          };
+        });
         qsa('.mri-mech-ov', grid).forEach((inp) => {
           inp.oninput = () => {
             const mi = +inp.dataset.mi;
