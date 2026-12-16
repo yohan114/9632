@@ -61,6 +61,7 @@ const SECTIONS = [
   { id: 28, key: 'finance', label: 'Fleet Profitability', icon: '📊', group: 'Analysis', enforce: true },
   { id: 29, key: 'hydraulic', label: 'Hydraulic Hose Shop', icon: '🔩', group: 'Operations', enforce: true, parts: [{ key: 'hydraulic_billing', label: 'Hydraulic Invoices & Receipts' }, { key: 'hydraulic_inventory', label: 'Hydraulic Stock & Rate Card' }, { key: 'hydraulic_jobs', label: 'Hydraulic Jobs & Profit' }, { key: 'hydraulic_labour_bills', label: 'Hydraulic Labour Bills' }, { key: 'hydraulic_procurement', label: 'Hydraulic Procurement & POs' }, { key: 'hydraulic_ledger', label: 'Hydraulic General Ledger' }] },
   { id: 30, key: 'running_charts', label: 'Running Charts & Consumption', icon: '📈', group: 'Operations', enforce: true },
+  { id: 31, key: 'attendance', label: 'Attendance & Wages', icon: '✅', group: 'Operations', enforce: true },
 ];
 
 const SECTION_KEYS = SECTIONS.map((s) => s.key);
@@ -192,7 +193,7 @@ const DEFAULT_MATRIX = {
   },
   operational_manager: {
     dashboard: 'view', master_dashboard: 'full', jobs: 'edit', jobrequests: 'edit', field: 'edit', operations: 'edit',
-    dailywork: 'view', services: 'edit', lubricants: 'edit', assets: 'edit', vehicle_docs: 'full', labour: 'view',
+    dailywork: 'view', attendance: 'full', services: 'edit', lubricants: 'edit', assets: 'edit', vehicle_docs: 'full', labour: 'view',
     stores: 'view', oil: 'view', batteries: 'view', filters: 'view', tools: 'edit', service_plan: 'edit',
     projects: 'edit', aliases: 'view', attention: 'full', daily_progress: 'full', cost_teardown: 'full',
     purchasing: 'full', tb_requests: 'edit', tb_request: 'edit', tb_purchase: 'view', tb_grn: 'view', tb_issue: 'view',

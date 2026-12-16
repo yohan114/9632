@@ -97,10 +97,10 @@ const CAPABILITIES = [
   C('dailywork.delete', 'dailywork', 'Remove invalid daily work line items', ['workshop', 'manager'], 'dailywork', 'dailywork', '06', 'Operations'),
   C('dailywork.bulk_log', 'dailywork', 'Batch-log labour hours across entire workshop shift', ['workshop', 'manager'], 'dailywork', 'dailywork', '01', 'Operations'),
   C('dailywork.export', 'dailywork', 'Export daily technician labour hours to Excel', ['workshop', 'manager', 'operational_manager'], null, 'dailywork', '08', 'Operations'),
-  C('attendance.record', 'dailywork', 'Record technician daily attendance (Present/Absent/Leave)', ['workshop', 'manager'], null, 'dailywork', '01', 'Operations'),
-  C('attendance.unlock', 'dailywork', 'Unlock historical signed-off attendance day', OPS_MANAGERS, null, 'dailywork', '02', 'Operations', true),
-  C('attendance.signoff', 'dailywork', 'Sign off a day\'s attendance and work tallies (locks day)', ['workshop', 'manager'], null, 'dailywork', '10', 'Operations'),
-  C('attendance.settings', 'dailywork', 'Configure overtime policy and attendance locks', [], null, 'dailywork', '02', 'Operations'),
+  C('attendance.record', 'attendance', 'Record daily attendance (Present/Absent/Leave/OT)', ['operational_manager', 'workshop', 'manager'], null, 'attendance', '01', 'Operations'),
+  C('attendance.unlock', 'attendance', 'Unlock historical signed-off attendance day', OPS_MANAGERS, null, 'attendance', '02', 'Operations', true),
+  C('attendance.signoff', 'attendance', 'Sign off a day\'s attendance and work tallies (locks day)', ['operational_manager', 'workshop', 'manager'], null, 'attendance', '10', 'Operations'),
+  C('attendance.settings', 'attendance', 'Configure overtime policy and attendance locks', ['operational_manager'], null, 'attendance', '02', 'Operations'),
 
   // ---- 7. Service Records (Z_WO_SERV) --------------------------------------------------------
   C('services.view', 'services', 'View preventative maintenance records and service passports', ALL_ROLES, null, 'services', '03', 'Operations'),

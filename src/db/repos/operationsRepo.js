@@ -324,7 +324,8 @@ async function attendanceDay(user, date, optsArg = {}) {
   const locked = Boolean(signoff && !signoff.unlocked_at);
 
   const adm = isAdmin(user);
-  const canEdit = cfg.enabled && !locked && (adm || hasCap(user, 'attendance.record', 'attendance.edit', 'dailywork.edit'));
+  const permissions = require('../../lib/permissions');
+  const canEdit = cfg.enabled && !locked && (adm || permissions.meets(permissions.levelFor(user, 'attendance'), 'add') || hasCap(user, 'attendance.record', 'attendance.edit', 'dailywork.edit'));
   return {
     date,
     today: todayIso(),

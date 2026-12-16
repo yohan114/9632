@@ -622,7 +622,7 @@ async function mySignatureModal() {
 const RANKL = { none: 0, view: 1, add: 2, edit: 3, full: 4 };
 const rankL = (l) => RANKL[l] || 0;
 const isAdmin = () => !!(ME && ME.roles && ME.roles.includes('admin'));
-const isAttendanceAllowed = () => !!(ME && ME.roles && (ME.roles.includes('admin') || ME.roles.includes('operational_manager')));
+const isAttendanceAllowed = () => canView('attendance');
 // Step 3a: a request this person raised. Someone else certifies and approves it (the admin is exempt).
 const raisedByMe = (row, col = 'raised_by_user') => !!(ME && row && row[col] != null && row[col] === ME.id && !isAdmin());
 const canView = (m) => isAdmin() || (ME && ME.permissions ? rankL(ME.permissions[m]) >= 1 : true);
@@ -4771,7 +4771,7 @@ function importAttendanceExcelModal(onImported) {
 
 routes.attendance = async (c) => {
   if (!isAttendanceAllowed()) {
-    c.innerHTML = `${pageHeader('Attendance Mark')}<div class="card"><p class="err">Access restricted: Attendance &amp; Wages is only visible to Admin and Operational Manager.</p></div>`;
+    c.innerHTML = `${pageHeader('Attendance Mark')}<div class="card"><p class="err">Access restricted: You do not have Access Control permission for Attendance &amp; Wages.</p></div>`;
     return;
   }
   const sp = new URLSearchParams(location.hash.split('?')[1] || '');

@@ -37,20 +37,22 @@ const operationsRepo = require('../db/repos/operationsRepo');
 const router = express.Router();
 
 const dailyWorkLevel = (user) => permissions.levelFor(user, 'dailywork');
+const attendanceLevel = (user) => permissions.levelFor(user, 'attendance');
 router.use((req, res, next) => {
   if (!req.user) return res.status(401).json({ error: 'Authentication required' });
-  if (permissions.meets(dailyWorkLevel(req.user), 'view')) return next();
-  return res.status(403).json({ error: 'Your role has no view access to dailywork' });
+  if (permissions.meets(attendanceLevel(req.user), 'view') || permissions.meets(dailyWorkLevel(req.user), 'view')) return next();
+  return res.status(403).json({ error: 'Your role has no view access to attendance or dailywork' });
 });
 
 const capsOf = (user) => (Array.isArray(user.caps) ? user.caps : capabilities.capsForRoles(user.roles || []));
-const isAttendanceManager = (user) => {
-  const roles = Array.isArray(user && user.roles) ? user.roles.map((r) => String(r).toLowerCase()) : [];
-  return roles.includes('admin') || roles.includes('operational_manager');
-};
+const isAttendanceManager = (user) => permissions.meets(attendanceLevel(user), 'view');
 const requireAttendanceManager = (req, res, next) => {
   if (isAttendanceManager(req.user)) return next();
-  return res.status(403).json({ error: 'Attendance & Wages is restricted to Admin and Operational Manager only' });
+  return res.status(403).json({ error: 'Your role has no access to Attendance & Wages (configure in Access Control)' });
+};
+const requireAttendanceWrite = (req, res, next) => {
+  if (permissions.meets(attendanceLevel(req.user), 'add')) return next();
+  return res.status(403).json({ error: 'Your role does not have edit permission for Attendance & Wages' });
 };
 const stripWageFields = (payload) => {
   if (!payload || typeof payload !== 'object') return payload;
@@ -148,7 +150,7 @@ router.get('/day', asyncHandler(async (req, res) => {
   res.json(isMgr ? out : stripWageFields(out));
 }));
 
-router.post('/day', requireAttendanceManager, requireCap('attendance.record', 'attendance.unlock'), asyncHandler(async (req, res) => {
+router.post('/day', requireAttendanceWrite, asyncHandler(async (req, res) => {
   const b = req.body || {};
   const date = String(b.date || '').slice(0, 10);
   if (operationsRepo.isPg()) {
@@ -390,7 +392,7 @@ const xlsxUpload = multer({
   limits: { fileSize: 15 * 1024 * 1024 },
 });
 
-router.post('/import-xlsx', requireAttendanceManager, requireCap('attendance.record', 'attendance.unlock', 'attendance.settings'), xlsxUpload.single('file'), asyncHandler(async (req, res) => {
+router.post('/import-xlsx', requireAttendanceWrite, xlsxUpload.single('file'), asyncHandler(async (req, res) => {
   if (!req.file || !req.file.buffer) {
     return fail(res, 400, 'Please upload an Excel (.xlsx / .xls) file.');
   }
