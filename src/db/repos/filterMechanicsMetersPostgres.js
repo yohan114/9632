@@ -216,13 +216,15 @@ async function createMechanic(user, body = {}) {
   const nameNorm = name.toUpperCase().replace(/[^A-Z0-9]+/g, ' ').trim();
   const workerType = normWorkerType(body.worker_type, 'labour');
   const designation = body.designation != null ? (String(body.designation).trim() || null) : null;
-  const salaryBasis = normSalaryBasis(body.salary_basis, workerType === 'staff' ? 'monthly' : 'hourly');
   const monthlySalary = numOrNull(body.monthly_salary);
   const dailyRate = numOrNull(body.daily_rate);
+  const otRate = numOrNull(body.ot_rate);
+  const defaultBasis = dailyRate != null ? 'daily' : (workerType === 'staff' ? 'monthly' : 'hourly');
+  const salaryBasis = normSalaryBasis(body.salary_basis, defaultBasis);
   const res = await ws.run(
-    `INSERT INTO ${s}.mechanics (name, name_norm, active, status, notes, worker_type, designation, salary_basis, monthly_salary, daily_rate)
-     VALUES (?, ?, TRUE, 'active', ?, ?, ?, ?, ?, ?)`,
-    [name, nameNorm, body.notes || null, workerType, designation, salaryBasis, monthlySalary, dailyRate],
+    `INSERT INTO ${s}.mechanics (name, name_norm, active, status, notes, worker_type, designation, salary_basis, monthly_salary, daily_rate, ot_rate)
+     VALUES (?, ?, TRUE, 'active', ?, ?, ?, ?, ?, ?, ?)`,
+    [name, nameNorm, body.notes || null, workerType, designation, salaryBasis, monthlySalary, dailyRate, otRate],
     { returning: 'id' }
   );
   const id = Number(res.lastInsertRowid);
@@ -276,6 +278,10 @@ async function updateMechanic(user, id, body = {}) {
   if (body.daily_rate !== undefined) {
     sets.push('daily_rate = ?');
     params.push(numOrNull(body.daily_rate));
+  }
+  if (body.ot_rate !== undefined) {
+    sets.push('ot_rate = ?');
+    params.push(numOrNull(body.ot_rate));
   }
   if (body.active !== undefined) {
     sets.push('active = ?');

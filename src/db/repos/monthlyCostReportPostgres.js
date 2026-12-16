@@ -1094,9 +1094,9 @@ async function buildMonthlyCostDataPg(req, year, month, { computeOverheadVehicle
   const salaryManualInputs = inputsBySheet.salary || [];
   const attMonthRows = await safeAll(ws, `
     SELECT m.id, m.name, COALESCE(m.worker_type, 'labour') AS worker_type, m.designation,
-           COALESCE(m.salary_basis, 'hourly') AS salary_basis, m.monthly_salary, m.daily_rate,
+           COALESCE(m.salary_basis, 'hourly') AS salary_basis, m.monthly_salary, m.daily_rate, m.ot_rate,
            (SELECT lr.rate FROM ${s}.labour_rates lr WHERE lr.mechanic = m.name ORDER BY lr.effective_from DESC, lr.id DESC LIMIT 1) AS hourly_rate,
-           ma.status, ma.time_in, ma.time_out, ma.break_minutes
+           ma.status, ma.time_in, ma.time_out, ma.break_minutes, COALESCE(ma.ot_hours, 0)::double precision AS ot_hours
       FROM ${s}.mechanic_attendance ma
       JOIN ${s}.mechanics m ON m.id = ma.mechanic_id
      WHERE TO_CHAR(ma.work_date, 'YYYY-MM') = ?
@@ -1113,13 +1113,16 @@ async function buildMonthlyCostDataPg(req, year, month, { computeOverheadVehicle
       salary_basis: String(ar.salary_basis || 'hourly').toLowerCase(),
       monthly_salary: ar.monthly_salary != null ? num(ar.monthly_salary) : 0,
       daily_rate: ar.daily_rate != null ? num(ar.daily_rate) : 0,
+      ot_rate: ar.ot_rate != null ? num(ar.ot_rate) : 0,
       hourly_rate: ar.hourly_rate != null ? num(ar.hourly_rate) : 0,
       paid_days: 0,
       present_days: 0,
       absent_days: 0,
       attended_hours: 0,
+      ot_hours: 0,
     };
     const st = String(ar.status || '').toLowerCase();
+    cur.ot_hours += num(ar.ot_hours);
     if (st === 'present') {
       cur.paid_days += 1;
       cur.present_days += 1;
@@ -1155,23 +1158,21 @@ async function buildMonthlyCostDataPg(req, year, month, { computeOverheadVehicle
   }
 
   const calcAttendanceSalary = (w) => {
-    if (w.paid_days <= 0) return { amount: 0, rate: 0 };
-    if (w.salary_basis === 'daily' && w.daily_rate > 0) {
-      const amount = r2(w.paid_days * w.daily_rate);
-      return { amount, rate: r2(w.daily_rate) };
+    const otWages = r2((w.ot_hours || 0) * (w.ot_rate || 0));
+    let normalWages = 0;
+    if (w.paid_days > 0) {
+      if ((w.salary_basis === 'daily' || w.daily_rate > 0) && w.daily_rate > 0) {
+        normalWages = r2(w.paid_days * w.daily_rate);
+      } else if (w.monthly_salary > 0) {
+        const deduction = w.absent_days * (w.monthly_salary / 30);
+        normalWages = r2(Math.max(0, w.monthly_salary - deduction));
+      } else if (w.hourly_rate > 0) {
+        normalWages = r2(w.attended_hours * w.hourly_rate);
+      }
     }
-    if (w.salary_basis === 'monthly' && w.monthly_salary > 0) {
-      const deduction = w.absent_days * (w.monthly_salary / 30);
-      const amount = r2(Math.max(0, w.monthly_salary - deduction));
-      const rate = w.paid_days > 0 ? r2(amount / w.paid_days) : r2(w.monthly_salary);
-      return { amount, rate };
-    }
-    if (w.hourly_rate > 0) {
-      const amount = r2(w.attended_hours * w.hourly_rate);
-      const rate = w.paid_days > 0 ? r2(amount / w.paid_days) : r2(w.hourly_rate);
-      return { amount, rate };
-    }
-    return { amount: 0, rate: 0 };
+    const amount = r2(normalWages + otWages);
+    const rate = w.paid_days > 0 ? r2(amount / w.paid_days) : (w.daily_rate || w.hourly_rate || 0);
+    return { amount, normalWages, otWages, rate };
   };
 
   const manualStaffKeys = new Set(salaryManualInputs.map((x) => String(x.label || '').trim().toLowerCase()).filter(Boolean));
@@ -1180,8 +1181,9 @@ async function buildMonthlyCostDataPg(req, year, month, { computeOverheadVehicle
   for (const w of attByWorker.values()) {
     w.attended_hours = r2(w.attended_hours);
     w.paid_days = r2(w.paid_days);
+    w.ot_hours = r2(w.ot_hours);
     if (w.worker_type === 'staff') {
-      if (w.paid_days > 0 && !manualStaffKeys.has(w.name.toLowerCase())) {
+      if ((w.paid_days > 0 || w.ot_hours > 0) && !manualStaffKeys.has(w.name.toLowerCase())) {
         const { amount, rate } = calcAttendanceSalary(w);
         attendanceStaffRows.push({
           label: w.name,
@@ -1189,7 +1191,7 @@ async function buildMonthlyCostDataPg(req, year, month, { computeOverheadVehicle
           project: w.designation || 'Workshop Staff',
           rate,
           amount1: amount,
-          note: `Auto from Attendance (${w.paid_days}d · ${w.salary_basis})`,
+          note: `Auto from Attendance (${w.paid_days}d${w.ot_hours ? ` + ${w.ot_hours}h OT` : ''})`,
           source: 'attendance',
         });
       }
@@ -1225,18 +1227,20 @@ async function buildMonthlyCostDataPg(req, year, month, { computeOverheadVehicle
     seenMechKeys.add(key);
     const ov = mechOverrideMap.get(key);
     const attInfo = attLabourByKey.get(key);
-    const calcAmt = r2(m.amount);
+    const attCalc = attInfo && (attInfo.daily_rate > 0 || attInfo.ot_hours > 0) ? calcAttendanceSalary(attInfo) : null;
+    const calcAmt = attCalc && attInfo.daily_rate > 0 ? attCalc.amount : r2(m.amount + (attCalc ? attCalc.otWages : 0));
     const ovAmt = ov && ov.override_amount != null ? ov.override_amount : null;
     return {
       mechanic: m.mechanic,
       hours: r2(m.hours),
-      rate: m.hours ? r2(calcAmt / m.hours) : 0,
+      rate: m.hours ? r2(calcAmt / m.hours) : (attInfo ? (attInfo.daily_rate || attInfo.hourly_rate || 0) : 0),
       days_present: attInfo ? attInfo.paid_days : 0,
       attended_hours: attInfo ? attInfo.attended_hours : 0,
+      ot_hours: attInfo ? attInfo.ot_hours : 0,
       calc_amount: calcAmt,
       override_amount: ovAmt,
       amount: ovAmt != null ? ovAmt : calcAmt,
-      note: ov ? ov.note : '',
+      note: (ov && ov.note) || (attInfo && attInfo.daily_rate > 0 ? `Attendance (${attInfo.paid_days}d${attInfo.ot_hours ? ` + ${attInfo.ot_hours}h OT` : ''})` : ''),
     };
   });
   for (const [key, w] of attLabourByKey.entries()) {

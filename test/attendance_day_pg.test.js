@@ -184,3 +184,84 @@ test('attendanceDay filters by workerType=labour (excluding staff) and saveAtten
   assert.equal(deleted.length, 1);
   assert.deepEqual(deleted[0], [1, '2026-12-16']);
 });
+
+test('attendanceDay calculates month_working_days, month_ot_hours, and month_total_wages from daily_rate + ot_rate', async (t) => {
+  const root = path.resolve(__dirname, '..');
+  const opsPath = require.resolve(path.join(root, 'src/db/repos/operationsRepo.js'));
+  const runtimePath = require.resolve(path.join(root, 'src/db/runtime.js'));
+  const adapterPath = require.resolve(path.join(root, 'src/db/adapter.js'));
+
+  const saved = new Map();
+  for (const p of [opsPath, runtimePath, adapterPath]) {
+    saved.set(p, require.cache[p]);
+    delete require.cache[p];
+  }
+  t.after(() => {
+    for (const [p, entry] of saved.entries()) {
+      if (entry) require.cache[p] = entry;
+      else delete require.cache[p];
+    }
+  });
+
+  const coreDbStub = {
+    async all() {
+      return [
+        { key: 'attendance.enabled', value: '1' },
+        { key: 'attendance.start_date', value: '2026-01-01' },
+        { key: 'attendance.shift_start', value: '08:00' },
+        { key: 'attendance.shift_end', value: '17:00' },
+        { key: 'attendance.break_minutes', value: '60' },
+        { key: 'attendance.tolerance_minutes', value: '30' },
+      ];
+    },
+    async get() { return null; },
+  };
+  const workshopDbStub = {
+    schema: 'cw',
+    async all(sql) {
+      if (/FROM cw\.mechanics/i.test(sql)) {
+        return [
+          { id: 1, name: 'Anura', active: true, left_date: null, worker_type: 'labour', salary_basis: 'daily', daily_rate: 3500, ot_rate: 500 },
+          { id: 2, name: 'Malinga', active: true, left_date: null, worker_type: 'staff', salary_basis: 'daily', daily_rate: 4000, ot_rate: 600 },
+        ];
+      }
+      if (/TO_CHAR\(work_date/i.test(sql)) {
+        return [
+          { mechanic_id: 1, status: 'present', ot_hours: 2 },
+          { mechanic_id: 1, status: 'half_day', ot_hours: 0 },
+          { mechanic_id: 2, status: 'present', ot_hours: 1.5 },
+        ];
+      }
+      return [];
+    },
+    async get() { return null; },
+  };
+
+  require.cache[adapterPath] = { id: adapterPath, filename: adapterPath, loaded: true, exports: { clientName: 'postgres' } };
+  require.cache[runtimePath] = {
+    id: runtimePath,
+    filename: runtimePath,
+    loaded: true,
+    exports: { coreDb: () => coreDbStub, workshopDb: async () => workshopDbStub },
+  };
+
+  const ops = require(opsPath);
+  const res = await ops.attendanceDay({ id: 1, username: 'admin', roles: ['admin'] }, '2026-12-16');
+  const anura = res.rows.find((r) => r.name === 'Anura');
+  assert.equal(anura.month_working_days, 1.5);
+  assert.equal(anura.month_ot_hours, 2);
+  assert.equal(anura.month_normal_wages, 5250);
+  assert.equal(anura.month_ot_wages, 1000);
+  assert.equal(anura.month_total_wages, 6250);
+
+  const malinga = res.rows.find((r) => r.name === 'Malinga');
+  assert.equal(malinga.month_working_days, 1);
+  assert.equal(malinga.month_ot_hours, 1.5);
+  assert.equal(malinga.month_total_wages, 4900);
+
+  assert.equal(res.month_summary.labour_days, 1.5);
+  assert.equal(res.month_summary.staff_days, 1);
+  assert.equal(res.month_summary.total_ot_hours, 3.5);
+  assert.equal(res.month_summary.total_ot_wages, 1900);
+  assert.equal(res.month_summary.total_wages, 11150);
+});

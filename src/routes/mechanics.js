@@ -108,6 +108,7 @@ router.post('/', requireCap('mechanics.create'), asyncHandler(async (req, res) =
   if (sb) run('UPDATE mechanics SET salary_basis = ? WHERE id = ?', sb, m.id);
   if (b.monthly_salary !== undefined) run('UPDATE mechanics SET monthly_salary = ? WHERE id = ?', b.monthly_salary === '' || b.monthly_salary == null ? null : Number(b.monthly_salary), m.id);
   if (b.daily_rate !== undefined) run('UPDATE mechanics SET daily_rate = ? WHERE id = ?', b.daily_rate === '' || b.daily_rate == null ? null : Number(b.daily_rate), m.id);
+  if (b.ot_rate !== undefined) run('UPDATE mechanics SET ot_rate = ? WHERE id = ?', b.ot_rate === '' || b.ot_rate == null ? null : Number(b.ot_rate), m.id);
   if (b.hourly_rate != null && b.hourly_rate !== '' && Number.isFinite(Number(b.hourly_rate))) {
     run("INSERT INTO labour_rates (mechanic, rate, effective_from) VALUES (?, ?, date('now'))", m.name, Number(b.hourly_rate));
   }
@@ -201,6 +202,7 @@ router.patch('/:id', requireCap('mechanics.create', 'mechanics.edit', 'labour.ra
   }
   if (b.monthly_salary !== undefined) run('UPDATE mechanics SET monthly_salary = ? WHERE id = ?', b.monthly_salary === '' || b.monthly_salary == null ? null : Number(b.monthly_salary), id);
   if (b.daily_rate !== undefined) run('UPDATE mechanics SET daily_rate = ? WHERE id = ?', b.daily_rate === '' || b.daily_rate == null ? null : Number(b.daily_rate), id);
+  if (b.ot_rate !== undefined) run('UPDATE mechanics SET ot_rate = ? WHERE id = ?', b.ot_rate === '' || b.ot_rate == null ? null : Number(b.ot_rate), id);
   if (b.hourly_rate != null && b.hourly_rate !== '' && Number.isFinite(Number(b.hourly_rate))) {
     const targetName = b.name ? String(b.name).trim() : m.name;
     run("INSERT INTO labour_rates (mechanic, rate, effective_from) VALUES (?, ?, date('now'))", targetName, Number(b.hourly_rate));

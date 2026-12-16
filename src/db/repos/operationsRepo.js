@@ -49,17 +49,24 @@ async function attendanceDay(user, date, optsArg = {}) {
   const wtFilter = ['labour', 'staff'].includes(String(optsArg.workerType || '').toLowerCase())
     ? String(optsArg.workerType).toLowerCase()
     : null;
-  const [cfg, allMechs, attRows, workLines, aliasRows, signoff] = await Promise.all([
+  const ym = String(date || todayIso()).slice(0, 7);
+  const [cfg, allMechs, attRows, monthAttRows, workLines, aliasRows, signoff] = await Promise.all([
     attendanceSettings(),
     db.all(`
       SELECT id, name, COALESCE(active, TRUE) AS active, CAST(left_date AS TEXT) AS left_date,
              COALESCE(worker_type, 'labour') AS worker_type, designation,
-             COALESCE(salary_basis, 'hourly') AS salary_basis, monthly_salary, daily_rate,
+             COALESCE(salary_basis, 'hourly') AS salary_basis, monthly_salary, daily_rate, ot_rate,
              (SELECT lr.rate FROM ${s}.labour_rates lr WHERE lr.mechanic = m.name ORDER BY lr.effective_from DESC, lr.id DESC LIMIT 1) AS hourly_rate
         FROM ${s}.mechanics m
        ORDER BY LOWER(name), id
     `),
     db.all(`SELECT * FROM ${s}.mechanic_attendance WHERE work_date = ?`, [date]),
+    db.all(
+      `SELECT mechanic_id, status, time_in, time_out, break_minutes, COALESCE(ot_hours, 0)::double precision AS ot_hours
+         FROM ${s}.mechanic_attendance
+        WHERE TO_CHAR(work_date, 'YYYY-MM') = ?`,
+      [ym]
+    ),
     db.all(
       `SELECT w.id, w.job_id, w.mechanic, w.hours, w.description, j.job_no, j.workshop_id
          FROM ${s}.job_daily_work w
@@ -141,6 +148,69 @@ async function attendanceDay(user, date, optsArg = {}) {
     return false;
   });
 
+  const monthAggByMech = new Map();
+  for (const mr of (monthAttRows || [])) {
+    const mid = Number(mr.mechanic_id);
+    const cur = monthAggByMech.get(mid) || { working_days: 0, present_days: 0, half_days: 0, absent_days: 0, ot_hours: 0, attended_hours: 0 };
+    const st = String(mr.status || '').toLowerCase();
+    const ot = Number(mr.ot_hours) || 0;
+    cur.ot_hours += ot;
+    if (st === 'present') {
+      cur.working_days += 1;
+      cur.present_days += 1;
+      let hrs = 8;
+      if (mr.time_in && mr.time_out && /^\d{2}:\d{2}/.test(mr.time_in) && /^\d{2}:\d{2}/.test(mr.time_out)) {
+        const [h1, m1] = String(mr.time_in).split(':').map(Number);
+        const [h2, m2] = String(mr.time_out).split(':').map(Number);
+        let span = (h2 * 60 + m2) - (h1 * 60 + m1);
+        if (span < 0) span += 1440;
+        const mins = span - (Number(mr.break_minutes) || 0);
+        if (mins > 0) hrs = mins / 60;
+      }
+      cur.attended_hours += hrs;
+    } else if (st === 'half_day') {
+      cur.working_days += 0.5;
+      cur.half_days += 1;
+      cur.attended_hours += 4;
+    } else if (st === 'holiday' || st === 'leave') {
+      cur.working_days += 1;
+    } else if (st === 'absent') {
+      cur.absent_days += 1;
+    }
+    monthAggByMech.set(mid, cur);
+  }
+
+  const calcWorkerMonthWages = (m, agg) => {
+    const days = r2(agg.working_days);
+    const otHrs = r2(agg.ot_hours);
+    const dailyRate = m.daily_rate != null ? Number(m.daily_rate) : 0;
+    const monthlySal = m.monthly_salary != null ? Number(m.monthly_salary) : 0;
+    const hourlyRate = m.hourly_rate != null ? Number(m.hourly_rate) : 0;
+    const otRate = m.ot_rate != null ? Number(m.ot_rate) : 0;
+    const basis = String(m.salary_basis || 'hourly').toLowerCase();
+    let normalWages = 0;
+    if (days > 0) {
+      if ((basis === 'daily' || dailyRate > 0) && dailyRate > 0) {
+        normalWages = r2(days * dailyRate);
+      } else if (monthlySal > 0) {
+        normalWages = r2(Math.max(0, monthlySal - agg.absent_days * (monthlySal / 30)));
+      } else if (hourlyRate > 0) {
+        normalWages = r2(agg.attended_hours * hourlyRate);
+      }
+    }
+    const otWages = r2(otHrs * otRate);
+    return {
+      month_working_days: days,
+      month_present_days: r2(agg.present_days),
+      month_half_days: agg.half_days,
+      month_absent_days: agg.absent_days,
+      month_ot_hours: otHrs,
+      month_normal_wages: normalWages,
+      month_ot_wages: otWages,
+      month_total_wages: r2(normalWages + otWages),
+    };
+  };
+
   const beforeStart = !cfg.start_date || date < cfg.start_date;
   const opts = { tolerance: cfg.tolerance_minutes, beforeStart };
   const rows = mechs.map((m) => {
@@ -148,6 +218,8 @@ async function attendanceDay(user, date, optsArg = {}) {
     const a = attByMech.get(mid) || null;
     const b = byMech.get(mid) || { hours: 0, lines: [] };
     const t = tallyOne(a, b.hours, opts);
+    const agg = monthAggByMech.get(mid) || { working_days: 0, present_days: 0, half_days: 0, absent_days: 0, ot_hours: 0, attended_hours: 0 };
+    const mw = calcWorkerMonthWages(m, agg);
     return {
       mechanic_id: mid,
       name: m.name,
@@ -157,6 +229,7 @@ async function attendanceDay(user, date, optsArg = {}) {
       salary_basis: String(m.salary_basis || 'hourly').toLowerCase(),
       monthly_salary: m.monthly_salary != null ? Number(m.monthly_salary) : null,
       daily_rate: m.daily_rate != null ? Number(m.daily_rate) : null,
+      ot_rate: m.ot_rate != null ? Number(m.ot_rate) : null,
       hourly_rate: m.hourly_rate != null ? Number(m.hourly_rate) : null,
       attendance: a ? {
         id: Number(a.id),
@@ -164,6 +237,7 @@ async function attendanceDay(user, date, optsArg = {}) {
         time_in: a.time_in || null,
         time_out: a.time_out || null,
         break_minutes: Number(a.break_minutes) || 0,
+        ot_hours: Number(a.ot_hours) || 0,
         note: a.note || null,
         unbooked_reason: a.unbooked_reason || null,
         recorded_by: a.recorded_by != null ? Number(a.recorded_by) : null,
@@ -171,11 +245,42 @@ async function attendanceDay(user, date, optsArg = {}) {
       } : null,
       lines: b.lines,
       ...t,
+      ...mw,
       attended_hours: t.worked_hours == null ? 0 : t.worked_hours,
       status: a ? a.status : 'unmarked',
       note: a ? a.note : null,
     };
   });
+
+  const monthSummary = {
+    month: ym,
+    staff_days: 0,
+    staff_ot_hours: 0,
+    staff_wages: 0,
+    labour_days: 0,
+    labour_ot_hours: 0,
+    labour_wages: 0,
+    total_ot_hours: 0,
+    total_ot_wages: 0,
+    total_wages: 0,
+  };
+  for (const r of rows) {
+    if (r.worker_type === 'staff') {
+      monthSummary.staff_days += r.month_working_days;
+      monthSummary.staff_ot_hours += r.month_ot_hours;
+      monthSummary.staff_wages += r.month_total_wages;
+    } else {
+      monthSummary.labour_days += r.month_working_days;
+      monthSummary.labour_ot_hours += r.month_ot_hours;
+      monthSummary.labour_wages += r.month_total_wages;
+    }
+    monthSummary.total_ot_hours += r.month_ot_hours;
+    monthSummary.total_ot_wages += r.month_ot_wages;
+    monthSummary.total_wages += r.month_total_wages;
+  }
+  for (const k of Object.keys(monthSummary)) {
+    if (k !== 'month') monthSummary[k] = r2(monthSummary[k]);
+  }
 
   const unmatched = [...unmatchedMap.values()].map((u) => ({
     name: u.name,
@@ -222,6 +327,7 @@ async function attendanceDay(user, date, optsArg = {}) {
     rows,
     unmatched,
     unsigned_days: [],
+    month_summary: monthSummary,
   };
 }
 
@@ -1048,25 +1154,31 @@ async function saveAttendanceDay(user, date, rows = []) {
     }
     const status = String(r.status || 'present').trim().toLowerCase();
     const isOff = OFF.has(status);
-    const timeIn = isOff ? null : (r.time_in != null && String(r.time_in).trim() !== '' ? String(r.time_in).slice(0, 5) : cfg.shift_start);
-    const timeOut = isOff ? null : (r.time_out != null && String(r.time_out).trim() !== '' ? String(r.time_out).slice(0, 5) : (status === 'half_day' ? '12:30' : cfg.shift_end));
-    const breakMins = isOff ? 0 : (r.break_minutes != null && r.break_minutes !== '' && Number.isFinite(Number(r.break_minutes)) ? Number(r.break_minutes) : (status === 'half_day' ? 0 : cfg.break_minutes));
+    const hasTimeIn = r.time_in !== undefined;
+    const hasTimeOut = r.time_out !== undefined;
+    const hasBreak = r.break_minutes !== undefined;
+    const timeIn = isOff ? null : (hasTimeIn ? (String(r.time_in || '').trim() ? String(r.time_in).slice(0, 5) : null) : null);
+    const timeOut = isOff ? null : (hasTimeOut ? (String(r.time_out || '').trim() ? String(r.time_out).slice(0, 5) : null) : null);
+    const breakMins = isOff ? 0 : (hasBreak && r.break_minutes !== '' && Number.isFinite(Number(r.break_minutes)) ? Number(r.break_minutes) : 0);
+    const otHours = isOff ? 0 : (r.ot_hours != null && r.ot_hours !== '' && Number.isFinite(Number(r.ot_hours)) ? Math.max(0, r2(r.ot_hours)) : 0);
     const note = r.note != null ? String(r.note).trim().slice(0, 300) || null : null;
     const unbookedReason = r.unbooked_reason != null ? String(r.unbooked_reason).trim().slice(0, 300) || null : null;
     await db.run(
       `INSERT INTO ${s}.mechanic_attendance
-         (mechanic_id, work_date, time_in, time_out, break_minutes, status, note, unbooked_reason, recorded_by, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+         (mechanic_id, work_date, time_in, time_out, break_minutes, ot_hours, status, note, unbooked_reason, recorded_by, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
        ON CONFLICT (mechanic_id, work_date) DO UPDATE SET
-         time_in = EXCLUDED.time_in,
-         time_out = EXCLUDED.time_out,
-         break_minutes = EXCLUDED.break_minutes,
+         time_in = CASE WHEN ? THEN NULL WHEN ? THEN EXCLUDED.time_in ELSE ${s}.mechanic_attendance.time_in END,
+         time_out = CASE WHEN ? THEN NULL WHEN ? THEN EXCLUDED.time_out ELSE ${s}.mechanic_attendance.time_out END,
+         break_minutes = CASE WHEN ? THEN 0 WHEN ? THEN EXCLUDED.break_minutes ELSE ${s}.mechanic_attendance.break_minutes END,
+         ot_hours = EXCLUDED.ot_hours,
          status = EXCLUDED.status,
          note = EXCLUDED.note,
-         unbooked_reason = EXCLUDED.unbooked_reason,
+         unbooked_reason = COALESCE(EXCLUDED.unbooked_reason, ${s}.mechanic_attendance.unbooked_reason),
          recorded_by = EXCLUDED.recorded_by,
          updated_at = CURRENT_TIMESTAMP`,
-      [mid, date, timeIn, timeOut, breakMins, status, note, unbookedReason, user ? user.id : null]
+      [mid, date, timeIn, timeOut, breakMins, otHours, status, note, unbookedReason, user ? user.id : null,
+        isOff, hasTimeIn, isOff, hasTimeOut, isOff, hasBreak]
     );
     saved++;
   }
