@@ -22089,100 +22089,166 @@ async function openMonthlyInputs(year, month, onSaved, initialTab = 'fuel') {
       const cols = MRI_COLS[active], rows = state[active], seeded = MRI_SEEDED.has(active);
       let mechSectionHtml = '';
       if (active === 'salary') {
+        const manualSalSum = rows.reduce((a, r) => a + (Number(r.amount1) || 0), 0);
         const attStaffSum = attStaffRows.reduce((a, s) => a + (Number(s.amount1) || 0), 0);
+        const attStaffDays = Math.round(attStaffRows.reduce((a, s) => a + (Number(s.days_present) || 0), 0) * 100) / 100;
+        const attStaffOt = Math.round(attStaffRows.reduce((a, s) => a + (Number(s.ot_hours) || 0), 0) * 100) / 100;
         const mechSum = mechRows.reduce((a, m) => a + (m.override_amount !== '' && m.override_amount != null ? (Number(m.override_amount) || 0) : (Number(m.calc_amount) || 0)), 0);
+        const mechDays = Math.round(mechRows.reduce((a, m) => a + (Number(m.days_present) || 0), 0) * 100) / 100;
+        const mechWorkDoneSum = Math.round(mechRows.reduce((a, m) => a + (Number(m.workdone_price) || 0), 0) * 100) / 100;
+        const mechCalcSum = Math.round(mechRows.reduce((a, m) => a + (Number(m.calc_amount) || 0), 0) * 100) / 100;
+        const combinedGrand = Math.round((attStaffSum + manualSalSum + mechSum) * 100) / 100;
+
+        const summaryBarHtml = `
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px;margin-bottom:12px">
+            <div class="card" style="padding:10px 12px;margin:0;border-left:4px solid #059669">
+              <div class="muted" style="font-size:11px;font-weight:700">👔 STAFF SALARIES (ATTENDANCE)</div>
+              <div id="mri-kpi-staff" style="font-size:18px;font-weight:800;color:#047857">${money(attStaffSum)}</div>
+              <div class="muted" style="font-size:11px">${attStaffRows.length} staff · ${num(attStaffDays)} days</div>
+            </div>
+            <div class="card" style="padding:10px 12px;margin:0;border-left:4px solid #2563eb">
+              <div class="muted" style="font-size:11px;font-weight:700">🔧 LABOUR MECHANICS SALARIES</div>
+              <div id="mri-kpi-mech" style="font-size:18px;font-weight:800;color:#1d4ed8">${money(mechSum)}</div>
+              <div class="muted" style="font-size:11px">${mechRows.length} mechanics · ${num(mechDays)} days · Work Done: ${money(mechWorkDoneSum)}</div>
+            </div>
+            <div class="card" style="padding:10px 12px;margin:0;border-left:4px solid #1e3a8a;background:rgba(30,58,138,0.04)">
+              <div class="muted" style="font-size:11px;font-weight:700">💰 COMBINED SECTION 9 TOTAL</div>
+              <div id="mri-kpi-grand" style="font-size:18px;font-weight:800;color:#1e3a8a">${money(combinedGrand)}</div>
+              <div class="muted" style="font-size:11px">Staff + Labour Mechanics${manualSalSum ? ` + Manual (${money(manualSalSum)})` : ''}</div>
+            </div>
+          </div>`;
+
         const attStaffHtml = `
-          <div style="margin-top:14px;padding-top:12px;border-top:2px solid var(--line,#e2e8f0)">
+          <div style="margin-bottom:14px">
             <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:6px">
               <div>
-                <b style="font-size:13px;color:#047857">👔 Staff Salaries from Attendance (${attStaffRows.length} staff · <span id="mri-att-staff-total">${money(attStaffSum)}</span>)</b>
-                <div class="muted" style="font-size:11.5px">Calculated automatically as <b>Real Day Rate × Working Days (+ OT)</b>. Edit Real Day Rate inline to fix &amp; recalculate immediately.</div>
+                <b style="font-size:13px;color:#047857">1. 👔 Staff Salaries — Live from Attendance (${attStaffRows.length} staff · <span id="mri-att-staff-total">${money(attStaffSum)}</span>)</b>
+                <div class="muted" style="font-size:11.5px">Calculated as <b>Real Day Rate × Working Days (+ OT)</b>. Edit Real Day Rate inline to save &amp; recalculate.</div>
               </div>
             </div>
-            <div style="overflow-x:auto;max-height:24vh;overflow-y:auto">
+            <div style="overflow-x:auto;max-height:26vh;overflow-y:auto;border:1px solid var(--line,#e2e8f0);border-radius:6px">
               <table style="border-collapse:collapse;font-size:12px;width:100%">
                 <thead>
-                  <tr>
-                    <th style="text-align:left;padding:4px 6px;border-bottom:2px solid var(--line,#ccc)">Staff Member</th>
-                    <th style="text-align:left;padding:4px 6px;border-bottom:2px solid var(--line,#ccc)">Designation</th>
-                    <th style="text-align:right;padding:4px 6px;border-bottom:2px solid var(--line,#ccc)">Working Days</th>
-                    <th style="text-align:right;padding:4px 6px;border-bottom:2px solid var(--line,#ccc)">Real Day Rate (Rs/day)</th>
-                    <th style="text-align:right;padding:4px 6px;border-bottom:2px solid var(--line,#ccc)">OT Hrs</th>
-                    <th style="text-align:right;padding:4px 6px;border-bottom:2px solid var(--line,#ccc)">Total Salary Wages (Rs)</th>
+                  <tr style="background:var(--bg-subtle,#f8fafc)">
+                    <th style="text-align:center;padding:5px 6px;border-bottom:2px solid var(--line,#ccc);width:32px">#</th>
+                    <th style="text-align:left;padding:5px 6px;border-bottom:2px solid var(--line,#ccc)">Staff Member</th>
+                    <th style="text-align:left;padding:5px 6px;border-bottom:2px solid var(--line,#ccc)">Designation</th>
+                    <th style="text-align:right;padding:5px 6px;border-bottom:2px solid var(--line,#ccc)">Working Days</th>
+                    <th style="text-align:right;padding:5px 6px;border-bottom:2px solid var(--line,#ccc)">Real Day Rate (Rs/day)</th>
+                    <th style="text-align:right;padding:5px 6px;border-bottom:2px solid var(--line,#ccc)">OT Hrs</th>
+                    <th style="text-align:right;padding:5px 6px;border-bottom:2px solid var(--line,#ccc)">OT Pay (Rs)</th>
+                    <th style="text-align:right;padding:5px 6px;border-bottom:2px solid var(--line,#ccc)">Total Salary Wages (Rs)</th>
                   </tr>
                 </thead>
                 <tbody>
-                  ${attStaffRows.length ? attStaffRows.map((s, si) => `<tr data-si="${si}">
-                    <td style="padding:3px 6px;white-space:nowrap"><b>${esc(s.label)}</b></td>
-                    <td style="padding:3px 6px;white-space:nowrap"><span class="badge">${esc(s.project)}</span></td>
-                    <td style="padding:3px 6px;text-align:right;white-space:nowrap"><b>${num(s.days_present)} d</b></td>
+                  ${attStaffRows.length ? attStaffRows.map((s, si) => `<tr data-si="${si}" style="border-bottom:1px solid var(--line,#f1f5f9)">
+                    <td style="padding:4px 6px;text-align:center;color:#64748b">${si + 1}</td>
+                    <td style="padding:4px 6px;white-space:nowrap"><b>${esc(s.label)}</b></td>
+                    <td style="padding:4px 6px;white-space:nowrap"><span class="badge">${esc(s.project)}</span></td>
+                    <td style="padding:4px 6px;text-align:right;white-space:nowrap"><b>${num(s.days_present)} d</b></td>
                     <td style="padding:2px 4px;text-align:right;white-space:nowrap">
-                      <input type="number" step="any" min="0" class="mri-staff-dayrate" data-si="${si}" value="${s.daily_rate ? esc(s.daily_rate) : ''}" placeholder="Rs/day" style="width:92px;text-align:right;font-size:12px;font-weight:600">
+                      <input type="number" step="any" min="0" class="mri-staff-dayrate" data-si="${si}" value="${s.daily_rate ? esc(s.daily_rate) : ''}" placeholder="Rs/day" style="width:94px;text-align:right;font-size:12px;font-weight:600">
                     </td>
-                    <td style="padding:3px 6px;text-align:right;white-space:nowrap">${s.ot_hours ? num(s.ot_hours) + ' h' : '—'}</td>
-                    <td class="mri-staff-final" style="padding:3px 6px;text-align:right;font-weight:700;color:#047857;white-space:nowrap">${money(s.amount1)}</td>
-                  </tr>`).join('') : '<tr><td colspan="6" class="muted" style="padding:8px">No Staff attendance logged for this month yet.</td></tr>'}
+                    <td style="padding:4px 6px;text-align:right;white-space:nowrap">${s.ot_hours ? num(s.ot_hours) + ' h' : '—'}</td>
+                    <td style="padding:4px 6px;text-align:right;white-space:nowrap">${s.ot_wages ? money(s.ot_wages) : '—'}</td>
+                    <td class="mri-staff-final" style="padding:4px 6px;text-align:right;font-weight:700;color:#047857;white-space:nowrap">${money(s.amount1)}</td>
+                  </tr>`).join('') : '<tr><td colspan="8" class="muted" style="padding:10px;text-align:center">No Staff attendance logged for this month yet.</td></tr>'}
                 </tbody>
+                ${attStaffRows.length ? `<tfoot><tr style="background:rgba(5,150,105,0.08);font-weight:700">
+                  <td colspan="3" style="padding:5px 6px;text-align:right">Staff Subtotal (${attStaffRows.length})</td>
+                  <td style="padding:5px 6px;text-align:right">${num(attStaffDays)} d</td>
+                  <td></td>
+                  <td style="padding:5px 6px;text-align:right">${attStaffOt ? num(attStaffOt) + ' h' : '—'}</td>
+                  <td></td>
+                  <td id="mri-att-staff-foot" style="padding:5px 6px;text-align:right;color:#047857">${money(attStaffSum)}</td>
+                </tr></tfoot>` : ''}
               </table>
             </div>
           </div>`;
-        mechSectionHtml = `${attStaffHtml}
-          <div style="margin-top:16px;padding-top:12px;border-top:2px solid var(--line,#e2e8f0)">
+
+        const mechTableHtml = `
+          <div style="margin-bottom:14px">
             <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:6px">
               <div>
-                <b style="font-size:13px;color:#1e3a8a">🔧 Labour Mechanics Salaries (${mechRows.length} mechanic${mechRows.length === 1 ? '' : 's'} · <span id="mri-mech-total">${money(mechSum)}</span>)</b>
-                <div class="muted" style="font-size:11.5px">Calculated as <b>Real Day Rate × Working Days (+ OT)</b> from Attendance. Edit Real Day Rate inline or enter a Manual Override (Rs).</div>
+                <b style="font-size:13px;color:#1e3a8a">2. 🔧 Labour Mechanics Salaries — Live from Attendance (${mechRows.length} mechanic${mechRows.length === 1 ? '' : 's'} · <span id="mri-mech-total">${money(mechSum)}</span>)</b>
+                <div class="muted" style="font-size:11.5px">Calculated as <b>Real Day Rate × Working Days (+ OT)</b>. Edit Real Day Rate inline or enter a Manual Override (Rs).</div>
               </div>
               <div style="display:flex;gap:6px">
                 <button type="button" class="sm" id="mri-mech-sync">⚡ Sync Month Labour</button>
               </div>
             </div>
-            <div style="overflow-x:auto;max-height:30vh;overflow-y:auto">
+            <div style="overflow-x:auto;max-height:30vh;overflow-y:auto;border:1px solid var(--line,#e2e8f0);border-radius:6px">
               <table style="border-collapse:collapse;font-size:12px;width:100%">
                 <thead>
-                  <tr>
-                    <th style="text-align:left;padding:4px 6px;border-bottom:2px solid var(--line,#ccc)">Mechanic</th>
-                    <th style="text-align:right;padding:4px 6px;border-bottom:2px solid var(--line,#ccc)">Working Days</th>
-                    <th style="text-align:right;padding:4px 6px;border-bottom:2px solid var(--line,#ccc)">Real Day Rate (Rs/day)</th>
-                    <th style="text-align:right;padding:4px 6px;border-bottom:2px solid var(--line,#ccc)">OT Hrs</th>
-                    <th style="text-align:right;padding:4px 6px;border-bottom:2px solid var(--line,#ccc)">Actual Work Done</th>
-                    <th style="text-align:right;padding:4px 6px;border-bottom:2px solid var(--line,#ccc)">Total Salary Wages (Rs)</th>
-                    <th style="text-align:right;padding:4px 6px;border-bottom:2px solid var(--line,#ccc)">Manual Override (Rs)</th>
-                    <th style="text-align:left;padding:4px 6px;border-bottom:2px solid var(--line,#ccc)">Note</th>
-                    <th style="text-align:right;padding:4px 6px;border-bottom:2px solid var(--line,#ccc)">Final Sheet 9 (Rs)</th>
+                  <tr style="background:var(--bg-subtle,#f8fafc)">
+                    <th style="text-align:center;padding:5px 6px;border-bottom:2px solid var(--line,#ccc);width:32px">#</th>
+                    <th style="text-align:left;padding:5px 6px;border-bottom:2px solid var(--line,#ccc)">Mechanic</th>
+                    <th style="text-align:right;padding:5px 6px;border-bottom:2px solid var(--line,#ccc)">Working Days</th>
+                    <th style="text-align:right;padding:5px 6px;border-bottom:2px solid var(--line,#ccc)">Real Day Rate (Rs/day)</th>
+                    <th style="text-align:right;padding:5px 6px;border-bottom:2px solid var(--line,#ccc)">OT Hrs</th>
+                    <th style="text-align:right;padding:5px 6px;border-bottom:2px solid var(--line,#ccc)">Actual Work Done</th>
+                    <th style="text-align:right;padding:5px 6px;border-bottom:2px solid var(--line,#ccc)">Total Salary Wages (Rs)</th>
+                    <th style="text-align:right;padding:5px 6px;border-bottom:2px solid var(--line,#ccc)">Manual Override (Rs)</th>
+                    <th style="text-align:left;padding:5px 6px;border-bottom:2px solid var(--line,#ccc)">Note</th>
+                    <th style="text-align:right;padding:5px 6px;border-bottom:2px solid var(--line,#ccc)">Final Sheet 9 (Rs)</th>
                   </tr>
                 </thead>
                 <tbody>
                   ${mechRows.length ? mechRows.map((m, mi) => {
                     const effAmt = m.override_amount !== '' && m.override_amount != null ? (Number(m.override_amount) || 0) : (Number(m.calc_amount) || 0);
-                    return `<tr data-mi="${mi}">
-                      <td style="padding:3px 6px;white-space:nowrap"><b>${esc(m.mechanic)}</b></td>
-                      <td style="padding:3px 6px;text-align:right;white-space:nowrap"><b>${m.days_present ? num(m.days_present) + ' d' : '—'}</b></td>
+                    return `<tr data-mi="${mi}" style="border-bottom:1px solid var(--line,#f1f5f9)">
+                      <td style="padding:4px 6px;text-align:center;color:#64748b">${mi + 1}</td>
+                      <td style="padding:4px 6px;white-space:nowrap"><b>${esc(m.mechanic)}</b></td>
+                      <td style="padding:4px 6px;text-align:right;white-space:nowrap"><b>${m.days_present ? num(m.days_present) + ' d' : '—'}</b></td>
                       <td style="padding:2px 4px;text-align:right;white-space:nowrap">
                         ${m.mechanic_id
-                          ? `<input type="number" step="any" min="0" class="mri-mech-dayrate" data-mi="${mi}" value="${m.daily_rate ? esc(m.daily_rate) : ''}" placeholder="Rs/day" style="width:92px;text-align:right;font-size:12px;font-weight:600">`
+                          ? `<input type="number" step="any" min="0" class="mri-mech-dayrate" data-mi="${mi}" value="${m.daily_rate ? esc(m.daily_rate) : ''}" placeholder="Rs/day" style="width:94px;text-align:right;font-size:12px;font-weight:600">`
                           : (m.daily_rate ? money(m.daily_rate) : '—')}
                       </td>
-                      <td style="padding:3px 6px;text-align:right;white-space:nowrap">${m.ot_hours ? num(m.ot_hours) + ' h' : '—'}</td>
-                      <td style="padding:3px 6px;text-align:right;white-space:nowrap;color:#1d4ed8;font-weight:600">${money(m.workdone_price || 0)}<div class="muted" style="font-size:10px">${num(m.hours)}h</div></td>
-                      <td class="mri-mech-calc" style="padding:3px 6px;text-align:right;color:#555;white-space:nowrap">${money(m.calc_amount)}</td>
+                      <td style="padding:4px 6px;text-align:right;white-space:nowrap">${m.ot_hours ? num(m.ot_hours) + ' h' : '—'}</td>
+                      <td style="padding:4px 6px;text-align:right;white-space:nowrap;color:#1d4ed8;font-weight:600">${money(m.workdone_price || 0)}<div class="muted" style="font-size:10px">${num(m.hours)}h</div></td>
+                      <td class="mri-mech-calc" style="padding:4px 6px;text-align:right;color:#555;white-space:nowrap">${money(m.calc_amount)}</td>
                       <td style="padding:2px 4px;text-align:right">
-                        <input type="number" step="any" class="mri-mech-ov" data-mi="${mi}" value="${m.override_amount !== '' && m.override_amount != null ? esc(m.override_amount) : ''}" placeholder="auto" style="width:100px;text-align:right;font-size:12px">
+                        <input type="number" step="any" class="mri-mech-ov" data-mi="${mi}" value="${m.override_amount !== '' && m.override_amount != null ? esc(m.override_amount) : ''}" placeholder="auto" style="width:96px;text-align:right;font-size:12px">
                       </td>
                       <td style="padding:2px 4px">
-                        <input type="text" class="mri-mech-note" data-mi="${mi}" value="${esc(m.note || '')}" placeholder="optional note" style="width:120px;font-size:12px">
+                        <input type="text" class="mri-mech-note" data-mi="${mi}" value="${esc(m.note || '')}" placeholder="optional note" style="width:115px;font-size:12px">
                       </td>
-                      <td class="mri-mech-final" style="padding:3px 6px;text-align:right;font-weight:700;color:#1e3a8a;white-space:nowrap">${money(effAmt)}</td>
+                      <td class="mri-mech-final" style="padding:4px 6px;text-align:right;font-weight:700;color:#1e3a8a;white-space:nowrap">${money(effAmt)}</td>
                     </tr>`;
-                  }).join('') : '<tr><td colspan="9" class="muted" style="padding:8px">No live mechanic attendance or hours logged for this month yet.</td></tr>'}
+                  }).join('') : '<tr><td colspan="10" class="muted" style="padding:10px;text-align:center">No live mechanic attendance or hours logged for this month yet.</td></tr>'}
                 </tbody>
+                ${mechRows.length ? `<tfoot><tr style="background:rgba(37,99,235,0.08);font-weight:700">
+                  <td colspan="2" style="padding:5px 6px;text-align:right">Labour Mechanics Subtotal (${mechRows.length})</td>
+                  <td style="padding:5px 6px;text-align:right">${num(mechDays)} d</td>
+                  <td></td>
+                  <td></td>
+                  <td style="padding:5px 6px;text-align:right;color:#1d4ed8">${money(mechWorkDoneSum)}</td>
+                  <td id="mri-mech-calc-foot" style="padding:5px 6px;text-align:right">${money(mechCalcSum)}</td>
+                  <td colspan="2"></td>
+                  <td id="mri-mech-foot" style="padding:5px 6px;text-align:right;color:#1e3a8a">${money(mechSum)}</td>
+                </tr></tfoot>` : ''}
               </table>
             </div>
           </div>`;
+
+        const manualTableHtml = `
+          <details ${rows.length ? 'open' : ''} style="margin-top:8px;border:1px solid var(--line,#e2e8f0);border-radius:6px;padding:8px 10px">
+            <summary style="cursor:pointer;font-size:12px;font-weight:600;color:#475569">Additional Manual Salary / Security Rows (${rows.length}${manualSalSum ? ' · ' + money(manualSalSum) : ''})</summary>
+            <div style="overflow-x:auto;max-height:22vh;overflow-y:auto;margin-top:8px">
+              <table style="border-collapse:collapse;font-size:12px;width:100%">
+                <thead><tr>${cols.map((cd) => `<th style="text-align:${cd[2] === 'money' || cd[2] === 'calc' ? 'right' : 'left'};padding:4px 6px;border-bottom:2px solid var(--line,#ccc);white-space:nowrap">${esc(cd[1])}</th>`).join('')}<th></th></tr></thead>
+                <tbody>${rows.length ? rows.map((r, i) => `<tr data-i="${i}">${cols.map((cd) => cellHtml(r, cd)).join('')}<td style="padding:2px 4px"><button class="sm mri-del" data-i="${i}" title="Remove row">✕</button></td></tr>`).join('') : `<tr><td colspan="${cols.length + 1}" class="muted" style="padding:8px">Optional: click “+ Add row” to add external security or ad-hoc salary allowances.</td></tr>`}</tbody>
+              </table>
+            </div>
+          </details>`;
+
+        grid.innerHTML = summaryBarHtml + attStaffHtml + mechTableHtml + manualTableHtml;
+      } else {
+        grid.innerHTML = `<div style="overflow-x:auto;max-height:54vh;overflow-y:auto"><table style="border-collapse:collapse;font-size:12px;width:100%">
+          <thead><tr>${cols.map((cd) => `<th style="text-align:${cd[2] === 'money' || cd[2] === 'calc' ? 'right' : 'left'};padding:4px 6px;border-bottom:2px solid var(--line,#ccc);white-space:nowrap">${esc(cd[1])}</th>`).join('')}<th></th></tr></thead>
+          <tbody>${rows.length ? rows.map((r, i) => `<tr data-i="${i}">${cols.map((cd) => cellHtml(r, cd)).join('')}<td style="padding:2px 4px">${seeded ? '' : `<button class="sm mri-del" data-i="${i}" title="Remove row">✕</button>`}</td></tr>`).join('') : `<tr><td colspan="${cols.length + 1}" class="muted" style="padding:8px">${seeded ? 'No service rows this month.' : 'No rows yet — click “+ Add row” or “Copy from Previous Month”.'}</td></tr>`}</tbody></table></div>`;
       }
-      grid.innerHTML = `<div style="overflow-x:auto;max-height:${active === 'salary' ? '28vh' : '54vh'};overflow-y:auto"><table style="border-collapse:collapse;font-size:12px;width:100%">
-        <thead><tr>${cols.map((cd) => `<th style="text-align:${cd[2] === 'money' || cd[2] === 'calc' ? 'right' : 'left'};padding:4px 6px;border-bottom:2px solid var(--line,#ccc);white-space:nowrap">${esc(cd[1])}</th>`).join('')}<th></th></tr></thead>
-        <tbody>${rows.length ? rows.map((r, i) => `<tr data-i="${i}">${cols.map((cd) => cellHtml(r, cd)).join('')}<td style="padding:2px 4px">${seeded ? '' : `<button class="sm mri-del" data-i="${i}" title="Remove row">✕</button>`}</td></tr>`).join('') : `<tr><td colspan="${cols.length + 1}" class="muted" style="padding:8px">${seeded ? 'No service rows this month.' : 'No staff rows yet — click “+ Add row” or “Copy from Previous Month”.'}</td></tr>`}</tbody></table></div>${mechSectionHtml}`;
       qsa('tr[data-i] input', grid).forEach((inp) => {
         inp.oninput = () => {
           const tr = inp.closest('tr');
@@ -22209,11 +22275,18 @@ async function openMonthlyInputs(year, month, onSaved, initialTab = 'fuel') {
       if (active === 'salary') {
         const refreshMechTotal = () => {
           const sum = mechRows.reduce((a, m) => a + (m.override_amount !== '' && m.override_amount != null ? (Number(m.override_amount) || 0) : (Number(m.calc_amount) || 0)), 0);
-          const totEl = qs('#mri-mech-total', grid);
-          if (totEl) totEl.textContent = money(sum);
+          const calcSum = mechRows.reduce((a, m) => a + (Number(m.calc_amount) || 0), 0);
           const sSum = attStaffRows.reduce((a, s) => a + (Number(s.amount1) || 0), 0);
-          const sTotEl = qs('#mri-att-staff-total', grid);
-          if (sTotEl) sTotEl.textContent = money(sSum);
+          const manSum = (state.salary || []).reduce((a, r) => a + (Number(r.amount1) || 0), 0);
+          const grand = sSum + manSum + sum;
+          if (qs('#mri-mech-total', grid)) qs('#mri-mech-total', grid).textContent = money(sum);
+          if (qs('#mri-mech-foot', grid)) qs('#mri-mech-foot', grid).textContent = money(sum);
+          if (qs('#mri-mech-calc-foot', grid)) qs('#mri-mech-calc-foot', grid).textContent = money(calcSum);
+          if (qs('#mri-kpi-mech', grid)) qs('#mri-kpi-mech', grid).textContent = money(sum);
+          if (qs('#mri-att-staff-total', grid)) qs('#mri-att-staff-total', grid).textContent = money(sSum);
+          if (qs('#mri-att-staff-foot', grid)) qs('#mri-att-staff-foot', grid).textContent = money(sSum);
+          if (qs('#mri-kpi-staff', grid)) qs('#mri-kpi-staff', grid).textContent = money(sSum);
+          if (qs('#mri-kpi-grand', grid)) qs('#mri-kpi-grand', grid).textContent = money(grand);
           updateNote();
         };
         qsa('.mri-staff-dayrate', grid).forEach((inp) => {
