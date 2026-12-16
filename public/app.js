@@ -4809,15 +4809,24 @@ routes.attendance = async (c) => {
 
   const renderGroupCard = (title, subtitle, groupKey, list, badgeColor, canAddWorker) => {
     const edit = d.can && d.can.edit;
+    const isLabour = groupKey !== 'staff';
     const presentCount = list.filter((r) => isAvailStatus(curRowState(r).status)).length;
     const grpDays = Math.round(list.reduce((s, r) => s + (Number(r.month_working_days) || 0), 0) * 100) / 100;
     const grpWages = Math.round(list.reduce((s, r) => s + (Number(r.month_total_wages) || 0), 0) * 100) / 100;
+    const grpWorkDone = Math.round(list.reduce((s, r) => s + (Number(r.month_workdone_price) || 0), 0) * 100) / 100;
+    const grpWorkHrs = Math.round(list.reduce((s, r) => s + (Number(r.month_workdone_hours) || 0), 0) * 100) / 100;
+    const grpVar = Math.round((grpWorkDone - grpWages) * 100) / 100;
+    const colSpan = isLabour ? 9 : 8;
     const rowsHtml = list.length ? list.map((r) => {
       const a = curRowState(r);
       const st = a.status || '';
       const isChecked = st === 'present' || st === 'half_day';
       const isOff = ATT_OFF.includes(st);
       const changed = draft.has(r.mechanic_id);
+      const wdPrice = Number(r.month_workdone_price) || 0;
+      const wdHrs = Number(r.month_workdone_hours) || 0;
+      const wVar = Math.round((wdPrice - (Number(r.month_total_wages) || 0)) * 100) / 100;
+      const varColor = wVar >= 0 ? '#15803d' : '#dc2626';
       const pillBtn = (val, label, activeCls) =>
         `<button type="button" class="sm att-pill ${st === val ? activeCls : ''}" data-mid="${r.mechanic_id}" data-st="${val}" ${edit ? '' : 'disabled'} style="padding:2px 7px;font-size:11px;${st === val ? 'font-weight:700;' : 'opacity:.72;'}">${label}</button>`;
       return `<tr data-att-row="${r.mechanic_id}" data-group="${groupKey}" style="${changed ? 'background:rgba(37,99,235,0.07)' : (isChecked ? 'background:rgba(22,163,74,0.05)' : '')}">
@@ -4831,7 +4840,7 @@ routes.attendance = async (c) => {
             ${r.active ? '' : '<span class="badge">inactive</span>'}
             ${canAddWorker ? `<button type="button" class="sm att-edit-w" data-mid="${r.mechanic_id}" title="Edit worker & rates" style="padding:1px 5px;font-size:11px;margin-left:auto">✏️</button>` : ''}
           </div>
-          <div class="muted" style="font-size:11px">${workerPayLabel(r)}</div>
+          <div class="muted" style="font-size:11px">${r.ot_rate ? `OT: ${money(r.ot_rate)}/h` : ''}${r.hourly_rate ? `${r.ot_rate ? ' · ' : ''}Job: ${money(r.hourly_rate)}/h` : ''}</div>
         </td>
         <td>
           <div style="display:flex;gap:4px;flex-wrap:wrap">
@@ -4842,28 +4851,50 @@ routes.attendance = async (c) => {
             ${pillBtn('holiday', 'Holiday', '')}
           </div>
         </td>
-        <td class="num" style="width:90px">
-          <input type="number" step="0.5" min="0" max="24" class="att-ot-t" data-mid="${r.mechanic_id}" value="${a.ot_hours ? a.ot_hours : ''}" placeholder="0" ${!edit || isOff || !st ? 'disabled' : ''} style="width:72px;text-align:right">
+        <td class="num" style="width:78px">
+          <input type="number" step="0.5" min="0" max="24" class="att-ot-t" data-mid="${r.mechanic_id}" value="${a.ot_hours ? a.ot_hours : ''}" placeholder="0" ${!edit || isOff || !st ? 'disabled' : ''} style="width:64px;text-align:right">
         </td>
         <td class="num" style="white-space:nowrap">
           <b>${num(r.month_working_days || 0)} d</b>
           ${r.month_ot_hours ? `<div class="muted" style="font-size:11px">+ ${num(r.month_ot_hours)}h OT</div>` : ''}
         </td>
+        <td class="num" style="white-space:nowrap;width:118px">
+          ${canAddWorker
+            ? `<input type="number" step="any" min="0" class="att-day-rate" data-mid="${r.mechanic_id}" value="${r.daily_rate != null ? r.daily_rate : ''}" placeholder="Rs/day" title="Fixed Real Day Rate (Salary Pay) — press Enter or leave field to save" style="width:96px;text-align:right;font-weight:600">`
+            : `<b>${r.daily_rate != null ? money(r.daily_rate) : '—'}</b>`}
+        </td>
         <td class="num" style="white-space:nowrap">
           <b>${money(r.month_total_wages || 0)}</b>
           ${r.month_ot_wages ? `<div class="muted" style="font-size:11px">OT: ${money(r.month_ot_wages)}</div>` : ''}
         </td>
-        <td><input type="text" class="att-note-t" data-mid="${r.mechanic_id}" value="${esc(a.note || '')}" ${edit ? '' : 'disabled'} placeholder="Note…" style="min-width:105px"></td>
+        ${isLabour ? `<td class="num" style="white-space:nowrap">
+          <b style="color:#1d4ed8">${money(wdPrice)}</b>
+          <div style="font-size:11px;color:${varColor}">${num(wdHrs)}h · ${wVar >= 0 ? '+' : ''}${money(wVar)}</div>
+        </td>` : ''}
+        <td><input type="text" class="att-note-t" data-mid="${r.mechanic_id}" value="${esc(a.note || '')}" ${edit ? '' : 'disabled'} placeholder="Note…" style="min-width:95px"></td>
       </tr>`;
-    }).join('') : `<tr><td colspan="7" class="muted" style="text-align:center;padding:16px">No ${groupKey === 'staff' ? 'Staff members' : 'Labour Mechanics'} configured yet. Click <b>+ Add ${groupKey === 'staff' ? 'Staff Member' : 'Mechanic'}</b> above or use <b>📤 Import Excel</b>.</td></tr>`;
+    }).join('') : `<tr><td colspan="${colSpan}" class="muted" style="text-align:center;padding:16px">No ${groupKey === 'staff' ? 'Staff members' : 'Labour Mechanics'} configured yet. Click <b>+ Add ${groupKey === 'staff' ? 'Staff Member' : 'Mechanic'}</b> above or use <b>📤 Import Excel</b>.</td></tr>`;
+
+    const footerHtml = list.length ? `<tfoot><tr style="background:var(--bg-subtle,#f8fafc);font-weight:700">
+      <td colspan="4" style="text-align:right">Month Totals (${list.length})</td>
+      <td class="num">${num(grpDays)} d</td>
+      <td class="num muted" style="font-size:11px">Fixed Rate</td>
+      <td class="num">${money(grpWages)}</td>
+      ${isLabour ? `<td class="num" style="white-space:nowrap">
+        <div style="color:#1d4ed8">${money(grpWorkDone)}</div>
+        <div style="font-size:11px;color:${grpVar >= 0 ? '#15803d' : '#dc2626'}">${num(grpWorkHrs)}h · ${grpVar >= 0 ? '+' : ''}${money(grpVar)}</div>
+      </td>` : ''}
+      <td></td>
+    </tr></tfoot>` : '';
 
     return `<div class="card section">
       <div class="toolbar" style="margin-top:0;flex-wrap:wrap;gap:8px">
         <div>
-          <h3 style="margin:0;display:inline-flex;align-items:center;gap:8px">
+          <h3 style="margin:0;display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap">
             ${title}
             <span class="badge ${badgeColor}">${presentCount} / ${list.length} Present Today</span>
-            <span class="badge">${num(grpDays)} days · ${money(grpWages)}</span>
+            <span class="badge">${num(grpDays)} days · Wages: ${money(grpWages)}</span>
+            ${isLabour ? `<span class="badge blue">Work Done: ${money(grpWorkDone)}</span>` : ''}
           </h3>
           <div class="muted" style="font-size:12px;margin-top:2px">${subtitle}</div>
         </div>
@@ -4878,14 +4909,17 @@ routes.attendance = async (c) => {
         <table class="data-table" style="width:100%;margin:0">
           <thead><tr>
             <th style="text-align:center;width:44px">Tick</th>
-            <th>Worker &amp; Rates</th>
+            <th>Worker</th>
             <th>Status</th>
             <th class="num">OT Hrs</th>
-            <th class="num">Month Days</th>
-            <th class="num">Month Wages</th>
+            <th class="num">Monthly Working Days</th>
+            <th class="num">Real Day Rate (Salary Pay)</th>
+            <th class="num">Monthly Total Wages</th>
+            ${isLabour ? '<th class="num">Actual Work Done Price</th>' : ''}
             <th>Note</th>
           </tr></thead>
           <tbody>${rowsHtml}</tbody>
+          ${footerHtml}
         </table>
       </div>
     </div>`;
@@ -4914,6 +4948,13 @@ routes.attendance = async (c) => {
     };
 
     const renderMonthTable = (title, groupKey, list, badgeColor) => {
+      const isLabour = groupKey !== 'staff';
+      const grpDays = Math.round(list.reduce((s, r) => s + (Number(r.month_working_days) || 0), 0) * 100) / 100;
+      const grpOt = Math.round(list.reduce((s, r) => s + (Number(r.month_ot_hours) || 0), 0) * 100) / 100;
+      const grpWages = Math.round(list.reduce((s, r) => s + (Number(r.month_total_wages) || 0), 0) * 100) / 100;
+      const grpWorkDone = Math.round(list.reduce((s, r) => s + (Number(r.month_workdone_price) || 0), 0) * 100) / 100;
+      const grpWorkHrs = Math.round(list.reduce((s, r) => s + (Number(r.month_workdone_hours) || 0), 0) * 100) / 100;
+      const grpVar = Math.round((grpWorkDone - grpWages) * 100) / 100;
       const dayHeaders = [];
       for (let day = 1; day <= daysInMonth; day++) {
         const dtStr = `${month}-${String(day).padStart(2, '0')}`;
@@ -4931,6 +4972,9 @@ routes.attendance = async (c) => {
           const dirty = patched ? 'outline:2px solid #2563eb;outline-offset:-2px;' : '';
           cells.push(`<td class="mg-cell" data-mid="${r.mechanic_id}" data-dt="${dtStr}" style="text-align:center;padding:3px 2px;font-size:11px;font-weight:700;background:${cell.bg};color:${cell.fg};${dirty}${canEditAtt ? 'cursor:pointer;' : ''}" title="${esc(r.name)} · ${dtStr}: ${st || 'unmarked'} (click to cycle)">${cell.txt}</td>`);
         }
+        const wdPrice = Number(r.month_workdone_price) || 0;
+        const wdHrs = Number(r.month_workdone_hours) || 0;
+        const wVar = Math.round((wdPrice - (Number(r.month_total_wages) || 0)) * 100) / 100;
         return `<tr>
           <td style="position:sticky;left:0;background:var(--card,#fff);z-index:1;white-space:nowrap;border-right:1px solid var(--border,#e5e7eb)">
             <div style="display:flex;align-items:center;gap:4px">
@@ -4941,17 +4985,40 @@ routes.attendance = async (c) => {
           </td>
           ${cells.join('')}
           <td class="num" style="white-space:nowrap;font-weight:700">${num(r.month_working_days || 0)}</td>
+          <td class="num" style="white-space:nowrap">
+            ${canManage
+              ? `<input type="number" step="any" min="0" class="att-day-rate" data-mid="${r.mechanic_id}" value="${r.daily_rate != null ? r.daily_rate : ''}" placeholder="Rs/day" title="Fixed Real Day Rate (Salary Pay)" style="width:76px;text-align:right;font-size:11px;padding:2px 4px">`
+              : (r.daily_rate != null ? money(r.daily_rate) : '—')}
+          </td>
           <td class="num" style="white-space:nowrap">${num(r.month_ot_hours || 0)}</td>
           <td class="num" style="white-space:nowrap;font-weight:700">${money(r.month_total_wages || 0)}</td>
+          ${isLabour ? `<td class="num" style="white-space:nowrap">
+            <b style="color:#1d4ed8">${money(wdPrice)}</b>
+            <div style="font-size:10px;color:${wVar >= 0 ? '#15803d' : '#dc2626'}">${num(wdHrs)}h (${wVar >= 0 ? '+' : ''}${money(wVar)})</div>
+          </td>` : ''}
         </tr>`;
-      }).join('') : `<tr><td colspan="${daysInMonth + 4}" class="muted" style="text-align:center;padding:16px">No ${groupKey === 'staff' ? 'Staff members' : 'Labour Mechanics'} yet. Click <b>+ Add ${groupKey === 'staff' ? 'Staff Member' : 'Mechanic'}</b> above.</td></tr>`;
+      }).join('') : `<tr><td colspan="${daysInMonth + (isLabour ? 6 : 5)}" class="muted" style="text-align:center;padding:16px">No ${groupKey === 'staff' ? 'Staff members' : 'Labour Mechanics'} yet. Click <b>+ Add ${groupKey === 'staff' ? 'Staff Member' : 'Mechanic'}</b> above.</td></tr>`;
+
+      const footerHtml = list.length ? `<tfoot><tr style="background:var(--bg-subtle,#f8fafc);font-weight:700">
+        <td colspan="${daysInMonth + 1}" style="text-align:right">Totals (${list.length})</td>
+        <td class="num">${num(grpDays)}</td>
+        <td class="num muted" style="font-size:10px">Fixed Rate</td>
+        <td class="num">${num(grpOt)}</td>
+        <td class="num">${money(grpWages)}</td>
+        ${isLabour ? `<td class="num" style="white-space:nowrap">
+          <div style="color:#1d4ed8">${money(grpWorkDone)}</div>
+          <div style="font-size:10px;color:${grpVar >= 0 ? '#15803d' : '#dc2626'}">${num(grpWorkHrs)}h (${grpVar >= 0 ? '+' : ''}${money(grpVar)})</div>
+        </td>` : ''}
+      </tr></tfoot>` : '';
 
       return `<div class="card section">
         <div class="toolbar" style="margin-top:0;flex-wrap:wrap;gap:8px">
-          <h3 style="margin:0;display:inline-flex;align-items:center;gap:8px">
+          <h3 style="margin:0;display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap">
             ${title} <span class="badge ${badgeColor}">${list.length}</span>
+            <span class="badge">${num(grpDays)}d · Wages: ${money(grpWages)}</span>
+            ${isLabour ? `<span class="badge blue">Work Done: ${money(grpWorkDone)}</span>` : ''}
           </h3>
-          <span class="muted" style="font-size:12px">Click any day cell to cycle: <b>1</b> (Present) → <b>½</b> (Half) → <b>0</b> (Absent) → <b>·</b> (Clear). Click a day number to open Daily Mark.</span>
+          <span class="muted" style="font-size:12px">Click any day cell to cycle: <b>1</b> (Present) → <b>½</b> (Half) → <b>0</b> (Absent) → <b>·</b> (Clear).</span>
           <div class="spacer"></div>
           ${canManage ? `<button class="sm" data-add-grp="${groupKey}" style="${groupKey === 'staff' ? 'background:#eff6ff;color:#1d4ed8;border-color:#93c5fd;font-weight:600' : ''}">+ Add ${groupKey === 'staff' ? 'Staff Member' : 'Mechanic'}</button>` : ''}
         </div>
@@ -4961,10 +5028,13 @@ routes.attendance = async (c) => {
               <th style="position:sticky;left:0;background:var(--card,#fff);z-index:2;min-width:155px">Worker</th>
               ${dayHeaders.join('')}
               <th class="num">Days</th>
+              <th class="num">Real Day Rate</th>
               <th class="num">OT</th>
-              <th class="num">Wages</th>
+              <th class="num">Total Wages</th>
+              ${isLabour ? '<th class="num">Actual Work Done</th>' : ''}
             </tr></thead>
             <tbody>${rowsHtml}</tbody>
+            ${footerHtml}
           </table>
         </div>
       </div>`;
@@ -4991,12 +5061,12 @@ routes.attendance = async (c) => {
           <span class="l">Staff Working Days (${esc(ms.month)}) · ${money(ms.staff_wages)}</span>
         </div>
         <div class="card stat">
-          <span class="n">${num(ms.labour_days)} days</span>
-          <span class="l">Labour Working Days (${esc(ms.month)}) · ${money(ms.labour_wages)}</span>
+          <span class="n">${money(ms.labour_wages)}</span>
+          <span class="l">Labour Monthly Wages (${num(ms.labour_days)}d · ${num(ms.labour_ot_hours)}h OT)</span>
         </div>
-        <div class="card stat" style="border-left:3px solid #d97706">
-          <span class="n">${num(ms.total_ot_hours)} hrs</span>
-          <span class="l">Total Month OT · ${money(ms.total_ot_wages)}</span>
+        <div class="card stat" style="border-left:3px solid #2563eb">
+          <span class="n" style="color:#1d4ed8">${money(ms.labour_workdone_price || 0)}</span>
+          <span class="l">Labour Actual Work Done (${num(ms.labour_workdone_hours || 0)}h · ${(ms.labour_workdone_price || 0) - (ms.labour_wages || 0) >= 0 ? '+' : ''}${money((ms.labour_workdone_price || 0) - (ms.labour_wages || 0))})</span>
         </div>
         <div class="card stat" style="border-left:3px solid #16a34a">
           <span class="n">${moneyC(ms.total_wages)}</span>
@@ -5030,6 +5100,19 @@ routes.attendance = async (c) => {
       btn.onclick = () => {
         const w = byId.get(Number(btn.dataset.mid));
         if (w) editWorkerModal(w, loadMonth);
+      };
+    });
+    qsa('.att-day-rate', c).forEach((inp) => {
+      inp.onchange = async () => {
+        const mid = Number(inp.dataset.mid);
+        const val = inp.value === '' ? null : Number(inp.value);
+        if (val != null && (!Number.isFinite(val) || val < 0)) { toast('Invalid daily rate', 'err'); return; }
+        inp.disabled = true;
+        try {
+          await api('/mechanics/' + mid, { method: 'PATCH', body: { daily_rate: val, salary_basis: val != null ? 'daily' : 'hourly' } });
+          toast('✓ Fixed Real Day Rate saved');
+          await loadMonth();
+        } catch (err) { toast(err.message, 'err'); inp.disabled = false; }
       };
     });
     qsa('.mg-day-hdr', c).forEach((th) => {
@@ -5134,12 +5217,12 @@ routes.attendance = async (c) => {
           <span class="l">Staff Working Days (${esc(ms.month)}) · ${money(ms.staff_wages)}</span>
         </div>
         <div class="card stat">
-          <span class="n">${num(ms.labour_days)} days</span>
-          <span class="l">Labour Working Days (${esc(ms.month)}) · ${money(ms.labour_wages)}</span>
+          <span class="n">${money(ms.labour_wages)}</span>
+          <span class="l">Labour Monthly Wages (${num(ms.labour_days)}d · ${num(ms.labour_ot_hours)}h OT)</span>
         </div>
-        <div class="card stat" style="border-left:3px solid #d97706">
-          <span class="n">${num(ms.total_ot_hours)} hrs</span>
-          <span class="l">Total Month OT · ${money(ms.total_ot_wages)}</span>
+        <div class="card stat" style="border-left:3px solid #2563eb">
+          <span class="n" style="color:#1d4ed8">${money(ms.labour_workdone_price || 0)}</span>
+          <span class="l">Labour Actual Work Done (${num(ms.labour_workdone_hours || 0)}h · ${(ms.labour_workdone_price || 0) - (ms.labour_wages || 0) >= 0 ? '+' : ''}${money((ms.labour_workdone_price || 0) - (ms.labour_wages || 0))})</span>
         </div>
         <div class="card stat" style="border-left:3px solid #16a34a">
           <span class="n">${moneyC(ms.total_wages)}</span>
@@ -5157,7 +5240,7 @@ routes.attendance = async (c) => {
       )}
       ${renderGroupCard(
         '🔧 Labour Mechanics',
-        'Ticked Present / Half-Day Labour Mechanics automatically appear as available workers in Daily Work.',
+        'Type each mechanic\'s fixed Real Day Rate (Salary Pay) once — see Monthly Working Days, Monthly Total Wages, and Actual Work Done Price side-by-side.',
         'labour',
         labourRows,
         'green',
@@ -5196,6 +5279,19 @@ routes.attendance = async (c) => {
       btn.onclick = () => {
         const w = byId.get(Number(btn.dataset.mid));
         if (w) editWorkerModal(w, loadDay);
+      };
+    });
+    qsa('.att-day-rate', c).forEach((inp) => {
+      inp.onchange = async () => {
+        const mid = Number(inp.dataset.mid);
+        const val = inp.value === '' ? null : Number(inp.value);
+        if (val != null && (!Number.isFinite(val) || val < 0)) { toast('Invalid daily rate', 'err'); return; }
+        inp.disabled = true;
+        try {
+          await api('/mechanics/' + mid, { method: 'PATCH', body: { daily_rate: val, salary_basis: val != null ? 'daily' : 'hourly' } });
+          toast('✓ Fixed Real Day Rate saved');
+          await loadDay();
+        } catch (err) { toast(err.message, 'err'); inp.disabled = false; }
       };
     });
 
@@ -21806,6 +21902,9 @@ async function openMonthlyInputs(year, month, onSaved, initialTab = 'fuel') {
   let mechRows = (data.mechanics || []).map((m) => ({
     mechanic: m.mechanic || '',
     hours: Number(m.hours || 0),
+    days_present: Number(m.days_present || 0),
+    daily_rate: Number(m.daily_rate || 0),
+    workdone_price: Number(m.workdone_price || 0),
     rate: Number(m.rate || 0),
     calc_amount: Number(m.calc_amount != null ? m.calc_amount : m.amount || 0),
     override_amount: m.override_amount != null ? m.override_amount : '',
@@ -21987,9 +22086,12 @@ async function openMonthlyInputs(year, month, onSaved, initialTab = 'fuel') {
                 <thead>
                   <tr>
                     <th style="text-align:left;padding:4px 6px;border-bottom:2px solid var(--line,#ccc)">Mechanic</th>
-                    <th style="text-align:right;padding:4px 6px;border-bottom:2px solid var(--line,#ccc)">Hours</th>
+                    <th style="text-align:right;padding:4px 6px;border-bottom:2px solid var(--line,#ccc)">Work Days</th>
+                    <th style="text-align:right;padding:4px 6px;border-bottom:2px solid var(--line,#ccc)">Real Day Rate</th>
+                    <th style="text-align:right;padding:4px 6px;border-bottom:2px solid var(--line,#ccc)">Booked Hrs</th>
+                    <th style="text-align:right;padding:4px 6px;border-bottom:2px solid var(--line,#ccc)">Actual Work Done</th>
                     <th style="text-align:right;padding:4px 6px;border-bottom:2px solid var(--line,#ccc)">Hourly Rate (Rs/hr)</th>
-                    <th style="text-align:right;padding:4px 6px;border-bottom:2px solid var(--line,#ccc)">Calculated (Rs)</th>
+                    <th style="text-align:right;padding:4px 6px;border-bottom:2px solid var(--line,#ccc)">Monthly Wages (Rs)</th>
                     <th style="text-align:right;padding:4px 6px;border-bottom:2px solid var(--line,#ccc)">Manual Override (Rs)</th>
                     <th style="text-align:left;padding:4px 6px;border-bottom:2px solid var(--line,#ccc)">Note</th>
                     <th style="text-align:right;padding:4px 6px;border-bottom:2px solid var(--line,#ccc)">Final Sheet 9 (Rs)</th>
@@ -22000,7 +22102,10 @@ async function openMonthlyInputs(year, month, onSaved, initialTab = 'fuel') {
                     const effAmt = m.override_amount !== '' && m.override_amount != null ? (Number(m.override_amount) || 0) : (Number(m.calc_amount) || 0);
                     return `<tr data-mi="${mi}">
                       <td style="padding:3px 6px;white-space:nowrap"><b>${esc(m.mechanic)}</b></td>
+                      <td style="padding:3px 6px;text-align:right;white-space:nowrap">${m.days_present ? num(m.days_present) + ' d' : '—'}</td>
+                      <td style="padding:3px 6px;text-align:right;white-space:nowrap">${m.daily_rate ? money(m.daily_rate) : '—'}</td>
                       <td style="padding:3px 6px;text-align:right;white-space:nowrap">${num(m.hours)}</td>
+                      <td style="padding:3px 6px;text-align:right;white-space:nowrap;color:#1d4ed8;font-weight:600">${money(m.workdone_price || 0)}</td>
                       <td style="padding:2px 4px;text-align:right;white-space:nowrap">
                         <input type="number" step="any" class="mri-mech-rate" data-mi="${mi}" value="${esc(m.rate)}" style="width:82px;text-align:right;font-size:12px">
                         <button type="button" class="sm mri-mech-rate-save" data-mi="${mi}" title="Save new hourly rate for ${esc(m.mechanic)}" style="padding:2px 6px;font-size:11px">Save</button>
@@ -22014,7 +22119,7 @@ async function openMonthlyInputs(year, month, onSaved, initialTab = 'fuel') {
                       </td>
                       <td class="mri-mech-final" style="padding:3px 6px;text-align:right;font-weight:700;color:#1e3a8a;white-space:nowrap">${money(effAmt)}</td>
                     </tr>`;
-                  }).join('') : '<tr><td colspan="7" class="muted" style="padding:8px">No live mechanic hours logged for this month yet.</td></tr>'}
+                  }).join('') : '<tr><td colspan="10" class="muted" style="padding:8px">No live mechanic hours logged for this month yet.</td></tr>'}
                 </tbody>
               </table>
             </div>

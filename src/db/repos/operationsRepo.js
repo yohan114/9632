@@ -50,7 +50,7 @@ async function attendanceDay(user, date, optsArg = {}) {
     ? String(optsArg.workerType).toLowerCase()
     : null;
   const ym = String(date || todayIso()).slice(0, 7);
-  const [cfg, allMechs, attRows, monthAttRows, workLines, aliasRows, signoff] = await Promise.all([
+  const [cfg, allMechs, attRows, monthAttRows, monthJlRows, workLines, aliasRows, signoff] = await Promise.all([
     attendanceSettings(),
     db.all(`
       SELECT id, name, COALESCE(active, TRUE) AS active, CAST(left_date AS TEXT) AS left_date,
@@ -65,6 +65,15 @@ async function attendanceDay(user, date, optsArg = {}) {
       `SELECT mechanic_id, status, time_in, time_out, break_minutes, COALESCE(ot_hours, 0)::double precision AS ot_hours
          FROM ${s}.mechanic_attendance
         WHERE TO_CHAR(work_date, 'YYYY-MM') = ?`,
+      [ym]
+    ),
+    db.all(
+      `SELECT mechanic,
+              COALESCE(SUM(hours), 0)::double precision AS hours,
+              COALESCE(SUM(amount), 0)::double precision AS amount
+         FROM ${s}.job_labour
+        WHERE TO_CHAR(work_date, 'YYYY-MM') = ?
+        GROUP BY mechanic`,
       [ym]
     ),
     db.all(
@@ -211,6 +220,18 @@ async function attendanceDay(user, date, optsArg = {}) {
     };
   };
 
+  const workdoneByMech = new Map();
+  for (const jl of (monthJlRows || [])) {
+    const nm = mechanics.normalizeMechanic(jl.mechanic);
+    if (!nm) continue;
+    const mid = mechByNorm.get(nm) || aliasByNorm.get(nm) || null;
+    if (!mid) continue;
+    const cur = workdoneByMech.get(mid) || { hours: 0, price: 0 };
+    cur.hours += Number(jl.hours) || 0;
+    cur.price += Number(jl.amount) || 0;
+    workdoneByMech.set(mid, cur);
+  }
+
   const beforeStart = !cfg.start_date || date < cfg.start_date;
   const opts = { tolerance: cfg.tolerance_minutes, beforeStart };
   const rows = mechs.map((m) => {
@@ -220,6 +241,9 @@ async function attendanceDay(user, date, optsArg = {}) {
     const t = tallyOne(a, b.hours, opts);
     const agg = monthAggByMech.get(mid) || { working_days: 0, present_days: 0, half_days: 0, absent_days: 0, ot_hours: 0, attended_hours: 0 };
     const mw = calcWorkerMonthWages(m, agg);
+    const wd = workdoneByMech.get(mid) || { hours: 0, price: 0 };
+    const wdHours = r2(wd.hours);
+    const wdPrice = r2(wd.price);
     return {
       mechanic_id: mid,
       name: m.name,
@@ -246,6 +270,9 @@ async function attendanceDay(user, date, optsArg = {}) {
       lines: b.lines,
       ...t,
       ...mw,
+      month_workdone_hours: wdHours,
+      month_workdone_price: wdPrice,
+      month_variance: r2(wdPrice - mw.month_total_wages),
       attended_hours: t.worked_hours == null ? 0 : t.worked_hours,
       status: a ? a.status : 'unmarked',
       note: a ? a.note : null,
@@ -260,6 +287,8 @@ async function attendanceDay(user, date, optsArg = {}) {
     labour_days: 0,
     labour_ot_hours: 0,
     labour_wages: 0,
+    labour_workdone_hours: 0,
+    labour_workdone_price: 0,
     total_ot_hours: 0,
     total_ot_wages: 0,
     total_wages: 0,
@@ -273,6 +302,8 @@ async function attendanceDay(user, date, optsArg = {}) {
       monthSummary.labour_days += r.month_working_days;
       monthSummary.labour_ot_hours += r.month_ot_hours;
       monthSummary.labour_wages += r.month_total_wages;
+      monthSummary.labour_workdone_hours += r.month_workdone_hours;
+      monthSummary.labour_workdone_price += r.month_workdone_price;
     }
     monthSummary.total_ot_hours += r.month_ot_hours;
     monthSummary.total_ot_wages += r.month_ot_wages;
@@ -392,7 +423,8 @@ async function attendanceMonthGrid(user, ym) {
   const monthStart = `${safeYm}-01`;
   const monthEnd = `${safeYm}-${String(daysInMonth).padStart(2, '0')}`;
 
-  const [mechs, attRows] = await Promise.all([
+  const mechanics = require('../../lib/mechanics');
+  const [mechs, attRows, monthJlRows, aliasRows] = await Promise.all([
     db.all(`
       SELECT m.id, m.name, m.active,
              COALESCE(m.worker_type, 'labour') AS worker_type,
@@ -416,7 +448,37 @@ async function attendanceMonthGrid(user, ym) {
        WHERE work_date >= ? AND work_date <= ?
        ORDER BY work_date, mechanic_id
     `, [monthStart, monthEnd]),
+    db.all(`
+      SELECT mechanic,
+             COALESCE(SUM(hours), 0)::double precision AS hours,
+             COALESCE(SUM(amount), 0)::double precision AS amount
+        FROM ${s}.job_labour
+       WHERE TO_CHAR(work_date, 'YYYY-MM') = ?
+       GROUP BY mechanic
+    `, [safeYm]),
+    db.all(`SELECT raw_norm, mechanic_id FROM ${s}.mechanic_aliases WHERE mechanic_id IS NOT NULL`),
   ]);
+
+  const mechByNorm = new Map();
+  for (const m of (mechs || [])) {
+    const nm = mechanics.normalizeMechanic(m.name);
+    if (nm && !mechByNorm.has(nm)) mechByNorm.set(nm, Number(m.id));
+  }
+  const aliasByNorm = new Map();
+  for (const al of (aliasRows || [])) {
+    if (al.raw_norm && al.mechanic_id != null) aliasByNorm.set(String(al.raw_norm), Number(al.mechanic_id));
+  }
+  const workdoneByMech = new Map();
+  for (const jl of (monthJlRows || [])) {
+    const nm = mechanics.normalizeMechanic(jl.mechanic);
+    if (!nm) continue;
+    const mid = mechByNorm.get(nm) || aliasByNorm.get(nm) || null;
+    if (!mid) continue;
+    const cur = workdoneByMech.get(mid) || { hours: 0, price: 0 };
+    cur.hours += Number(jl.hours) || 0;
+    cur.price += Number(jl.amount) || 0;
+    workdoneByMech.set(mid, cur);
+  }
 
   const daysByMech = new Map();
   const aggByMech = new Map();
@@ -476,6 +538,10 @@ async function attendanceMonthGrid(user, ym) {
       else if (hourlyRate > 0) normalWages = r2(agg.attended_hours * hourlyRate);
     }
     const otWages = r2(otHrs * otRate);
+    const totalWages = r2(normalWages + otWages);
+    const wd = workdoneByMech.get(mid) || { hours: 0, price: 0 };
+    const wdHours = r2(wd.hours);
+    const wdPrice = r2(wd.price);
     return {
       mechanic_id: mid,
       name: m.name,
@@ -495,7 +561,10 @@ async function attendanceMonthGrid(user, ym) {
       month_ot_hours: otHrs,
       month_normal_wages: normalWages,
       month_ot_wages: otWages,
-      month_total_wages: r2(normalWages + otWages),
+      month_total_wages: totalWages,
+      month_workdone_hours: wdHours,
+      month_workdone_price: wdPrice,
+      month_variance: r2(wdPrice - totalWages),
     };
   });
 
@@ -503,6 +572,7 @@ async function attendanceMonthGrid(user, ym) {
     month: safeYm,
     staff_days: 0, staff_ot_hours: 0, staff_wages: 0,
     labour_days: 0, labour_ot_hours: 0, labour_wages: 0,
+    labour_workdone_hours: 0, labour_workdone_price: 0,
     total_ot_hours: 0, total_ot_wages: 0, total_wages: 0,
   };
   for (const r of rows) {
@@ -514,6 +584,8 @@ async function attendanceMonthGrid(user, ym) {
       monthSummary.labour_days += r.month_working_days;
       monthSummary.labour_ot_hours += r.month_ot_hours;
       monthSummary.labour_wages += r.month_total_wages;
+      monthSummary.labour_workdone_hours += r.month_workdone_hours;
+      monthSummary.labour_workdone_price += r.month_workdone_price;
     }
     monthSummary.total_ot_hours += r.month_ot_hours;
     monthSummary.total_ot_wages += r.month_ot_wages;

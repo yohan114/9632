@@ -243,6 +243,19 @@ router.get('/month-grid', asyncHandler(async (req, res) => {
     SELECT mechanic_id, work_date, status, COALESCE(ot_hours, 0) AS ot_hours, note
       FROM mechanic_attendance WHERE work_date >= ? AND work_date <= ?
   `, monthStart, monthEnd);
+  const jlRows = all(`
+    SELECT mechanic, COALESCE(SUM(hours), 0) AS hours, COALESCE(SUM(amount), 0) AS amount
+      FROM job_labour WHERE substr(work_date, 1, 7) = ? GROUP BY mechanic
+  `, ym);
+  const wdByNorm = new Map();
+  for (const jl of jlRows) {
+    const nm = mechanics.normalizeMechanic(jl.mechanic);
+    if (!nm) continue;
+    const cur = wdByNorm.get(nm) || { hours: 0, price: 0 };
+    cur.hours += Number(jl.hours) || 0;
+    cur.price += Number(jl.amount) || 0;
+    wdByNorm.set(nm, cur);
+  }
   const daysByMech = new Map();
   const aggByMech = new Map();
   for (const a of attRows) {
@@ -276,6 +289,10 @@ router.get('/month-grid', asyncHandler(async (req, res) => {
       else if (ms > 0) normalWages = r2(Math.max(0, ms - agg.absent_days * (ms / 30)));
     }
     const otWages = r2(otHrs * or);
+    const totalWages = r2(normalWages + otWages);
+    const wd = wdByNorm.get(mechanics.normalizeMechanic(m.name)) || { hours: 0, price: 0 };
+    const wdHours = r2(wd.hours);
+    const wdPrice = r2(wd.price);
     return {
       mechanic_id: mid, name: m.name, active: Boolean(m.active),
       worker_type: String(m.worker_type || 'labour').toLowerCase(),
@@ -287,13 +304,15 @@ router.get('/month-grid', asyncHandler(async (req, res) => {
       month_working_days: days, month_present_days: r2(agg.present_days),
       month_half_days: agg.half_days, month_absent_days: agg.absent_days,
       month_ot_hours: otHrs, month_normal_wages: normalWages,
-      month_ot_wages: otWages, month_total_wages: r2(normalWages + otWages),
+      month_ot_wages: otWages, month_total_wages: totalWages,
+      month_workdone_hours: wdHours, month_workdone_price: wdPrice,
+      month_variance: r2(wdPrice - totalWages),
     };
   });
-  const monthSummary = { month: ym, staff_days: 0, staff_ot_hours: 0, staff_wages: 0, labour_days: 0, labour_ot_hours: 0, labour_wages: 0, total_ot_hours: 0, total_ot_wages: 0, total_wages: 0 };
+  const monthSummary = { month: ym, staff_days: 0, staff_ot_hours: 0, staff_wages: 0, labour_days: 0, labour_ot_hours: 0, labour_wages: 0, labour_workdone_hours: 0, labour_workdone_price: 0, total_ot_hours: 0, total_ot_wages: 0, total_wages: 0 };
   for (const r of rows) {
     if (r.worker_type === 'staff') { monthSummary.staff_days += r.month_working_days; monthSummary.staff_ot_hours += r.month_ot_hours; monthSummary.staff_wages += r.month_total_wages; }
-    else { monthSummary.labour_days += r.month_working_days; monthSummary.labour_ot_hours += r.month_ot_hours; monthSummary.labour_wages += r.month_total_wages; }
+    else { monthSummary.labour_days += r.month_working_days; monthSummary.labour_ot_hours += r.month_ot_hours; monthSummary.labour_wages += r.month_total_wages; monthSummary.labour_workdone_hours += r.month_workdone_hours; monthSummary.labour_workdone_price += r.month_workdone_price; }
     monthSummary.total_ot_hours += r.month_ot_hours; monthSummary.total_ot_wages += r.month_ot_wages; monthSummary.total_wages += r.month_total_wages;
   }
   for (const k of Object.keys(monthSummary)) if (k !== 'month') monthSummary[k] = r2(monthSummary[k]);

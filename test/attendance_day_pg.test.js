@@ -301,6 +301,11 @@ test('attendanceMonthGrid builds Staff & Labour 1..31 matrix with working days, 
           { mechanic_id: 11, work_date: '2026-12-02', status: 'absent', ot_hours: 0 },
         ];
       }
+      if (/FROM cw\.job_labour/i.test(sql)) {
+        return [
+          { mechanic: 'Anura', hours: 10, amount: 4250 },
+        ];
+      }
       return [];
     },
     async get() { return null; },
@@ -335,10 +340,15 @@ test('attendanceMonthGrid builds Staff & Labour 1..31 matrix with working days, 
   assert.equal(labour.days['2'].status, 'absent');
   assert.equal(labour.month_working_days, 1);
   assert.equal(labour.month_total_wages, 3500);
+  assert.equal(labour.month_workdone_hours, 10);
+  assert.equal(labour.month_workdone_price, 4250);
+  assert.equal(labour.month_variance, 750);
 
   assert.equal(grid.month_summary.staff_days, 1.5);
   assert.equal(grid.month_summary.staff_wages, 7200);
   assert.equal(grid.month_summary.labour_days, 1);
   assert.equal(grid.month_summary.labour_wages, 3500);
+  assert.equal(grid.month_summary.labour_workdone_hours, 10);
+  assert.equal(grid.month_summary.labour_workdone_price, 4250);
   assert.equal(grid.month_summary.total_wages, 10700);
 });

@@ -1234,13 +1234,15 @@ async function buildMonthlyCostDataPg(req, year, month, { computeOverheadVehicle
       mechanic: m.mechanic,
       hours: r2(m.hours),
       rate: m.hours ? r2(calcAmt / m.hours) : (attInfo ? (attInfo.daily_rate || attInfo.hourly_rate || 0) : 0),
+      daily_rate: attInfo ? attInfo.daily_rate : 0,
       days_present: attInfo ? attInfo.paid_days : 0,
       attended_hours: attInfo ? attInfo.attended_hours : 0,
       ot_hours: attInfo ? attInfo.ot_hours : 0,
+      workdone_price: r2(m.amount),
       calc_amount: calcAmt,
       override_amount: ovAmt,
       amount: ovAmt != null ? ovAmt : calcAmt,
-      note: (ov && ov.note) || (attInfo && attInfo.daily_rate > 0 ? `Attendance (${attInfo.paid_days}d${attInfo.ot_hours ? ` + ${attInfo.ot_hours}h OT` : ''})` : ''),
+      note: (ov && ov.note) || (attInfo && attInfo.daily_rate > 0 ? `Attendance (${attInfo.paid_days}d × Rs ${attInfo.daily_rate}${attInfo.ot_hours ? ` + ${attInfo.ot_hours}h OT` : ''})` : ''),
     };
   });
   for (const [key, w] of attLabourByKey.entries()) {
@@ -1254,8 +1256,11 @@ async function buildMonthlyCostDataPg(req, year, month, { computeOverheadVehicle
         mechanic: w.name,
         hours: w.attended_hours,
         rate: w.attended_hours > 0 ? r2(effAmt / w.attended_hours) : (w.hourly_rate || w.daily_rate || 0),
+        daily_rate: w.daily_rate || 0,
         days_present: w.paid_days,
         attended_hours: w.attended_hours,
+        ot_hours: w.ot_hours || 0,
+        workdone_price: 0,
         calc_amount: attAmt,
         override_amount: ovAmt,
         amount: effAmt,
