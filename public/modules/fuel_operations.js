@@ -73,6 +73,7 @@
     { key: 'fuel-add', icon: '🚛', num: '2', shortLabel: '2. Fuel Add — Receive to Tank', title: '🚛 2. Fuel Add Section — Receive Fuel into Tank' },
     { key: 'issue-history', icon: '📋', num: '3', shortLabel: '3. Fuel Issue History', title: '📋 3. Fuel Issue History' },
     { key: 'add-history', icon: '📜', num: '4', shortLabel: '4. Fuel Add History — Tank Deliveries', title: '📜 4. Fuel Add History — Tank Deliveries' },
+    { key: 'tank-transfers', icon: '🔄', num: '5', shortLabel: '5. Tank Transfers', title: '🔄 5. Bulk Tank-to-Tank Fuel Transfers' },
   ];
   const VALID_CONSOLE_SECTIONS = new Set(SITE_CONSOLE_SECTIONS.map((s) => s.key));
 
@@ -1576,6 +1577,15 @@
           `;
         }
 
+        if (activeConsoleSection === 'tank-transfers') {
+          return `
+            <!-- SECTION 5: Bulk Tank-to-Tank Fuel Transfers -->
+            <div class="card" style="padding:16px">
+              <div id="sc_tank_transfers_box"><div class="muted" style="padding:16px">Loading tank transfers…</div></div>
+            </div>
+          `;
+        }
+
         if (activeConsoleSection === 'add-history') {
           return `
             <!-- SECTION 4: Fuel Add History (Tank Deliveries) -->
@@ -1709,6 +1719,17 @@
         const panel = qs('#sc_section_panel', box);
         if (!panel) return;
         const { data, activeTank, defaultRateRs, allOpenTransfers } = st;
+
+        if (activeConsoleSection === 'tank-transfers') {
+          const ttBox = qs('#sc_tank_transfers_box', panel);
+          if (ttBox && typeof window.renderTankTransfersPanel === 'function') {
+            window.renderTankTransfersPanel(ttBox, {
+              tankId: activeTank ? activeTank.id : null,
+              onChanged: () => loadConsole(),
+            });
+          }
+          return;
+        }
 
         qsa('.sc-jump-section', panel).forEach((btn) => {
           btn.onclick = () => switchConsoleSection(btn.getAttribute('data-section'));
@@ -1892,6 +1913,7 @@
               'fuel-add': 0,
               'issue-history': issueCount,
               'add-history': deliveryCount,
+              'tank-transfers': (allOpenTransfers || []).length,
             });
           }
 
@@ -1918,6 +1940,7 @@
             if (key === 'issue-queue') return queueCount;
             if (key === 'issue-history') return issueCount;
             if (key === 'add-history') return deliveryCount;
+            if (key === 'tank-transfers') return (allOpenTransfers || []).length;
             return null;
           };
 

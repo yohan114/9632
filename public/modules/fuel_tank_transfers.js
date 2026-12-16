@@ -155,7 +155,11 @@
             </div>
           </div>
 
-          <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+          <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px">
+            <div>
+              <label style="font-size:12px;font-weight:600">Transfer Date *</label>
+              <input type="date" id="ftt_date" required class="input" value="${esc(defaults.requestedDate || localTodayStr())}" style="width:100%;font-weight:600">
+            </div>
             <div>
               <label style="font-size:12px;font-weight:600">Requested Litres *</label>
               <input type="number" step="1" min="1" id="ftt_litres" required class="input" value="${esc(defaults.requestedLitres || '')}" placeholder="e.g. 3000" style="width:100%;font-weight:700">
@@ -190,6 +194,12 @@
             <input type="text" id="ftt_reason" class="input" placeholder="e.g. Galagedara excavator &amp; dump truck weekly stock" style="width:100%">
           </div>
 
+          <div style="padding:10px 12px;border:1px dashed #2563eb;border-radius:8px;background:rgba(37,99,235,0.04)">
+            <label style="font-size:12px;font-weight:700;color:#1d4ed8;display:block;margin-bottom:4px">📎 Request Document (PDF or Image) *</label>
+            <input type="file" id="ftt_doc" accept="application/pdf,image/*" required style="width:100%;font-size:12px">
+            <div id="ftt_doc_info" class="muted" style="font-size:11px;margin-top:4px">Required: upload the signed transfer request PDF or photo (.pdf, .jpg, .png, .webp · max 10 MB).</div>
+          </div>
+
           <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:6px">
             <button type="button" class="btn" id="ftt_cancel_btn">Cancel</button>
             <button type="submit" class="btn primary" id="ftt_submit_btn">📨 Submit Tank Transfer Request</button>
@@ -200,31 +210,51 @@
     document.body.appendChild(modal);
     modal.querySelector('#ftt_cancel_btn').onclick = () => modal.remove();
     modal.onclick = (e) => { if (e.target === modal) modal.remove(); };
+    modal.querySelector('#ftt_doc').onchange = (ev) => {
+      const f = ev.target.files && ev.target.files[0];
+      const info = modal.querySelector('#ftt_doc_info');
+      if (info) {
+        info.textContent = f ? `Selected: ${f.name} (${(f.size / 1024).toFixed(1)} KB)` : 'Required: upload the signed transfer request PDF or photo.';
+      }
+    };
 
     modal.querySelector('#form_ftt_create').onsubmit = async (e) => {
       e.preventDefault();
       const srcId = modal.querySelector('#ftt_src_tank').value;
       const dstId = modal.querySelector('#ftt_dst_tank').value || initDstId;
+      const reqDate = modal.querySelector('#ftt_date').value;
+      const docFile = modal.querySelector('#ftt_doc').files && modal.querySelector('#ftt_doc').files[0];
       if (!srcId || !dstId) return notify('Select both Source Tank and Destination Tank', 'err');
       if (String(srcId) === String(dstId)) return notify('Source tank and destination tank cannot be the same', 'err');
+      if (!reqDate) return notify('Transfer Date is required', 'err');
+      if (!docFile) return notify('Please attach the Request PDF or Image before submitting', 'err');
 
       const btn = modal.querySelector('#ftt_submit_btn');
       btn.disabled = true;
-      btn.textContent = 'Submitting...';
+      btn.textContent = 'Uploading & Submitting...';
       try {
         const bowserVal = modal.querySelector('#ftt_bowser').value;
-        const created = await api('/fuel/tank-transfers', {
+        const fd = new FormData();
+        fd.append('sourceTankId', srcId);
+        fd.append('destTankId', dstId);
+        fd.append('requestedDate', reqDate);
+        fd.append('requestedLitres', String(Number(modal.querySelector('#ftt_litres').value)));
+        fd.append('fuelType', modal.querySelector('#ftt_fuel').value);
+        if (bowserVal) fd.append('bowserAssetId', String(Number(bowserVal)));
+        const drv = modal.querySelector('#ftt_driver').value.trim();
+        if (drv) fd.append('driverName', drv);
+        const rsn = modal.querySelector('#ftt_reason').value.trim();
+        if (rsn) fd.append('reason', rsn);
+        fd.append('requestDoc', docFile);
+
+        const baseUrl = (window.WORKSHOPONE_API_BASE || '').replace(/\/+$/, '');
+        const resp = await fetch(`${baseUrl}/api/fuel/tank-transfers`, {
           method: 'POST',
-          body: {
-            sourceTankId: srcId,
-            destTankId: dstId,
-            requestedLitres: Number(modal.querySelector('#ftt_litres').value),
-            fuelType: modal.querySelector('#ftt_fuel').value,
-            bowserAssetId: bowserVal ? Number(bowserVal) : null,
-            driverName: modal.querySelector('#ftt_driver').value.trim() || null,
-            reason: modal.querySelector('#ftt_reason').value.trim() || null,
-          },
+          credentials: 'same-origin',
+          body: fd,
         });
+        const created = await resp.json().catch(() => ({}));
+        if (!resp.ok) throw new Error(created.error || `Request failed (${resp.status})`);
         toast(created.status === 'PENDING'
           ? `${created.transfer_no} sent to Transport Section for approval.`
           : `${created.transfer_no} approved & ready for Source Tank dispatch!`);
@@ -256,7 +286,9 @@
             <div><span class="muted">From Source Tank:</span><br><b>${esc(tr.source_tank_name)}</b> (${esc(tr.source_tank_code)})</div>
             <div><span class="muted">To Destination Tank:</span><br><b>${esc(tr.dest_tank_name)}</b> (${esc(tr.dest_tank_code)})</div>
             <div><span class="muted">Requested By:</span><br><b>${esc(tr.requester_name || 'Site')}</b> (${esc(tr.requested_channel || 'SITE')})</div>
+            <div><span class="muted">Transfer Date:</span><br><b>📅 ${esc(tr.requested_date || String(tr.requested_at || '').slice(0, 10))}</b></div>
             <div><span class="muted">Requested Quantity:</span><br><b style="font-size:14px">${fmtNum(tr.requested_litres, 1)} L</b></div>
+            ${(tr.has_request_doc || tr.request_doc_path) ? `<div><span class="muted">Request Document:</span><br><a class="btn sm" href="/api/fuel/tank-transfers/${encodeURIComponent(tr.id)}/attachment" target="_blank" style="margin-top:2px">${/pdf/i.test(tr.request_doc_mime || '') ? '📄 View Request PDF' : '🖼️ View Request Image'}</a></div>` : ''}
           </div>
           ${tr.reason ? `<div style="margin-top:6px;padding-top:6px;border-top:1px dashed rgba(37,99,235,0.2)"><b>Note:</b> ${esc(tr.reason)}</div>` : ''}
         </div>
@@ -567,7 +599,7 @@
 
   window.renderTankTransfersPanel = async function (box, opts = {}) {
     const isAdm = typeof isAdmin === 'function' && isAdmin();
-    const canReq = isAdm || (typeof canDo === 'function' && canDo('fuel.transport.request', 'fuel.request', 'fuel.transfer', 'fuel.tanks.refill'));
+    const canReq = isAdm || (typeof canDo === 'function' && canDo('fuel.transport.request', 'fuel.request', 'fuel.transfer', 'fuel.tanks.refill', 'fuel.issue'));
     const canRev = canReviewTransfer();
     const boot = await fetchBootstrap();
 
@@ -657,11 +689,16 @@
             ? `<div style="font-size:10.5px;color:${Number(tr.variance_litres) < 0 ? '#dc2626' : '#059669'};font-weight:700">Var: ${tr.variance_litres > 0 ? '+' : ''}${fmtNum(tr.variance_litres, 1)} L</div>`
             : '';
 
+          const trDate = tr.requested_date || String(tr.requested_at || '').slice(0, 10);
+          const hasDoc = Boolean(tr.has_request_doc || tr.request_doc_path);
+          const docLabel = /pdf/i.test(tr.request_doc_mime || '') ? '📄 PDF' : '🖼️ Image';
+
           return `
             <tr>
               <td>
                 <div style="font-family:monospace;font-weight:700">${esc(tr.transfer_no)}</div>
-                <div class="muted" style="font-size:11px">${esc(String(tr.requested_at || '').slice(0, 16).replace('T', ' '))}</div>
+                <div style="font-size:12px;font-weight:700;color:#1d4ed8;margin-top:2px">📅 ${esc(trDate || '—')}</div>
+                ${hasDoc ? `<a class="btn sm" href="/api/fuel/tank-transfers/${encodeURIComponent(tr.id)}/attachment" target="_blank" title="${esc(tr.request_doc_name || 'View Request Document')}" style="margin-top:4px;padding:1px 7px;font-size:11px;display:inline-block">${docLabel}</a>` : ''}
               </td>
               <td>
                 <div><b>${esc(tr.source_tank_name)}</b> <span class="muted">(${esc(tr.source_tank_code)})</span></div>

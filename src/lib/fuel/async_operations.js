@@ -856,8 +856,11 @@ function transferOperations(repo, fuelScope, fuelStock, v2Engine) {
           registration: row.bowser_registration,
         })
       : null;
+    const reqDateRaw = row.requested_date != null ? String(row.requested_date).slice(0, 10) : String(row.requested_at || '').slice(0, 10);
     return {
       ...row,
+      requested_date: /^\d{4}-\d{2}-\d{2}$/.test(reqDateRaw) ? reqDateRaw : null,
+      has_request_doc: Boolean(row.request_doc_path),
       bowser_ec_code: bowserId ? bowserId.ec_code : null,
       bowser_registration: bowserId ? bowserId.registration : null,
       bowser_display: bowserId ? bowserId.display : null,
@@ -1057,16 +1060,27 @@ function transferOperations(repo, fuelScope, fuelStock, v2Engine) {
   
     const id = `ftr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const transferNo = `FTR-${new Date().getFullYear()}-${Math.floor(10000 + Math.random() * 90000)}`;
+    const todaySl = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Colombo' }).format(new Date());
+    const requestedDate = /^\d{4}-\d{2}-\d{2}$/.test(String(payload.requestedDate || payload.requested_date || ''))
+      ? String(payload.requestedDate || payload.requested_date).slice(0, 10)
+      : todaySl;
+    const requestDocName = payload.requestDocName ? String(payload.requestDocName).trim() : null;
+    const requestDocMime = payload.requestDocMime ? String(payload.requestDocMime).trim() : null;
+    const requestDocPath = payload.requestDocPath ? String(payload.requestDocPath).trim() : null;
   
     (await run(`
       INSERT INTO fuel_tank_transfers (
         id, transfer_no, source_tank_id, dest_tank_id, source_project_id, dest_project_id,
         fuel_type, requested_litres, approved_litres, bowser_asset_id, bowser_code, driver_name,
-        requested_channel, status, reason, requested_by, requested_at, approved_by, approved_at, updated_at
+        requested_channel, status, reason, requested_by, requested_date, requested_at,
+        request_doc_name, request_doc_mime, request_doc_path,
+        approved_by, approved_at, updated_at
       ) VALUES (
         ?, ?, ?, ?, ?, ?,
         ?, ?, ?, ?, ?, ?,
-        ?, ?, ?, ?, COALESCE(?, datetime('now')), ?, CASE WHEN ? = 'APPROVED' THEN CURRENT_TIMESTAMP ELSE NULL END, datetime('now')
+        ?, ?, ?, ?, ?, COALESCE(?, datetime('now')),
+        ?, ?, ?,
+        ?, CASE WHEN ? = 'APPROVED' THEN CURRENT_TIMESTAMP ELSE NULL END, datetime('now')
       )
     `,
       id, transferNo, srcTank.id, dstTank.id, srcTank.project_id || null, dstTank.project_id || null,
@@ -1075,7 +1089,9 @@ function transferOperations(repo, fuelScope, fuelStock, v2Engine) {
       requestedChannel, status,
       payload.reason ? String(payload.reason).trim() : null,
       actorId,
-      payload.requestedDate ? new Date(payload.requestedDate).toISOString() : null,
+      requestedDate,
+      payload.requestedDate ? new Date(`${requestedDate}T00:00:00+05:30`).toISOString() : null,
+      requestDocName, requestDocMime, requestDocPath,
       status === 'APPROVED' ? actorId : null,
       status
     ));

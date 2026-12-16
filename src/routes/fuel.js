@@ -7,8 +7,33 @@
  * Complete native Express implementation of Fuel-System-V2 for WorkshopOne (:1949)
  */
 
+const fs = require('fs');
+const path = require('path');
+const multer = require('multer');
 const express = require('express');
 const router = express.Router();
+
+const TRANSFER_DOC_DIR = path.join(__dirname, '../../data/uploads/fuel_transfers');
+const ALLOWED_TRANSFER_DOC_MIMES = new Set(['application/pdf', 'image/jpeg', 'image/png', 'image/webp', 'image/gif']);
+const tankTransferUpload = multer({
+  storage: multer.diskStorage({
+    destination(_req, _file, cb) {
+      fs.mkdirSync(TRANSFER_DOC_DIR, { recursive: true });
+      cb(null, TRANSFER_DOC_DIR);
+    },
+    filename(_req, file, cb) {
+      const ext = path.extname(String(file.originalname || '')).toLowerCase().replace(/[^.a-z0-9]/g, '') || '.bin';
+      cb(null, `ftr-${Date.now()}-${Math.random().toString(36).slice(2, 8)}${ext}`);
+    },
+  }),
+  limits: { fileSize: 10 * 1024 * 1024 },
+  fileFilter(_req, file, cb) {
+    if (ALLOWED_TRANSFER_DOC_MIMES.has(String(file.mimetype || '').toLowerCase())) return cb(null, true);
+    const err = new Error('Only PDF or Image files (.pdf, .jpg, .png, .webp) are allowed for Tank Transfer requests.');
+    err.status = 400;
+    return cb(err);
+  },
+});
 
 const { clientName } = require('../db/adapter');
 const legacy = (load) => new Proxy({}, { get: (_target, key) => load()[key] });
@@ -1040,14 +1065,33 @@ router.get(
 router.post(
   '/tank-transfers',
   requireAuth,
-  transferCreateValidation,
   fuelRepo.requireFuelAccess({
     sections: ['fuel_transport', 'fuel', 'fuel_tanks'],
     level: 'add',
     caps: ['fuel.transport.request', 'fuel.request', 'fuel.transfer', 'fuel.tanks.refill', 'fuel.issue'],
   }),
+  (req, res, next) => {
+    const ct = String(req.headers['content-type'] || '').toLowerCase();
+    if (ct.includes('multipart/form-data')) {
+      return tankTransferUpload.single('requestDoc')(req, res, (err) => {
+        if (err) return res.status(err.status || 400).json({ error: err.message || 'Invalid attachment upload' });
+        next();
+      });
+    }
+    return next();
+  },
+  transferCreateValidation,
   fuelRepo.write('post:/tank-transfers', async (req, res, repo, notify) => {
-    const created = (await repo.tankTransfers.createTransferRequest(req.body || {}, req.user));
+    if (!req.file) {
+      return res.status(400).json({ error: 'Request PDF or Image attachment is required to submit a Tank Transfer.' });
+    }
+    const payload = {
+      ...(req.body || {}),
+      requestDocName: req.file.originalname,
+      requestDocMime: req.file.mimetype,
+      requestDocPath: req.file.filename,
+    };
+    const created = (await repo.tankTransfers.createTransferRequest(payload, req.user));
     notify(() => emitter.emit('fuel_tank_transfer_updated', {
       action: 'created',
       transferId: created.id,
@@ -1057,6 +1101,27 @@ router.post(
       destTankId: created.dest_tank_id,
     }));
     res.status(201).json(created);
+  })
+);
+
+router.get(
+  '/tank-transfers/:id/attachment',
+  requireAuth,
+  fuelRepo.requireFuelAccess({
+    sections: ['fuel_transport', 'fuel', 'fuel_tanks'],
+    level: 'view',
+    caps: ['fuel.transport.view', 'fuel.transport.request', 'fuel.view', 'fuel.console.view', 'fuel.tanks.view', 'fuel.tanks.refill', 'fuel.transfer'],
+  }),
+  fuelRepo.read(async (req, res, repo) => {
+    const tr = await repo.tankTransfers.getTransferById(req.params.id, req.user);
+    if (!tr || !tr.request_doc_path) return res.status(404).json({ error: 'Request attachment not found' });
+    const safeFile = path.basename(String(tr.request_doc_path));
+    const fullPath = path.join(TRANSFER_DOC_DIR, safeFile);
+    if (!fs.existsSync(fullPath)) return res.status(404).json({ error: 'Attachment file missing on server' });
+    const safeName = String(tr.request_doc_name || safeFile).replace(/["\r\n]/g, '_');
+    res.setHeader('Content-Type', tr.request_doc_mime || 'application/octet-stream');
+    res.setHeader('Content-Disposition', `inline; filename="${safeName}"`);
+    return fs.createReadStream(fullPath).pipe(res);
   })
 );
 

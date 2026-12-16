@@ -48,6 +48,7 @@
     { key: 'fuel-add', icon: '🚛', label: 'Fuel Add — Receive to Tank', shortLabel: '2. Fuel Add to Tank', sub: 'Receive bulk fuel deliveries', hash: '#/fuel?tab=site-console&section=fuel-add', keywords: 'pump add receive delivery bowser tank refill' },
     { key: 'issue-history', icon: '📋', label: 'Fuel Issue History', shortLabel: '3. Fuel Issue History', sub: 'Past slips & change requests', hash: '#/fuel?tab=site-console&section=issue-history', keywords: 'pump issue history slips change correction' },
     { key: 'add-history', icon: '📜', label: 'Fuel Add History', shortLabel: '4. Fuel Add History', sub: 'Tank bulk deliveries log', hash: '#/fuel?tab=site-console&section=add-history', keywords: 'pump add history tank deliveries log' },
+    { key: 'tank-transfers', icon: '🔄', label: 'Tank Transfers — Bulk Transfer', shortLabel: '5. Tank Transfers', sub: 'Request, dispatch & receive tank transfers', hash: '#/fuel?tab=site-console&section=tank-transfers', keywords: 'tank transfer bowser dispatch receive pdf request' },
   ];
 
   const SECTION_LABELS = {
@@ -55,6 +56,7 @@
     'fuel-add': '2. Fuel Add — Receive to Tank',
     'issue-history': '3. Fuel Issue History',
     'add-history': '4. Fuel Add History',
+    'tank-transfers': '5. Tank Transfers',
   };
 
   const QUICK_SUBTABS = [
@@ -68,6 +70,7 @@
     { parent: 'fuel', label: 'Site Pump Console → 2. Fuel Add (Receive to Tank)', sub: 'Receive bulk fuel into tank', hash: '#/fuel?tab=site-console&section=fuel-add', icon: '🚛', keywords: 'pump add receive delivery tank refill' },
     { parent: 'fuel', label: 'Site Pump Console → 3. Fuel Issue History', sub: 'Past slips & admin change requests', hash: '#/fuel?tab=site-console&section=issue-history', icon: '📋', keywords: 'pump issue history change request' },
     { parent: 'fuel', label: 'Site Pump Console → 4. Fuel Add History (Deliveries)', sub: 'Tank bulk deliveries log', hash: '#/fuel?tab=site-console&section=add-history', icon: '📜', keywords: 'pump add history deliveries tank' },
+    { parent: 'fuel', label: 'Site Pump Console → 5. Tank Transfers', sub: 'Bulk tank-to-tank transfers & request PDFs', hash: '#/fuel?tab=site-console&section=tank-transfers', icon: '🔄', keywords: 'tank transfer bowser dispatch receive pdf' },
     { parent: 'fuel', label: 'Fuel Operations → Fuel Issues Ledger', sub: 'Fuel issue entries & slips', hash: '#/fuel', icon: '⛽', keywords: 'fuel issues log slips diesel' },
     { parent: 'jobs', label: 'Job Cards → Job Requests', sub: 'Raise, certify & approve requests', hash: '#/jobrequests', icon: '📋', keywords: 'jr job request approve certify' },
     { parent: 'access', label: 'Access Control → People & Users', sub: 'Accounts, roles & caps', hash: '#/access?tab=people', icon: '👥', keywords: 'users accounts password staff' },

@@ -1206,7 +1206,7 @@ function navVisible(n) {
   if (n[0] === 'vehicle-costing') return isAdmin() || canView('costing') || canDo('costing.view');
   if (n[0] === 'transport-fuel') return isAdmin() || (canView('fuel_transport') && canDo('fuel.transport.view', 'fuel.transport.request'));
   if (n[0] === 'fuel') return isAdmin() || (canView('fuel') && canDo('fuel.view', 'fuel.console.view', 'fuel.issue'));
-  if (n[0] === 'fuel-tanks') return isAdmin() || (canView('fuel_tanks') && canDo('fuel.tanks.view', 'fuel.tanks.manage'));
+  if (n[0] === 'fuel-tanks') return isAdmin() || (canView('fuel_tanks') && canDo('fuel.tanks.view', 'fuel.tanks.manage', 'fuel.tanks.refill', 'fuel.transfer'));
   if (n[0] === 'fuel-readings') return isAdmin() || (canView('fuel_readings') && canDo('fuel.readings.view', 'fuel.readings.record'));
   if (n[0] === 'runningcharts' || n[0] === 'running-charts') return isAdmin() || (canView('running_charts') && canDo('running_charts.view'));
   if (n[0] === 'fuel-prices') return isAdmin() || (canView('fuel_prices') && canDo('fuel.prices.view', 'fuel.prices.manage'));
