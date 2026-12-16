@@ -4630,7 +4630,7 @@ routes.dailywork = async (c) => {
 
     try {
       const data = await api(`/daily-work/month?month=${encodeURIComponent(m)}${mech ? '&mechanic=' + encodeURIComponent(mech) : ''}${q ? '&q=' + encodeURIComponent(q) : ''}`);
-      const rows = data.entries.map((e) => {
+      const rows = (data.entries || []).map((e) => {
         const hoursCell = e.is_external
           ? '<span class="badge">external</span>'
           : (canEdit
@@ -4819,7 +4819,7 @@ routes.dailywork = async (c) => {
     const data = await api('/daily-work?date=' + encodeURIComponent(dt) + (q ? '&q=' + encodeURIComponent(q) : ''));
     // A signed-off day (attendance) is locked: no edit controls on it.
     const canEdit = canEditDW && !data.locked;
-    const rows = data.entries.map((e) => {
+    const rows = (data.entries || []).map((e) => {
       const hoursCell = e.is_external
         ? '<span class="badge">external</span>'
         : (canEdit
@@ -5001,12 +5001,12 @@ async function attendanceCard(el, { onChanged, onDayView } = {}) {
     if (ATT_DRAFT.date !== date) ATT_DRAFT = { date, rows: new Map() };
     const s = d.settings;
     const edit = d.can.edit;
-    const rows = d.rows.map((r) => {
+    const rows = (d.rows || []).map((r) => {
       const a = current(r);
       const changed = ATT_DRAFT.rows.has(r.mechanic_id);
       const off = ATT_OFF.includes(a.status);
       const worked = changed ? attWorked(a) : r.worked_hours;
-      const lines = r.lines.map((l) => `${l.job_no} · ${fmtH(l.hours)}${l.crew && l.crew !== r.name ? ` (${l.crew})` : ''}`).join('\n');
+      const lines = (r.lines || []).map((l) => `${l.job_no} · ${fmtH(l.hours)}${l.crew && l.crew !== r.name ? ` (${l.crew})` : ''}`).join('\n');
       const diff = changed ? (worked == null ? null : Math.round((worked - r.booked_hours) * 100) / 100) : r.diff_hours;
       let tally = changed
         ? '<span class="muted">not saved</span>'
@@ -5054,9 +5054,9 @@ async function attendanceCard(el, { onChanged, onDayView } = {}) {
     const unlocked = d.signoff && d.signoff.unlocked_at && !d.locked
       ? `<div class="muted" style="font-size:12px;margin-top:4px">Unlocked by ${esc(d.signoff.unlocked_by || '—')} · ${esc(d.signoff.unlocked_at)} — ${esc(d.signoff.unlock_reason || '')}</div>` : '';
 
-    const unmatched = d.unmatched.length
+    const unmatched = (d.unmatched || []).length
       ? `<div class="card" style="margin-top:10px;padding:10px 12px;border-color:var(--amber)"><b>Names not matched to a mechanic</b> — their hours are not in anyone's tally:
-          <ul style="margin:6px 0 4px 18px;padding:0">${d.unmatched.map((u) => `<li>${u.name ? `<b>${esc(u.name)}</b>` : '<i>(no mechanic named)</i>'} · ${fmtH(u.hours)} · ${u.lines.map((l) => `<a href="#/jobs/${l.job_id}">${esc(l.job_no)}</a>`).join(', ')}</li>`).join('')}</ul>
+          <ul style="margin:6px 0 4px 18px;padding:0">${(d.unmatched || []).map((u) => `<li>${u.name ? `<b>${esc(u.name)}</b>` : '<i>(no mechanic named)</i>'} · ${fmtH(u.hours)} · ${(u.lines || []).map((l) => `<a href="#/jobs/${l.job_id}">${esc(l.job_no)}</a>`).join(', ')}</li>`).join('')}</ul>
           <a href="#/aliases">Link them in the Alias Queue →</a></div>` : '';
 
     el.innerHTML = `<div class="card section">

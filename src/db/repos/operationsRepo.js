@@ -44,93 +44,165 @@ async function attendanceSettings() {
 async function attendanceDay(user, date) {
   const db = await workshopDb(user);
   const s = db.schema;
-  const { isAdmin } = require('../../lib/access_rules');
-  const { hasCap } = require('../../lib/auth');
-  const [cfg, mechs, attRows, workRows, signoff] = await Promise.all([
+  const mechanics = require('../../lib/mechanics');
+  const { tallyOne } = require('../../lib/attendance');
+  const [cfg, allMechs, attRows, workLines, aliasRows, signoff] = await Promise.all([
     attendanceSettings(),
-    db.all(`SELECT id, name, COALESCE(active, TRUE) AS active FROM ${s}.mechanics WHERE COALESCE(active, TRUE) = TRUE ORDER BY name`),
+    db.all(`SELECT id, name, COALESCE(active, TRUE) AS active, CAST(left_date AS TEXT) AS left_date FROM ${s}.mechanics ORDER BY LOWER(name), id`),
     db.all(`SELECT * FROM ${s}.mechanic_attendance WHERE work_date = ?`, [date]),
-    db.all(`SELECT mechanic, COALESCE(SUM(hours), 0)::double precision AS hours FROM ${s}.job_daily_work WHERE work_date = ? GROUP BY mechanic`, [date]),
-    db.get(`SELECT * FROM ${s}.workday_signoffs WHERE work_date = ? AND unlocked_at IS NULL ORDER BY id DESC LIMIT 1`, [date]),
+    db.all(
+      `SELECT w.id, w.job_id, w.mechanic, w.hours, w.description, j.job_no, j.workshop_id
+         FROM ${s}.job_daily_work w
+         JOIN ${s}.job_cards j ON j.id = w.job_id
+        WHERE w.work_date = ? AND COALESCE(w.is_external, FALSE) = FALSE
+        ORDER BY w.id`,
+      [date]
+    ),
+    db.all(`SELECT raw_norm, mechanic_id FROM ${s}.mechanic_aliases WHERE mechanic_id IS NOT NULL`),
+    db.get(
+      `SELECT so.*, su.username AS signed_by_name, uu.username AS unlocked_by_name
+         FROM ${s}.workday_signoffs so
+         LEFT JOIN core.users su ON su.id = so.signed_by
+         LEFT JOIN core.users uu ON uu.id = so.unlocked_by
+        WHERE so.work_date = ?
+        ORDER BY so.id DESC LIMIT 1`,
+      [date]
+    ),
   ]);
-  const attByMech = new Map(attRows.map((r) => [Number(r.mechanic_id), r]));
-  const bookedByName = new Map(workRows.map((r) => [String(r.mechanic || '').trim().toLowerCase(), Number(r.hours) || 0]));
 
-  const counts = { present: 0, absent: 0, leave: 0, unmarked: 0, matched: 0, unbooked: 0, overbooked: 0 };
-  let workedTotal = 0;
-  let bookedTotal = 0;
-  const rows = mechs.map((m) => {
-    const a = attByMech.get(Number(m.id));
-    const status = a ? a.status : 'unmarked';
-    let attended_hours = 0;
-    if (a && (status === 'present' || status === 'half_day')) {
-      let hrs = status === 'half_day' ? 4 : 8;
-      if (a.time_in && a.time_out && /^\d{2}:\d{2}/.test(a.time_in) && /^\d{2}:\d{2}/.test(a.time_out)) {
-        const [h1, m1] = String(a.time_in).split(':').map(Number);
-        const [h2, m2] = String(a.time_out).split(':').map(Number);
-        const mins = (h2 * 60 + m2) - (h1 * 60 + m1) - (Number(a.break_minutes) || 0);
-        if (mins > 0) hrs = mins / 60;
+  const mechByNorm = new Map();
+  for (const m of allMechs) {
+    const nm = mechanics.normalizeMechanic(m.name);
+    if (nm && !mechByNorm.has(nm)) mechByNorm.set(nm, Number(m.id));
+  }
+  const aliasByNorm = new Map();
+  for (const al of aliasRows) {
+    if (al.raw_norm && al.mechanic_id != null) aliasByNorm.set(String(al.raw_norm), Number(al.mechanic_id));
+  }
+
+  const byMech = new Map();
+  const unmatchedMap = new Map();
+  for (const w of workLines) {
+    const hours = Number(w.hours) || 0;
+    const line = {
+      id: Number(w.id),
+      job_id: Number(w.job_id),
+      job_no: w.job_no || '',
+      workshop_id: w.workshop_id != null ? Number(w.workshop_id) : null,
+      hours,
+      crew: w.mechanic || '',
+      description: w.description || '',
+    };
+    const names = mechanics.splitMechanics(w.mechanic);
+    if (!names.length) {
+      if (!hours) continue;
+      const u = unmatchedMap.get('') || { name: '', hours: 0, lines: [] };
+      u.hours += hours;
+      u.lines.push(line);
+      unmatchedMap.set('', u);
+      continue;
+    }
+    for (const raw of names) {
+      const norm = mechanics.normalizeMechanic(raw);
+      const mid = mechByNorm.get(norm) || aliasByNorm.get(norm) || null;
+      if (mid) {
+        const b = byMech.get(mid) || { hours: 0, lines: [] };
+        b.hours += hours;
+        b.lines.push(line);
+        byMech.set(mid, b);
+      } else {
+        const u = unmatchedMap.get(norm) || { name: raw, hours: 0, lines: [] };
+        u.hours += hours;
+        u.lines.push(line);
+        unmatchedMap.set(norm, u);
       }
-      attended_hours = r2(hrs);
     }
-    const booked_hours = r2(bookedByName.get(String(m.name || '').trim().toLowerCase()) || 0);
-    workedTotal += attended_hours;
-    bookedTotal += booked_hours;
-    const diff_hours = r2(attended_hours - booked_hours);
-    let tally = 'unmarked';
-    if (status === 'present') {
-      counts.present += 1;
-      if (Math.abs(diff_hours) <= (cfg.tolerance_minutes / 60)) { tally = 'matched'; counts.matched += 1; }
-      else if (diff_hours > 0) { tally = 'unbooked'; counts.unbooked += 1; }
-      else { tally = 'overbooked'; counts.overbooked += 1; }
-    } else if (status === 'absent') {
-      counts.absent += 1;
-      tally = 'absent';
-    } else if (status === 'leave') {
-      counts.leave += 1;
-      tally = 'leave';
-    } else {
-      counts.unmarked += 1;
-    }
+  }
+
+  const attByMech = new Map(attRows.map((r) => [Number(r.mechanic_id), r]));
+  const mechs = allMechs.filter((m) => {
+    const id = Number(m.id);
+    const leftDate = m.left_date ? String(m.left_date).slice(0, 10) : null;
+    if (attByMech.has(id) || byMech.has(id)) return true;
+    if (m.active && (!leftDate || leftDate > date)) return true;
+    if (leftDate && leftDate > date) return true;
+    return false;
+  });
+
+  const beforeStart = !cfg.start_date || date < cfg.start_date;
+  const opts = { tolerance: cfg.tolerance_minutes, beforeStart };
+  const rows = mechs.map((m) => {
+    const mid = Number(m.id);
+    const a = attByMech.get(mid) || null;
+    const b = byMech.get(mid) || { hours: 0, lines: [] };
+    const t = tallyOne(a, b.hours, opts);
     return {
-      mechanic_id: Number(m.id),
+      mechanic_id: mid,
       name: m.name,
-      status,
-      attended_hours,
-      booked_hours,
-      diff_hours,
-      tally,
+      active: Boolean(m.active),
+      attendance: a ? {
+        id: Number(a.id),
+        status: a.status,
+        time_in: a.time_in || null,
+        time_out: a.time_out || null,
+        break_minutes: Number(a.break_minutes) || 0,
+        note: a.note || null,
+        unbooked_reason: a.unbooked_reason || null,
+        recorded_by: a.recorded_by != null ? Number(a.recorded_by) : null,
+        updated_at: a.updated_at || null,
+      } : null,
+      lines: b.lines,
+      ...t,
+      attended_hours: t.worked_hours == null ? 0 : t.worked_hours,
+      status: a ? a.status : 'unmarked',
       note: a ? a.note : null,
     };
   });
 
+  const unmatched = [...unmatchedMap.values()].map((u) => ({
+    name: u.name,
+    hours: r2(u.hours),
+    lines: u.lines,
+  }));
+  const counts = {};
+  for (const r of rows) counts[r.tally] = (counts[r.tally] || 0) + 1;
+  const redCount = rows.filter((r) => r.red).length;
+  const locked = Boolean(signoff && !signoff.unlocked_at);
+
   const adm = isAdmin(user);
+  const canEdit = cfg.enabled && !locked && (adm || hasCap(user, 'attendance.record', 'attendance.edit', 'dailywork.edit'));
   return {
     date,
     today: todayIso(),
     workshop_id: null,
     enabled: cfg.enabled,
-    before_start: date < cfg.start_date,
-    locked: Boolean(signoff),
-    signoff: signoff || null,
+    before_start: beforeStart,
+    locked,
+    signoff: signoff ? {
+      signed_by: signoff.signed_by_name || (signoff.signed_by != null ? String(signoff.signed_by) : null),
+      signed_at: signoff.signed_at || null,
+      unlocked_by: signoff.unlocked_by_name || (signoff.unlocked_by != null ? String(signoff.unlocked_by) : null),
+      unlocked_at: signoff.unlocked_at || null,
+      unlock_reason: signoff.unlock_reason || null,
+    } : null,
     settings: cfg,
     can: {
-      edit: adm || hasCap(user, 'attendance.edit', 'dailywork.edit'),
-      edit_reason: adm || hasCap(user, 'attendance.edit', 'dailywork.edit'),
-      book_rest: adm || hasCap(user, 'dailywork.edit'),
-      signoff: adm || hasCap(user, 'attendance.signoff'),
-      unlock: adm || hasCap(user, 'attendance.unlock'),
+      edit: canEdit,
+      edit_reason: !cfg.enabled ? 'Attendance is switched off' : locked ? 'The day is signed off' : (canEdit ? null : 'Read-only'),
+      book_rest: cfg.enabled && !locked && (adm || hasCap(user, 'dailywork.add', 'dailywork.edit')),
+      signoff: cfg.enabled && (adm || hasCap(user, 'attendance.signoff')),
+      unlock: cfg.enabled && (adm || hasCap(user, 'attendance.unlock')),
       settings: adm || hasCap(user, 'attendance.settings'),
     },
     counts,
-    red_count: counts.unbooked + counts.overbooked,
+    red_count: redCount,
     totals: {
-      worked_hours: r2(workedTotal),
-      booked_hours: r2(bookedTotal),
-      unmatched_hours: 0,
+      worked_hours: r2(rows.reduce((acc, r) => acc + (r.worked_hours || 0), 0)),
+      booked_hours: r2(rows.reduce((acc, r) => acc + (r.booked_hours || 0), 0)),
+      unmatched_hours: r2(unmatched.reduce((acc, u) => acc + (u.hours || 0), 0)),
     },
     rows,
-    unmatched: [],
+    unmatched,
     unsigned_days: [],
   };
 }

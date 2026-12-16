@@ -1,0 +1,114 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const path = require('node:path');
+
+test('operationsRepo.attendanceDay returns full attendanceCard contract (lines, attendance, worked_hours, active, tone, tally_label, unmatched)', async (t) => {
+  const root = path.resolve(__dirname, '..');
+  const opsPath = require.resolve(path.join(root, 'src/db/repos/operationsRepo.js'));
+  const runtimePath = require.resolve(path.join(root, 'src/db/runtime.js'));
+  const adapterPath = require.resolve(path.join(root, 'src/db/adapter.js'));
+
+  const saved = new Map();
+  for (const p of [opsPath, runtimePath, adapterPath]) {
+    saved.set(p, require.cache[p]);
+    delete require.cache[p];
+  }
+  t.after(() => {
+    for (const [p, entry] of saved.entries()) {
+      if (entry) require.cache[p] = entry;
+      else delete require.cache[p];
+    }
+  });
+
+  const coreDbStub = {
+    async all(sql) {
+      if (/attendance\.%/i.test(sql)) {
+        return [
+          { key: 'attendance.enabled', value: '1' },
+          { key: 'attendance.start_date', value: '2026-01-01' },
+          { key: 'attendance.shift_start', value: '08:00' },
+          { key: 'attendance.shift_end', value: '17:00' },
+          { key: 'attendance.break_minutes', value: '60' },
+          { key: 'attendance.tolerance_minutes', value: '30' },
+        ];
+      }
+      return [];
+    },
+    async get() { return null; },
+  };
+
+  const workshopDbStub = {
+    schema: 'cw',
+    async all(sql) {
+      if (/FROM cw\.mechanics/i.test(sql)) {
+        return [
+          { id: 1, name: 'Kamal', active: true, left_date: null },
+          { id: 2, name: 'Sunil', active: true, left_date: null },
+        ];
+      }
+      if (/FROM cw\.mechanic_attendance/i.test(sql)) {
+        return [
+          { id: 10, mechanic_id: 1, work_date: '2026-12-16', status: 'present', time_in: '08:00', time_out: '17:00', break_minutes: 60, note: 'On time', unbooked_reason: null, recorded_by: 1 },
+        ];
+      }
+      if (/FROM cw\.job_daily_work/i.test(sql)) {
+        return [
+          { id: 501, job_id: 99, mechanic: 'Kamal, Mystery Tech', hours: 8, description: 'Hydraulic pump', job_no: 'JC-099', workshop_id: 1 },
+        ];
+      }
+      if (/FROM cw\.mechanic_aliases/i.test(sql)) {
+        return [];
+      }
+      return [];
+    },
+    async get(sql) {
+      if (/FROM cw\.workday_signoffs/i.test(sql)) return null;
+      return null;
+    },
+  };
+
+  require.cache[adapterPath] = { id: adapterPath, filename: adapterPath, loaded: true, exports: { clientName: 'postgres' } };
+  require.cache[runtimePath] = {
+    id: runtimePath,
+    filename: runtimePath,
+    loaded: true,
+    exports: { coreDb: () => coreDbStub, workshopDb: async () => workshopDbStub },
+  };
+
+  const ops = require(opsPath);
+  const res = await ops.attendanceDay({ id: 1, username: 'admin', roles: ['admin'] }, '2026-12-16');
+
+  assert.equal(res.enabled, true);
+  assert.equal(res.rows.length, 2);
+
+  const kamal = res.rows.find((r) => r.name === 'Kamal');
+  assert.ok(kamal);
+  assert.equal(kamal.active, true);
+  assert.equal(kamal.worked_hours, 8);
+  assert.equal(kamal.booked_hours, 8);
+  assert.equal(kamal.tally, 'matched');
+  assert.equal(kamal.tally_label, 'Matched');
+  assert.equal(kamal.tone, 'green');
+  assert.equal(kamal.red, false);
+  assert.ok(Array.isArray(kamal.lines));
+  assert.equal(kamal.lines.length, 1);
+  assert.equal(kamal.lines[0].job_no, 'JC-099');
+  assert.equal(kamal.attendance.status, 'present');
+  assert.equal(kamal.attendance.time_in, '08:00');
+
+  const sunil = res.rows.find((r) => r.name === 'Sunil');
+  assert.ok(sunil);
+  assert.equal(sunil.attendance, null);
+  assert.ok(Array.isArray(sunil.lines));
+  assert.equal(sunil.lines.length, 0);
+  assert.equal(sunil.tally, 'not_entered');
+  assert.equal(res.counts.not_entered, 1);
+  assert.equal(res.counts.matched, 1);
+
+  assert.equal(res.unmatched.length, 1);
+  assert.equal(res.unmatched[0].name, 'Mystery Tech');
+  assert.equal(res.unmatched[0].hours, 8);
+  assert.equal(res.totals.unmatched_hours, 8);
+});
