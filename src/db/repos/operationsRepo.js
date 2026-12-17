@@ -318,14 +318,31 @@ async function attendanceDay(user, date, optsArg = {}) {
     hours: r2(u.hours),
     lines: u.lines,
   }));
+  const attendanceSummary = {
+    total: rows.length,
+    present: rows.filter((r) => r.attendance && r.attendance.status === 'present').length,
+    half_day: rows.filter((r) => r.attendance && r.attendance.status === 'half_day').length,
+    absent_or_off: rows.filter((r) => r.attendance && ['absent', 'leave', 'holiday'].includes(r.attendance.status)).length,
+    unmarked: rows.filter((r) => !r.attendance).length,
+  };
+  const presentOnly = Boolean(optsArg.presentOnly);
+  const finalRows = presentOnly
+    ? rows.filter((r) => r.attendance && (r.attendance.status === 'present' || r.attendance.status === 'half_day'))
+    : rows;
+
   const counts = {};
-  for (const r of rows) counts[r.tally] = (counts[r.tally] || 0) + 1;
-  const redCount = rows.filter((r) => r.red).length;
+  for (const r of finalRows) counts[r.tally] = (counts[r.tally] || 0) + 1;
+  const redCount = finalRows.filter((r) => r.red).length;
   const locked = Boolean(signoff && !signoff.unlocked_at);
 
   const adm = isAdmin(user);
   const permissions = require('../../lib/permissions');
-  const canEdit = cfg.enabled && !locked && (adm || permissions.meets(permissions.levelFor(user, 'attendance'), 'add') || hasCap(user, 'attendance.record', 'attendance.edit', 'dailywork.edit'));
+  const canEdit = cfg.enabled && !locked && (adm || permissions.meets(permissions.levelFor(user, 'attendance'), 'add') || hasCap(user, 'attendance.record', 'attendance.edit'));
+  const canEditTimes = cfg.enabled && !locked && (
+    canEdit
+    || permissions.meets(permissions.levelFor(user, 'dailywork'), 'add')
+    || hasCap(user, 'dailywork.add', 'dailywork.edit')
+  );
   return {
     date,
     today: todayIso(),
@@ -333,6 +350,8 @@ async function attendanceDay(user, date, optsArg = {}) {
     enabled: cfg.enabled,
     before_start: beforeStart,
     locked,
+    present_only: presentOnly,
+    attendance_summary: attendanceSummary,
     signoff: signoff ? {
       signed_by: signoff.signed_by_name || (signoff.signed_by != null ? String(signoff.signed_by) : null),
       signed_at: signoff.signed_at || null,
@@ -343,8 +362,9 @@ async function attendanceDay(user, date, optsArg = {}) {
     settings: cfg,
     can: {
       edit: canEdit,
-      edit_reason: !cfg.enabled ? 'Attendance is switched off' : locked ? 'The day is signed off' : (canEdit ? null : 'Read-only'),
-      book_rest: cfg.enabled && !locked && (adm || hasCap(user, 'dailywork.add', 'dailywork.edit')),
+      edit_times: canEditTimes,
+      edit_reason: !cfg.enabled ? 'Attendance is switched off' : locked ? 'The day is signed off' : (canEdit || canEditTimes ? null : 'Read-only'),
+      book_rest: cfg.enabled && !locked && (adm || permissions.meets(permissions.levelFor(user, 'dailywork'), 'add') || hasCap(user, 'dailywork.add', 'dailywork.edit')),
       signoff: cfg.enabled && (adm || hasCap(user, 'attendance.signoff')),
       unlock: cfg.enabled && (adm || hasCap(user, 'attendance.unlock')),
       settings: adm || hasCap(user, 'attendance.settings'),
@@ -352,11 +372,11 @@ async function attendanceDay(user, date, optsArg = {}) {
     counts,
     red_count: redCount,
     totals: {
-      worked_hours: r2(rows.reduce((acc, r) => acc + (r.worked_hours || 0), 0)),
-      booked_hours: r2(rows.reduce((acc, r) => acc + (r.booked_hours || 0), 0)),
+      worked_hours: r2(finalRows.reduce((acc, r) => acc + (r.worked_hours || 0), 0)),
+      booked_hours: r2(finalRows.reduce((acc, r) => acc + (r.booked_hours || 0), 0)),
       unmatched_hours: r2(unmatched.reduce((acc, u) => acc + (u.hours || 0), 0)),
     },
-    rows,
+    rows: finalRows,
     unmatched,
     unsigned_days: [],
     month_summary: monthSummary,
@@ -1408,6 +1428,67 @@ async function saveAttendanceDay(user, date, rows = []) {
   return { saved, day };
 }
 
+/**
+ * Daily Work In/Out Times Saver (for Daily Work clerks / Workshop Supervisors).
+ * Updates ONLY time_in, time_out, break_minutes, and note for Labour/Mechanics
+ * already marked 'present' or 'half_day' in Attendance. Never changes Present/Absent
+ * status, OT hours, or Staff records.
+ */
+async function saveAttendanceTimesDay(user, date, rows = []) {
+  const cfg = await attendanceSettings();
+  if (!cfg.enabled) throw Object.assign(new Error('Attendance is switched off'), { status: 409 });
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(date || ''))) {
+    throw Object.assign(new Error('A valid date (YYYY-MM-DD) is required'), { status: 400 });
+  }
+  const db = await workshopDb(user);
+  const s = db.schema;
+  const locked = await db.get(
+    `SELECT id FROM ${s}.workday_signoffs WHERE work_date = ? AND unlocked_at IS NULL LIMIT 1`,
+    [date]
+  );
+  if (locked) throw Object.assign(new Error(`Day ${date} is signed off and locked`), { status: 409 });
+
+  const list = Array.isArray(rows) ? rows : [];
+  let saved = 0;
+  for (const r of list) {
+    const mid = Number(r && r.mechanic_id);
+    if (!mid) continue;
+    const existing = await db.get(
+      `SELECT ma.id, ma.status, COALESCE(m.worker_type, 'labour') AS worker_type
+         FROM ${s}.mechanic_attendance ma
+         JOIN ${s}.mechanics m ON m.id = ma.mechanic_id
+        WHERE ma.mechanic_id = ? AND ma.work_date = ?`,
+      [mid, date]
+    );
+    if (!existing) continue;
+    if (String(existing.worker_type || 'labour').toLowerCase() !== 'labour') continue;
+    if (!['present', 'half_day'].includes(String(existing.status || '').toLowerCase())) continue;
+
+    const timeIn = r.time_in && String(r.time_in).trim() ? String(r.time_in).trim().slice(0, 5) : null;
+    const timeOut = r.time_out && String(r.time_out).trim() ? String(r.time_out).trim().slice(0, 5) : null;
+    const breakMins = (r.break_minutes !== undefined && r.break_minutes !== '' && Number.isFinite(Number(r.break_minutes)))
+      ? Math.max(0, Math.min(480, Math.round(Number(r.break_minutes))))
+      : 0;
+    const note = r.note != null ? (String(r.note).trim().slice(0, 300) || null) : null;
+    const unbookedReason = r.unbooked_reason != null ? (String(r.unbooked_reason).trim().slice(0, 300) || null) : null;
+
+    await db.run(
+      `UPDATE ${s}.mechanic_attendance
+          SET time_in = ?,
+              time_out = ?,
+              break_minutes = ?,
+              note = COALESCE(?, note),
+              unbooked_reason = COALESCE(?, unbooked_reason),
+              updated_at = CURRENT_TIMESTAMP
+        WHERE id = ?`,
+      [timeIn, timeOut, breakMins, note, unbookedReason, existing.id]
+    );
+    saved++;
+  }
+  const day = await attendanceDay(user, date, { workerType: 'labour', presentOnly: true });
+  return { saved, day };
+}
+
 async function signoffAttendanceDay(user, date, wsId = 0) {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(String(date || ''))) {
     throw Object.assign(new Error('A valid date (YYYY-MM-DD) is required'), { status: 400 });
@@ -2132,6 +2213,7 @@ module.exports = {
   saveAttendanceSettings,
   attendanceDay,
   saveAttendanceDay,
+  saveAttendanceTimesDay,
   signoffAttendanceDay,
   unlockAttendanceDay,
   bookRestAttendanceDay,

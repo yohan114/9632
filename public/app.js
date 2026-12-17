@@ -5895,12 +5895,15 @@ routes.dailywork = async (c) => {
   if (qs('#dquickgrid')) qs('#dquickgrid').onclick = () => quickTimesheetGridModal(qs('#ddate').value, onWorkAdded);
 
   // Attendance: after a save, booking or sign-off, the day view and the month follow.
-  // Daily Work only shows Labour Mechanics (Staff are managed in the dedicated #/attendance section).
+  // Daily Work only shows Present / Half-Day Labour & Mechanics from Attendance, lets the
+  // Daily Work clerk enter In/Out/Break times, and provides 1-click "+ Assign Job" per row.
   const attEl = qs('#att-card', c);
   const attDone = attendanceCard(attEl, {
     workerType: 'labour',
+    presentOnly: true,
     onChanged: () => { const curM = qs('#dwm-month').value; load(qs('#ddate').value); loadMonthly(curM); },
     onDayView: (dt) => { go(dt); qs('#dtable').scrollIntoView({ behavior: 'smooth', block: 'start' }); },
+    onAssignJob: (mechName, dt, remHrs) => addWorkDoneModal(dt, onWorkAdded, { mechanic: mechName, hours: remHrs }),
   }).then((ctl) => { attCtl = ctl; });
   await Promise.all([loadMonthly(initialMonth), load(date), attDone]);
 };
@@ -5940,7 +5943,7 @@ let ATT_WS = null;
 const attWsQ = () => (ATT_WS ? '&workshop_id=' + ATT_WS : '');
 const attWsB = () => (ATT_WS ? { workshop_id: ATT_WS } : {});
 
-async function attendanceCard(el, { onChanged, onDayView, workerType = null } = {}) {
+async function attendanceCard(el, { onChanged, onDayView, onAssignJob = null, workerType = null, presentOnly = false } = {}) {
   // #/dailywork?att=YYYY-MM-DD (from "Days waiting for sign-off") opens that day.
   const hashQ = new URLSearchParams(location.hash.split('?')[1] || '');
   const asked = hashQ.get('att');
@@ -5948,7 +5951,8 @@ async function attendanceCard(el, { onChanged, onDayView, workerType = null } = 
   if (/^\d+$/.test(hashQ.get('att_ws') || '')) ATT_WS = Number(hashQ.get('att_ws'));
   let date = (asked && /^\d{4}-\d{2}-\d{2}$/.test(asked) ? asked : null) || ATT_DRAFT.date || localDay();
   let d = null;
-  const wtQ = workerType ? '&worker_type=' + encodeURIComponent(workerType) : '';
+  const wtQ = (workerType ? '&worker_type=' + encodeURIComponent(workerType) : '')
+    + (presentOnly ? '&present_only=1' : '');
   const load = async () => {
     try {
       d = await api('/attendance/day?date=' + encodeURIComponent(date) + attWsQ() + wtQ);
@@ -5972,7 +5976,9 @@ async function attendanceCard(el, { onChanged, onDayView, workerType = null } = 
     }
     if (ATT_DRAFT.date !== date) ATT_DRAFT = { date, rows: new Map() };
     const s = d.settings;
-    const edit = d.can.edit;
+    const editStatus = !presentOnly && Boolean(d.can.edit);
+    const editTimes = Boolean(d.can.edit_times || d.can.edit);
+    const canAssign = Boolean(onAssignJob && !d.locked && (canAdd('dailywork') || canEdit('dailywork')));
     const rows = (d.rows || []).map((r) => {
       const a = current(r);
       const changed = ATT_DRAFT.rows.has(r.mechanic_id);
@@ -5987,22 +5993,36 @@ async function attendanceCard(el, { onChanged, onDayView, workerType = null } = 
         const reason = r.attendance && r.attendance.unbooked_reason;
         tally += reason
           ? `<div class="muted" style="font-size:11px">Reason: ${esc(reason)}</div>`
-          : `<div style="margin-top:3px;display:flex;gap:4px;white-space:nowrap">${d.can.book_rest ? `<button class="sm" data-book="${r.mechanic_id}" title="Book the ${fmtH(r.diff_hours)} not on a job to the General Workshop card">Book to General</button>` : ''}${edit ? `<button class="sm" data-why="${r.mechanic_id}">Reason</button>` : ''}</div>`;
+          : `<div style="margin-top:3px;display:flex;gap:4px;white-space:nowrap">${d.can.book_rest ? `<button class="sm" data-book="${r.mechanic_id}" title="Book the ${fmtH(r.diff_hours)} not on a job to the General Workshop card">Book to General</button>` : ''}${editTimes ? `<button class="sm" data-why="${r.mechanic_id}">Reason</button>` : ''}</div>`;
       }
       const t = (k) => esc(a[k] || '');
-      return `<tr data-mid="${r.mechanic_id}"${changed ? ' style="background:rgba(29,90,115,.06)"' : ''}>
+      const statusBadge = a.status === 'half_day'
+        ? '<span class="badge amber">Half Day</span>'
+        : (a.status === 'present' ? '<span class="badge green">Present</span>' : esc((ATT_STATUSES.find(([v]) => v === a.status) || ['', '—'])[1]));
+      const remHrs = diff != null && diff > 0 ? Math.round(diff * 100) / 100 : (worked != null && worked > 0 && !r.booked_hours ? worked : '');
+      const assignBtn = canAssign
+        ? `<button class="sm primary" data-assign-name="${esc(r.name)}" data-assign-hrs="${remHrs}" title="Log daily work / assign a job for ${esc(r.name)} on ${esc(date)}" style="white-space:nowrap">+ Assign Job</button>`
+        : '';
+      return `<tr data-mid="${r.mechanic_id}" data-status="${esc(a.status || '')}"${changed ? ' style="background:rgba(29,90,115,.06)"' : ''}>
         <td><b>${esc(r.name)}</b>${r.active ? '' : ' <span class="badge">inactive</span>'}</td>
-        <td>${edit ? `<select class="att-st" style="min-width:92px">${ATT_STATUSES.map(([v, l]) => `<option value="${v}" ${v === (a.status || '') ? 'selected' : ''}>${l}</option>`).join('')}</select>` : esc((ATT_STATUSES.find(([v]) => v === a.status) || ['', '—'])[1])}</td>
-        <td>${edit ? `<input type="time" class="att-in" value="${t('time_in')}" ${off || !a.status ? 'disabled' : ''} style="width:126px">` : (t('time_in') || '—')}</td>
-        <td>${edit ? `<input type="time" class="att-out" value="${t('time_out')}" ${off || !a.status ? 'disabled' : ''} style="width:126px">` : (t('time_out') || '—')}</td>
-        <td class="num">${edit ? `<input type="number" class="att-br" min="0" step="5" value="${a.status && !off ? (a.break_minutes ?? '') : ''}" ${off || !a.status ? 'disabled' : ''} style="width:60px;text-align:right">` : (a.status && !off ? `${a.break_minutes || 0} min` : '—')}</td>
+        <td>${editStatus ? `<select class="att-st" style="min-width:92px">${ATT_STATUSES.map(([v, l]) => `<option value="${v}" ${v === (a.status || '') ? 'selected' : ''}>${l}</option>`).join('')}</select>` : statusBadge}</td>
+        <td>${editTimes ? `<input type="time" class="att-in" value="${t('time_in')}" ${off || !a.status ? 'disabled' : ''} style="width:126px">` : (t('time_in') || '—')}</td>
+        <td>${editTimes ? `<input type="time" class="att-out" value="${t('time_out')}" ${off || !a.status ? 'disabled' : ''} style="width:126px">` : (t('time_out') || '—')}</td>
+        <td class="num">${editTimes ? `<input type="number" class="att-br" min="0" step="5" value="${a.status && !off ? (a.break_minutes ?? '') : ''}" ${off || !a.status ? 'disabled' : ''} style="width:60px;text-align:right">` : (a.status && !off ? `${a.break_minutes || 0} min` : '—')}</td>
         <td class="num">${fmtH(worked)}</td>
         <td class="num" title="${esc(lines || 'Nothing booked')}">${fmtH(r.booked_hours)}</td>
         <td class="num" style="color:${diff == null || Math.abs(diff) * 60 <= s.tolerance_minutes ? 'inherit' : diff > 0 ? 'var(--amber)' : 'var(--red)'}">${diff == null ? '—' : (diff > 0 ? '+' : '') + fmtH(diff)}</td>
         <td>${tally}</td>
-        <td>${edit ? `<input class="att-note" value="${t('note')}" placeholder="e.g. at site X" maxlength="200" style="min-width:120px">` : esc(a.note || '')}</td>
+        <td>${editTimes ? `<input class="att-note" value="${t('note')}" placeholder="e.g. at site X" maxlength="200" style="min-width:110px">` : esc(a.note || '')}</td>
+        ${canAssign ? `<td>${assignBtn}</td>` : ''}
       </tr>`;
     });
+
+    const attSum = d.attendance_summary || null;
+    const presentBanner = (presentOnly && attSum)
+      ? `<span class="badge green">✓ ${attSum.present + attSum.half_day} Present (Labour &amp; Mechanics)</span>
+         <span class="muted" style="font-size:12px">${attSum.absent_or_off ? `${attSum.absent_or_off} absent/off` : ''}${attSum.absent_or_off && attSum.unmarked ? ' · ' : ''}${attSum.unmarked ? `${attSum.unmarked} unmarked` : ''} hidden</span>`
+      : '';
 
     const c = d.counts;
     const summary = [
@@ -6032,8 +6052,9 @@ async function attendanceCard(el, { onChanged, onDayView, workerType = null } = 
           <a href="#/aliases">Link them in the Alias Queue →</a></div>` : '';
 
     el.innerHTML = `<div class="card section">
-      <div class="toolbar" style="margin-top:0">
+      <div class="toolbar" style="margin-top:0;flex-wrap:wrap;gap:6px">
         <h3 style="margin:0">Attendance &amp; day tally</h3>
+        ${presentBanner}
         ${d.workshop_id && ME.seesAllWorkshops && WS_CACHE
           ? `<select id="att-ws" style="max-width:220px" title="Whose day">${WS_CACHE.workshops.filter((w) => w.active).map((w) => `<option value="${w.id}" ${w.id === d.workshop_id ? 'selected' : ''}>${esc(w.name)}</option>`).join('')}</select>`
           : (d.workshop_id && WS_CACHE ? `<span class="badge">🏭 ${esc(wsName(WS_CACHE, d.workshop_id))}</span>` : '')}
@@ -6047,15 +6068,21 @@ async function attendanceCard(el, { onChanged, onDayView, workerType = null } = 
         ${d.can.settings ? '<button class="sm" id="att-set" title="Attendance settings">⚙</button>' : ''}
       </div>
       <div class="toolbar" style="margin:0 0 8px">
-        ${edit ? `<button class="sm" id="att-fill">All present ${esc(s.shift_start)}–${esc(s.shift_end)}</button>
+        ${editStatus ? `<button class="sm" id="att-fill">All present ${esc(s.shift_start)}–${esc(s.shift_end)}</button>
           <button class="sm" id="att-copy">Copy yesterday</button>
-          <button class="primary sm" id="att-save" ${dirty() ? '' : 'disabled'}>💾 Save${dirty() ? ` (${ATT_DRAFT.rows.size})` : ''}</button>` : `<span class="muted">${esc(d.can.edit_reason || '')}</span>`}
+          <button class="primary sm" id="att-save" ${dirty() ? '' : 'disabled'}>💾 Save${dirty() ? ` (${ATT_DRAFT.rows.size})` : ''}</button>`
+          : (editTimes ? `<button class="sm" id="att-fill-times" title="Fill shift In/Out (${esc(s.shift_start)}–${esc(s.shift_end)}) for present workers missing times">⏱ Fill Shift In/Out (${esc(s.shift_start)}–${esc(s.shift_end)})</button>
+            <button class="primary sm" id="att-save" ${dirty() ? '' : 'disabled'}>💾 Save In/Out${dirty() ? ` (${ATT_DRAFT.rows.size})` : ''}</button>`
+            : `<span class="muted">${esc(d.can.edit_reason || '')}</span>`)}
         <div class="spacer"></div>
         ${sign}
       </div>
       ${unlocked}
-      ${tableWrap([{ label: 'Mechanic' }, { label: 'Status' }, { label: 'In' }, { label: 'Out' }, { label: 'Break', num: true },
-        { label: 'Worked', num: true }, { label: 'Booked on jobs', num: true }, { label: 'Difference', num: true }, { label: 'Tally' }, { label: 'Note' }], rows, { scroll: true })}
+      ${rows.length
+        ? tableWrap([{ label: 'Mechanic' }, { label: 'Status' }, { label: 'In' }, { label: 'Out' }, { label: 'Break', num: true },
+            { label: 'Worked', num: true }, { label: 'Booked on jobs', num: true }, { label: 'Difference', num: true }, { label: 'Tally' }, { label: 'Note' }]
+            .concat(canAssign ? [{ label: 'Action' }] : []), rows, { scroll: true })
+        : `<div style="padding:14px;border:1px dashed var(--border);border-radius:6px;text-align:center" class="muted">No Labour / Mechanics are marked <b>Present</b> for <b>${esc(date)}</b> yet. Mark attendance in the <b>Attendance</b> section first and they will appear here automatically.</div>`}
       <div class="muted" style="margin-top:6px;font-size:12px">${summary || 'Nothing recorded yet.'} · Worked ${fmtH(d.totals.worked_hours)} · Booked ${fmtH(d.totals.booked_hours)} · Matched when within ${s.tolerance_minutes} min.</div>
       ${unmatched}
     </div>`;
@@ -6085,32 +6112,59 @@ async function attendanceCard(el, { onChanged, onDayView, workerType = null } = 
 
     // Typing: every change goes into the draft; the Worked cell follows as you type.
     const readRow = (tr) => {
-      const status = qs('.att-st', tr).value;
+      const stEl = qs('.att-st', tr);
+      const status = stEl ? stEl.value : (tr.dataset.status || 'present');
       return { status, time_in: qs('.att-in', tr).value, time_out: qs('.att-out', tr).value,
         break_minutes: qs('.att-br', tr).value === '' ? 0 : Number(qs('.att-br', tr).value), note: qs('.att-note', tr).value };
     };
     qsa('tr[data-mid]', el).forEach((tr) => {
-      if (!qs('.att-st', tr)) return;
       const mid = Number(tr.dataset.mid);
       const s = d.settings;
-      qs('.att-st', tr).onchange = () => {
-        const v = readRow(tr);
-        // Sensible times the moment a status is chosen; they can still be changed.
-        if ((v.status === 'present' || v.status === 'half_day') && !v.time_in && !v.time_out) {
-          v.time_in = s.shift_start;
-          if (v.status === 'present') { v.time_out = s.shift_end; v.break_minutes = s.break_minutes; } else {
-            const shift = ((attMinutes(s.shift_end) - attMinutes(s.shift_start) + 1440) % 1440) - s.break_minutes;
-            const out = (attMinutes(s.shift_start) + Math.round(shift / 2)) % 1440;
-            v.time_out = `${String(Math.floor(out / 60)).padStart(2, '0')}:${String(out % 60).padStart(2, '0')}`;
-            v.break_minutes = 0;
+      if (qs('.att-st', tr)) {
+        qs('.att-st', tr).onchange = () => {
+          const v = readRow(tr);
+          // Sensible times the moment a status is chosen; they can still be changed.
+          if ((v.status === 'present' || v.status === 'half_day') && !v.time_in && !v.time_out) {
+            v.time_in = s.shift_start;
+            if (v.status === 'present') { v.time_out = s.shift_end; v.break_minutes = s.break_minutes; } else {
+              const shift = ((attMinutes(s.shift_end) - attMinutes(s.shift_start) + 1440) % 1440) - s.break_minutes;
+              const out = (attMinutes(s.shift_start) + Math.round(shift / 2)) % 1440;
+              v.time_out = `${String(Math.floor(out / 60)).padStart(2, '0')}:${String(out % 60).padStart(2, '0')}`;
+              v.break_minutes = 0;
+            }
           }
-        }
-        if (ATT_OFF.includes(v.status)) { v.time_in = ''; v.time_out = ''; v.break_minutes = 0; }
-        setDraft(mid, v); paint();
-      };
-      for (const cls of ['.att-in', '.att-out', '.att-br', '.att-note']) {
-        qs(cls, tr).onchange = () => { setDraft(mid, readRow(tr)); paint(); };
+          if (ATT_OFF.includes(v.status)) { v.time_in = ''; v.time_out = ''; v.break_minutes = 0; }
+          setDraft(mid, v); paint();
+        };
       }
+      for (const cls of ['.att-in', '.att-out', '.att-br', '.att-note']) {
+        if (qs(cls, tr)) qs(cls, tr).onchange = () => { setDraft(mid, readRow(tr)); paint(); };
+      }
+    });
+
+    if (qs('#att-fill-times', el)) qs('#att-fill-times', el).onclick = () => {
+      const s = d.settings; let n = 0;
+      for (const r of d.rows) {
+        const cur = current(r);
+        if (cur.time_in && cur.time_out) continue;
+        const st = cur.status || 'present';
+        let tOut = s.shift_end;
+        let brk = s.break_minutes;
+        if (st === 'half_day') {
+          const shift = ((attMinutes(s.shift_end) - attMinutes(s.shift_start) + 1440) % 1440) - s.break_minutes;
+          const out = (attMinutes(s.shift_start) + Math.round(shift / 2)) % 1440;
+          tOut = `${String(Math.floor(out / 60)).padStart(2, '0')}:${String(out % 60).padStart(2, '0')}`;
+          brk = 0;
+        }
+        setDraft(r.mechanic_id, { status: st, time_in: cur.time_in || s.shift_start, time_out: cur.time_out || tOut, break_minutes: brk, note: cur.note || '' });
+        n++;
+      }
+      paint(); toast(n ? `Filled In/Out for ${n} present worker(s) — click Save In/Out` : 'All present workers already have In/Out times');
+    };
+    qsa('[data-assign-name]', el).forEach((b) => {
+      b.onclick = () => {
+        if (onAssignJob) onAssignJob(b.dataset.assignName, date, b.dataset.assignHrs ? Number(b.dataset.assignHrs) : null);
+      };
     });
 
     if (qs('#att-fill', el)) qs('#att-fill', el).onclick = () => {
@@ -6139,11 +6193,17 @@ async function attendanceCard(el, { onChanged, onDayView, workerType = null } = 
       paint(); toast(n ? `${n} copied from ${from.date} — check them, then Save` : 'Nothing to copy — everybody already has attendance');
     };
     if (qs('#att-save', el)) qs('#att-save', el).onclick = async () => {
-      const rows = [...ATT_DRAFT.rows.entries()].map(([mid, v]) => (v.status
-        ? { mechanic_id: mid, status: v.status, time_in: v.time_in || null, time_out: v.time_out || null, break_minutes: v.break_minutes || 0, note: v.note || '' }
-        : { mechanic_id: mid, clear: true }));
+      const useTimesEndpoint = presentOnly || !d.can.edit;
+      const rows = [...ATT_DRAFT.rows.entries()].map(([mid, v]) => (
+        useTimesEndpoint
+          ? { mechanic_id: mid, time_in: v.time_in || null, time_out: v.time_out || null, break_minutes: v.break_minutes || 0, note: v.note || '' }
+          : (v.status
+              ? { mechanic_id: mid, status: v.status, time_in: v.time_in || null, time_out: v.time_out || null, break_minutes: v.break_minutes || 0, note: v.note || '' }
+              : { mechanic_id: mid, clear: true })
+      ));
       try {
-        const r = await api('/attendance/day', { method: 'POST', body: { date, rows, ...attWsB() } });
+        const endpoint = useTimesEndpoint ? '/attendance/day/times' : '/attendance/day';
+        const r = await api(endpoint, { method: 'POST', body: { date, rows, ...attWsB() } });
         ATT_DRAFT = { date, rows: new Map() };
         toast(`Saved (${r.saved})`);
         repaintWith(r.day);
@@ -6163,7 +6223,8 @@ async function attendanceCard(el, { onChanged, onDayView, workerType = null } = 
         const reason = prompt('Why are these hours not on a job? (e.g. cleaning the bay, waiting for parts)');
         if (reason == null || !reason.trim()) return;
         try {
-          const r = await api('/attendance/day', { method: 'POST', body: { date, rows: [{ mechanic_id: Number(b.dataset.why), unbooked_reason: reason.trim() }], ...attWsB() } });
+          const ep = (presentOnly || !d.can.edit) ? '/attendance/day/times' : '/attendance/day';
+          const r = await api(ep, { method: 'POST', body: { date, rows: [{ mechanic_id: Number(b.dataset.why), unbooked_reason: reason.trim() }], ...attWsB() } });
           repaintWith(r.day);
         } catch (e) { toast(e.message, 'err'); }
       };
@@ -6243,7 +6304,7 @@ async function hoursLeftHint(box, { date, rows, excludeLine = null }) {
 }
 
 // Log a single daily-work entry from the Daily Work section (day by day).
-async function addWorkDoneModal(defaultDate, onDone) {
+async function addWorkDoneModal(defaultDate, onDone, prefill = {}) {
   const curDate = defaultDate || today();
   const fetchMechs = async (dt, includeAllLabour = false) => {
     try {
@@ -6361,8 +6422,12 @@ async function addWorkDoneModal(defaultDate, onDone) {
     });
 
     const crew = [];
+    if (prefill && prefill.mechanic) crew.push(String(prefill.mechanic));
     const hidden = qs('input[name=mechanic]', body);
     const chips = qs('#dwcrew', body);
+    if (prefill && prefill.hours > 0 && qs('input[name=hours]', body)) {
+      qs('input[name=hours]', body).value = prefill.hours;
+    }
     let hintT;
     const hint = () => { clearTimeout(hintT); hintT = setTimeout(() => hoursLeftHint(qs('#dw-hint', body), {
       date: qs('input[name=work_date]', body).value,
@@ -6374,6 +6439,7 @@ async function addWorkDoneModal(defaultDate, onDone) {
       qsa('[data-rm]', chips).forEach((el) => { el.onclick = () => { const i = crew.indexOf(el.dataset.rm); if (i >= 0) crew.splice(i, 1); paint(); }; });
       hint();
     };
+    if (crew.length) paint();
     qs('input[name=work_date]', body).addEventListener('change', async (e) => {
       hint();
       const dt = e.target.value;

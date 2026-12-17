@@ -58,7 +58,16 @@ const stripWageFields = (payload) => {
   if (!payload || typeof payload !== 'object') return payload;
   const copy = { ...payload };
   delete copy.month_summary;
-  if (copy.can) copy.can = { ...copy.can, edit: false, signoff: false, unlock: false, settings: false };
+  if (copy.can) {
+    copy.can = {
+      ...copy.can,
+      edit: false,
+      edit_times: Boolean(copy.can.edit_times),
+      signoff: false,
+      unlock: false,
+      settings: false,
+    };
+  }
   if (Array.isArray(copy.rows)) {
     copy.rows = copy.rows.map((r) => {
       const rr = { ...r };
@@ -140,12 +149,13 @@ router.get('/day', asyncHandler(async (req, res) => {
   const date = String(req.query.date || (operationsRepo.isPg() ? operationsRepo.todayIso() : attendance.today())).slice(0, 10);
   if (!attendance.isDate(date)) return fail(res, 400, 'A valid ?date=YYYY-MM-DD is required');
   const workerType = req.query.worker_type ? String(req.query.worker_type).toLowerCase() : null;
+  const presentOnly = req.query.present_only === '1' || req.query.present_only === 'true';
   const isMgr = isAttendanceManager(req.user);
   if (!isMgr && workerType !== 'labour') {
     return fail(res, 403, 'Attendance & Wages is restricted to Admin and Operational Manager only');
   }
   const out = operationsRepo.isPg()
-    ? await operationsRepo.attendanceDay(req.user, date, { workerType })
+    ? await operationsRepo.attendanceDay(req.user, date, { workerType, presentOnly })
     : dayFor(req, date, { queue: true, workerType });
   res.json(isMgr ? out : stripWageFields(out));
 }));
@@ -156,6 +166,8 @@ router.post('/day', requireAttendanceWrite, asyncHandler(async (req, res) => {
   if (operationsRepo.isPg()) {
     const out = await operationsRepo.saveAttendanceDay(req.user, date, b.rows);
     await audit.recordAsync({ userId: req.user.id, entity: 'mechanic_attendance', action: 'save_day', after: { work_date: date, saved: out.saved } });
+    const io = req.app && req.app.get && req.app.get('io');
+    if (io) io.emit('attendance:updated', { date });
     return res.json(out);
   }
   if (needOn(res)) return;
@@ -182,6 +194,28 @@ router.post('/day', requireAttendanceWrite, asyncHandler(async (req, res) => {
       before: c.before, after: c.after ? { ...c.after, work_date: date, mechanic: c.name } : { work_date: date, mechanic: c.name } });
   }
   res.json({ saved: changes.length, day: dayFor(req, date) });
+}));
+
+// Daily Work In/Out Times endpoint — allows Daily Work clerks / Workshop Supervisors
+// (dailywork.add / dailywork.edit) to record In, Out, Break & Note ONLY for Present / Half-Day
+// Labour & Mechanics without needing Attendance & Wages salary access.
+router.post('/day/times', asyncHandler(async (req, res) => {
+  const canTimes = permissions.meets(dailyWorkLevel(req.user), 'add')
+    || permissions.meets(attendanceLevel(req.user), 'add')
+    || capsOf(req.user).includes('dailywork.add')
+    || capsOf(req.user).includes('dailywork.edit');
+  if (!canTimes) {
+    return fail(res, 403, 'Your role does not have permission to enter Daily Work In/Out times');
+  }
+  const b = req.body || {};
+  const date = String(b.date || '').slice(0, 10);
+  if (!operationsRepo.isPg()) {
+    return fail(res, 501, 'Daily Work In/Out times endpoint requires PostgreSQL mode');
+  }
+  const out = await operationsRepo.saveAttendanceTimesDay(req.user, date, b.rows);
+  await audit.recordAsync({ userId: req.user.id, entity: 'mechanic_attendance', action: 'save_times', after: { work_date: date, saved: out.saved } });
+  const isMgr = isAttendanceManager(req.user);
+  res.json({ saved: out.saved, day: isMgr ? out.day : stripWageFields(out.day) });
 }));
 
 // "Unbooked" — at work, but not every hour is on a job. One click books the rest to the General
