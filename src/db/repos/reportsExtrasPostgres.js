@@ -194,25 +194,27 @@ async function variancePg(_req) {
 async function dailyProgressPg(req) {
   const ws = await workshopDb(req.user);
   const s = ws.schema;
+  const mechanicsLib = require('../../lib/mechanics');
   const date = /^\d{4}-\d{2}-\d{2}$/.test(String(req.query.date || '')) ? String(req.query.date) : new Date().toISOString().slice(0, 10);
   const wsId = await scope.reportWsAsync(req.user, req.query && req.query.workshop_id);
   const wsFilter = wsId ? ' AND j.workshop_id = ?' : '';
   const wsP = wsId ? [Number(wsId)] : [];
 
-  const [workRows, labourRows, issueRows, oilRows, recRows, openRows, closedRows, reqRows, pendingRows] = await Promise.all([
+  const [workRows, labourRows, issueRows, oilRows, recRows, openRows, closedRows, reqRows, pendingRows, openCountRow] = await Promise.all([
     safeAll(ws, `
       SELECT w.id, CAST(w.work_date AS TEXT) AS work_date, w.job_id, w.mechanic, w.description,
              COALESCE(w.hours, 0)::double precision AS hours,
              COALESCE(w.is_external, FALSE) AS is_external,
              COALESCE(w.external_value, 0)::double precision AS external_value,
              COALESCE(w.outside_labour, 0)::double precision AS outside_labour,
-             j.job_no, j.status AS job_status, a.code AS asset_code, a.registration
+             j.job_no, j.status AS job_status,
+             a.code AS asset_code, a.registration AS asset_reg, a.ec_code AS asset_ec
         FROM ${s}.job_daily_work w
         LEFT JOIN ${s}.job_cards j ON j.id = w.job_id
         LEFT JOIN core.assets a ON a.id = COALESCE(w.asset_id, j.asset_id)
        WHERE CAST(w.work_date AS TEXT) = ?${wsFilter}
-       ORDER BY w.id DESC
-       LIMIT 400
+       ORDER BY j.job_no NULLS LAST, w.id
+       LIMIT 500
     `, [date, ...wsP]),
     safeAll(ws, `
       SELECT jl.job_id, jl.mechanic, COALESCE(jl.hours, 0)::double precision AS hours,
@@ -233,48 +235,118 @@ async function dailyProgressPg(req) {
     `, [date]),
     safeAll(ws, `
       SELECT sl.id, p.name AS product, p.unit, ABS(sl.qty)::double precision AS qty,
-             COALESCE(sl.unit_price, p.unit_price, 0)::double precision AS unit_price, a.code AS asset_code
+             COALESCE(sl.unit_price, p.unit_price, 0)::double precision AS unit_price,
+             a.code AS asset_code, j.job_no
         FROM ${s}.stock_ledger sl
         JOIN core.products p ON p.id = sl.product_id
         LEFT JOIN core.assets a ON a.id = sl.asset_id
+        LEFT JOIN ${s}.job_cards j ON j.id = sl.job_id
        WHERE sl.kind = 'issue' AND CAST(sl.txn_date AS TEXT) = ? AND COALESCE(sl.voided, FALSE) = FALSE
        ORDER BY sl.id DESC LIMIT 300
     `, [date]),
     safeAll(ws, `
-      SELECT g.id, g.grn_no, g.description, g.qty, g.unit_price, g.supplier
+      SELECT g.id, g.grn_no, m.mrn_no, g.description, g.qty, g.unit_price, g.supplier,
+             COALESCE(g.purchase_source_norm, g.purchase_source) AS source,
+             a.code AS asset_code
         FROM ${s}.grn g
+        LEFT JOIN ${s}.mrn m ON m.id = g.mrn_id
+        LEFT JOIN core.assets a ON a.id = m.asset_id
        WHERE CAST(COALESCE(g.delivery_date, g.grn_date) AS TEXT) = ?
        ORDER BY g.id DESC LIMIT 300
     `, [date]),
     safeAll(ws, `
-      SELECT j.id, j.job_no, j.type, j.status, a.code AS asset_code
+      SELECT j.id, j.job_no, j.type, j.status, j.description,
+             a.code AS asset_code, a.registration AS asset_reg, a.ec_code AS asset_ec
         FROM ${s}.job_cards j LEFT JOIN core.assets a ON a.id = j.asset_id
        WHERE LEFT(CAST(j.requested_at AS TEXT), 10) = ?${wsFilter}
        ORDER BY j.id DESC LIMIT 200
     `, [date, ...wsP]),
     safeAll(ws, `
-      SELECT j.id, j.job_no, j.type, j.status, j.total_cost, a.code AS asset_code
+      SELECT j.id, j.job_no, j.type, j.status, j.description, j.total_cost,
+             a.code AS asset_code, a.registration AS asset_reg, a.ec_code AS asset_ec
         FROM ${s}.job_cards j LEFT JOIN core.assets a ON a.id = j.asset_id
-       WHERE j.status = 'CLOSED' AND LEFT(CAST(j.closed_at AS TEXT), 10) = ?${wsFilter}
+       WHERE LOWER(COALESCE(j.status, '')) IN ('closed', 'completed')
+         AND LEFT(CAST(COALESCE(j.closed_at, j.completed_at) AS TEXT), 10) = ?${wsFilter}
        ORDER BY j.id DESC LIMIT 200
     `, [date, ...wsP]),
     safeAll(ws, `
-      SELECT m.id, m.mrn_no, m.requested_by, m.approval_status, m.status
-        FROM ${s}.mrn m
-       WHERE CAST(m.req_date AS TEXT) = ?
-       ORDER BY m.id DESC LIMIT 200
+      SELECT ml.id, m.mrn_no, ml.description, ml.category, ml.qty,
+             COALESCE(ml.purchase_source, m.purchase_source) AS source,
+             a.code AS asset_code
+        FROM ${s}.mrn_lines ml
+        JOIN ${s}.mrn m ON m.id = ml.mrn_id
+        LEFT JOIN core.assets a ON a.id = m.asset_id
+       WHERE CAST(m.req_date AS TEXT) = ? AND NOT COALESCE(ml.is_cancelled, FALSE)
+       ORDER BY m.id DESC, ml.id LIMIT 300
     `, [date]),
     safeAll(ws, `
       SELECT j.id, j.job_no, j.type, j.status, j.description,
-             CAST(j.requested_at AS TEXT) AS requested_at,
-             a.code AS asset_code, a.registration, p.name AS project_name
+             LEFT(CAST(j.requested_at AS TEXT), 10) AS since,
+             GREATEST(0, (CAST(? AS DATE) - CAST(j.requested_at AS DATE)))::int AS age_days,
+             (SELECT MAX(CAST(w.work_date AS TEXT)) FROM ${s}.job_daily_work w WHERE w.job_id = j.id) AS last_work,
+             a.code AS asset_code, a.registration AS asset_reg, a.ec_code AS asset_ec, p.name AS project_name
         FROM ${s}.job_cards j
         LEFT JOIN core.assets a ON a.id = j.asset_id
         LEFT JOIN core.projects p ON p.id = j.project_id
-       WHERE COALESCE(j.status, '') NOT IN ('CLOSED', 'COMPLETED', 'REJECTED', 'CANCELLED')${wsFilter}
-       ORDER BY j.id DESC LIMIT 200
-    `, wsP),
+       WHERE LOWER(COALESCE(j.status, '')) NOT IN ('closed', 'completed', 'rejected', 'cancelled')${wsFilter}
+       ORDER BY j.requested_at ASC NULLS LAST, j.id DESC LIMIT 200
+    `, [date, ...wsP]),
+    safeGet(ws, `
+      SELECT COUNT(*)::int AS c
+        FROM ${s}.job_cards j
+       WHERE LOWER(COALESCE(j.status, '')) NOT IN ('closed', 'completed', 'rejected', 'cancelled')${wsFilter}
+    `, wsP, { c: 0 }),
   ]);
+
+  // Group workRows by job_id to match the frontend routes.progress contract
+  const labourByJob = new Map();
+  for (const jl of labourRows) {
+    const jid = Number(jl.job_id || 0);
+    labourByJob.set(jid, (labourByJob.get(jid) || 0) + num(jl.amount));
+  }
+  const jobsMap = new Map();
+  for (const w of workRows) {
+    const key = w.job_id != null ? `job:${w.job_id}` : `row:${w.id}`;
+    if (!jobsMap.has(key)) {
+      jobsMap.set(key, {
+        job_id: w.job_id != null ? Number(w.job_id) : null,
+        job_no: w.job_no || 'General',
+        asset_code: w.asset_code || null,
+        asset_reg: w.asset_reg || null,
+        asset_ec: w.asset_ec || null,
+        mechanicsSet: new Set(),
+        tasks: [],
+        hours: 0,
+        labour: w.job_id != null ? r2(labourByJob.get(Number(w.job_id)) || 0) : 0,
+        external_value: 0,
+      });
+    }
+    const g = jobsMap.get(key);
+    for (const nm of mechanicsLib.splitMechanics(w.mechanic || '')) {
+      if (nm) g.mechanicsSet.add(nm);
+    }
+    g.tasks.push({
+      id: w.id,
+      description: w.description || '',
+      hours: num(w.hours),
+      is_external: Boolean(w.is_external),
+      external_value: num(w.external_value),
+    });
+    g.hours = r2(g.hours + num(w.hours));
+    if (w.is_external) g.external_value = r2(g.external_value + num(w.external_value));
+  }
+  const jobs = [...jobsMap.values()].map((g) => ({
+    job_id: g.job_id,
+    job_no: g.job_no,
+    asset_code: g.asset_code,
+    asset_reg: g.asset_reg,
+    asset_ec: g.asset_ec,
+    mechanics: [...g.mechanicsSet],
+    tasks: g.tasks,
+    hours: g.hours,
+    labour: g.labour,
+    external_value: g.external_value,
+  }));
 
   const hours = r2(workRows.reduce((s0, r) => s0 + num(r.hours), 0));
   const labour = r2(labourRows.reduce((s0, r) => s0 + num(r.amount), 0));
@@ -287,9 +359,9 @@ async function dailyProgressPg(req) {
   return {
     date,
     workshop_id: wsId || null,
-    jobs: workRows,
+    jobs,
     rows: workRows,
-    count: workRows.length,
+    count: jobs.length,
     issues: issueRows,
     oil: oilRows,
     received: recRows,
@@ -298,7 +370,7 @@ async function dailyProgressPg(req) {
     requested: reqRows,
     pending: pendingRows,
     totals: {
-      jobs: workRows.length,
+      jobs: jobs.length,
       hours,
       labour,
       material,
@@ -307,7 +379,7 @@ async function dailyProgressPg(req) {
       grand: r2(labour + material + oil + external),
       opened: openRows.length,
       closed: closedRows.length,
-      open_total: pendingRows.length,
+      open_total: Number(openCountRow?.c || pendingRows.length),
       requested: reqRows.length,
       pending: pendingRows.length,
       received: recRows.length,
@@ -2023,23 +2095,35 @@ async function dailyProgressPrintHtmlPg(req, date) {
   const wsName = wsRow ? wsRow.name : null;
   const esc = (v) => String(v == null ? '' : v).replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
   const m = (n) => 'Rs ' + (Number(n) || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const veh = (j) => [j.asset_reg, (j.asset_ec && j.asset_ec !== j.asset_reg) ? j.asset_ec : ''].filter(Boolean).join(' · ') || j.asset_code || '—';
+  const SRC = { head_office: 'Head Office', local_purchase: 'Local Purchase' };
   const t = rep.totals || {};
   const jobRows = (rep.jobs || []).map((j) => `<tr>
-    <td>${esc(j.job_no || '')}</td><td>${esc(j.registration || j.asset_code || '')}</td>
-    <td>${esc(j.description || '')}</td><td class="num">${num(j.hours)}</td>
-    <td class="num">${m(j.external_value || 0)}</td></tr>`).join('') ||
-    '<tr><td colspan="5" style="text-align:center;color:#666">No work logged this day.</td></tr>';
+    <td>${esc(j.job_no || '')}</td>
+    <td>${esc(veh(j))}</td>
+    <td>${esc((j.mechanics || []).join(', '))}</td>
+    <td>${esc((j.tasks || []).map((x) => x.description || (x.is_external ? 'External repair' : '')).filter(Boolean).join('; '))}</td>
+    <td class="num">${num(j.hours)}</td>
+    <td class="num">${m(j.labour || 0)}</td></tr>`).join('') ||
+    '<tr><td colspan="6" style="text-align:center;color:#666">No work logged this day.</td></tr>';
   return `<!doctype html><html><head><meta charset="utf-8"><title>Daily Progress ${esc(date)}</title>
-<style>body{font-family:Arial,sans-serif;font-size:12px;margin:12px}table{width:100%;border-collapse:collapse;margin-bottom:12px}th,td{border:1px solid #000;padding:4px 6px}th{background:#f0f0f0;text-align:left}.num{text-align:right}</style>
+<style>body{font-family:Arial,sans-serif;font-size:11.5px;margin:14px;color:#111}h1{font-size:16px;margin:0 0 4px}h3{font-size:13px;margin:12px 0 4px}table{width:100%;border-collapse:collapse;margin-bottom:10px}th,td{border:1px solid #bbb;padding:4px 6px}th{background:#f1f5f9;text-align:left}.num{text-align:right}.bar{display:flex;justify-content:space-between;align-items:center;margin-bottom:10px}@media print{.noprint{display:none}}</style>
 </head><body>
-<h1>Edward &amp; Christie (Pvt) Ltd — Daily Report${wsName ? ` · ${esc(wsName)}` : ''}</h1>
-<div>Date: <b>${esc(date)}</b> · ${num(t.jobs)} job(s) · ${num(t.hours)} hours · Material ${m(t.material)} · Oil ${m(t.oil)} · Total ${m(t.grand)}</div>
-<h3>Work done today</h3>
-<table><thead><tr><th>Job No</th><th>Vehicle</th><th>Description</th><th class="num">Hours</th><th class="num">External</th></tr></thead><tbody>${jobRows}</tbody></table>
-<h3>Jobs opened today (${(rep.opened || []).length})</h3>
-<table><thead><tr><th>Job No</th><th>Vehicle</th><th>Status</th></tr></thead><tbody>${(rep.opened || []).map((j) => `<tr><td>${esc(j.job_no)}</td><td>${esc(j.asset_code)}</td><td>${esc(j.status)}</td></tr>`).join('') || '<tr><td colspan="3">None</td></tr>'}</tbody></table>
-<h3>Jobs closed today (${(rep.closed || []).length})</h3>
-<table><thead><tr><th>Job No</th><th>Vehicle</th><th class="num">Total</th></tr></thead><tbody>${(rep.closed || []).map((j) => `<tr><td>${esc(j.job_no)}</td><td>${esc(j.asset_code)}</td><td class="num">${m(j.total_cost)}</td></tr>`).join('') || '<tr><td colspan="3">None</td></tr>'}</tbody></table>
+<div class="bar"><div><h1>Edward &amp; Christie (Pvt) Ltd — Daily Progress Report${wsName ? ` · ${esc(wsName)}` : ''}</h1>
+<div>Date: <b>${esc(date)}</b> · ${num(t.jobs)} job(s) · ${num(t.hours)} hrs · Labour ${m(t.labour)} · Material ${m(t.material)} · Oil ${m(t.oil)} · Total <b>${m(t.grand)}</b></div></div>
+<button class="noprint" onclick="window.print()" style="padding:6px 12px;cursor:pointer">🖨 Print / PDF</button></div>
+<h3>1 · Work done today (${(rep.jobs || []).length})</h3>
+<table><thead><tr><th>Job No</th><th>Vehicle</th><th>Mechanic(s)</th><th>Work done</th><th class="num">Hours</th><th class="num">Labour</th></tr></thead><tbody>${jobRows}</tbody></table>
+<h3>2 · Jobs opened today (${(rep.opened || []).length})</h3>
+<table><thead><tr><th>Job No</th><th>Vehicle</th><th>Complaint / Work Requested</th><th>Status</th></tr></thead><tbody>${(rep.opened || []).map((j) => `<tr><td>${esc(j.job_no)}</td><td>${esc(veh(j))}</td><td>${esc(j.description || '')}</td><td>${esc(j.status)}</td></tr>`).join('') || '<tr><td colspan="4">None</td></tr>'}</tbody></table>
+<h3>3 · Jobs closed today (${(rep.closed || []).length})</h3>
+<table><thead><tr><th>Job No</th><th>Vehicle</th><th>Work done</th><th class="num">Job Total</th></tr></thead><tbody>${(rep.closed || []).map((j) => `<tr><td>${esc(j.job_no)}</td><td>${esc(veh(j))}</td><td>${esc(j.description || '')}</td><td class="num">${m(j.total_cost)}</td></tr>`).join('') || '<tr><td colspan="4">None</td></tr>'}</tbody></table>
+<h3>4 · Still open jobs (${(rep.pending || []).length} of ${t.open_total || 0})</h3>
+<table><thead><tr><th>Job No</th><th>Vehicle</th><th>Work to do</th><th>Status</th><th>Opened</th><th class="num">Days</th><th>Last worked</th></tr></thead><tbody>${(rep.pending || []).map((j) => `<tr><td>${esc(j.job_no)}</td><td>${esc(veh(j))}</td><td>${esc(j.description || '')}</td><td>${esc(j.status)}</td><td>${esc(j.since || '')}</td><td class="num">${j.age_days ?? ''}</td><td>${esc(j.last_work || '—')}</td></tr>`).join('') || '<tr><td colspan="7">None</td></tr>'}</tbody></table>
+<h3>5 · Items requested today (${(rep.requested || []).length})</h3>
+<table><thead><tr><th>MRN No</th><th>Vehicle</th><th>Item</th><th>Category</th><th class="num">Qty</th><th>Source</th></tr></thead><tbody>${(rep.requested || []).map((r) => `<tr><td>${esc(r.mrn_no || '')}</td><td>${esc(r.asset_code || '')}</td><td>${esc(r.description || '')}</td><td>${esc(r.category || '')}</td><td class="num">${num(r.qty)}</td><td>${esc(SRC[r.source] || r.source || '—')}</td></tr>`).join('') || '<tr><td colspan="6">None</td></tr>'}</tbody></table>
+<h3>6 · Items received today (${(rep.received || []).length})</h3>
+<table><thead><tr><th>MRN No</th><th>Vehicle</th><th>Item</th><th class="num">Qty</th><th>Supplier</th><th>Source</th><th class="num">Value</th></tr></thead><tbody>${(rep.received || []).map((g) => `<tr><td>${esc(g.mrn_no || '')}</td><td>${esc(g.asset_code || '')}</td><td>${esc(g.description || '')}</td><td class="num">${num(g.qty)}</td><td>${esc(g.supplier || '')}</td><td>${esc(SRC[g.source] || g.source || '—')}</td><td class="num">${g.unit_price == null ? 'awaiting price' : m(num(g.qty) * num(g.unit_price))}</td></tr>`).join('') || '<tr><td colspan="7">None</td></tr>'}</tbody></table>
 </body></html>`;
 }
 
@@ -2176,14 +2260,17 @@ async function ongoingJobsPg(req) {
   const wsFilter = wsId ? ' AND j.workshop_id = ?' : '';
   const wsParams = wsId ? [Number(wsId)] : [];
   const rows = await safeAll(ws, `
-    SELECT j.id, j.job_no, j.type, j.status, CAST(j.requested_at AS TEXT) AS requested_at,
+    SELECT j.id, j.job_no, j.type, j.status,
+           LEFT(CAST(j.requested_at AS TEXT), 10) AS requested_at,
+           GREATEST(0, (CURRENT_DATE - CAST(j.requested_at AS DATE)))::int AS age_days,
+           (SELECT MAX(CAST(w.work_date AS TEXT)) FROM ${s}.job_daily_work w WHERE w.job_id = j.id) AS last_work,
            j.description, j.labour_cost, j.material_cost, j.oil_cost, j.general_cost, j.external_cost, j.total_cost,
            a.code AS asset_code, a.registration AS asset_reg, a.ec_code AS asset_ec, p.name AS project_name
       FROM ${s}.job_cards j
       LEFT JOIN core.assets a ON a.id = j.asset_id
       LEFT JOIN core.projects p ON p.id = j.project_id
-     WHERE COALESCE(j.status, '') NOT IN ('COMPLETED', 'CLOSED', 'REJECTED', 'CANCELLED', 'completed', 'closed', 'rejected', 'cancelled')${wsFilter}
-     ORDER BY j.id DESC
+     WHERE LOWER(COALESCE(j.status, '')) NOT IN ('completed', 'closed', 'rejected', 'cancelled')${wsFilter}
+     ORDER BY j.requested_at ASC NULLS LAST, j.id DESC
      LIMIT 500
   `, wsParams);
   return { rows, count: rows.length };
@@ -2192,16 +2279,30 @@ async function ongoingJobsPg(req) {
 async function jobsSummaryPg(req) {
   const ws = await workshopDb(req.user);
   const s = ws.schema;
+  const wsId = await scope.reportWsAsync(req.user, req.query && req.query.workshop_id);
+  const from = /^\d{4}-\d{2}-\d{2}$/.test(String((req.query && req.query.from) || '')) ? String(req.query.from) : null;
+  const conds = [];
+  const params = [];
+  if (wsId) { conds.push('j.workshop_id = ?'); params.push(Number(wsId)); }
+  if (from) {
+    conds.push(`(LEFT(CAST(j.requested_at AS TEXT), 10) >= ? OR EXISTS (SELECT 1 FROM ${s}.job_daily_work w WHERE w.job_id = j.id AND CAST(w.work_date AS TEXT) >= ?))`);
+    params.push(from, from);
+  }
+  const where = conds.length ? `WHERE ${conds.join(' AND ')}` : '';
   const rows = await safeAll(ws, `
-    SELECT j.id, j.job_no, j.type, j.status, CAST(j.requested_at AS TEXT) AS requested_at,
-           j.total_cost, a.code AS asset_code, p.name AS project_name
+    SELECT j.id, j.job_no, j.type, j.status, j.description,
+           LEFT(CAST(j.requested_at AS TEXT), 10) AS requested_at,
+           (SELECT MAX(CAST(w.work_date AS TEXT)) FROM ${s}.job_daily_work w WHERE w.job_id = j.id) AS last_work,
+           j.labour_cost, j.material_cost, j.total_cost,
+           a.code AS asset_code, a.registration AS asset_reg, a.ec_code AS asset_ec, p.name AS project_name
       FROM ${s}.job_cards j
       LEFT JOIN core.assets a ON a.id = j.asset_id
       LEFT JOIN core.projects p ON p.id = j.project_id
+      ${where}
      ORDER BY j.id DESC
      LIMIT 300
-  `);
-  return { rows, count: rows.length };
+  `, params);
+  return { rows, count: rows.length, from };
 }
 
 async function overheadPreviewCostPg(req) {

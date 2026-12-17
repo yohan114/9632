@@ -986,8 +986,18 @@ router.get('/ongoing-jobs.xlsx', requireModule('reports', 'view'), asyncHandler(
 router.get('/ongoing-jobs.html', requireModule('reports', 'view'), asyncHandler(async (req, res) => {
   if (clientName === 'postgres') {
     const out = await reportsExtrasPg.ongoingJobsPg(req);
+    const esc = (v) => String(v == null ? '' : v).replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+    const m = (n) => 'Rs ' + (Number(n) || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    const veh = (j) => [j.asset_reg, (j.asset_ec && j.asset_ec !== j.asset_reg) ? j.asset_ec : ''].filter(Boolean).join(' · ') || j.asset_code || '—';
+    const trs = (out.rows || []).map((j) => `<tr>
+      <td>${esc(j.job_no)}</td><td>${esc(veh(j))}</td><td>${esc(j.description || '')}</td><td>${esc(j.status)}</td>
+      <td>${esc(j.requested_at || '')}</td><td class="num">${j.age_days ?? ''}</td><td>${esc(j.last_work || '—')}</td>
+      <td class="num">${m(j.total_cost)}</td></tr>`).join('') || '<tr><td colspan="8">No open jobs.</td></tr>';
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
-    return res.send(`<html><body><h2>Ongoing Jobs (${out.count})</h2></body></html>`);
+    return res.send(`<!doctype html><html><head><meta charset="utf-8"><title>Ongoing Jobs (${out.count})</title>
+<style>body{font-family:Arial,sans-serif;font-size:11.5px;margin:14px}table{width:100%;border-collapse:collapse}th,td{border:1px solid #bbb;padding:4px 6px}th{background:#f1f5f9;text-align:left}.num{text-align:right}@media print{.noprint{display:none}}</style>
+</head><body><div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px"><h2 style="margin:0">Ongoing Jobs &amp; Delays (${out.count})</h2><button class="noprint" onclick="window.print()">🖨 Print / PDF</button></div>
+<table><thead><tr><th>Job No</th><th>Vehicle</th><th>Description</th><th>Status</th><th>Opened</th><th class="num">Days</th><th>Last Worked</th><th class="num">Total Cost</th></tr></thead><tbody>${trs}</tbody></table></body></html>`);
   }
   const ws = reportWs(req);
   const { jobs, today, cut, months } = ongoingJobs(req.query.months, ws);
@@ -1055,8 +1065,18 @@ ${waitingParts.length ? `<h2>What they are waiting for — outstanding spare par
 router.get('/jobs-summary.html', requireModule('reports', 'view'), asyncHandler(async (req, res) => {
   if (clientName === 'postgres') {
     const out = await reportsExtrasPg.jobsSummaryPg(req);
+    const esc = (v) => String(v == null ? '' : v).replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+    const m = (n) => 'Rs ' + (Number(n) || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    const veh = (j) => [j.asset_reg, (j.asset_ec && j.asset_ec !== j.asset_reg) ? j.asset_ec : ''].filter(Boolean).join(' · ') || j.asset_code || '—';
+    const trs = (out.rows || []).map((j) => `<tr>
+      <td>${esc(j.job_no)}</td><td>${esc(veh(j))}</td><td>${esc(j.description || '')}</td><td>${esc(j.status)}</td>
+      <td>${esc(j.requested_at || '')}</td><td>${esc(j.last_work || '—')}</td>
+      <td class="num">${m(j.labour_cost)}</td><td class="num">${m(j.material_cost)}</td><td class="num"><b>${m(j.total_cost)}</b></td></tr>`).join('') || '<tr><td colspan="9">No jobs found.</td></tr>';
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
-    return res.send(`<html><body><h2>Jobs Summary (${out.count})</h2></body></html>`);
+    return res.send(`<!doctype html><html><head><meta charset="utf-8"><title>Jobs Attended (${out.count})</title>
+<style>body{font-family:Arial,sans-serif;font-size:11.5px;margin:14px}table{width:100%;border-collapse:collapse}th,td{border:1px solid #bbb;padding:4px 6px}th{background:#f1f5f9;text-align:left}.num{text-align:right}@media print{.noprint{display:none}}</style>
+</head><body><div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px"><h2 style="margin:0">Jobs Attended${out.from ? ` (from ${esc(out.from)})` : ''} — ${out.count} job(s)</h2><button class="noprint" onclick="window.print()">🖨 Print / PDF</button></div>
+<table><thead><tr><th>Job No</th><th>Vehicle</th><th>Description</th><th>Status</th><th>Opened</th><th>Last Attended</th><th class="num">Labour</th><th class="num">Parts</th><th class="num">Total Cost</th></tr></thead><tbody>${trs}</tbody></table></body></html>`);
   }
   // No ?from= means every current-era job; a date narrows it to jobs touched since then.
   const from = MDATE.test(String(req.query.from || '')) ? req.query.from : null;
