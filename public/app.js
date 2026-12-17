@@ -24199,6 +24199,38 @@ routes.reports = async (c) => {
       </div>
       <div id="ye-body" class="muted" style="font-size:12px">Select a year and click <b>Load Year-End Report</b> to generate the full interactive annual costing analysis, or download the 14-sheet Excel workbook directly.</div>
     </div>
+    <div class="card section" id="wbp-card" style="border-top:3px solid #0d9488">
+      <div class="toolbar" style="margin-top:0;flex-wrap:wrap;gap:8px">
+        <div>
+          <h3 style="margin:0">💰 Total Workshop Cost &amp; Next-Year Budget Planner</h3>
+          <span class="muted" style="font-weight:400;font-size:12px">— Pure CFO Cash-Outflow Budget (Salaries · Materials · Lubricants · Filters · General · Tyres/Batteries · Transport · Overheads) with inflation simulator, Fixed vs Variable split, and 12-Month Cash Calendar</span>
+        </div>
+        <div class="spacer"></div>
+        <div><label>Base Year</label><select id="wbp-base"></select></div>
+        <div><label>Budget Year</label><select id="wbp-target"></select></div>
+        <button class="sm primary" id="wbp-run">▶ Forecast Budget</button>
+        ${canEdit('reports') ? '<button class="sm" id="wbp-save" style="display:none">💾 Save Approved Budget</button>' : ''}
+        <a class="btn sm" id="wbp-print" href="#" target="_blank">🖨 Print / PDF</a>
+        <a class="btn primary sm" id="wbp-xlsx" href="#">⬇ 6-Sheet Budget Excel</a>
+      </div>
+      <div class="toolbar" style="margin:8px 0;gap:10px;flex-wrap:wrap;background:var(--surface-2,#f8fafc);padding:8px 10px;border-radius:6px;border:1px solid var(--border,#e2e8f0);font-size:12px">
+        <label>Parts +% <input id="wbp-parts" type="number" value="8" step="1" style="width:52px"></label>
+        <label>Oils +% <input id="wbp-oils" type="number" value="8" step="1" style="width:52px"></label>
+        <label>Salaries +% <input id="wbp-sal" type="number" value="5" step="1" style="width:52px"></label>
+        <label>Overheads +% <input id="wbp-ovh" type="number" value="6" step="1" style="width:52px"></label>
+        <label>Contingency % <input id="wbp-cont" type="number" value="5" step="1" style="width:52px"></label>
+        <label style="display:inline-flex;align-items:center;gap:4px"><input id="wbp-epf" type="checkbox"> +15% EPF/ETF</label>
+        <label style="display:inline-flex;align-items:center;gap:4px"><input id="wbp-ann" type="checkbox" checked> Auto-Annualize Partial Yr</label>
+      </div>
+      <div id="wbp-kpis" style="margin-top:8px"></div>
+      <div id="wbp-tabs" class="toolbar" style="margin:10px 0 8px;gap:6px;flex-wrap:wrap;display:none">
+        <button class="sm primary wbp-tab" data-t="cats">Cash Categories (9 Buckets)</button>
+        <button class="sm wbp-tab" data-t="monthly">12-Month Cash Calendar</button>
+        <button class="sm wbp-tab" data-t="scenarios">Scenarios &amp; Fixed/Variable</button>
+        <button class="sm wbp-tab" data-t="bva">Budget vs Actuals</button>
+      </div>
+      <div id="wbp-body" class="muted" style="font-size:12px">Adjust inflation/contingency assumptions above and click <b>Forecast Budget</b> to see exactly how much money you need to manage next year.</div>
+    </div>
     <div class="card section">
       <div class="toolbar" style="margin-top:0">
         <h3 style="margin:0">Job Cost Report</h3>
@@ -25034,6 +25066,168 @@ routes.reports = async (c) => {
         yeRun.textContent = '▶ Load Year-End Report';
       }
     };
+  }
+
+  // ---- Total Workshop Cost & Next-Year Budget Planner ----------------------
+  const wbpBase = qs('#wbp-base', c);
+  const wbpTarget = qs('#wbp-target', c);
+  const wbpRun = qs('#wbp-run', c);
+  const wbpSave = qs('#wbp-save', c);
+  const wbpPrint = qs('#wbp-print', c);
+  const wbpXlsx = qs('#wbp-xlsx', c);
+  const wbpKpis = qs('#wbp-kpis', c);
+  const wbpTabs = qs('#wbp-tabs', c);
+  const wbpBody = qs('#wbp-body', c);
+  if (wbpBase) {
+    for (let i = 0; i < 4; i++) {
+      const y = now.getFullYear() - i;
+      const o1 = document.createElement('option'); o1.value = y; o1.textContent = y; wbpBase.appendChild(o1);
+      const o2 = document.createElement('option'); o2.value = y + 1; o2.textContent = y + 1; wbpTarget.appendChild(o2);
+    }
+    let wbpData = null;
+    let wbpTab = 'cats';
+    const buildWbpQ = () => {
+      const p = new URLSearchParams({
+        base_year: wbpBase.value,
+        target_year: wbpTarget.value,
+        parts_inflation_pct: qs('#wbp-parts', c).value || 8,
+        oil_inflation_pct: qs('#wbp-oils', c).value || 8,
+        salary_increment_pct: qs('#wbp-sal', c).value || 5,
+        overhead_inflation_pct: qs('#wbp-ovh', c).value || 6,
+        contingency_pct: qs('#wbp-cont', c).value || 5,
+        include_epf_etf: qs('#wbp-epf', c).checked ? '1' : '0',
+        annualize_partial: qs('#wbp-ann', c).checked ? '1' : '0',
+      });
+      if (REP_WS) p.set('workshop_id', REP_WS);
+      return p.toString();
+    };
+    const syncWbpLinks = () => {
+      const q = buildWbpQ();
+      wbpXlsx.href = `/api/reports/budget/export.xlsx?${q}`;
+      wbpPrint.href = `/api/reports/budget/print.html?${q}`;
+    };
+    syncWbpLinks();
+    [wbpBase, wbpTarget, qs('#wbp-parts', c), qs('#wbp-oils', c), qs('#wbp-sal', c), qs('#wbp-ovh', c), qs('#wbp-cont', c), qs('#wbp-epf', c), qs('#wbp-ann', c)].forEach((el) => {
+      if (el) el.onchange = syncWbpLinks;
+    });
+
+    const renderWbpTab = () => {
+      if (!wbpData) return;
+      qsa('.wbp-tab', wbpTabs).forEach((b) => b.classList.toggle('primary', b.dataset.t === wbpTab));
+      const d = wbpData;
+      const S = d.summary;
+      const bYr = d.meta.base_year, tYr = d.meta.target_year;
+      if (wbpTab === 'cats') {
+        const rows = d.categories.map((x) => `<tr><td><b>${esc(x.label)}</b><div class="muted" style="font-size:11px">${esc(x.note)}</div></td><td>${esc(x.cost_type)}</td><td class="num">${money(x.actual_base)}</td><td class="num">${money(x.annualized_base)}</td><td class="num">+${x.growth_pct}%</td><td class="num"><b>${money(x.projected_annual)}</b></td><td class="num">${money(x.projected_monthly)}</td><td class="num">${x.share_pct}%</td></tr>`);
+        rows.push(`<tr><td><b>Emergency Breakdown Contingency (${d.assumptions.contingency_pct}%)</b></td><td>Reserve</td><td class="num">—</td><td class="num">—</td><td class="num">+${d.assumptions.contingency_pct}%</td><td class="num"><b>${money(S.contingency_amount)}</b></td><td class="num">${money(S.contingency_amount / 12)}</td><td class="num">—</td></tr>`);
+        rows.push(`<tr style="background:#e8eef5;font-weight:700"><td>TOTAL FY ${tYr} WORKSHOP BUDGET (EXCL. FLEET FUEL)</td><td>HEADLINE</td><td class="num">${money(S.base_cash_actual)}</td><td class="num">${money(S.base_annualized)}</td><td class="num">—</td><td class="num">${money(S.total_workshop_budget)}</td><td class="num">${money(S.monthly_avg_workshop_budget)}</td><td class="num">100%</td></tr>`);
+        rows.push(`<tr><td><i>Separate Fleet Fuel Budget (+${d.assumptions.fuel_inflation_pct}%)</i></td><td>Fuel</td><td class="num">${money(S.fuel_actual)}</td><td class="num">${money(S.fuel_annualized)}</td><td class="num">+${d.assumptions.fuel_inflation_pct}%</td><td class="num"><b>${money(S.fuel_budget)}</b></td><td class="num">${money(S.fuel_monthly_avg)}</td><td class="num">—</td></tr>`);
+        rows.push(`<tr style="background:#f1f5f9;font-weight:700"><td>COMBINED TOTAL CASH (WORKSHOP + FLEET FUEL)</td><td>FULL FLEET</td><td class="num">${money(S.base_cash_actual + S.fuel_actual)}</td><td class="num">${money(S.base_annualized + S.fuel_annualized)}</td><td class="num">—</td><td class="num">${money(S.combined_workshop_and_fuel)}</td><td class="num">${money(S.combined_monthly_avg)}</td><td class="num">—</td></tr>`);
+        wbpBody.innerHTML = tableWrap([
+          { label: 'Cash Budget Category' }, { label: 'Type' }, { label: `FY ${bYr} Actual`, num: true },
+          { label: 'Annualized', num: true }, { label: 'Growth', num: true }, { label: `FY ${tYr} Budget`, num: true },
+          { label: 'Monthly Avg', num: true }, { label: 'Share', num: true },
+        ], rows, { scroll: true });
+      } else if (wbpTab === 'monthly') {
+        const rows = d.monthly_cash_plan.map((m) => `<tr><td><b>${esc(m.month_name)}</b></td><td class="num">${money(m.salaries)}</td><td class="num">${money(m.materials + m.external)}</td><td class="num">${money(m.lubricants)}</td><td class="num">${money(m.filters + m.general)}</td><td class="num">${money(m.tyres_batteries)}</td><td class="num">${money(m.transport + m.overheads + m.contingency)}</td><td class="num"><b>${money(m.workshop_total)}</b></td><td class="num">${money(m.fuel_budget)}</td><td class="num"><b>${money(m.combined_total)}</b></td></tr>`);
+        wbpBody.innerHTML = tableWrap([
+          { label: 'Month' }, { label: 'Salaries', num: true }, { label: 'Materials', num: true },
+          { label: 'Lubricants', num: true }, { label: 'Filters+Gen', num: true }, { label: 'Tyre+Bat', num: true },
+          { label: 'Trans+OH+Cont', num: true }, { label: 'Workshop Total', num: true }, { label: 'Fleet Fuel', num: true }, { label: 'Combined', num: true },
+        ], rows, { scroll: true });
+      } else if (wbpTab === 'scenarios') {
+        const scRows = d.scenarios.map((s) => `<tr style="${s.tag === 'BASE' ? 'background:#e6f4ea;font-weight:700' : ''}"><td><b>${esc(s.name)}</b></td><td>${esc(s.tag)}</td><td class="num"><b>${money(s.annual_workshop)}</b></td><td class="num">${money(s.monthly_workshop)}</td><td class="num">${money(s.annual_with_fuel)}</td><td class="muted" style="font-size:11px">${esc(s.assumptions_summary)}</td></tr>`);
+        const fvRows = [
+          ['Fixed Survival Costs (Salaries + Transport + Utilities)', S.fixed_annual, S.fixed_monthly_survival, 'Minimum monthly cash needed regardless of breakdowns'],
+          ['Semi-Variable Costs (Tyres & Batteries)', S.semi_variable_annual, S.semi_variable_annual / 12, 'Driven by mileage & replacement cycles'],
+          ['Variable Costs (Parts, Oils, Filters, General, External)', S.variable_annual, S.variable_annual / 12, 'Scales with repair & service volume'],
+          ['Emergency Contingency Reserve', S.contingency_amount, S.contingency_amount / 12, 'Buffer for major unscheduled overhauls'],
+        ].map(([l, a, m, n]) => `<tr><td><b>${esc(l)}</b></td><td class="num"><b>${money(a)}</b></td><td class="num">${money(m)}</td><td class="muted" style="font-size:11px">${esc(n)}</td></tr>`);
+        wbpBody.innerHTML =
+          `<h4 style="margin:4px 0 6px">1. FY ${tYr} Management Scenarios</h4>` +
+          tableWrap([{ label: 'Scenario' }, { label: 'Tag' }, { label: 'Workshop Budget', num: true }, { label: 'Monthly Avg', num: true }, { label: 'Incl. Fuel', num: true }, { label: 'Basis' }], scRows, { scroll: true }) +
+          `<h4 style="margin:14px 0 6px">2. Fixed Survival Cash vs Variable Cost Structure</h4>` +
+          tableWrap([{ label: 'Cost Structure' }, { label: 'Annual (Rs.)', num: true }, { label: 'Monthly (Rs.)', num: true }, { label: 'Cash-Flow Meaning' }], fvRows, { scroll: true });
+      } else if (wbpTab === 'bva') {
+        const actMap = new Map(((d.target_year_actuals && d.target_year_actuals.monthly) || []).map((x) => [x.month, x.actual]));
+        const rows = d.monthly_cash_plan.map((m) => {
+          const act = actMap.get(m.month) || 0;
+          const diff = m.workshop_total - act;
+          const burn = m.workshop_total > 0 ? ((act / m.workshop_total) * 100).toFixed(1) : '0.0';
+          return `<tr><td><b>${esc(m.month_name)}</b></td><td class="num">${money(m.workshop_total)}</td><td class="num">${money(act)}</td><td class="num" style="color:${diff >= 0 ? '#137333' : '#c5221f'}">${money(diff)}</td><td class="num">${burn}%</td><td>${act === 0 ? 'Upcoming' : (Number(burn) <= 100 ? 'ON TRACK' : 'OVER BUDGET')}</td></tr>`;
+        });
+        wbpBody.innerHTML =
+          (d.saved_budget ? `<p style="margin:4px 0 8px;color:#137333"><b>✓ Saved Approved FY ${tYr} Budget on file:</b> ${money(d.saved_budget.total_workshop_budget)} (saved ${esc(String(d.saved_budget.updated_at || '').slice(0, 16))})</p>` : `<p class="muted" style="margin:4px 0 8px">No saved FY ${tYr} budget yet — click <b>💾 Save Approved Budget</b> to lock this plan in PostgreSQL.</p>`) +
+          tableWrap([{ label: 'Month' }, { label: `FY ${tYr} Budget`, num: true }, { label: `FY ${tYr} Actual`, num: true }, { label: 'Variance', num: true }, { label: 'Burn %', num: true }, { label: 'Status' }], rows, { scroll: true });
+      }
+    };
+
+    qsa('.wbp-tab', wbpTabs).forEach((b) => { b.onclick = () => { wbpTab = b.dataset.t; renderWbpTab(); }; });
+
+    wbpRun.onclick = async () => {
+      syncWbpLinks();
+      wbpRun.disabled = true;
+      wbpRun.textContent = '⏳ Forecasting…';
+      wbpBody.innerHTML = '<div class="muted">Computing pure cash-outflow baseline &amp; next-year forecast…</div>';
+      try {
+        wbpData = await api(`/reports/budget/plan?${buildWbpQ()}`);
+        const S = wbpData.summary;
+        const tYr = wbpData.meta.target_year;
+        wbpKpis.innerHTML = `
+          <div class="grid" style="grid-template-columns:repeat(auto-fit, minmax(180px, 1fr));gap:8px">
+            <div class="card stat" style="padding:10px 12px;border-top:3px solid #0d9488">
+              <span class="n" style="font-size:16px;color:#0f766e">${money(S.total_workshop_budget)}</span>
+              <span class="l">FY ${tYr} Workshop Cash Budget</span>
+              <div class="muted" style="font-size:11px">Avg <b>${money(S.monthly_avg_workshop_budget)}</b> / month</div>
+            </div>
+            <div class="card stat" style="padding:10px 12px;border-top:3px solid #2563eb">
+              <span class="n" style="font-size:16px">${money(S.fixed_monthly_survival)} / mo</span>
+              <span class="l">Fixed Survival Cash (Minimum)</span>
+              <div class="muted" style="font-size:11px">Salaries + Transport + Overheads (${money(S.fixed_annual)}/yr)</div>
+            </div>
+            <div class="card stat" style="padding:10px 12px;border-top:3px solid #d97706">
+              <span class="n" style="font-size:16px">${money(S.peak_month_cash)}</span>
+              <span class="l">Peak Month (${esc(S.peak_month_name)})</span>
+              <div class="muted" style="font-size:11px">Keep +${money(S.recommended_cash_buffer)} peak buffer</div>
+            </div>
+            <div class="card stat" style="padding:10px 12px;border-top:3px solid #7c3aed">
+              <span class="n" style="font-size:16px">${money(S.fuel_budget)}</span>
+              <span class="l">Separate Fleet Fuel Budget</span>
+              <div class="muted" style="font-size:11px">Combined: <b>${money(S.combined_workshop_and_fuel)}</b>/yr</div>
+            </div>
+          </div>`;
+        wbpTabs.style.display = 'flex';
+        if (wbpSave) wbpSave.style.display = '';
+        renderWbpTab();
+      } catch (e) {
+        wbpBody.innerHTML = `<span class="err">${esc(e.message)}</span>`;
+      } finally {
+        wbpRun.disabled = false;
+        wbpRun.textContent = '▶ Forecast Budget';
+      }
+    };
+
+    if (wbpSave) {
+      wbpSave.onclick = async () => {
+        try {
+          const payload = {
+            base_year: Number(wbpBase.value),
+            target_year: Number(wbpTarget.value),
+            workshop_id: REP_WS || undefined,
+            parts_inflation_pct: Number(qs('#wbp-parts', c).value || 8),
+            oil_inflation_pct: Number(qs('#wbp-oils', c).value || 8),
+            salary_increment_pct: Number(qs('#wbp-sal', c).value || 5),
+            overhead_inflation_pct: Number(qs('#wbp-ovh', c).value || 6),
+            contingency_pct: Number(qs('#wbp-cont', c).value || 5),
+            include_epf_etf: qs('#wbp-epf', c).checked,
+            annualize_partial: qs('#wbp-ann', c).checked,
+          };
+          const r = await api('/reports/budget/save', { method: 'POST', body: payload });
+          toast(`Saved FY ${r.budget_year} Budget: ${money(r.total_workshop_budget)}`, 'ok');
+          wbpRun.click();
+        } catch (e) { toast(e.message, 'err'); }
+      };
+    }
   }
 
   // ---- Request Items Delay & Lead-Time Report ------------------------------

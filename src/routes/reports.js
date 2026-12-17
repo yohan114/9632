@@ -2931,3 +2931,45 @@ router.get('/year-end/print.html', requireAuth, requireModule('reports'), asyncH
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
   res.send(html);
 }));
+
+// --- Total Workshop Cost & Next-Year Budget Planner (PostgreSQL CFO Module) ---
+router.get('/budget/plan', requireAuth, requireModule('reports'), asyncHandler(async (req, res) => {
+  const baseYear = toInt(req.query.base_year) || new Date().getFullYear();
+  const targetYear = toInt(req.query.target_year) || (baseYear + 1);
+  if (!reportsRepo.isPg()) return res.status(501).json({ error: 'Workshop Budget Planner requires PostgreSQL mode' });
+  const plan = await reportsExtrasPg.workshopBudgetPlanPg(req, baseYear, targetYear);
+  res.json(plan);
+}));
+
+router.post('/budget/save', requireAuth, asyncHandler(async (req, res) => {
+  const permissions = require('../lib/permissions');
+  if (!req.user.roles?.includes('admin') && !permissions.meets(permissions.effectiveLevel(req.user, 'reports'), 'edit')) {
+    return res.status(403).json({ error: 'Permission denied: reports edit required to save budget.' });
+  }
+  if (!reportsRepo.isPg()) return res.status(501).json({ error: 'Workshop Budget Planner requires PostgreSQL mode' });
+  const saved = await reportsExtrasPg.saveWorkshopBudgetPlanPg(req, req.body || {});
+  await audit.recordAsync({ userId: req.user.id, entity: 'workshop_annual_budgets', action: 'upsert', after: saved });
+  res.json(saved);
+}));
+
+router.get('/budget/export.xlsx', requireAuth, requireModule('reports'), asyncHandler(async (req, res) => {
+  const baseYear = toInt(req.query.base_year) || new Date().getFullYear();
+  const targetYear = toInt(req.query.target_year) || (baseYear + 1);
+  if (!reportsRepo.isPg()) return res.status(501).json({ error: 'Workshop Budget Planner requires PostgreSQL mode' });
+  const { wb, plan } = await reportsExtrasPg.workshopBudgetWorkbookPg(req, baseYear, targetYear);
+  const wsTag = plan.meta.workshop_code && plan.meta.workshop_code !== 'ALL' ? `-${plan.meta.workshop_code}` : '-Consolidated';
+  const fname = `Workshop-Budget-Plan-${targetYear}${wsTag}.xlsx`;
+  res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+  res.setHeader('Content-Disposition', `attachment; filename="${fname}"`);
+  await wb.xlsx.write(res);
+  res.end();
+}));
+
+router.get('/budget/print.html', requireAuth, requireModule('reports'), asyncHandler(async (req, res) => {
+  const baseYear = toInt(req.query.base_year) || new Date().getFullYear();
+  const targetYear = toInt(req.query.target_year) || (baseYear + 1);
+  if (!reportsRepo.isPg()) return res.status(501).json({ error: 'Workshop Budget Planner requires PostgreSQL mode' });
+  const { html } = await reportsExtrasPg.workshopBudgetPrintHtmlPg(req, baseYear, targetYear);
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  res.send(html);
+}));

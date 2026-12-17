@@ -2466,10 +2466,37 @@ async function yearEndCostPrintHtmlPg(req, year) {
   return { html: buildYearEndPrintHtml(data), data };
 }
 
+async function workshopBudgetPlanPg(req, baseYear, targetYear) {
+  const wb = require('./workshopBudgetPostgres');
+  return wb.buildWorkshopBudgetPlanPg(req, baseYear, targetYear, { computeOverheadVehiclesSummaryPg });
+}
+
+async function saveWorkshopBudgetPlanPg(req, body) {
+  const wb = require('./workshopBudgetPostgres');
+  return wb.saveWorkshopBudgetPlanPg(req, body, { computeOverheadVehiclesSummaryPg });
+}
+
+async function workshopBudgetWorkbookPg(req, baseYear, targetYear) {
+  const plan = await workshopBudgetPlanPg(req, baseYear, targetYear);
+  const { buildWorkshopBudgetWorkbook } = require('../../lib/workshop_budget_export');
+  const wb = await buildWorkshopBudgetWorkbook(plan);
+  return { wb, plan };
+}
+
+async function workshopBudgetPrintHtmlPg(req, baseYear, targetYear) {
+  const plan = await workshopBudgetPlanPg(req, baseYear, targetYear);
+  const { buildWorkshopBudgetPrintHtml } = require('../../lib/workshop_budget_export');
+  return { html: buildWorkshopBudgetPrintHtml(plan), plan };
+}
+
 module.exports = {
   yearEndCostDataPg,
   yearEndCostWorkbookPg,
   yearEndCostPrintHtmlPg,
+  workshopBudgetPlanPg,
+  saveWorkshopBudgetPlanPg,
+  workshopBudgetWorkbookPg,
+  workshopBudgetPrintHtmlPg,
   monthlyRollupPg,
   monthlyAssetsPg,
   monthlyAssetDetailPg,
