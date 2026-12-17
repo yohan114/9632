@@ -24231,6 +24231,22 @@ routes.reports = async (c) => {
       </div>
       <div id="wbp-body" class="muted" style="font-size:12px">Adjust inflation/contingency assumptions above and click <b>Forecast Budget</b> to see exactly how much money you need to manage next year.</div>
     </div>
+    <div class="card section" id="va-card" style="border-top:3px solid #2563eb">
+      <div class="toolbar" style="margin-top:0;flex-wrap:wrap;gap:8px">
+        <div>
+          <h3 style="margin:0">🚛 Single-Vehicle Annual P&amp;L, Maintenance, Fuel &amp; Working Hrs/KM Report</h3>
+          <span class="muted" style="font-weight:400;font-size:12px">— Total Year Revenue vs Total Cost · Repair Count &amp; Downtime · Service Count · Total Fuel Litres &amp; Cost · 4-Tier Approx Working Hrs/KM · Unit Economics (Rs/hr or Rs/km)</span>
+        </div>
+        <div class="spacer"></div>
+        <div><label>Year</label><select id="va-year"></select></div>
+        <input id="va-search" type="search" placeholder="Filter vehicle / type / site…" style="width:190px">
+        <button class="sm primary" id="va-load">▶ Load Fleet P&amp;L</button>
+        <a class="btn primary sm" id="va-fleet-xlsx" href="#">⬇ All-Vehicles Excel</a>
+      </div>
+      <div id="va-kpis" style="margin-top:8px"></div>
+      <div id="va-body" class="muted" style="font-size:12px">Click <b>Load Fleet P&amp;L</b> to rank all active vehicles for the year, then click any vehicle to open its full 6-sheet Single-Vehicle Annual Dossier &amp; Printable Scorecard.</div>
+      <div id="va-detail" style="display:none;margin-top:14px;border-top:2px solid #2563eb;padding-top:12px"></div>
+    </div>
     <div class="card section">
       <div class="toolbar" style="margin-top:0">
         <h3 style="margin:0">Job Cost Report</h3>
@@ -25231,6 +25247,145 @@ routes.reports = async (c) => {
         } catch (e) { toast(e.message, 'err'); }
       };
     }
+  }
+
+  // ---- Single-Vehicle & Fleet Annual P&L, Fuel & Working Hrs/KM Report -----
+  const vaYear = qs('#va-year', c);
+  const vaSearch = qs('#va-search', c);
+  const vaLoad = qs('#va-load', c);
+  const vaFleetXlsx = qs('#va-fleet-xlsx', c);
+  const vaKpis = qs('#va-kpis', c);
+  const vaBody = qs('#va-body', c);
+  const vaDetail = qs('#va-detail', c);
+  if (vaYear) {
+    for (let i = 0; i < 5; i++) {
+      const o = document.createElement('option');
+      o.value = now.getFullYear() - i;
+      o.textContent = now.getFullYear() - i;
+      vaYear.appendChild(o);
+    }
+    let vaFleet = null;
+    const syncVaLinks = () => {
+      vaFleetXlsx.href = `/api/reports/vehicle-annual/fleet.xlsx?year=${vaYear.value}`;
+    };
+    syncVaLinks();
+    vaYear.onchange = syncVaLinks;
+
+    const openSingleVehicleDossier = async (assetId) => {
+      const y = vaYear.value;
+      vaDetail.style.display = 'block';
+      vaDetail.innerHTML = '<div class="muted">Loading single-vehicle annual dossier…</div>';
+      vaDetail.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      try {
+        const d = await api(`/reports/vehicle-annual/asset/${assetId}?year=${y}`);
+        const A = d.asset, S = d.summary;
+        const pos = S.net_profit >= 0;
+        let dTab = 'mo';
+        vaDetail.innerHTML = `
+          <div class="toolbar" style="margin:0 0 8px;flex-wrap:wrap;gap:8px">
+            <div>
+              <h4 style="margin:0;color:#0f2744">📋 ${esc(A.vehicle)} — ${esc(A.asset_type || 'Asset')} (${esc(A.brand)} ${esc(A.model_no)}) · FY ${y}</h4>
+              <span class="muted" style="font-size:12px">Project: <b>${esc(A.project || 'Unassigned')}</b> · Verdict: <b>${esc(S.verdict)}</b> · Working Source: <b>${esc(S.worked_source)}</b></span>
+            </div>
+            <div class="spacer"></div>
+            <a class="btn sm" href="/api/reports/vehicle-annual/asset/${A.id}/print.html?year=${y}" target="_blank">🖨 Print / PDF Scorecard</a>
+            <a class="btn primary sm" href="/api/reports/vehicle-annual/asset/${A.id}/export.xlsx?year=${y}">⬇ 6-Sheet Vehicle Excel</a>
+            <button class="sm" id="va-close-det">✕ Close</button>
+          </div>
+          <div class="grid" style="grid-template-columns:repeat(auto-fit, minmax(165px, 1fr));gap:8px;margin-bottom:10px">
+            <div class="card stat" style="padding:8px 10px;border-top:3px solid #16a34a"><span class="n" style="font-size:15px;color:#137333">${money(S.total_revenue)}</span><span class="l">Total Year Revenue</span><div class="muted" style="font-size:11px">${S.bill_count} bills · ${money(S.revenue_per_unit)}/${S.worked_unit_label}</div></div>
+            <div class="card stat" style="padding:8px 10px;border-top:3px solid #0f2744"><span class="n" style="font-size:15px">${money(S.total_cost)}</span><span class="l">Total Year Cost</span><div class="muted" style="font-size:11px">Maint ${money(S.maintenance_cost)} + Fuel ${money(S.fuel_cost)}</div></div>
+            <div class="card stat" style="padding:8px 10px;border-top:3px solid ${pos ? '#16a34a' : '#dc2626'}"><span class="n" style="font-size:15px;color:${pos ? '#137333' : '#c5221f'}">${money(S.net_profit)}</span><span class="l">Net Profit (${S.margin_pct}%)</span><div class="muted" style="font-size:11px">Excl. Fuel: ${money(S.net_profit_excl_fuel)}</div></div>
+            <div class="card stat" style="padding:8px 10px;border-top:3px solid #d97706"><span class="n" style="font-size:15px">${S.repair_count} Rep · ${S.service_count} Svc</span><span class="l">Maintenance Frequency</span><div class="muted" style="font-size:11px">Downtime: ${S.downtime_days}d · Rep/Svc: ${S.repair_to_service_ratio}</div></div>
+            <div class="card stat" style="padding:8px 10px;border-top:3px solid #2563eb"><span class="n" style="font-size:15px">${num(S.worked_units)} ${esc(S.worked_unit_label)}</span><span class="l">Approx Working Hrs/KM</span><div class="muted" style="font-size:11px">${num(S.fuel_litres)} L (${S.fuel_rate_actual} ${esc(S.fuel_rate_unit)}) · ${money(S.total_cost_per_unit)}/${esc(S.worked_unit_label)}</div></div>
+          </div>
+          <div class="toolbar" id="va-dtabs" style="margin:6px 0 8px;gap:6px;flex-wrap:wrap">
+            <button class="sm primary va-dtab" data-t="mo">12-Month P&amp;L</button>
+            <button class="sm va-dtab" data-t="rep">Repairs (${d.repairs.length})</button>
+            <button class="sm va-dtab" data-t="svc">Services (${d.services.length})</button>
+            <button class="sm va-dtab" data-t="fuel">Fuel Log (${d.fuel_logs.length})</button>
+            <button class="sm va-dtab" data-t="rev">Revenue &amp; Meters</button>
+          </div>
+          <div id="va-dbody"></div>
+        `;
+        qs('#va-close-det', vaDetail).onclick = () => { vaDetail.style.display = 'none'; };
+        const dBody = qs('#va-dbody', vaDetail);
+        const renderDTab = () => {
+          qsa('.va-dtab', vaDetail).forEach((b) => b.classList.toggle('primary', b.dataset.t === dTab));
+          if (dTab === 'mo') {
+            const rows = d.monthly_matrix.map((m) => `<tr><td><b>${esc(m.month_name)}</b></td><td class="num">${money(m.revenue)}</td><td class="num">${m.repair_count}</td><td class="num">${money(m.repair_cost)}</td><td class="num">${m.service_count}</td><td class="num">${money(m.service_cost)}</td><td class="num">${money(m.other_maint_cost)}</td><td class="num">${num(m.fuel_litres)} L</td><td class="num">${money(m.fuel_cost)}</td><td class="num"><b>${money(m.total_cost)}</b></td><td class="num" style="color:${m.net_profit >= 0 ? '#137333' : '#c5221f'}"><b>${money(m.net_profit)}</b></td></tr>`);
+            dBody.innerHTML = tableWrap([{ label: 'Month' }, { label: 'Revenue', num: true }, { label: 'Rep #', num: true }, { label: 'Repair Cost', num: true }, { label: 'Svc #', num: true }, { label: 'Service Cost', num: true }, { label: 'Other Maint', num: true }, { label: 'Fuel (L)', num: true }, { label: 'Fuel Cost', num: true }, { label: 'Total Cost', num: true }, { label: 'Net Profit', num: true }], rows, { scroll: true });
+          } else if (dTab === 'rep') {
+            const rows = d.repairs.map((j) => `<tr><td>${esc(j.ref_date)}</td><td><b>${esc(j.job_no)}</b></td><td>${esc(j.status)}</td><td>${esc(j.project || '')}</td><td>${esc(String(j.description || '').slice(0, 90))}</td><td class="num">${money(j.labour_cost)}</td><td class="num">${money(j.material_cost)}</td><td class="num">${money(j.oil_cost)}</td><td class="num"><b>${money(j.total_cost)}</b></td><td class="num">${j.downtime_days}d</td></tr>`);
+            dBody.innerHTML = tableWrap([{ label: 'Date' }, { label: 'Job No' }, { label: 'Status' }, { label: 'Project' }, { label: 'Description' }, { label: 'Labour', num: true }, { label: 'Material', num: true }, { label: 'Oil', num: true }, { label: 'Total', num: true }, { label: 'Down', num: true }], rows, { scroll: true });
+          } else if (dTab === 'svc') {
+            const rows = d.services.map((sv) => `<tr><td>${esc(sv.service_date)}</td><td>${esc(sv.job_no || '')}</td><td>${esc(sv.meter_reading || '')}</td><td>${esc(sv.site_location || '')}</td><td class="num">${money(sv.filter_cost)}</td><td class="num">${money(sv.oil_cost)}</td><td class="num">${money(sv.labour_cost)}</td><td class="num"><b>${money(sv.total_cost)}</b></td></tr>`);
+            dBody.innerHTML = tableWrap([{ label: 'Date' }, { label: 'Job No' }, { label: 'Meter' }, { label: 'Site' }, { label: 'Filters', num: true }, { label: 'Oils', num: true }, { label: 'Labour', num: true }, { label: 'Total', num: true }], rows, { scroll: true });
+          } else if (dTab === 'fuel') {
+            const rows = d.fuel_logs.slice(0, 150).map((f) => `<tr><td>${esc(f.issue_date)}</td><td>${esc(f.issue_no || '')}</td><td>${esc(f.station_name || '')}</td><td>${esc(f.driver_name || '')}</td><td class="num">${num(f.litres)} L</td><td class="num">${money(f.unit_price)}</td><td class="num"><b>${money(f.cost)}</b></td><td class="num">${esc(f.meter_reading || '')}</td></tr>`);
+            dBody.innerHTML = `<p class="muted" style="margin:4px 0">Showing first 150 of ${d.fuel_logs.length} slips (download Excel for full log) · Actual Consumption: <b>${S.fuel_rate_actual} ${esc(S.fuel_rate_unit)}</b>${S.fuel_rate_std ? ` vs Standard ${S.fuel_rate_std} ${esc(S.fuel_rate_unit)} (Excess: ${S.excess_fuel_litres} L)` : ''}</p>` +
+              tableWrap([{ label: 'Date' }, { label: 'Slip' }, { label: 'Station' }, { label: 'Driver' }, { label: 'Litres', num: true }, { label: 'Rate/L', num: true }, { label: 'Cost', num: true }, { label: 'Meter', num: true }], rows, { scroll: true });
+          } else {
+            const rRows = d.revenue_logs.map((rv) => `<tr><td>${esc(rv.source)}</td><td><b>${esc(rv.ref)}</b></td><td>${esc(rv.period)}</td><td>${esc(rv.project)}</td><td class="num">${num(rv.units)}</td><td class="num"><b>${money(rv.revenue)}</b></td></tr>`);
+            dBody.innerHTML = `<p style="margin:4px 0 8px;font-size:12px"><b>4-Tier Working Hrs/KM Check:</b> Running Chart: <b>${S.working_tiers.running_chart}</b> · Hire Bills: <b>${S.working_tiers.hire_bill}</b> · Meter Delta (${S.meter_min} → ${S.meter_max}): <b>${S.working_tiers.meter_delta}</b> · Fuel-Estimated: <b>${S.working_tiers.fuel_estimated}</b></p>` +
+              tableWrap([{ label: 'Source' }, { label: 'Invoice / Ref' }, { label: 'Period' }, { label: 'Project / Type' }, { label: 'Units', num: true }, { label: 'Revenue', num: true }], rRows, { scroll: true });
+          }
+        };
+        qsa('.va-dtab', vaDetail).forEach((b) => { b.onclick = () => { dTab = b.dataset.t; renderDTab(); }; });
+        renderDTab();
+      } catch (e) {
+        vaDetail.innerHTML = `<span class="err">${esc(e.message)}</span>`;
+      }
+    };
+
+    const renderVaFleet = () => {
+      if (!vaFleet) return;
+      const q = String(vaSearch.value || '').trim().toLowerCase();
+      const list = q
+        ? vaFleet.vehicles.filter((v) => `${v.vehicle} ${v.asset_type} ${v.project} ${v.verdict}`.toLowerCase().includes(q))
+        : vaFleet.vehicles;
+      const rows = list.slice(0, 150).map((v) => `<tr>
+        <td><a href="#" class="va-open-veh" data-id="${v.asset_id}" style="font-weight:700;text-decoration:underline">${esc(v.vehicle)}</a><div class="muted" style="font-size:11px">${esc(v.asset_type)} · ${esc(v.project || '—')}</div></td>
+        <td class="num">${money(v.revenue)}</td>
+        <td class="num">${v.repair_count} <span class="muted">(${money(v.repair_cost)})</span></td>
+        <td class="num">${v.service_count} <span class="muted">(${money(v.service_cost)})</span></td>
+        <td class="num">${num(v.fuel_litres)} L<div class="muted" style="font-size:11px">${money(v.fuel_cost)}</div></td>
+        <td class="num"><b>${money(v.total_cost)}</b></td>
+        <td class="num" style="color:${v.net_profit >= 0 ? '#137333' : '#c5221f'}"><b>${money(v.net_profit)}</b><div class="muted" style="font-size:11px">${v.margin_pct}%</div></td>
+        <td class="num"><b>${num(v.worked_units)} ${esc(v.worked_unit_label)}</b><div class="muted" style="font-size:10px">${esc(v.worked_source)}</div></td>
+        <td style="text-align:center;font-size:11px;font-weight:700">${esc(v.verdict)}</td>
+      </tr>`);
+      vaBody.innerHTML = `<p class="muted" style="margin:4px 0 6px">Showing ${Math.min(150, list.length)} of ${list.length} matching vehicles — <b>click any vehicle name</b> to open its full Single-Vehicle Annual Dossier &amp; 6-Sheet Excel.</p>` +
+        tableWrap([{ label: 'Vehicle / Type / Site' }, { label: 'Year Revenue', num: true }, { label: 'Repairs (# / Rs)', num: true }, { label: 'Services (# / Rs)', num: true }, { label: 'Year Fuel (L / Rs)', num: true }, { label: 'Total Cost', num: true }, { label: 'Net Profit', num: true }, { label: 'Approx Work', num: true }, { label: 'Verdict' }], rows, { scroll: true });
+      qsa('.va-open-veh', vaBody).forEach((a) => {
+        a.onclick = (ev) => { ev.preventDefault(); openSingleVehicleDossier(Number(a.dataset.id)); };
+      });
+    };
+    vaSearch.oninput = renderVaFleet;
+
+    vaLoad.onclick = async () => {
+      syncVaLinks();
+      vaLoad.disabled = true;
+      vaLoad.textContent = '⏳ Loading Fleet…';
+      vaBody.innerHTML = '<div class="muted">Aggregating annual revenue, repairs, services, fuel &amp; working hours/km for all vehicles…</div>';
+      try {
+        vaFleet = await api(`/reports/vehicle-annual/fleet?year=${vaYear.value}`);
+        const T = vaFleet.totals;
+        vaKpis.innerHTML = `
+          <div class="grid" style="grid-template-columns:repeat(auto-fit, minmax(175px, 1fr));gap:8px">
+            <div class="card stat" style="padding:9px 11px;border-top:3px solid #16a34a"><span class="n" style="font-size:15px;color:#137333">${money(T.total_revenue)}</span><span class="l">Total Fleet Revenue (${vaYear.value})</span><div class="muted" style="font-size:11px">${T.earning_vehicles} earning of ${T.active_vehicles} active vehicles</div></div>
+            <div class="card stat" style="padding:9px 11px;border-top:3px solid #0f2744"><span class="n" style="font-size:15px">${money(T.total_cost)}</span><span class="l">Total Fleet Operating Cost</span><div class="muted" style="font-size:11px">Maint ${money(T.total_maintenance_cost)} + Fuel ${money(T.total_fuel_cost)}</div></div>
+            <div class="card stat" style="padding:9px 11px;border-top:3px solid ${T.net_profit >= 0 ? '#16a34a' : '#dc2626'}"><span class="n" style="font-size:15px;color:${T.net_profit >= 0 ? '#137333' : '#c5221f'}">${money(T.net_profit)}</span><span class="l">Fleet Net Profit (${T.margin_pct}%)</span><div class="muted" style="font-size:11px">⭐ ${T.star_earners} Star Earners · ⚠ ${T.loss_makers} Loss-Making</div></div>
+            <div class="card stat" style="padding:9px 11px;border-top:3px solid #2563eb"><span class="n" style="font-size:15px">${num(T.total_fuel_litres)} L</span><span class="l">Total Annual Fuel</span><div class="muted" style="font-size:11px">${num(T.total_fuel_slips)} slips · ${num(T.total_repairs)} Repairs · ${num(T.total_services)} Services</div></div>
+          </div>`;
+        renderVaFleet();
+      } catch (e) {
+        vaBody.innerHTML = `<span class="err">${esc(e.message)}</span>`;
+      } finally {
+        vaLoad.disabled = false;
+        vaLoad.textContent = '▶ Load Fleet P&L';
+      }
+    };
   }
 
   // ---- Request Items Delay & Lead-Time Report ------------------------------

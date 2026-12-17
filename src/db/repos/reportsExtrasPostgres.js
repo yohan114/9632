@@ -2489,6 +2489,36 @@ async function workshopBudgetPrintHtmlPg(req, baseYear, targetYear) {
   return { html: buildWorkshopBudgetPrintHtml(plan), plan };
 }
 
+async function fleetVehiclesAnnualPg(req, year) {
+  const va = require('./vehicleAnnualReportPostgres');
+  return va.buildFleetVehiclesAnnualPg(req, year);
+}
+
+async function fleetVehiclesAnnualWorkbookPg(req, year) {
+  const fleet = await fleetVehiclesAnnualPg(req, year);
+  const { buildFleetVehiclesAnnualWorkbook } = require('../../lib/vehicle_annual_report_export');
+  const wb = await buildFleetVehiclesAnnualWorkbook(fleet);
+  return { wb, fleet };
+}
+
+async function singleVehicleAnnualPg(req, assetId, year) {
+  const va = require('./vehicleAnnualReportPostgres');
+  return va.buildSingleVehicleAnnualPg(req, assetId, year);
+}
+
+async function singleVehicleAnnualWorkbookPg(req, assetId, year) {
+  const dossier = await singleVehicleAnnualPg(req, assetId, year);
+  const { buildSingleVehicleAnnualWorkbook } = require('../../lib/vehicle_annual_report_export');
+  const wb = await buildSingleVehicleAnnualWorkbook(dossier);
+  return { wb, dossier };
+}
+
+async function singleVehicleAnnualPrintHtmlPg(req, assetId, year) {
+  const dossier = await singleVehicleAnnualPg(req, assetId, year);
+  const { buildSingleVehicleAnnualPrintHtml } = require('../../lib/vehicle_annual_report_export');
+  return { html: buildSingleVehicleAnnualPrintHtml(dossier), dossier };
+}
+
 module.exports = {
   yearEndCostDataPg,
   yearEndCostWorkbookPg,
@@ -2497,6 +2527,11 @@ module.exports = {
   saveWorkshopBudgetPlanPg,
   workshopBudgetWorkbookPg,
   workshopBudgetPrintHtmlPg,
+  fleetVehiclesAnnualPg,
+  fleetVehiclesAnnualWorkbookPg,
+  singleVehicleAnnualPg,
+  singleVehicleAnnualWorkbookPg,
+  singleVehicleAnnualPrintHtmlPg,
   monthlyRollupPg,
   monthlyAssetsPg,
   monthlyAssetDetailPg,
