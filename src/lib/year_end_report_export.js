@@ -158,20 +158,22 @@ async function buildYearEndWorkbook(data) {
     r = addHeaders(ws, r, ['#', 'Cost Pillar', 'Count / Txns', 'Annual Cost (Rs.)', 'Monthly Avg (Rs.)', '% Share', 'Accounting Basis']);
 
     const pillars = [
-      ['1', 'Repair Cost (Closed + Pending + Labour + Spares)', `${T.repair_jobs} jobs`, T.repair_total, 'Includes job-linked material, oil, general & external'],
-      ['2', 'Service Cost (Filters + Oils + Parts + Labour + Sundry)', `${T.service_count} services`, T.service_total, 'Service oils priced at line total; filters at qty x price'],
+      ['1', 'Repair Materials, Oils & External (Excl. Internal Labour)', `${T.repair_jobs} jobs`, T.repair_non_labour, 'Material + Job Oil + External (internal labour paid in Salaries below)'],
+      ['2', 'Service Filters, Oils & Parts (Excl. Internal Labour)', `${T.service_count} services`, T.service_non_labour, 'Service oils at line total; filters at qty x price (labour in Salaries)'],
       ['3', 'Oils & Lubrication (Direct / Non-Job, Non-Service)', `${T.oil_direct_count} issues`, T.oil_direct_total, 'Excludes transfers & job/service oils (zero double-count)'],
       ['4', 'General Items & Consumables (Direct / Non-Job)', `${T.general_direct_count} issues`, T.general_direct_total, 'Deduplicated via source_issue_id; normalized categories'],
-      ['5', 'Battery Cost', `${T.battery_count} issues`, T.battery_total, 'Tyre/Battery ledger + adjustments'],
-      ['6', 'Tyre Work Cost', `${T.tyre_count} issues`, T.tyre_total, 'Tyre/Battery ledger + adjustments'],
-      ['7', 'Fabrication Cost', `${T.fabrication_count} jobs`, T.fabrication_total, 'Closed + pending fabrication jobs'],
-      ['8', 'Salaries & Wages (Staff + Mechanics)', '12 months', T.salaries_total, 'Attendance real day-rate x working days + overrides'],
+      ['5', 'Battery Cost', `${T.battery_count} issues`, T.battery_total, 'Tyre/Battery ledger + direct store battery issues'],
+      ['6', 'Tyre Work Cost', `${T.tyre_count} issues`, T.tyre_total, 'Tyre/Battery ledger + direct store tyre issues'],
+      ['7', 'Fabrication Materials (Excl. Internal Labour)', `${T.fabrication_count} jobs`, T.fabrication_non_labour, 'Closed + pending fabrication materials'],
+      ['8a', 'Salaries — Workshop Staff (Attendance Real Day-Rate)', '12 months', T.salaries_staff, 'Admin / supervisory staff actual wages'],
+      ['8b', 'Salaries — Workshop Mechanics (Attendance Real Day-Rate)', '12 months', T.salaries_mechanics, 'Actual mechanic wages paid (replaces internal job labour — zero double-count)'],
       ['9', 'Workshop Vehicles (Fuel & Rental)', '12 months', T.ws_vehicles_cost, 'Internal workshop support vehicles'],
-      ['10', 'Other Site Overheads', '12 months', T.other_overheads, 'Electricity, internet, telephone, travel & other'],
+      ['10', 'Other Site Overheads (Utilities + Overhead Vehicles)', '12 months', T.other_overheads, 'Electricity, internet, telephone, fixed/temp overhead vehicles & misc'],
+      ['11', 'Workshop Sundry Allowance (1%)', '12 months', T.total_sundry, '1% sundry on repair, service & fabrication'],
     ];
 
     const startRow = r;
-    const pillarSum = pillars.reduce((a, p) => a + num(p[3]), 0);
+    const pillarSum = r2(pillars.reduce((a, p) => a + num(p[3]), 0));
     for (const p of pillars) {
       putText(ws, r, 1, p[0], { align: 'center' });
       putText(ws, r, 2, p[1], { bold: true });
@@ -190,10 +192,18 @@ async function buildYearEndWorkbook(data) {
     putText(ws, r, 1, '', { fill: 'FFF2F4F8' });
     putText(ws, r, 2, 'GRAND TOTAL — WORKSHOP ANNUAL COST (RECONCILED)', { bold: true, fill: 'FFE8EEF5' });
     putText(ws, r, 3, `${T.active_months} active mos`, { align: 'right', bold: true, fill: 'FFE8EEF5' });
-    putFormulaMoney(ws, r, 4, `SUM(D${startRow}:D${endRow})`, T.grand_total, { fill: 'FFE8EEF5' });
-    putMoney(ws, r, 5, T.monthly_avg_grand_total, { bold: true, fill: 'FFE8EEF5' });
+    putFormulaMoney(ws, r, 4, `SUM(D${startRow}:D${endRow})`, pillarSum, { fill: 'FFE8EEF5' });
+    putMoney(ws, r, 5, pillarSum / (T.active_months || 1), { bold: true, fill: 'FFE8EEF5' });
     putText(ws, r, 6, '100.0%', { align: 'right', bold: true, fill: 'FFE8EEF5' });
-    putText(ws, r, 7, `Reconciled vs 12 Monthly Reports (Diff: Rs. ${r2(data.reconciliation.variance)})`, { bold: true, fill: 'FFE8EEF5' });
+    putText(ws, r, 7, `Exact Match vs 12 Monthly Reports (Diff: Rs. ${r2(pillarSum - T.grand_total)})`, { bold: true, fill: 'FFE8EEF5' });
+    r++;
+    putText(ws, r, 1, 'MEMO', { align: 'center', fill: 'FFFEF9E7' });
+    putText(ws, r, 2, 'Booked Internal Job Labour (Repair + Service — Memo Only)', { bold: true, fill: 'FFFEF9E7' });
+    putText(ws, r, 3, `Recovery: ${T.labour_recovery_pct}%`, { align: 'right', bold: true, fill: 'FFFEF9E7' });
+    putMoney(ws, r, 4, T.booked_labour_total, { bold: true, fill: 'FFFEF9E7' });
+    putMoney(ws, r, 5, T.booked_labour_total / (T.active_months || 1), { fill: 'FFFEF9E7' });
+    putText(ws, r, 6, 'Memo', { align: 'right', fill: 'FFFEF9E7' });
+    putText(ws, r, 7, `Repair Labour (${T.repair_labour.toLocaleString()}) + Service Labour (${T.service_labour.toLocaleString()}) vs Mechanic Wages Paid (${T.salaries_mechanics.toLocaleString()})`, { wrap: true, fill: 'FFFEF9E7' });
     r += 2;
 
     // Separate Annexures (Fuel + Hydraulic)

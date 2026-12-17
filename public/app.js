@@ -24904,19 +24904,22 @@ routes.reports = async (c) => {
 
       if (yeTab === 'exec') {
         const pillars = [
-          ['Repair Cost (Closed + Pending + Labour + Spares)', `${T.repair_jobs} jobs`, T.repair_total],
-          ['Service Cost (Filters + Oils + Parts + Labour + Sundry)', `${T.service_count} services`, T.service_total],
+          ['Repair Materials, Oils & External (Excl. Internal Labour)', `${T.repair_jobs} jobs`, T.repair_non_labour],
+          ['Service Filters, Oils & Parts (Excl. Internal Labour)', `${T.service_count} services`, T.service_non_labour],
           ['Oils & Lubrication (Direct Non-Overlapping)', `${T.oil_direct_count} issues`, T.oil_direct_total],
           ['General Items & Consumables (Direct Non-Overlapping)', `${T.general_direct_count} issues`, T.general_direct_total],
-          ['Battery Cost', `${T.battery_count} issues`, T.battery_total],
-          ['Tyre Work Cost', `${T.tyre_count} issues`, T.tyre_total],
-          ['Fabrication Cost', `${T.fabrication_count} jobs`, T.fabrication_total],
-          ['Salaries & Wages (Staff + Mechanics)', '12 months', T.salaries_total],
+          ['Battery Cost (Ledger + Direct Store)', `${T.battery_count} issues`, T.battery_total],
+          ['Tyre Work Cost (Ledger + Direct Store)', `${T.tyre_count} issues`, T.tyre_total],
+          ['Fabrication Materials (Excl. Internal Labour)', `${T.fabrication_count} jobs`, T.fabrication_non_labour],
+          ['Salaries — Workshop Staff (Attendance Real Day-Rate)', '12 months', T.salaries_staff],
+          ['Salaries — Workshop Mechanics (Attendance Real Day-Rate)', '12 months', T.salaries_mechanics],
           ['Workshop Vehicles (Fuel & Rental)', '12 months', T.ws_vehicles_cost],
-          ['Other Site Overheads', '12 months', T.other_overheads],
+          ['Other Site Overheads (Utilities + Overhead Vehicles)', '12 months', T.other_overheads],
+          ['Workshop Sundry Allowance (1%)', '12 months', T.total_sundry],
         ];
         const pRows = pillars.map(([lbl, cnt, val]) => `<tr><td><b>${esc(lbl)}</b></td><td class="num">${esc(cnt)}</td><td class="num">${money(val)}</td><td class="num">${T.grand_total > 0 ? ((val / T.grand_total) * 100).toFixed(1) + '%' : '0%'}</td></tr>`);
         pRows.push(`<tr style="background:#e8eef5;font-weight:700"><td>GRAND TOTAL WORKSHOP COST (Reconciled, Diff: ${money(d.reconciliation.variance)})</td><td class="num">${T.active_months} mos</td><td class="num">${money(T.grand_total)}</td><td class="num">100.0%</td></tr>`);
+        pRows.push(`<tr style="background:#fef9e7"><td><i>Memo: Booked Internal Job Labour (Repair ${money(T.repair_labour)} + Service ${money(T.service_labour)})</i></td><td class="num">Recovery ${T.labour_recovery_pct}%</td><td class="num">${money(T.booked_labour_total)}</td><td class="num">Memo</td></tr>`);
         pRows.push(`<tr><td><i>Separate Annex: Fleet Fuel (${num(d.fuel_annex.total_litres)} L / ${d.fuel_annex.total_slips} slips)</i></td><td class="num">Annex</td><td class="num">${money(d.fuel_annex.total_cost)}</td><td class="num">—</td></tr>`);
         pRows.push(`<tr><td><i>Separate Annex: Hydraulic Jobs (${d.hydraulic_annex.job_count} jobs)</i></td><td class="num">Annex</td><td class="num">${money(d.hydraulic_annex.total_amount)}</td><td class="num">—</td></tr>`);
         pRows.push(`<tr style="background:#f1f5f9;font-weight:700"><td>TOTAL COMBINED FLEET &amp; WORKSHOP SPEND (INCL. FUEL &amp; HYDRAULIC)</td><td class="num">Full TCO</td><td class="num">${money(d.reconciliation.total_fleet_spend_incl_annexes)}</td><td class="num">—</td></tr>`);

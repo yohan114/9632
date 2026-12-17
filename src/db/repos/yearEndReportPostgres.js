@@ -227,10 +227,14 @@ async function buildYearEndCostDataPg(req, year, { computeOverheadVehiclesSummar
     const oilDirect = r2(num(md.oils?.total));
     const genDirect = r2(num(md.general?.total));
     const wsFuelRental = r2(num(md.fuel?.cost) + num(md.fuel?.rental));
-    const salariesTotal = r2(num(md.totals?.totWages));
     const staffSal = r2(num(md.salaries?.staff_total));
     const mechSal = r2(num(md.salaries?.mechanic_total));
+    const salariesTotal = r2(staffSal + mechSal);
     const otherOverheads = r2(num(md.other?.total));
+    const totalSundryMo = r2(num(md.totals?.totalSundry));
+    const repairNonLabour = r2(num(md.repair.sums?.material) + num(md.repair.sums?.oil) + num(md.repair.sums?.other));
+    const serviceNonLabour = r2(num(md.service.sums?.filter) + num(md.service.sums?.oil) + num(md.service.sums?.other));
+    const fabNonLabour = r2(num(md.fabrication?.sums?.material) + num(md.fabrication?.sums?.oil) + num(md.fabrication?.sums?.other));
     const grandTotal = r2(num(md.totals?.grandTotal));
     const totAbsorbed = r2(num(md.totals?.totAbsorbed));
     const totOutEst = r2(num(md.totals?.totOutEst));
@@ -248,6 +252,7 @@ async function buildYearEndCostDataPg(req, year, { computeOverheadVehiclesSummar
       repair_closed: (md.repair.closed_jobs || []).length,
       repair_pending: (md.repair.pending_jobs || []).length,
       repair_total: repTotal,
+      repair_non_labour: repairNonLabour,
       repair_labour: repLabour,
       repair_material: repMaterial,
       repair_oil: repOil,
@@ -256,6 +261,7 @@ async function buildYearEndCostDataPg(req, year, { computeOverheadVehiclesSummar
       repair_outside_est: repOutsideEst,
       service_count: (md.service.rows || []).length,
       service_total: svcTotal,
+      service_non_labour: serviceNonLabour,
       service_filter: svcFilter,
       service_oil: svcOil,
       service_parts: svcParts,
@@ -265,6 +271,8 @@ async function buildYearEndCostDataPg(req, year, { computeOverheadVehiclesSummar
       service_outside_est: svcOutsideEst,
       fabrication_count: num(md.fabrication?.count),
       fabrication_total: fabTotal,
+      fabrication_non_labour: fabNonLabour,
+      total_sundry: totalSundryMo,
       battery_count: (md.battery?.rows || []).length,
       battery_total: batTotal,
       tyre_count: (md.tyre?.rows || []).length,
@@ -407,6 +415,7 @@ async function buildYearEndCostDataPg(req, year, { computeOverheadVehiclesSummar
     repair_closed: monthlyMatrix.reduce((a, x) => a + x.repair_closed, 0),
     repair_pending: monthlyMatrix.reduce((a, x) => a + x.repair_pending, 0),
     repair_total: sumM('repair_total'),
+    repair_non_labour: sumM('repair_non_labour'),
     repair_labour: sumM('repair_labour'),
     repair_material: sumM('repair_material'),
     repair_oil: sumM('repair_oil'),
@@ -415,6 +424,7 @@ async function buildYearEndCostDataPg(req, year, { computeOverheadVehiclesSummar
     repair_outside_est: sumM('repair_outside_est'),
     service_count: monthlyMatrix.reduce((a, x) => a + x.service_count, 0),
     service_total: sumM('service_total'),
+    service_non_labour: sumM('service_non_labour'),
     service_filter: sumM('service_filter'),
     service_oil: sumM('service_oil'),
     service_parts: sumM('service_parts'),
@@ -424,6 +434,10 @@ async function buildYearEndCostDataPg(req, year, { computeOverheadVehiclesSummar
     service_outside_est: sumM('service_outside_est'),
     fabrication_count: monthlyMatrix.reduce((a, x) => a + x.fabrication_count, 0),
     fabrication_total: sumM('fabrication_total'),
+    fabrication_non_labour: sumM('fabrication_non_labour'),
+    total_sundry: sumM('total_sundry'),
+    booked_labour_total: r2(sumM('repair_labour') + sumM('service_labour')),
+    labour_recovery_pct: sumM('salaries_mechanics') > 0 ? r2(((sumM('repair_labour') + sumM('service_labour')) / sumM('salaries_mechanics')) * 100) : 0,
     battery_count: monthlyMatrix.reduce((a, x) => a + x.battery_count, 0),
     battery_total: sumM('battery_total'),
     tyre_count: monthlyMatrix.reduce((a, x) => a + x.tyre_count, 0),

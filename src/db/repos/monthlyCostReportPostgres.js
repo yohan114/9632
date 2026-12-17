@@ -892,8 +892,44 @@ async function buildMonthlyCostDataPg(req, year, month, { computeOverheadVehicle
       note: r.note || '',
     };
   });
+  // Fetch any direct non-job Battery & Tyre issues from cw.issues not already in tyre_battery_issues (e.g. post-Jul 2026)
+  const extraTbIssues = await safeAll(ws, `
+    SELECT i.id,
+           CASE WHEN LOWER(COALESCE(i.category, '')) = 'battery' THEN 'battery' ELSE 'tyre' END AS kind,
+           CAST(i.issue_date AS TEXT) AS issue_date,
+           COALESCE(NULLIF(a.registration,''), NULLIF(a.code,''), 'General Workshop') AS vehicle,
+           COALESCE(prj.name, '') AS site,
+           COALESCE(NULLIF(TRIM(i.description),''), i.category) AS category,
+           ABS(COALESCE(i.qty, 0))::double precision AS qty,
+           COALESCE(i.unit_price, si.unit_cost, 0)::double precision AS unit_price
+      FROM ${s}.issues i
+      LEFT JOIN ${s}.store_items si ON si.id = i.store_item_id
+      LEFT JOIN core.assets a ON a.id = i.asset_id
+      LEFT JOIN core.projects prj ON prj.id = i.project_id
+      LEFT JOIN ${s}.job_cards jc ON jc.id = i.job_id
+     WHERE TO_CHAR(i.issue_date, 'YYYY-MM') = ?
+       AND COALESCE(i.voided, FALSE) = FALSE
+       AND i.job_id IS NULL
+       AND LOWER(COALESCE(i.category, '')) IN ('battery', 'tyres & wheels')
+       AND NOT EXISTS (
+         SELECT 1 FROM ${s}.tyre_battery_issues tb
+          WHERE CAST(tb.issue_date AS TEXT) = CAST(i.issue_date AS TEXT)
+            AND (tb.asset_id = i.asset_id OR (i.min_no IS NOT NULL AND tb.min_number = i.min_no))
+       )${wsFilter('COALESCE(jc.workshop_id, i.store_id)')}
+     ORDER BY i.issue_date, i.id
+  `, [ym]);
+
   const batteryRows = [
     ...tbRows.filter((r) => r.kind === 'battery').map((x) => ({
+      ...x,
+      id: num(x.id),
+      is_manual: false,
+      issue_date: dateOnly(x.issue_date),
+      qty: num(x.qty),
+      unit_price: r2(x.unit_price),
+      cost: r2(num(x.qty) * num(x.unit_price)),
+    })),
+    ...extraTbIssues.filter((r) => r.kind === 'battery').map((x) => ({
       ...x,
       id: num(x.id),
       is_manual: false,
@@ -906,6 +942,15 @@ async function buildMonthlyCostDataPg(req, year, month, { computeOverheadVehicle
   ];
   const tyreRows = [
     ...tbRows.filter((r) => r.kind === 'tyre').map((x) => ({
+      ...x,
+      id: num(x.id),
+      is_manual: false,
+      issue_date: dateOnly(x.issue_date),
+      qty: num(x.qty),
+      unit_price: r2(x.unit_price),
+      cost: r2(num(x.qty) * num(x.unit_price)),
+    })),
+    ...extraTbIssues.filter((r) => r.kind === 'tyre').map((x) => ({
       ...x,
       id: num(x.id),
       is_manual: false,
@@ -981,9 +1026,10 @@ async function buildMonthlyCostDataPg(req, year, month, { computeOverheadVehicle
         LEFT JOIN ${s}.job_cards jc ON jc.id = i.job_id
        WHERE TO_CHAR(i.issue_date, 'YYYY-MM') = ?
          AND COALESCE(i.voided, FALSE) = FALSE
-         AND i.grn_id IS NULL
-         AND i.mrn_no IS NULL
-         AND i.mrn_line_id IS NULL
+         AND (
+           (i.grn_id IS NULL AND i.mrn_no IS NULL AND i.mrn_line_id IS NULL)
+           OR (i.job_id IS NULL AND LOWER(COALESCE(i.category, '')) IN ('general items', 'general item', 'general', 'consumables', 'hardware & fasteners', 'welding & gas'))
+         )
          AND (i.source_table IS NULL OR i.source_table NOT IN ('general_item_txns', 'stock_ledger'))
          AND NOT EXISTS (SELECT 1 FROM ${s}.stock_ledger sl WHERE sl.source_issue_id = i.id)
          AND NOT EXISTS (SELECT 1 FROM ${s}.general_item_txns git WHERE git.source_issue_id = i.id)
@@ -1349,7 +1395,8 @@ async function buildMonthlyCostDataPg(req, year, month, { computeOverheadVehicle
   const totalLubricantsCol = r2(repairSums.oil + serviceSums.oil + fabSums.oil + oilsTotal);
   const totalOtherMatCol = r2(repairSums.other + serviceSums.other + fabSums.other + generalTotal);
   const totalMaterials = r2(totalSparesCol + totalLubricantsCol + totalOtherMatCol);
-  const totalOverheadsCol = r2((fuelCost + fuelRental) + staffSalaryTotal + otherTotal);
+  const totWages = r2(staffSalaryTotal + mechanicLabourTotal);
+  const totalOverheadsCol = r2((fuelCost + fuelRental) + totWages + otherTotal);
   const grandTotal = r2(
     (repairSums.material + repairSums.oil + repairSums.other + repairSundry)
     + (serviceSums.filter + serviceSums.oil + serviceSums.other + serviceSundry)
@@ -1374,7 +1421,6 @@ async function buildMonthlyCostDataPg(req, year, month, { computeOverheadVehicle
   const totSaving = r2(totOutEst - totOurLab);
   const savingPct = totOutEst > 0 ? (totSaving / totOutEst) : 0;
 
-  const totWages = staffSalaryTotal;
   const totVehicles = r2(fuelCost + fuelRental);
   const totOverheads = otherTotal;
   const totAbsorbed = r2(totWages + totVehicles + totOverheads);
@@ -1411,7 +1457,7 @@ async function buildMonthlyCostDataPg(req, year, month, { computeOverheadVehicle
     oils: { count: oilRows.length, total: oilsTotal, job_oil: repairSums.oil, service_oil: serviceSums.oil },
     general: { count: generalRows.length, total: generalTotal, priced: generalPriced },
     fuel: { count: fuelRows.length, total: fuelCost, rental: fuelRental },
-    salary: { count: salaryInputs.length, staff_total: staffSalaryTotal, mechanic_total: mechanicLabourTotal },
+    salary: { count: salaryInputs.length + mechanicSalaries.length, staff_total: staffSalaryTotal, mechanic_total: mechanicLabourTotal, total: totWages },
     other: {
       count: otherManualInputs.length + (ovSum.fixed_count + ovSum.stays_count) * 2,
       total: otherTotal,
