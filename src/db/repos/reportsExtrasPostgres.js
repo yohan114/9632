@@ -2448,7 +2448,28 @@ async function teardownFinalXlsxSheetsPg(req) {
   return { rep, sheets: fcc.buildTeardownXlsxSheetsPg(rep) };
 }
 
+async function yearEndCostDataPg(req, year) {
+  const ye = require('./yearEndReportPostgres');
+  return ye.buildYearEndCostDataPg(req, year, { computeOverheadVehiclesSummaryPg });
+}
+
+async function yearEndCostWorkbookPg(req, year) {
+  const data = await yearEndCostDataPg(req, year);
+  const { buildYearEndWorkbook } = require('../../lib/year_end_report_export');
+  const wb = await buildYearEndWorkbook(data);
+  return { wb, data };
+}
+
+async function yearEndCostPrintHtmlPg(req, year) {
+  const data = await yearEndCostDataPg(req, year);
+  const { buildYearEndPrintHtml } = require('../../lib/year_end_report_export');
+  return { html: buildYearEndPrintHtml(data), data };
+}
+
 module.exports = {
+  yearEndCostDataPg,
+  yearEndCostWorkbookPg,
+  yearEndCostPrintHtmlPg,
   monthlyRollupPg,
   monthlyAssetsPg,
   monthlyAssetDetailPg,

@@ -24173,6 +24173,32 @@ routes.reports = async (c) => {
       <details style="margin-top:10px"><summary class="muted" style="font-size:12px;cursor:pointer">Saved days</summary>
         <div id="dr-hist" style="margin-top:8px"></div></details>
     </div>
+    <div class="card section" id="ye-card" style="border-top:3px solid #0f2744">
+      <div class="toolbar" style="margin-top:0;flex-wrap:wrap;gap:8px">
+        <div>
+          <h3 style="margin:0">📊 Year-End Costing Report (Advance Annual Pack)</h3>
+          <span class="muted" style="font-weight:400;font-size:12px">— Reconciled 14-sheet annual workbook: Lubricants · Filters · General Items · Repair Details · Service Details · Monthwise (Jan–Dec) · Fleet TCO · Site Attribution · Audit Exceptions</span>
+        </div>
+        <div class="spacer"></div>
+        <div><label>Year</label><select id="ye-year"></select></div>
+        <button class="sm primary" id="ye-run">▶ Load Year-End Report</button>
+        <a class="btn sm" id="ye-print" href="#" target="_blank">🖨 Print / PDF</a>
+        <a class="btn primary sm" id="ye-xlsx" href="#">⬇ Download 14-Sheet Excel</a>
+      </div>
+      <div id="ye-kpis" style="margin-top:8px"></div>
+      <div id="ye-tabs" class="toolbar" style="margin:10px 0 8px;gap:6px;flex-wrap:wrap;display:none">
+        <button class="sm primary ye-tab" data-t="exec">Executive &amp; Totals</button>
+        <button class="sm ye-tab" data-t="monthwise">Monthwise (Jan–Dec)</button>
+        <button class="sm ye-tab" data-t="lubricants">Lubricants</button>
+        <button class="sm ye-tab" data-t="filters">Filters</button>
+        <button class="sm ye-tab" data-t="general">General Items</button>
+        <button class="sm ye-tab" data-t="repairs">Repair Details</button>
+        <button class="sm ye-tab" data-t="services">Service Details</button>
+        <button class="sm ye-tab" data-t="vehicles">Vehicles &amp; Sites</button>
+        <button class="sm ye-tab" data-t="audit">Audit &amp; Exceptions</button>
+      </div>
+      <div id="ye-body" class="muted" style="font-size:12px">Select a year and click <b>Load Year-End Report</b> to generate the full interactive annual costing analysis, or download the 14-sheet Excel workbook directly.</div>
+    </div>
     <div class="card section">
       <div class="toolbar" style="margin-top:0">
         <h3 style="margin:0">Job Cost Report</h3>
@@ -24812,6 +24838,203 @@ routes.reports = async (c) => {
   if (qs('#mcr-ws-veh', c)) qs('#mcr-ws-veh', c).onclick = () => openWorkshopOverheadVehicles(+mcrYear.value, +mcrMonth.value, loadMcr);
   qs('#mcr-reconcile', c).onclick = () => openRepairSectionsReconciler(+mcrYear.value, +mcrMonth.value, loadMcr);
   loadMcr();
+
+  // ---- Year-End Costing Report (Advance 14-Sheet Annual Pack) --------------
+  const yeYear = qs('#ye-year', c);
+  const yeRun = qs('#ye-run', c);
+  const yePrint = qs('#ye-print', c);
+  const yeXlsx = qs('#ye-xlsx', c);
+  const yeKpis = qs('#ye-kpis', c);
+  const yeTabs = qs('#ye-tabs', c);
+  const yeBody = qs('#ye-body', c);
+  if (yeYear) {
+    for (let i = 0; i < 6; i++) {
+      const o = document.createElement('option');
+      o.value = now.getFullYear() - i;
+      o.textContent = now.getFullYear() - i;
+      yeYear.appendChild(o);
+    }
+    let yeData = null;
+    let yeTab = 'exec';
+    const syncYeLinks = () => {
+      const y = yeYear.value;
+      yeXlsx.href = `/api/reports/year-end/export.xlsx?year=${y}${repWsQ()}`;
+      yePrint.href = `/api/reports/year-end/print.html?year=${y}${repWsQ()}`;
+    };
+    syncYeLinks();
+    yeYear.onchange = syncYeLinks;
+
+    const renderYeTab = () => {
+      if (!yeData) return;
+      qsa('.ye-tab', yeTabs).forEach((b) => b.classList.toggle('primary', b.dataset.t === yeTab));
+      const d = yeData;
+      const T = d.totals;
+
+      if (yeTab === 'exec') {
+        const pillars = [
+          ['Repair Cost (Closed + Pending + Labour + Spares)', `${T.repair_jobs} jobs`, T.repair_total],
+          ['Service Cost (Filters + Oils + Parts + Labour + Sundry)', `${T.service_count} services`, T.service_total],
+          ['Oils & Lubrication (Direct Non-Overlapping)', `${T.oil_direct_count} issues`, T.oil_direct_total],
+          ['General Items & Consumables (Direct Non-Overlapping)', `${T.general_direct_count} issues`, T.general_direct_total],
+          ['Battery Cost', `${T.battery_count} issues`, T.battery_total],
+          ['Tyre Work Cost', `${T.tyre_count} issues`, T.tyre_total],
+          ['Fabrication Cost', `${T.fabrication_count} jobs`, T.fabrication_total],
+          ['Salaries & Wages (Staff + Mechanics)', '12 months', T.salaries_total],
+          ['Workshop Vehicles (Fuel & Rental)', '12 months', T.ws_vehicles_cost],
+          ['Other Site Overheads', '12 months', T.other_overheads],
+        ];
+        const pRows = pillars.map(([lbl, cnt, val]) => `<tr><td><b>${esc(lbl)}</b></td><td class="num">${esc(cnt)}</td><td class="num">${money(val)}</td><td class="num">${T.grand_total > 0 ? ((val / T.grand_total) * 100).toFixed(1) + '%' : '0%'}</td></tr>`);
+        pRows.push(`<tr style="background:#e8eef5;font-weight:700"><td>GRAND TOTAL WORKSHOP COST (Reconciled, Diff: ${money(d.reconciliation.variance)})</td><td class="num">${T.active_months} mos</td><td class="num">${money(T.grand_total)}</td><td class="num">100.0%</td></tr>`);
+        pRows.push(`<tr><td><i>Separate Annex: Fleet Fuel (${num(d.fuel_annex.total_litres)} L / ${d.fuel_annex.total_slips} slips)</i></td><td class="num">Annex</td><td class="num">${money(d.fuel_annex.total_cost)}</td><td class="num">—</td></tr>`);
+        pRows.push(`<tr><td><i>Separate Annex: Hydraulic Jobs (${d.hydraulic_annex.job_count} jobs)</i></td><td class="num">Annex</td><td class="num">${money(d.hydraulic_annex.total_amount)}</td><td class="num">—</td></tr>`);
+        pRows.push(`<tr style="background:#f1f5f9;font-weight:700"><td>TOTAL COMBINED FLEET &amp; WORKSHOP SPEND (INCL. FUEL &amp; HYDRAULIC)</td><td class="num">Full TCO</td><td class="num">${money(d.reconciliation.total_fleet_spend_incl_annexes)}</td><td class="num">—</td></tr>`);
+
+        const qRows = d.quarters.map((q) => `<tr><td><b>${q.quarter}</b> (${q.months})</td><td class="num">${money(q.repair_total)}</td><td class="num">${money(q.service_total)}</td><td class="num">${money(q.oil_direct_total + q.general_direct_total)}</td><td class="num">${money(q.salaries_total + q.overheads_total)}</td><td class="num"><b>${money(q.grand_total)}</b></td><td class="num" style="color:${q.pl_saving >= 0 ? '#137333' : '#c5221f'}"><b>${money(q.pl_saving)}</b> (${q.pl_pct}%)</td></tr>`);
+        const bRows = d.reconciliation.deduplication_bridge.map((b) => `<tr><td><b>${esc(b.pillar)}</b></td><td class="num"><b>${money(b.gross_consumption)}</b></td><td class="num">${money(b.inside_repairs)}</td><td class="num">${money(b.inside_services)}</td><td class="num">${money(b.net_standalone_bucket)}</td><td class="muted" style="font-size:11px">${esc(b.note)}</td></tr>`);
+
+        yeBody.innerHTML =
+          `<h4 style="margin:6px 0">1. Consolidated Annual Cost Breakdown</h4>` +
+          tableWrap([{ label: 'Cost Pillar' }, { label: 'Volume', num: true }, { label: 'Annual Cost (Rs.)', num: true }, { label: 'Share', num: true }], pRows, { scroll: true }) +
+          `<h4 style="margin:14px 0 6px">2. Quarterly Rollup &amp; Workshop P&amp;L (In-House vs Outside)</h4>` +
+          tableWrap([{ label: 'Quarter' }, { label: 'Repairs', num: true }, { label: 'Services', num: true }, { label: 'Direct Oil+Gen', num: true }, { label: 'Salaries+OH', num: true }, { label: 'Grand Total', num: true }, { label: 'P&L Saving', num: true }], qRows, { scroll: true }) +
+          `<h4 style="margin:14px 0 6px">3. Gross-vs-Net Deduplication Bridge (Zero Double-Counting Proof)</h4>` +
+          tableWrap([{ label: 'Category' }, { label: 'Gross Spend', num: true }, { label: 'In Repairs', num: true }, { label: 'In Services', num: true }, { label: 'Net Standalone', num: true }, { label: 'Rule' }], bRows, { scroll: true });
+      } else if (yeTab === 'monthwise') {
+        const rows = d.monthly_matrix.map((m) => `<tr>
+          <td><b>${esc(m.month_name)}</b></td><td class="num">${m.repair_jobs + m.service_count}</td>
+          <td class="num">${money(m.repair_total)}</td><td class="num">${money(m.service_total)}</td>
+          <td class="num">${money(m.oil_direct_total)}</td><td class="num">${money(m.general_direct_total)}</td>
+          <td class="num">${money(m.battery_total + m.tyre_total)}</td><td class="num">${money(m.salaries_total)}</td>
+          <td class="num">${money(m.ws_vehicles_cost + m.other_overheads)}</td>
+          <td class="num"><b>${money(m.grand_total)}</b></td>
+          <td class="num" style="color:${m.pl_saving >= 0 ? '#137333' : '#c5221f'}">${money(m.pl_saving)}</td>
+          <td class="num">${m.mom_pct >= 0 ? '+' : ''}${m.mom_pct}%</td></tr>`);
+        rows.push(`<tr style="background:#e8eef5;font-weight:700"><td>FULL YEAR TOTAL</td><td class="num">${T.repair_jobs + T.service_count}</td>
+          <td class="num">${money(T.repair_total)}</td><td class="num">${money(T.service_total)}</td>
+          <td class="num">${money(T.oil_direct_total)}</td><td class="num">${money(T.general_direct_total)}</td>
+          <td class="num">${money(T.battery_total + T.tyre_total)}</td><td class="num">${money(T.salaries_total)}</td>
+          <td class="num">${money(T.ws_vehicles_cost + T.other_overheads)}</td>
+          <td class="num">${money(T.grand_total)}</td><td class="num">${money(T.pl_saving)}</td><td class="num">100%</td></tr>`);
+        yeBody.innerHTML = tableWrap([
+          { label: 'Month' }, { label: 'Jobs+Svc', num: true }, { label: 'Repairs', num: true }, { label: 'Services', num: true },
+          { label: 'Direct Oils', num: true }, { label: 'Direct Gen', num: true }, { label: 'Bat+Tyre', num: true },
+          { label: 'Salaries', num: true }, { label: 'Overheads', num: true }, { label: 'Grand Total', num: true },
+          { label: 'P&L Saving', num: true }, { label: 'MoM %', num: true },
+        ], rows, { scroll: true });
+      } else if (yeTab === 'lubricants') {
+        const L = d.lubricants;
+        const pRows = L.by_product.map((p) => `<tr><td><b>${esc(p.product)}</b></td><td class="num">${p.lines}</td><td class="num">${num(p.qty)} ${esc(p.unit)}</td><td class="num">${money(p.avg_unit_price)}</td><td class="num"><b>${money(p.cost)}</b></td><td class="num">${money(p.direct_cost)}</td><td class="num">${money(p.repair_cost)}</td><td class="num">${money(p.service_cost)}</td></tr>`);
+        const vRows = L.top_vehicles.map((v) => `<tr><td><b>${esc(v.vehicle)}</b></td><td class="num">${v.lines}</td><td class="num">${num(v.qty)} L</td><td class="num"><b>${money(v.cost)}</b></td></tr>`);
+        yeBody.innerHTML =
+          `<p style="margin:4px 0 8px"><b>Gross Oil Ledger:</b> ${num(L.gross_ledger_litres)} L (${money(L.gross_ledger_cost)}) · <b>Reconciled Total Oil Spend:</b> ${money(L.total_reconciled_oil_spend)} (Direct: ${money(L.net_direct_cost)} + Repair: ${money(L.repair_oil_cost)} + Service: ${money(L.service_oil_cost)})</p>` +
+          tableWrap([{ label: 'Oil Product / Grade' }, { label: 'Issues', num: true }, { label: 'Qty', num: true }, { label: 'Avg Rate', num: true }, { label: 'Gross Cost', num: true }, { label: 'Direct', num: true }, { label: 'Repair', num: true }, { label: 'Service', num: true }], pRows, { scroll: true }) +
+          `<h4 style="margin:14px 0 6px">Top 25 Oil-Consuming Vehicles</h4>` +
+          tableWrap([{ label: 'Vehicle / Asset' }, { label: 'Issues', num: true }, { label: 'Total Litres', num: true }, { label: 'Total Cost', num: true }], vRows, { scroll: true });
+      } else if (yeTab === 'filters') {
+        const F = d.filters;
+        const cRows = F.by_category.map((c) => `<tr><td><b>${esc(c.category)}</b></td><td class="num">${c.lines}</td><td class="num">${num(c.qty)}</td><td class="num">${money(c.service_cost)}</td><td class="num">${money(c.repair_cost)}</td><td class="num">${money(c.direct_cost)}</td><td class="num"><b>${money(c.cost)}</b></td></tr>`);
+        const pRows = F.top_parts.map((p) => `<tr><td><b>${esc(p.part_no)}</b></td><td>${esc(p.category)}</td><td class="num">${p.lines}</td><td class="num">${num(p.qty)}</td><td class="num"><b>${money(p.cost)}</b></td><td class="num">${p.cum_share_pct}%</td><td style="text-align:center"><b>${p.abc_class}</b></td></tr>`);
+        yeBody.innerHTML =
+          `<p style="margin:4px 0 8px"><b>Total Filters:</b> ${num(F.total_qty)} units (${F.total_lines} lines) · <b>Total Spend:</b> ${money(F.total_cost)} (Service: ${money(F.service_cost)} | Repair: ${money(F.repair_cost)} | Direct Store: ${money(F.direct_cost)})</p>` +
+          tableWrap([{ label: 'Filter Category' }, { label: 'Lines', num: true }, { label: 'Qty', num: true }, { label: 'Service', num: true }, { label: 'Repair', num: true }, { label: 'Direct', num: true }, { label: 'Total Cost', num: true }], cRows, { scroll: true }) +
+          `<h4 style="margin:14px 0 6px">Top 40 Filter Part Numbers (ABC Analysis)</h4>` +
+          tableWrap([{ label: 'Filter Part No' }, { label: 'Category' }, { label: 'Lines', num: true }, { label: 'Qty', num: true }, { label: 'Total Cost', num: true }, { label: 'Cum %', num: true }, { label: 'ABC' }], pRows, { scroll: true });
+      } else if (yeTab === 'general') {
+        const G = d.general_items;
+        const rows = G.abc_items.map((g) => `<tr><td><b>${esc(g.item)}</b></td><td>${esc(g.category)}</td><td class="num">${g.lines}</td><td class="num">${num(g.qty)}</td><td class="num"><b>${money(g.cost)}</b></td><td class="num">${g.cum_share_pct}%</td><td style="text-align:center"><b>${g.abc_class}</b></td></tr>`);
+        yeBody.innerHTML =
+          `<p style="margin:4px 0 8px"><b>Direct General Items:</b> ${money(G.net_direct_cost)} (${G.total_lines} lines) · <b>Inside Repairs:</b> ${money(G.repair_general_cost)} · <b>ABC Split:</b> Class A (${G.abc_counts.A}) · Class B (${G.abc_counts.B}) · Class C (${G.abc_counts.C})</p>` +
+          tableWrap([{ label: 'Item Description' }, { label: 'Category' }, { label: 'Issues', num: true }, { label: 'Qty', num: true }, { label: 'Total Cost', num: true }, { label: 'Cum %', num: true }, { label: 'ABC' }], rows, { scroll: true });
+      } else if (yeTab === 'repairs') {
+        const R = d.repairs;
+        const cRows = R.closed_jobs.slice(0, 150).map((j) => `<tr><td>${esc(j.ym)}</td><td><b>${esc(j.job_no)}</b></td><td>${esc(j.vehicle || j.reg || j.code || '')}</td><td>${esc(j.project || j.site || '')}</td><td class="num">${money(j.labour)}</td><td class="num">${money(j.material)}</td><td class="num">${money(j.oil)}</td><td class="num">${money(j.general)}</td><td class="num"><b>${money(j.total)}</b></td><td class="num">${money(j.outside_estimate)}</td></tr>`);
+        const wRows = R.open_wip.slice(0, 80).map((w) => `<tr><td><b>${esc(w.status)}</b></td><td>${esc(w.job_no)}</td><td>${esc(w.created_at)}</td><td>${esc(w.vehicle)}</td><td>${esc(w.project || '')}</td><td class="num">${money(w.labour_cost)}</td><td class="num">${money(w.material_cost)}</td><td class="num"><b>${money(w.accrued_cost)}</b></td></tr>`);
+        yeBody.innerHTML =
+          `<p style="margin:4px 0 8px"><b>Closed/Partly-Closed Repairs:</b> ${R.closed_jobs.length} jobs (showing first 150; download Excel for all) · <b>Open WIP Accrual:</b> ${R.open_wip_count} open jobs (${money(R.open_wip_accrued_total)})</p>` +
+          tableWrap([{ label: 'Month' }, { label: 'Job No' }, { label: 'Vehicle' }, { label: 'Project' }, { label: 'Labour', num: true }, { label: 'Material', num: true }, { label: 'Oil', num: true }, { label: 'General', num: true }, { label: 'Total', num: true }, { label: 'Outside Est.', num: true }], cRows, { scroll: true }) +
+          `<h4 style="margin:14px 0 6px">Year-End Open WIP Accrual Register (${R.open_wip_count} jobs)</h4>` +
+          tableWrap([{ label: 'Status' }, { label: 'Job No' }, { label: 'Opened' }, { label: 'Vehicle' }, { label: 'Project' }, { label: 'Labour', num: true }, { label: 'Material', num: true }, { label: 'Accrued WIP', num: true }], wRows, { scroll: true });
+      } else if (yeTab === 'services') {
+        const S = d.services;
+        const clsRows = S.by_vehicle_class.map((x) => `<tr><td><b>${esc(x.asset_type)}</b></td><td class="num">${x.count}</td><td class="num">${money(x.filter)}</td><td class="num">${money(x.oil)}</td><td class="num">${money(x.labour)}</td><td class="num"><b>${money(x.total)}</b></td><td class="num">${money(x.avg_cost)}</td></tr>`);
+        const sRows = S.rows.slice(0, 120).map((sv) => `<tr><td>${esc(sv.ym)}</td><td>${esc(String(sv.service_date || '').slice(0, 10))}</td><td><b>${esc(sv.vehicle || '')}</b></td><td>${esc(sv.site_location || '')}</td><td class="num">${money(sv.filter)}</td><td class="num">${money(sv.oil)}</td><td class="num">${money(sv.labour)}</td><td class="num"><b>${money(sv.total)}</b></td></tr>`);
+        yeBody.innerHTML =
+          `<h4 style="margin:4px 0 6px">Service Cost by Vehicle Class (${S.rows.length} services · Total: ${money(T.service_total)})</h4>` +
+          tableWrap([{ label: 'Vehicle / Asset Class' }, { label: 'Services', num: true }, { label: 'Filters', num: true }, { label: 'Oils', num: true }, { label: 'Labour', num: true }, { label: 'Total Cost', num: true }, { label: 'Avg / Service', num: true }], clsRows, { scroll: true }) +
+          `<h4 style="margin:14px 0 6px">Service Register (first 120 of ${S.rows.length}; download Excel for all)</h4>` +
+          tableWrap([{ label: 'Month' }, { label: 'Date' }, { label: 'Vehicle' }, { label: 'Site' }, { label: 'Filters', num: true }, { label: 'Oils', num: true }, { label: 'Labour', num: true }, { label: 'Total', num: true }], sRows, { scroll: true });
+      } else if (yeTab === 'vehicles') {
+        const vRows = d.vehicles.rows.slice(0, 50).map((v) => `<tr><td class="num">${v.rank}</td><td><b>${esc(v.vehicle)}</b></td><td>${esc(v.asset_type)}</td><td class="num">${v.repair_count}/${v.service_count}</td><td class="num">${money(v.repair_cost)}</td><td class="num">${money(v.service_cost)}</td><td class="num">${money(v.direct_oil_cost + v.direct_general_cost)}</td><td class="num"><b>${money(v.maintenance_total)}</b></td><td class="num">${v.cum_share_pct}% (${v.abc_class})</td><td class="num">${money(v.fuel_cost)}</td></tr>`);
+        const pRows = d.projects.slice(0, 30).map((p) => `<tr><td><b>${esc(p.project)}</b></td><td class="num">${p.job_count}</td><td class="num">${p.service_count}</td><td class="num">${money(p.repair_cost)}</td><td class="num">${money(p.service_cost)}</td><td class="num">${money(p.direct_oil_cost + p.direct_general_cost)}</td><td class="num"><b>${money(p.total_cost)}</b></td><td class="num">${p.share_pct}%</td></tr>`);
+        yeBody.innerHTML =
+          `<h4 style="margin:4px 0 6px">Top 50 Cost-Driver Vehicles (Pareto 80/20 — ${d.vehicles.class_a_count} Class-A assets drive 80% of spend)</h4>` +
+          tableWrap([{ label: '#', num: true }, { label: 'Vehicle' }, { label: 'Type' }, { label: 'Rep/Svc', num: true }, { label: 'Repair', num: true }, { label: 'Service', num: true }, { label: 'Direct Oil+Gen', num: true }, { label: 'Maint Total', num: true }, { label: 'Cum %', num: true }, { label: 'Fuel Annex', num: true }], vRows, { scroll: true }) +
+          `<h4 style="margin:14px 0 6px">Project / Site Cost Attribution (Top 30)</h4>` +
+          tableWrap([{ label: 'Project / Site' }, { label: 'Jobs', num: true }, { label: 'Services', num: true }, { label: 'Repair', num: true }, { label: 'Service', num: true }, { label: 'Direct Oil+Gen', num: true }, { label: 'Total Cost', num: true }, { label: 'Share', num: true }], pRows, { scroll: true });
+      } else if (yeTab === 'audit') {
+        const A = d.audit;
+        const tRows = A.by_table.map((x) => `<tr><td><b>${esc(x.label)}</b></td><td class="num"><b>${num(x.unpriced_count)}</b></td><td class="num">${num(x.unpriced_qty)}</td></tr>`);
+        const uRows = A.top_unpriced_items.map((u) => `<tr><td><b>${esc(u.item)}</b></td><td>${esc(u.category)}</td><td class="num">${u.lines}</td><td class="num">${num(u.total_qty)}</td></tr>`);
+        yeBody.innerHTML =
+          `<p style="margin:4px 0 8px"><b>Reconciliation:</b> ${d.reconciliation.is_balanced ? '<span style="color:#137333;font-weight:700">BALANCED (Rs. 0.00 variance vs 12 monthly reports)</span>' : 'Check variance'} · <b>Unpriced Lines:</b> ${num(A.total_unpriced_lines)} · <b>Open WIP:</b> ${A.open_wip_count} (${money(A.open_wip_accrued_total)}) · <b>Unresolved Aliases:</b> ${A.unresolved_aliases} · <b>Quarantined Bad Dates:</b> ${A.quarantined_bad_dates_total}</p>` +
+          tableWrap([{ label: 'Audit Exception Check' }, { label: 'Count', num: true }, { label: 'Unpriced Qty', num: true }], tRows, { scroll: true }) +
+          `<h4 style="margin:14px 0 6px">Top 25 Unpriced Items in Store Issues (Priority Pricing List)</h4>` +
+          tableWrap([{ label: 'Item Description' }, { label: 'Category' }, { label: 'Unpriced Lines', num: true }, { label: 'Total Qty', num: true }], uRows, { scroll: true });
+      }
+    };
+
+    qsa('.ye-tab', yeTabs).forEach((b) => {
+      b.onclick = () => { yeTab = b.dataset.t; renderYeTab(); };
+    });
+
+    yeRun.onclick = async () => {
+      const y = yeYear.value;
+      syncYeLinks();
+      yeRun.disabled = true;
+      yeRun.textContent = '⏳ Computing 12 Months…';
+      yeBody.innerHTML = '<div class="muted">Running full 12-month PostgreSQL reconciliation &amp; annual deep-dives…</div>';
+      try {
+        yeData = await api(`/reports/year-end/summary?year=${y}${repWsQ()}`);
+        const T = yeData.totals;
+        const plPos = T.pl_saving >= 0;
+        yeKpis.innerHTML = `
+          <div class="grid" style="grid-template-columns:repeat(auto-fit, minmax(175px, 1fr));gap:8px">
+            <div class="card stat" style="padding:10px 12px;border-top:3px solid #0f2744">
+              <span class="n" style="font-size:16px">${money(T.grand_total)}</span>
+              <span class="l">Grand Total Workshop Cost (${y})</span>
+              <div class="muted" style="font-size:11px">Avg ${money(T.monthly_avg_grand_total)}/mo · Diff: ${money(yeData.reconciliation.variance)}</div>
+            </div>
+            <div class="card stat" style="padding:10px 12px;border-top:3px solid ${plPos ? '#16a34a' : '#dc2626'}">
+              <span class="n" style="font-size:16px;color:${plPos ? '#137333' : '#c5221f'}">${money(T.pl_saving)}</span>
+              <span class="l">Workshop P&amp;L (${plPos ? 'PROFIT' : 'LOSS'} · ${T.pl_pct}%)</span>
+              <div class="muted" style="font-size:11px">Outside Equiv: ${money(T.outside_equiv)}</div>
+            </div>
+            <div class="card stat" style="padding:10px 12px;border-top:3px solid #2563eb">
+              <span class="n" style="font-size:16px">${money(T.repair_total + T.service_total)}</span>
+              <span class="l">Repairs &amp; Services</span>
+              <div class="muted" style="font-size:11px">${T.repair_jobs} Repairs · ${T.service_count} Services</div>
+            </div>
+            <div class="card stat" style="padding:10px 12px;border-top:3px solid #d97706">
+              <span class="n" style="font-size:16px">${money(yeData.lubricants.total_reconciled_oil_spend)}</span>
+              <span class="l">Lubricants &amp; Oils (Total)</span>
+              <div class="muted" style="font-size:11px">${num(yeData.lubricants.gross_ledger_litres)} L · Filters: ${money(yeData.filters.total_cost)}</div>
+            </div>
+            <div class="card stat" style="padding:10px 12px;border-top:3px solid #dc2626">
+              <span class="n" style="font-size:16px;color:#b91c1c">${num(yeData.audit.total_unpriced_lines)} unpriced</span>
+              <span class="l">Audit &amp; Open WIP Watch</span>
+              <div class="muted" style="font-size:11px">WIP: ${yeData.repairs.open_wip_count} jobs (${money(yeData.repairs.open_wip_accrued_total)})</div>
+            </div>
+          </div>`;
+        yeTabs.style.display = 'flex';
+        renderYeTab();
+      } catch (e) {
+        yeBody.innerHTML = `<span class="err">${esc(e.message)}</span>`;
+      } finally {
+        yeRun.disabled = false;
+        yeRun.textContent = '▶ Load Year-End Report';
+      }
+    };
+  }
 
   // ---- Request Items Delay & Lead-Time Report ------------------------------
   const rddDateField = qs('#rdd-date-field', c);

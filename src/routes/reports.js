@@ -2900,3 +2900,34 @@ router.post('/overheads', requireAuth, asyncHandler(async (req, res) => {
   audit.record({ userId: req.user.id, entity: 'workshop_monthly_overheads', action: 'upsert', after: { workshop_id: ws, year_month: ym } });
   res.json({ ok: true, overheads: updated });
 }));
+
+// --- Year-End Costing Report (PostgreSQL 14-Sheet Executive Pack) ---
+router.get('/year-end/summary', requireAuth, requireModule('reports'), asyncHandler(async (req, res) => {
+  const year = toInt(req.query.year) || new Date().getFullYear();
+  if (year < 2000 || year > 2100) return res.status(400).json({ error: 'Valid year (YYYY) is required' });
+  if (!reportsRepo.isPg()) return res.status(501).json({ error: 'Year-End Costing Report requires PostgreSQL mode' });
+  const data = await reportsExtrasPg.yearEndCostDataPg(req, year);
+  res.json(data);
+}));
+
+router.get('/year-end/export.xlsx', requireAuth, requireModule('reports'), asyncHandler(async (req, res) => {
+  const year = toInt(req.query.year) || new Date().getFullYear();
+  if (year < 2000 || year > 2100) return res.status(400).json({ error: 'Valid year (YYYY) is required' });
+  if (!reportsRepo.isPg()) return res.status(501).json({ error: 'Year-End Costing Report requires PostgreSQL mode' });
+  const { wb, data } = await reportsExtrasPg.yearEndCostWorkbookPg(req, year);
+  const wsTag = data.meta.workshop_code && data.meta.workshop_code !== 'ALL' ? `-${data.meta.workshop_code}` : '-Consolidated';
+  const fname = `Year-End-Cost-Report-${year}${wsTag}.xlsx`;
+  res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+  res.setHeader('Content-Disposition', `attachment; filename="${fname}"`);
+  await wb.xlsx.write(res);
+  res.end();
+}));
+
+router.get('/year-end/print.html', requireAuth, requireModule('reports'), asyncHandler(async (req, res) => {
+  const year = toInt(req.query.year) || new Date().getFullYear();
+  if (year < 2000 || year > 2100) return res.status(400).json({ error: 'Valid year (YYYY) is required' });
+  if (!reportsRepo.isPg()) return res.status(501).json({ error: 'Year-End Costing Report requires PostgreSQL mode' });
+  const { html } = await reportsExtrasPg.yearEndCostPrintHtmlPg(req, year);
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  res.send(html);
+}));
