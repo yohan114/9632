@@ -226,15 +226,15 @@ async function buildFleetVehiclesAnnualPg(req, year) {
                COALESCE((SELECT SUM(jl.amount) FROM ${s}.job_labour jl WHERE jl.job_id = j.id), COALESCE(j.labour_cost, 0))
              )::numeric, 2)::double precision AS repair_cost,
              ROUND(SUM(
-               CASE WHEN j.completed_at IS NOT NULL AND COALESCE(j.started_at, j.created_at) IS NOT NULL
-                    THEN GREATEST(0, LEAST(90, EXTRACT(EPOCH FROM (j.completed_at::timestamp - COALESCE(j.started_at, j.created_at)::timestamp)) / 86400.0))
+               CASE WHEN j.completed_at IS NOT NULL AND COALESCE(CAST(j.started_at AS TEXT), CAST(j.created_at AS TEXT)) IS NOT NULL
+                    THEN GREATEST(0, LEAST(90, EXTRACT(EPOCH FROM (CAST(j.completed_at AS TEXT)::timestamp - COALESCE(CAST(j.started_at AS TEXT), CAST(j.created_at AS TEXT))::timestamp)) / 86400.0))
                     ELSE 0 END
              )::numeric, 1)::double precision AS downtime_days
         FROM ${s}.job_cards j
        WHERE j.asset_id IS NOT NULL
          AND COALESCE(j.type, 'repair') = 'repair'
          AND j.status <> 'REJECTED'
-         AND LEFT(CAST(COALESCE(j.completed_at, j.requested_at, j.created_at) AS TEXT), 4) = ?
+         AND LEFT(COALESCE(CAST(j.completed_at AS TEXT), CAST(j.requested_at AS TEXT), CAST(j.created_at AS TEXT), ''), 4) = ?
        GROUP BY j.asset_id
     `, [yrStr]),
     safeAll(ws, `
@@ -544,7 +544,7 @@ async function buildSingleVehicleAnnualPg(req, assetId, year) {
     `, [id, yrStr]),
     safeAll(ws, `
       SELECT j.id, j.job_no, j.status, j.description,
-             CAST(COALESCE(j.completed_at, j.requested_at, j.created_at) AS TEXT) AS ref_date,
+             COALESCE(CAST(j.completed_at AS TEXT), CAST(j.requested_at AS TEXT), CAST(j.created_at AS TEXT)) AS ref_date,
              CAST(j.started_at AS TEXT) AS started_at,
              CAST(j.completed_at AS TEXT) AS completed_at,
              p.name AS project,
@@ -554,8 +554,8 @@ async function buildSingleVehicleAnnualPg(req, assetId, year) {
              COALESCE(j.general_cost, 0)::double precision AS general_cost,
              (COALESCE(j.external_cost, 0) + COALESCE(j.other_cost, 0))::double precision AS external_cost,
              ROUND(
-               CASE WHEN j.completed_at IS NOT NULL AND COALESCE(j.started_at, j.created_at) IS NOT NULL
-                    THEN GREATEST(0, LEAST(90, EXTRACT(EPOCH FROM (j.completed_at::timestamp - COALESCE(j.started_at, j.created_at)::timestamp)) / 86400.0))
+               CASE WHEN j.completed_at IS NOT NULL AND COALESCE(CAST(j.started_at AS TEXT), CAST(j.created_at AS TEXT)) IS NOT NULL
+                    THEN GREATEST(0, LEAST(90, EXTRACT(EPOCH FROM (CAST(j.completed_at AS TEXT)::timestamp - COALESCE(CAST(j.started_at AS TEXT), CAST(j.created_at AS TEXT))::timestamp)) / 86400.0))
                     ELSE 0 END::numeric, 1
              )::double precision AS downtime_days
         FROM ${s}.job_cards j
@@ -563,8 +563,8 @@ async function buildSingleVehicleAnnualPg(req, assetId, year) {
        WHERE j.asset_id = ?
          AND COALESCE(j.type, 'repair') = 'repair'
          AND j.status <> 'REJECTED'
-         AND LEFT(CAST(COALESCE(j.completed_at, j.requested_at, j.created_at) AS TEXT), 4) = ?
-       ORDER BY COALESCE(j.completed_at, j.requested_at, j.created_at), j.id
+         AND LEFT(COALESCE(CAST(j.completed_at AS TEXT), CAST(j.requested_at AS TEXT), CAST(j.created_at AS TEXT), ''), 4) = ?
+       ORDER BY COALESCE(CAST(j.completed_at AS TEXT), CAST(j.requested_at AS TEXT), CAST(j.created_at AS TEXT)), j.id
     `, [id, yrStr]),
     safeAll(ws, `
       SELECT sj.id, CAST(sj.service_date AS TEXT) AS service_date, sj.job_no, sj.service_type,
