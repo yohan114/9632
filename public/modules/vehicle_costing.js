@@ -1041,7 +1041,10 @@
 
     let annualYear = Number(String(selectedMonth || '2026').slice(0, 4)) || new Date().getFullYear();
     let annualRevenueBasis = 'earned';
-    let annualSubMode = 'vehicle'; // 'vehicle' | 'anomalies'
+    let annualRateTier = 'WET';
+    let annualIncludeDrafts = false;
+    let annualFleetSearch = '';
+    let annualSubMode = 'fleet'; // 'fleet' | 'vehicle' | 'anomalies'
 
     async function renderAnnualVehicleTab(container) {
       let assets = [];
@@ -1058,45 +1061,143 @@
         .map((y) => `<option value="${y}" ${y === annualYear ? 'selected' : ''}>${y}</option>`)
         .join('');
 
+      const draftParam = annualIncludeDrafts ? '1' : '0';
+      const qsProj = selectedProjectId ? `&project_id=${encodeURIComponent(selectedProjectId)}` : '';
+
       container.innerHTML = `
         <div class="card" style="padding:14px 16px;margin-bottom:14px;display:flex;gap:10px;align-items:center;flex-wrap:wrap">
-          <div style="display:flex;gap:6px;align-items:center">
+          <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+            <button class="btn sm ${annualSubMode === 'fleet' ? 'primary' : ''}" id="ann_mode_fleet">📊 Fleet Annual P&amp;L (All Vehicles)</button>
             <button class="btn sm ${annualSubMode === 'vehicle' ? 'primary' : ''}" id="ann_mode_vehicle">🚗 Single Vehicle Annual P&amp;L</button>
-            <button class="btn sm ${annualSubMode === 'anomalies' ? 'primary' : ''}" id="ann_mode_anomalies" style="${annualSubMode === 'anomalies' ? '' : 'border-color:#d97706;color:#b45309'}">⚠️ Fuel vs Revenue Anomaly Audit</button>
+            <button class="btn sm ${annualSubMode === 'anomalies' ? 'primary' : ''}" id="ann_mode_anomalies" style="${annualSubMode === 'anomalies' ? '' : 'border-color:#d97706;color:#b45309'}">⚠️ Fuel vs Revenue Audit</button>
           </div>
           <div style="display:flex;gap:8px;align-items:center;margin-left:auto;flex-wrap:wrap">
             <label style="font-size:12px;font-weight:600">Year:</label>
-            <select id="ann_year" class="input sm" style="width:90px">${yearOpts}</select>
+            <select id="ann_year" class="input sm" style="width:84px">${yearOpts}</select>
+            ${annualSubMode !== 'anomalies' ? `
+              <label style="font-size:12px;font-weight:600">Rate:</label>
+              <select id="ann_rate_tier" class="input sm" style="width:115px">
+                <option value="WET" ${annualRateTier === 'WET' ? 'selected' : ''}>Wet (Default)</option>
+                <option value="DRY" ${annualRateTier === 'DRY' ? 'selected' : ''}>Dry</option>
+                <option value="FULLY_WET" ${annualRateTier === 'FULLY_WET' ? 'selected' : ''}>Fully Wet</option>
+              </select>
+              <label style="font-size:11.5px;display:flex;align-items:center;gap:4px;cursor:pointer" title="Unapproved DRAFT bills are excluded from Confirmed Revenue by default">
+                <input type="checkbox" id="ann_inc_drafts" ${annualIncludeDrafts ? 'checked' : ''} style="width:auto;margin:0"> Include DRAFT Bills
+              </label>
+            ` : ''}
+            ${annualSubMode === 'fleet' ? `
+              <input type="search" id="ann_fleet_q" class="input sm" value="${esc(annualFleetSearch)}" placeholder="Filter code/reg/site…" style="width:165px">
+              <a class="btn sm" href="/api/vehicle-costing/annual-fleet/export.xlsx?year=${annualYear}&rate_tier=${annualRateTier}&include_drafts=${draftParam}${qsProj}">📥 Export Fleet Excel</a>
+            ` : ''}
             ${annualSubMode === 'vehicle' ? `
-              <label style="font-size:12px;font-weight:600">Vehicle:</label>
-              <select id="ann_asset" class="input sm" style="min-width:220px;max-width:300px">
+              <select id="ann_asset" class="input sm" style="min-width:210px;max-width:280px">
                 ${assets.map((a) => `<option value="${a.id}" ${String(a.id) === String(selectedVehicleId) ? 'selected' : ''}>${esc(a.code)}${a.registration ? ' · ' + esc(a.registration) : ''}${a.category ? ' (' + esc(a.category) + ')' : ''}</option>`).join('')}
               </select>
-              <label style="font-size:12px;font-weight:600">Revenue:</label>
-              <select id="ann_rev_basis" class="input sm" style="width:185px">
+              <select id="ann_rev_basis" class="input sm" style="width:175px">
                 <option value="earned" ${annualRevenueBasis === 'earned' ? 'selected' : ''}>Fuel-Validated Earned</option>
-                <option value="billed" ${annualRevenueBasis === 'billed' ? 'selected' : ''}>Contractual Billed</option>
+                <option value="billed" ${annualRevenueBasis === 'billed' ? 'selected' : ''}>Confirmed Billed</option>
               </select>
-              <a class="btn sm" id="ann_print_btn" target="_blank" href="/api/vehicle-costing/annual-report/print.html?asset_id=${encodeURIComponent(selectedVehicleId || '')}&year=${annualYear}&revenue_basis=${annualRevenueBasis}">🖨 Print / PDF</a>
-              <a class="btn sm" id="ann_xlsx_btn" href="/api/vehicle-costing/annual-report/export.xlsx?asset_id=${encodeURIComponent(selectedVehicleId || '')}&year=${annualYear}&revenue_basis=${annualRevenueBasis}">📥 Export Excel</a>
+              <a class="btn sm" target="_blank" href="/api/vehicle-costing/annual-report/print.html?asset_id=${encodeURIComponent(selectedVehicleId || '')}&year=${annualYear}&revenue_basis=${annualRevenueBasis}&rate_tier=${annualRateTier}&include_drafts=${draftParam}">🖨 Print / PDF</a>
+              <a class="btn sm" href="/api/vehicle-costing/annual-report/export.xlsx?asset_id=${encodeURIComponent(selectedVehicleId || '')}&year=${annualYear}&revenue_basis=${annualRevenueBasis}&rate_tier=${annualRateTier}&include_drafts=${draftParam}">📥 Excel</a>
             ` : ''}
           </div>
         </div>
         <div id="ann_body"><div class="card muted" style="padding:24px;text-align:center">Loading annual analytics…</div></div>
       `;
 
+      qs('#ann_mode_fleet', container).onclick = () => { annualSubMode = 'fleet'; renderAnnualVehicleTab(container); };
       qs('#ann_mode_vehicle', container).onclick = () => { annualSubMode = 'vehicle'; renderAnnualVehicleTab(container); };
       qs('#ann_mode_anomalies', container).onclick = () => { annualSubMode = 'anomalies'; renderAnnualVehicleTab(container); };
       qs('#ann_year', container).onchange = (e) => { annualYear = Number(e.target.value) || annualYear; renderAnnualVehicleTab(container); };
+      if (qs('#ann_rate_tier', container)) {
+        qs('#ann_rate_tier', container).onchange = (e) => { annualRateTier = e.target.value; renderAnnualVehicleTab(container); };
+      }
+      if (qs('#ann_inc_drafts', container)) {
+        qs('#ann_inc_drafts', container).onchange = (e) => { annualIncludeDrafts = e.target.checked; renderAnnualVehicleTab(container); };
+      }
       if (qs('#ann_asset', container)) {
         qs('#ann_asset', container).onchange = (e) => { selectedVehicleId = e.target.value; renderAnnualVehicleTab(container); };
       }
       if (qs('#ann_rev_basis', container)) {
         qs('#ann_rev_basis', container).onchange = (e) => { annualRevenueBasis = e.target.value; renderAnnualVehicleTab(container); };
       }
+      if (qs('#ann_fleet_q', container)) {
+        let deb;
+        qs('#ann_fleet_q', container).oninput = (e) => {
+          annualFleetSearch = e.target.value.trim();
+          clearTimeout(deb);
+          deb = setTimeout(() => renderAnnualVehicleTab(container), 250);
+        };
+      }
 
       const bodyEl = qs('#ann_body', container);
       const moneyC = (v) => 'Rs ' + (Number(v) || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
+      if (annualSubMode === 'fleet') {
+        const qParam = annualFleetSearch ? `&q=${encodeURIComponent(annualFleetSearch)}` : '';
+        const fleet = await api(`/vehicle-costing/annual-fleet?year=${annualYear}&rate_tier=${annualRateTier}&include_drafts=${draftParam}${qsProj}${qParam}`);
+        const t = fleet.totals || {};
+        const rows = fleet.rows || [];
+        bodyEl.innerHTML = `
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(185px,1fr));gap:10px;margin-bottom:14px">
+            <div class="card" style="padding:12px"><div class="muted" style="font-size:11px;font-weight:600;text-transform:uppercase">Active Vehicles (${annualYear})</div><div style="font-size:20px;font-weight:800;margin-top:3px">${fleet.count || 0}</div><div class="muted" style="font-size:11px">Fuel: ${num(t.fuel_litres || 0)} L</div></div>
+            <div class="card" style="padding:12px"><div class="muted" style="font-size:11px;font-weight:600;text-transform:uppercase">Realistic Earned Revenue (${esc(annualRateTier)})</div><div style="font-size:20px;font-weight:800;margin-top:3px;color:#0284c7">${moneyC(t.earned_revenue || 0)}</div><div class="muted" style="font-size:11px">Running Chart + Fuel-Validated</div></div>
+            <div class="card" style="padding:12px"><div class="muted" style="font-size:11px;font-weight:600;text-transform:uppercase">Confirmed Final Bills</div><div style="font-size:20px;font-weight:800;margin-top:3px;color:#059669">${moneyC(t.confirmed_billed_revenue || 0)}</div><div class="muted" style="font-size:11px">Drafts Excluded: ${moneyC(t.draft_billed_revenue || 0)}</div></div>
+            <div class="card" style="padding:12px"><div class="muted" style="font-size:11px;font-weight:600;text-transform:uppercase">Total Operating Cost</div><div style="font-size:20px;font-weight:800;margin-top:3px;color:#b45309">${moneyC(t.total_cost || 0)}</div><div class="muted" style="font-size:11px">Maint ${moneyC(t.maintenance_cost || 0)} · Fuel ${moneyC(t.fuel_cost || 0)}</div></div>
+            <div class="card" style="padding:12px"><div class="muted" style="font-size:11px;font-weight:600;text-transform:uppercase">True Net Profit (Earned)</div><div style="font-size:20px;font-weight:800;margin-top:3px;color:${(t.net_profit_earned || 0) >= 0 ? '#059669' : '#dc2626'}">${moneyC(t.net_profit_earned || 0)}</div><div class="muted" style="font-size:11px">Zero draft-bill inflation</div></div>
+          </div>
+          <div class="card" style="padding:14px">
+            <div style="overflow-x:auto">
+              <table class="table" style="width:100%;font-size:12px">
+                <thead>
+                  <tr>
+                    <th>Vehicle</th><th>Site / Category</th><th>Truth Source</th>
+                    <th style="text-align:right">Fuel (L)</th>
+                    <th style="text-align:right">Working Hrs/KM</th>
+                    <th style="text-align:right">Equiv. Mo</th>
+                    <th style="text-align:right">Earned Rev (${esc(annualRateTier)})</th>
+                    <th style="text-align:right">Final Bills</th>
+                    <th style="text-align:right">Draft Bills (Excl.)</th>
+                    <th style="text-align:right">Total Cost</th>
+                    <th style="text-align:right">True Net Profit</th>
+                    <th></th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${rows.length === 0 ? '<tr><td colspan="12" class="muted" style="text-align:center;padding:18px">No active vehicles match your filter.</td></tr>' :
+                    rows.map((r) => {
+                      const tBadge = r.truth_level === 'RUNNING_CHART_EXACT'
+                        ? '<span class="badge green">Running Chart Exact</span>'
+                        : (r.truth_level === 'FINAL_BILL_VALIDATED' ? '<span class="badge blue">Final Bill</span>' : '<span class="badge amber">Fuel-Derived</span>');
+                      return `<tr>
+                        <td><b>${esc(r.code)}</b>${r.registration ? `<div class="muted" style="font-size:11px">${esc(r.registration)}</div>` : ''}</td>
+                        <td>${esc(r.project_name)}<div class="muted" style="font-size:11px">${esc(r.category)}</div></td>
+                        <td>${tBadge}</td>
+                        <td style="text-align:right">${num(r.fuel_litres)} L</td>
+                        <td style="text-align:right;font-weight:600">${num(r.verified_units)} ${esc(r.unit_label)}</td>
+                        <td style="text-align:right">${num(r.equivalent_working_months)} mo</td>
+                        <td style="text-align:right;color:#0284c7;font-weight:700">${moneyC(r.earned_revenue)}</td>
+                        <td style="text-align:right">${moneyC(r.confirmed_billed_revenue)}</td>
+                        <td style="text-align:right" class="muted">${r.draft_billed_revenue > 0 ? moneyC(r.draft_billed_revenue) : '—'}</td>
+                        <td style="text-align:right;font-weight:600">${moneyC(r.total_cost)}</td>
+                        <td style="text-align:right;font-weight:700;color:${r.net_profit_earned >= 0 ? '#059669' : '#dc2626'}">${moneyC(r.net_profit_earned)}</td>
+                        <td><button class="btn sm primary ann-open-veh" data-aid="${r.asset_id}">Inspect →</button></td>
+                      </tr>`;
+                    }).join('')}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        `;
+        qsa('.ann-open-veh', bodyEl).forEach((btn) => {
+          btn.onclick = () => {
+            selectedVehicleId = btn.dataset.aid;
+            annualSubMode = 'vehicle';
+            renderAnnualVehicleTab(container);
+          };
+        });
+        return;
+      }
 
       if (annualSubMode === 'anomalies') {
         const qsProj = selectedProjectId ? `&project_id=${encodeURIComponent(selectedProjectId)}` : '';
@@ -1162,9 +1263,10 @@
         return;
       }
 
-      const rep = await api(`/vehicle-costing/annual-report?asset_id=${encodeURIComponent(selectedVehicleId)}&year=${annualYear}&revenue_basis=${annualRevenueBasis}`);
+      const rep = await api(`/vehicle-costing/annual-report?asset_id=${encodeURIComponent(selectedVehicleId)}&year=${annualYear}&revenue_basis=${annualRevenueBasis}&rate_tier=${annualRateTier}&include_drafts=${draftParam}`);
       const ul = rep.rate_card.unit_label;
       const sa = rep.sanity_audit || {};
+      const ebt = rep.revenue.earned_by_tier || {};
       const bannerStyle = sa.validated
         ? 'background:rgba(5,150,105,0.1);border:1px solid #059669;color:#065f46'
         : (sa.status === 'MINIMUM_BILLING_INFLATION'
@@ -1177,7 +1279,12 @@
         <div style="padding:12px 14px;border-radius:8px;margin-bottom:14px;${bannerStyle}">
           <div style="font-weight:700;font-size:13.5px">${sa.validated ? '✅' : '⚠️'} Fuel-Revenue Sanity Audit — ${esc(sa.status || '')}</div>
           <div style="font-size:12.5px;margin-top:3px">${esc(sa.headline || '')}</div>
-          ${sa.revenue_gap_lkr > 0 ? `<div style="font-size:12px;margin-top:4px">Contractual Billed: <b>${moneyC(rep.revenue.contractual_billed_revenue)}</b> (Active Work ${moneyC(rep.revenue.active_billed_revenue)} + Standby Minimum Top-Up ${moneyC(rep.revenue.standby_minimum_topup)}) vs. Fuel-Validated Earned: <b>${moneyC(rep.revenue.earned_work_revenue)}</b> · Variance: <b>${moneyC(sa.revenue_gap_lkr)}</b></div>` : ''}
+          <div style="font-size:12px;margin-top:4px">
+            Equivalent Working Months: <b>${num(rep.working_units.equivalent_working_months || 0)} mo</b> ·
+            Earned by Tier — Dry: <b>${moneyC(ebt.dry || 0)}</b> · Wet: <b>${moneyC(ebt.wet || 0)}</b> · Fully Wet: <b>${moneyC(ebt.fully_wet || 0)}</b> ·
+            Confirmed Final Bills: <b>${moneyC(rep.revenue.confirmed_billed_revenue || 0)}</b> (${rep.revenue.confirmed_bill_count || 0})
+            ${(rep.revenue.draft_billed_revenue || 0) > 0 ? ` · <span style="opacity:.85">Unapproved DRAFT Bills (${annualIncludeDrafts ? 'included' : 'excluded'}): <b>${moneyC(rep.revenue.draft_billed_revenue)}</b> (${rep.revenue.draft_bill_count || 0})</span>` : ''}
+          </div>
         </div>
 
         <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px;margin-bottom:16px">

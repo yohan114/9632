@@ -1104,4 +1104,25 @@ router.get('/annual-anomalies', requireAuth, requireModule('costing'), asyncHand
   res.json(out);
 }));
 
+router.get('/annual-fleet', requireAuth, requireModule('costing'), asyncHandler(async (req, res) => {
+  const b2Pg = require('../db/repos/batchB2Postgres');
+  if (!b2Pg.isPg()) {
+    return res.status(501).json({ error: 'Fleet Annual Reality P&L requires PostgreSQL mode.' });
+  }
+  const annualPg = require('../db/repos/singleVehicleAnnualReportPostgres');
+  const out = await annualPg.buildFleetAnnualRealityReportPg(req.user, req.query || {});
+  res.json(out);
+}));
+
+router.get('/annual-fleet/export.xlsx', requireAuth, requireModule('costing'), asyncHandler(async (req, res) => {
+  const b2Pg = require('../db/repos/batchB2Postgres');
+  if (!b2Pg.isPg()) {
+    return res.status(501).json({ error: 'Fleet Annual Reality P&L Export requires PostgreSQL mode.' });
+  }
+  const annualPg = require('../db/repos/singleVehicleAnnualReportPostgres');
+  const { sendXlsx } = require('../lib/export');
+  const out = await annualPg.buildFleetAnnualRealityReportPg(req.user, req.query || {});
+  return sendXlsx(res, `Fleet-Annual-Reality-PnL-${out.year}-${out.rate_tier}.xlsx`, annualPg.buildFleetAnnualXlsxSheets(out));
+}));
+
 module.exports = router;

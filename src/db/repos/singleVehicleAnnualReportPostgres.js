@@ -79,33 +79,60 @@ function resolveFuelNorm(rateRow, stdRate, unitBasis) {
   return null;
 }
 
-function resolveHireRate(rateRow, unitBasis, avgBillRate = 0) {
-  const def = String(rateRow?.default_basis || 'WET').trim().toUpperCase();
+const CONFIRMED_BILL_STATUSES = new Set(['FINAL', 'ISSUED', 'PAID', 'APPROVED']);
+
+function isConfirmedBillStatus(status) {
+  return CONFIRMED_BILL_STATUSES.has(String(status || '').trim().toUpperCase());
+}
+
+function resolveAllHireRates(rateRow, unitBasis) {
   const c2r = (c) => r2(num(c) / 100);
+  if (!rateRow) return { dry: 0, wet: 0, fully_wet: 0 };
+  if (unitBasis === 'KM') {
+    const dry = c2r(rateRow.km_dry_cents) || (String(rateRow.rate_basis || '').toUpperCase() === 'KM' ? c2r(rateRow.dry_rate_cents || rateRow.rate_cents) : 0);
+    const wet = c2r(rateRow.km_wet_cents) || (String(rateRow.rate_basis || '').toUpperCase() === 'KM' ? c2r(rateRow.wet_rate_cents || rateRow.rate_cents) : 0) || dry;
+    const fully_wet = c2r(rateRow.km_fw_cents) || (String(rateRow.rate_basis || '').toUpperCase() === 'KM' ? c2r(rateRow.fully_wet_rate_cents) : 0) || wet;
+    return { dry, wet, fully_wet };
+  }
+  const dyDry = c2r(rateRow.dy_dry_cents);
+  const dyWet = c2r(rateRow.dy_wet_cents);
+  const dyFw = c2r(rateRow.dy_fw_cents);
+  const dry = c2r(rateRow.hr_dry_cents) || c2r(rateRow.dry_rate_cents) || (dyDry > 0 ? r2(dyDry / 8) : 0);
+  const wet = c2r(rateRow.hr_wet_cents) || c2r(rateRow.wet_rate_cents) || (dyWet > 0 ? r2(dyWet / 8) : 0) || dry;
+  const fully_wet = c2r(rateRow.hr_fw_cents) || c2r(rateRow.fully_wet_rate_cents) || (dyFw > 0 ? r2(dyFw / 8) : 0) || wet;
+  return { dry, wet, fully_wet };
+}
+
+function resolveHireRate(rateRow, unitBasis, avgBillRate = 0, forcedTier = null) {
+  const tierRaw = String(forcedTier || rateRow?.default_basis || 'WET').trim().toUpperCase();
+  const tier = (tierRaw === 'DRY' || tierRaw === 'FULLY_WET' || tierRaw === 'WET') ? tierRaw : 'WET';
+  const allRates = resolveAllHireRates(rateRow, unitBasis);
   if (rateRow) {
-    if (unitBasis === 'KM') {
-      const kmRate = def === 'DRY'
-        ? (c2r(rateRow.km_dry_cents) || c2r(rateRow.km_wet_cents) || c2r(rateRow.km_fw_cents))
-        : (def === 'FULLY_WET'
-          ? (c2r(rateRow.km_fw_cents) || c2r(rateRow.km_wet_cents) || c2r(rateRow.km_dry_cents))
-          : (c2r(rateRow.km_wet_cents) || c2r(rateRow.km_dry_cents) || c2r(rateRow.km_fw_cents)));
-      if (kmRate > 0) return { unit_rate: kmRate, basis: def, source: 'fleet_rental_rates_km', unit: 'KM' };
-      if (String(rateRow.rate_basis || '').toUpperCase() === 'KM' && c2r(rateRow.rate_cents) > 0) {
-        return { unit_rate: c2r(rateRow.rate_cents), basis: def, source: 'fleet_rental_rates', unit: 'KM' };
-      }
-    } else {
-      const hrRate = def === 'DRY'
-        ? (c2r(rateRow.hr_dry_cents) || c2r(rateRow.dry_rate_cents) || c2r(rateRow.hr_wet_cents))
-        : (def === 'FULLY_WET'
-          ? (c2r(rateRow.hr_fw_cents) || c2r(rateRow.fully_wet_rate_cents) || c2r(rateRow.hr_wet_cents))
-          : (c2r(rateRow.hr_wet_cents) || c2r(rateRow.wet_rate_cents) || c2r(rateRow.hr_dry_cents) || c2r(rateRow.rate_cents)));
-      if (hrRate > 0) return { unit_rate: hrRate, basis: def, source: 'fleet_rental_rates_hr', unit: 'HRS' };
-      const dyRate = c2r(rateRow.dy_wet_cents) || c2r(rateRow.dy_dry_cents) || c2r(rateRow.dy_fw_cents);
-      if (dyRate > 0) return { unit_rate: r2(dyRate / 8), basis: def, source: 'daily_rate_div8', unit: 'HRS' };
+    const picked = tier === 'DRY'
+      ? (allRates.dry || allRates.wet || allRates.fully_wet)
+      : (tier === 'FULLY_WET'
+        ? (allRates.fully_wet || allRates.wet || allRates.dry)
+        : (allRates.wet || allRates.dry || allRates.fully_wet));
+    if (picked > 0) {
+      return {
+        unit_rate: picked,
+        basis: tier,
+        source: unitBasis === 'KM' ? 'fleet_rental_rates_km' : 'fleet_rental_rates_hr',
+        unit: unitBasis,
+        tiers: allRates,
+      };
     }
   }
-  if (avgBillRate > 0) return { unit_rate: r2(avgBillRate), basis: 'BILLED', source: 'fleet_bills_avg', unit: unitBasis };
-  return { unit_rate: 0, basis: 'NONE', source: 'unconfigured', unit: unitBasis };
+  if (avgBillRate > 0) {
+    return {
+      unit_rate: r2(avgBillRate),
+      basis: 'BILLED',
+      source: 'fleet_bills_avg',
+      unit: unitBasis,
+      tiers: { dry: r2(avgBillRate), wet: r2(avgBillRate), fully_wet: r2(avgBillRate) },
+    };
+  }
+  return { unit_rate: 0, basis: 'NONE', source: 'unconfigured', unit: unitBasis, tiers: { dry: 0, wet: 0, fully_wet: 0 } };
 }
 
 function fuelDerivedUnits(litres, norm, unitBasis) {
@@ -220,6 +247,9 @@ async function buildSingleVehicleAnnualReportPg(user, query = {}) {
   const year = /^\d{4}$/.test(String(query.year || '')) ? Number(query.year) : new Date().getFullYear();
   const yearStr = String(year);
   const revenueBasis = String(query.revenue_basis || 'earned').toLowerCase() === 'billed' ? 'billed' : 'earned';
+  const rawTier = String(query.rate_tier || '').trim().toUpperCase();
+  const forcedTier = (rawTier === 'DRY' || rawTier === 'WET' || rawTier === 'FULLY_WET') ? rawTier : null;
+  const includeDrafts = query.include_drafts === '1' || query.include_drafts === 'true' || query.include_drafts === true;
 
   const asset = await safeGet(
     core,
@@ -427,10 +457,13 @@ async function buildSingleVehicleAnnualReportPg(user, query = {}) {
   const matchedStdRate = matchStandardFuelRate(stdRates, asset);
   const unitBasis = resolveUnitBasis(rateRow, asset, matchedStdRate);
   const fuelNorm = resolveFuelNorm(rateRow, matchedStdRate, unitBasis);
-  const avgBillRate = billRows.length
-    ? billRows.reduce((acc, b) => acc + num(b.rate_lkr), 0) / billRows.length
-    : 0;
-  const hireRateInfo = resolveHireRate(rateRow, unitBasis, avgBillRate);
+  const confirmedBills = billRows.filter((b) => isConfirmedBillStatus(b.status));
+  const draftBills = billRows.filter((b) => !isConfirmedBillStatus(b.status));
+  const activeBillsForBilling = includeDrafts ? billRows : confirmedBills;
+  const avgBillRate = activeBillsForBilling.length
+    ? activeBillsForBilling.reduce((acc, b) => acc + num(b.rate_lkr), 0) / activeBillsForBilling.length
+    : (billRows.length ? billRows.reduce((acc, b) => acc + num(b.rate_lkr), 0) / billRows.length : 0);
+  const hireRateInfo = resolveHireRate(rateRow, unitBasis, avgBillRate, forcedTier);
 
   const byYm = (rows, key = 'ym') => new Map(rows.map((r) => [String(r[key] || ''), r]));
   const rcSumMap = byYm(rcSummaries, 'year_month');
@@ -494,8 +527,14 @@ async function buildSingleVehicleAnnualReportPg(user, query = {}) {
       ? r1(num(met.max_r) - num(met.min_r))
       : (fl && num(fl.max_m) > num(fl.min_m) ? r1(num(fl.max_m) - num(fl.min_m)) : 0);
     const meterValid = meterDeltaRaw > 0 && (fDerived.max <= 0 || meterDeltaRaw <= fDerived.max * 2.5);
-    const billActualUnits = r1(mBills.reduce((a, b) => a + num(b.actual_units), 0));
-    const billableUnits = r1(mBills.reduce((a, b) => a + num(b.billable_units), 0));
+    const mConfirmedBills = mBills.filter((b) => isConfirmedBillStatus(b.status));
+    const mDraftBills = mBills.filter((b) => !isConfirmedBillStatus(b.status));
+    const mActiveBills = includeDrafts ? mBills : mConfirmedBills;
+
+    const billActualUnits = r1(mActiveBills.reduce((a, b) => a + num(b.actual_units), 0));
+    const billableUnits = r1(mActiveBills.reduce((a, b) => a + num(b.billable_units), 0));
+    const draftBilledRevenue = r2(mDraftBills.reduce((a, b) => a + num(b.billed_lkr), 0));
+    const confirmedBilledRevenue = r2(mConfirmedBills.reduce((a, b) => a + num(b.billed_lkr), 0) + num(manRev?.rev_lkr));
 
     let workingUnits = 0;
     let unitSource = 'none';
@@ -513,10 +552,10 @@ async function buildSingleVehicleAnnualReportPg(user, query = {}) {
       unitSource = 'billed_actual';
     }
 
-    // Revenue calculation (Dual Basis)
-    const billedRevenue = r2(mBills.reduce((a, b) => a + num(b.billed_lkr), 0) + num(manRev?.rev_lkr));
+    // Revenue calculation (Dual Basis — excludes DRAFT bills by default)
+    const billedRevenue = includeDrafts ? r2(confirmedBilledRevenue + draftBilledRevenue) : confirmedBilledRevenue;
     const activeBilledRevenue = r2(
-      mBills.reduce((a, b) => {
+      mActiveBills.reduce((a, b) => {
         const effRate = num(b.rate_lkr) || hireRateInfo.unit_rate;
         return a + Math.min(num(b.billed_lkr), num(b.actual_units) * effRate);
       }, 0) + num(manRev?.rev_lkr)
@@ -566,6 +605,8 @@ async function buildSingleVehicleAnnualReportPg(user, query = {}) {
       earned_revenue: earnedRevenue,
       fuel_cap_applied: fuelCapApplied,
       billed_revenue: billedRevenue,
+      confirmed_billed_revenue: confirmedBilledRevenue,
+      draft_billed_revenue: draftBilledRevenue,
       active_billed_revenue: activeBilledRevenue,
       standby_topup: standbyTopup,
       repair_cost: jc.total,
@@ -595,8 +636,20 @@ async function buildSingleVehicleAnnualReportPg(user, query = {}) {
 
   const totalEarnedRevenue = sumBy((m) => m.earned_revenue);
   const totalBilledRevenue = sumBy((m) => m.billed_revenue);
+  const totalConfirmedBilledRevenue = sumBy((m) => m.confirmed_billed_revenue);
+  const totalDraftBilledRevenue = sumBy((m) => m.draft_billed_revenue);
   const totalActiveBilledRevenue = sumBy((m) => m.active_billed_revenue);
   const totalStandbyTopup = sumBy((m) => m.standby_topup);
+  const equivWorkingMonths = unitBasis === 'KM' ? r2(totalWorkingUnits / 2500) : r2(totalWorkingUnits / 120);
+  const earnedByTier = {
+    dry: r2(totalWorkingUnits * num(hireRateInfo.tiers?.dry)),
+    wet: r2(totalWorkingUnits * num(hireRateInfo.tiers?.wet)),
+    fully_wet: r2(totalWorkingUnits * num(hireRateInfo.tiers?.fully_wet)),
+  };
+  const hasRunningCharts = (rcSummaries.length > 0 || rcEntries.length > 0);
+  const revenueTruthLevel = hasRunningCharts
+    ? 'RUNNING_CHART_EXACT'
+    : (totalConfirmedBilledRevenue > 0 ? 'FINAL_BILL_VALIDATED' : 'FUEL_DERIVED_EARNED');
 
   const costs = {
     repair_job_cards: sumBy((m) => m.repair_cost),
@@ -644,6 +697,8 @@ async function buildSingleVehicleAnnualReportPg(user, query = {}) {
   return {
     year,
     revenue_basis: revenueBasis,
+    include_drafts: includeDrafts,
+    revenue_truth_level: revenueTruthLevel,
     asset: {
       id: Number(asset.id),
       code: asset.code,
@@ -662,12 +717,14 @@ async function buildSingleVehicleAnnualReportPg(user, query = {}) {
       hire_rate: hireRateInfo.unit_rate,
       hire_rate_basis: hireRateInfo.basis,
       hire_rate_source: hireRateInfo.source,
+      tiers: hireRateInfo.tiers,
       fuel_norm: fuelNorm,
     },
     working_units: {
       unit_basis: unitBasis,
       unit_label: unitBasis === 'KM' ? 'KM' : 'Hrs',
       total_verified: totalWorkingUnits,
+      equivalent_working_months: equivWorkingMonths,
       total_fuel_derived: totalFuelDerivedUnits,
       total_fuel_max: totalFuelMaxUnits,
       total_actual_billed: totalActualBilledUnits,
@@ -686,7 +743,12 @@ async function buildSingleVehicleAnnualReportPg(user, query = {}) {
     },
     revenue: {
       earned_work_revenue: totalEarnedRevenue,
+      earned_by_tier: earnedByTier,
       contractual_billed_revenue: totalBilledRevenue,
+      confirmed_billed_revenue: totalConfirmedBilledRevenue,
+      draft_billed_revenue: totalDraftBilledRevenue,
+      draft_bill_count: draftBills.length,
+      confirmed_bill_count: confirmedBills.length,
       active_billed_revenue: totalActiveBilledRevenue,
       standby_minimum_topup: totalStandbyTopup,
       active_revenue: activeRevenue,
@@ -982,14 +1044,323 @@ function renderAnnualReportPrintHtml(rep) {
 </body></html>`;
 }
 
+async function buildFleetAnnualRealityReportPg(user, query = {}) {
+  const core = coreDb();
+  const ws = await workshopDb(user);
+  const s = ws.schema;
+  const year = /^\d{4}$/.test(String(query.year || '')) ? Number(query.year) : new Date().getFullYear();
+  const yearStr = String(year);
+  const projectId = query.project_id ? Number(query.project_id) : null;
+  const rawTier = String(query.rate_tier || 'WET').trim().toUpperCase();
+  const forcedTier = (rawTier === 'DRY' || rawTier === 'WET' || rawTier === 'FULLY_WET') ? rawTier : 'WET';
+  const includeDrafts = query.include_drafts === '1' || query.include_drafts === 'true' || query.include_drafts === true;
+  const q = String(query.q || '').trim().toLowerCase();
+
+  const projClause = projectId ? ' AND COALESCE(a.current_project_id, a.project_id, a.home_project_id) = ?' : '';
+  const projArgs = projectId ? [projectId] : [];
+
+  const [assets, rates, stdRates, rcAgg, fuelAgg, billAgg, drvAgg, jcAgg, svcAgg, dirIssAgg, genAgg, dirOilAgg, tbAgg, hydAgg] = await Promise.all([
+    safeAll(
+      core,
+      `SELECT a.id, a.code, a.registration, a.ec_code, a.category, a.type, a.model_no, a.brand, a.meter_type, a.status,
+              p.name AS project_name
+         FROM core.assets a
+         LEFT JOIN core.projects p ON p.id = COALESCE(a.current_project_id, a.project_id, a.home_project_id)
+        WHERE 1=1${projClause}
+        ORDER BY a.code ASC`,
+      projArgs
+    ),
+    safeAll(core, 'SELECT DISTINCT ON (asset_id) * FROM core.fleet_rental_rates ORDER BY asset_id, updated_at DESC NULLS LAST'),
+    safeAll(core, 'SELECT * FROM core.standard_fuel_rates WHERE COALESCE(active, TRUE) = TRUE'),
+    safeAll(
+      core,
+      `SELECT asset_id,
+              COUNT(*)::int AS rc_months,
+              COALESCE(SUM(COALESCE(coherent_worked_units, computed_worked_units, sheet_worked_units, 0)), 0)::double precision AS rc_units,
+              COALESCE(SUM(COALESCE(hire_amount, 0)), 0)::double precision AS rc_hire_lkr
+         FROM core.running_chart_monthly_summaries
+        WHERE year_month LIKE ? AND asset_id IS NOT NULL
+        GROUP BY asset_id`,
+      [`${yearStr}-%`]
+    ),
+    safeAll(
+      core,
+      `SELECT asset_id,
+              COUNT(DISTINCT LEFT(CAST(issue_date AS TEXT), 7))::int AS fuel_months,
+              COALESCE(SUM(COALESCE(litres, 0)), 0)::double precision AS litres,
+              COALESCE(SUM(COALESCE(total_cost_cents, cost_cents, 0)) / 100.0, 0)::double precision AS cost_lkr
+         FROM core.fuel_issues
+        WHERE LEFT(CAST(issue_date AS TEXT), 4) = ? AND asset_id IS NOT NULL
+          AND NOT COALESCE(is_voided, FALSE) AND NOT COALESCE(voided, FALSE)
+        GROUP BY asset_id`,
+      [yearStr]
+    ),
+    safeAll(
+      core,
+      `SELECT asset_id,
+              COALESCE(SUM(CASE WHEN UPPER(COALESCE(status, '')) IN ('FINAL', 'ISSUED', 'PAID', 'APPROVED') THEN COALESCE(rental_amount_cents, grand_total_cents, 0) / 100.0 ELSE 0 END), 0)::double precision AS confirmed_lkr,
+              COALESCE(SUM(CASE WHEN UPPER(COALESCE(status, '')) = 'DRAFT' THEN COALESCE(rental_amount_cents, grand_total_cents, 0) / 100.0 ELSE 0 END), 0)::double precision AS draft_lkr,
+              COALESCE(SUM(CASE WHEN UPPER(COALESCE(status, '')) IN ('FINAL', 'ISSUED', 'PAID', 'APPROVED') THEN COALESCE(actual_units, 0) ELSE 0 END), 0)::double precision AS conf_actual_u,
+              COALESCE(SUM(CASE WHEN UPPER(COALESCE(status, '')) IN ('FINAL', 'ISSUED', 'PAID', 'APPROVED') THEN COALESCE(billable_units, 0) ELSE 0 END), 0)::double precision AS conf_billable_u,
+              COALESCE(SUM(CASE WHEN UPPER(COALESCE(status, '')) = 'DRAFT' THEN COALESCE(billable_units, 0) ELSE 0 END), 0)::double precision AS draft_billable_u,
+              COALESCE(AVG(COALESCE(rate_cents, 0) / 100.0), 0)::double precision AS avg_rate
+         FROM core.fleet_bills
+        WHERE year = ? AND asset_id IS NOT NULL
+          AND UPPER(COALESCE(status, '')) NOT IN ('VOID', 'VOIDED', 'CANCELLED')
+        GROUP BY asset_id`,
+      [year]
+    ),
+    safeAll(
+      core,
+      `SELECT asset_id,
+              COALESCE(SUM(COALESCE(amount, COALESCE(driver_salary, 0) + COALESCE(bata_ot, 0) + COALESCE(other_expenses, 0))), 0)::double precision AS cost_lkr
+         FROM core.vehicle_driver_other_costs
+        WHERE LEFT(CAST(COALESCE(month, CAST(date AS TEXT)) AS TEXT), 4) = ? AND asset_id IS NOT NULL
+        GROUP BY asset_id`,
+      [yearStr]
+    ),
+    safeAll(
+      ws,
+      `SELECT asset_id,
+              COALESCE(SUM(COALESCE(labour_cost, 0) + COALESCE(material_cost, 0) + COALESCE(oil_cost, 0)), 0)::double precision AS cost_lkr
+         FROM ${s}.job_cards
+        WHERE LEFT(COALESCE(CAST(requested_at AS TEXT), CAST(created_at AS TEXT), ''), 4) = ? AND asset_id IS NOT NULL
+          AND LOWER(COALESCE(status, '')) NOT IN ('rejected', 'cancelled')
+        GROUP BY asset_id`,
+      [yearStr]
+    ),
+    safeAll(
+      ws,
+      `SELECT asset_id, COALESCE(SUM(COALESCE(grand_total, 0)), 0)::double precision AS cost_lkr
+         FROM ${s}.service_jobs
+        WHERE LEFT(CAST(service_date AS TEXT), 4) = ? AND asset_id IS NOT NULL AND COALESCE(status, 'ACTIVE') <> 'VOIDED'
+        GROUP BY asset_id`,
+      [yearStr]
+    ),
+    safeAll(
+      ws,
+      `SELECT asset_id, COALESCE(SUM(COALESCE(total_cost, qty * COALESCE(unit_price, 0))), 0)::double precision AS cost_lkr
+         FROM ${s}.issues
+        WHERE LEFT(CAST(issue_date AS TEXT), 4) = ? AND asset_id IS NOT NULL AND COALESCE(voided, FALSE) = FALSE AND job_id IS NULL AND service_id IS NULL
+        GROUP BY asset_id`,
+      [yearStr]
+    ),
+    safeAll(
+      ws,
+      `SELECT asset_id, COALESCE(SUM(ABS(COALESCE(qty, 0)) * COALESCE(unit_price, 0)), 0)::double precision AS cost_lkr
+         FROM ${s}.general_item_txns
+        WHERE LEFT(CAST(txn_date AS TEXT), 4) = ? AND asset_id IS NOT NULL AND COALESCE(qty, 0) < 0
+        GROUP BY asset_id`,
+      [yearStr]
+    ),
+    safeAll(
+      ws,
+      `SELECT asset_id, COALESCE(SUM(ABS(COALESCE(qty, 0)) * COALESCE(unit_price, 0)), 0)::double precision AS cost_lkr
+         FROM ${s}.stock_ledger
+        WHERE kind = 'issue' AND LEFT(CAST(txn_date AS TEXT), 4) = ? AND asset_id IS NOT NULL AND COALESCE(voided, FALSE) = FALSE AND job_id IS NULL AND service_id IS NULL
+        GROUP BY asset_id`,
+      [yearStr]
+    ),
+    safeAll(
+      ws,
+      `SELECT asset_id, COALESCE(SUM(COALESCE(qty, 1) * COALESCE(unit_price, 0)), 0)::double precision AS cost_lkr
+         FROM ${s}.tyre_battery_issues
+        WHERE LEFT(CAST(issue_date AS TEXT), 4) = ? AND asset_id IS NOT NULL
+        GROUP BY asset_id`,
+      [yearStr]
+    ),
+    safeAll(
+      core,
+      `SELECT m."W1AssetID" AS asset_id,
+              COALESCE(SUM(CASE WHEN COALESCE(inv."W1CostBasisAmount", 0) > 0 THEN inv."W1CostBasisAmount" ELSE COALESCE(inv."GrandTotal", 0) END), 0)::double precision AS cost_lkr
+         FROM hydraulic."Invoices" inv
+         JOIN hydraulic."Machines" m ON m."MachineID" = inv."MachineID"
+        WHERE LEFT(CAST(inv."InvoiceDate" AS TEXT), 4) = ? AND COALESCE(inv."IsInternal"::int, 0) = 1
+          AND UPPER(COALESCE(inv."Status", '')) NOT IN ('VOIDED', 'CANCELLED', 'DRAFT')
+          AND m."W1AssetID" IS NOT NULL
+        GROUP BY m."W1AssetID"`,
+      [yearStr]
+    ),
+  ]);
+
+  const mapBy = (list) => new Map(list.map((r) => [Number(r.asset_id), r]));
+  const rateMap = mapBy(rates);
+  const rcMap = mapBy(rcAgg);
+  const fuelMap = mapBy(fuelAgg);
+  const billMap = mapBy(billAgg);
+  const drvMap = mapBy(drvAgg);
+  const jcMap = mapBy(jcAgg);
+  const svcMap = mapBy(svcAgg);
+  const dirIssMap = mapBy(dirIssAgg);
+  const genMap = mapBy(genAgg);
+  const dirOilMap = mapBy(dirOilAgg);
+  const tbMap = mapBy(tbAgg);
+  const hydMap = mapBy(hydAgg);
+
+  const rows = [];
+  for (const a of assets) {
+    const aid = Number(a.id);
+    const fl = fuelMap.get(aid);
+    const bl = billMap.get(aid);
+    const rc = rcMap.get(aid);
+    const maintCost = r2(
+      num(jcMap.get(aid)?.cost_lkr) +
+      num(svcMap.get(aid)?.cost_lkr) +
+      num(dirIssMap.get(aid)?.cost_lkr) +
+      num(genMap.get(aid)?.cost_lkr) +
+      num(dirOilMap.get(aid)?.cost_lkr) +
+      num(tbMap.get(aid)?.cost_lkr) +
+      num(hydMap.get(aid)?.cost_lkr)
+    );
+    const fuelLitres = r1(num(fl?.litres));
+    const fuelCost = r2(num(fl?.cost_lkr));
+    const driverCost = r2(num(drvMap.get(aid)?.cost_lkr));
+    const totalCost = r2(maintCost + fuelCost + driverCost);
+    const confirmedBilled = r2(num(bl?.confirmed_lkr));
+    const draftBilled = r2(num(bl?.draft_lkr));
+    const rcUnits = r1(num(rc?.rc_units));
+    const rcHire = r2(num(rc?.rc_hire_lkr));
+
+    if (totalCost <= 0 && fuelLitres <= 0 && confirmedBilled <= 0 && draftBilled <= 0 && rcUnits <= 0) continue;
+
+    if (q) {
+      const hay = `${a.code || ''} ${a.registration || ''} ${a.ec_code || ''} ${a.category || ''} ${a.type || ''} ${a.project_name || ''}`.toLowerCase();
+      if (!hay.includes(q)) continue;
+    }
+
+    const rRow = rateMap.get(aid);
+    const stdMatch = matchStandardFuelRate(stdRates, a);
+    const unitBasis = resolveUnitBasis(rRow, a, stdMatch);
+    const norm = resolveFuelNorm(rRow, stdMatch, unitBasis);
+    const rateInfo = resolveHireRate(rRow, unitBasis, num(bl?.avg_rate), forcedTier);
+    const fUnits = fuelDerivedUnits(fuelLitres, norm, unitBasis);
+
+    let verifiedUnits = 0;
+    let truthLevel = 'FUEL_DERIVED_EARNED';
+    if (rcUnits > 0) {
+      verifiedUnits = rcUnits;
+      truthLevel = 'RUNNING_CHART_EXACT';
+    } else if (fUnits.typ > 0) {
+      verifiedUnits = fUnits.typ;
+      truthLevel = confirmedBilled > 0 ? 'FINAL_BILL_VALIDATED' : 'FUEL_DERIVED_EARNED';
+    } else if (num(bl?.conf_actual_u) > 0) {
+      verifiedUnits = r1(num(bl.conf_actual_u));
+      truthLevel = 'FINAL_BILL_VALIDATED';
+    }
+
+    const equivMonths = unitBasis === 'KM' ? r2(verifiedUnits / 2500) : r2(verifiedUnits / 120);
+    const rawEarned = rcHire > 0 ? rcHire : r2(verifiedUnits * rateInfo.unit_rate);
+    const fuelMaxRev = fUnits.max > 0 && rateInfo.unit_rate > 0 ? r2(fUnits.max * rateInfo.unit_rate) : null;
+    const earnedRev = fuelMaxRev != null && rawEarned > fuelMaxRev ? fuelMaxRev : rawEarned;
+    const billedShown = includeDrafts ? r2(confirmedBilled + draftBilled) : confirmedBilled;
+    const billableShown = includeDrafts ? r1(num(bl?.conf_billable_u) + num(bl?.draft_billable_u)) : r1(num(bl?.conf_billable_u));
+    const netProfitEarned = r2(earnedRev - totalCost);
+
+    const sanity = computeFuelSanityAudit({
+      fuelLitres,
+      fuelCost,
+      billedRevenue: billedShown,
+      earnedRevenue: earnedRev,
+      standbyTopup: r2(Math.max(0, billedShown - earnedRev)),
+      billableUnits: billableShown,
+      fuelMaxUnits: fUnits.max,
+      unfuelledBilledMonths: billedShown > 0 && fuelLitres <= 0 ? 1 : 0,
+      norm,
+      unitBasis,
+    });
+
+    rows.push({
+      asset_id: aid,
+      code: a.code,
+      registration: a.registration,
+      ec_code: a.ec_code,
+      category: a.category || rRow?.category_name || a.type || 'Fleet Asset',
+      project_name: a.project_name || 'Central Workshop',
+      unit_basis: unitBasis,
+      unit_label: unitBasis === 'KM' ? 'KM' : 'Hrs',
+      hire_rate: rateInfo.unit_rate,
+      rate_tier: rateInfo.basis,
+      truth_level: truthLevel,
+      fuel_litres: fuelLitres,
+      verified_units: verifiedUnits,
+      equivalent_working_months: equivMonths,
+      earned_revenue: earnedRev,
+      confirmed_billed_revenue: confirmedBilled,
+      draft_billed_revenue: draftBilled,
+      maintenance_cost: maintCost,
+      fuel_cost: fuelCost,
+      driver_cost: driverCost,
+      total_cost: totalCost,
+      net_profit_earned: netProfitEarned,
+      cost_per_unit: verifiedUnits > 0 ? r2(totalCost / verifiedUnits) : 0,
+      sanity_status: sanity.status,
+    });
+  }
+
+  rows.sort((a, b) => b.total_cost - a.total_cost);
+  const sum = (fn) => r2(rows.reduce((acc, x) => acc + fn(x), 0));
+  return {
+    year,
+    rate_tier: forcedTier,
+    include_drafts: includeDrafts,
+    count: rows.length,
+    totals: {
+      fuel_litres: r1(rows.reduce((acc, x) => acc + x.fuel_litres, 0)),
+      earned_revenue: sum((x) => x.earned_revenue),
+      confirmed_billed_revenue: sum((x) => x.confirmed_billed_revenue),
+      draft_billed_revenue: sum((x) => x.draft_billed_revenue),
+      maintenance_cost: sum((x) => x.maintenance_cost),
+      fuel_cost: sum((x) => x.fuel_cost),
+      driver_cost: sum((x) => x.driver_cost),
+      total_cost: sum((x) => x.total_cost),
+      net_profit_earned: sum((x) => x.net_profit_earned),
+    },
+    rows,
+  };
+}
+
+function buildFleetAnnualXlsxSheets(fleetRep) {
+  return [
+    {
+      name: `Fleet Annual P&L ${fleetRep.year}`,
+      columns: [
+        { header: 'Asset Code', key: 'code', width: 14 },
+        { header: 'Registration', key: 'registration', width: 14 },
+        { header: 'Category', key: 'category', width: 18 },
+        { header: 'Site / Project', key: 'project_name', width: 22 },
+        { header: 'Revenue Source', key: 'truth_level', width: 20 },
+        { header: 'Fuel (L)', key: 'fuel_litres', width: 12 },
+        { header: 'Working Units', key: 'verified_units', width: 14 },
+        { header: 'Unit', key: 'unit_label', width: 8 },
+        { header: 'Equiv. Months', key: 'equivalent_working_months', width: 14 },
+        { header: 'Hire Rate', key: 'hire_rate', width: 12 },
+        { header: 'Earned Revenue (LKR)', key: 'earned_revenue', width: 18 },
+        { header: 'Confirmed Final Bills', key: 'confirmed_billed_revenue', width: 18 },
+        { header: 'Unapproved Draft Bills', key: 'draft_billed_revenue', width: 18 },
+        { header: 'Maintenance Cost', key: 'maintenance_cost', width: 16 },
+        { header: 'Fuel Cost', key: 'fuel_cost', width: 15 },
+        { header: 'Driver Cost', key: 'driver_cost', width: 14 },
+        { header: 'Total Cost', key: 'total_cost', width: 16 },
+        { header: 'Net Profit (Earned)', key: 'net_profit_earned', width: 18 },
+        { header: 'Sanity Status', key: 'sanity_status', width: 24 },
+      ],
+      rows: fleetRep.rows,
+    },
+  ];
+}
+
 module.exports = {
   buildSingleVehicleAnnualReportPg,
   scanAnnualFuelRevenueAnomaliesPg,
+  buildFleetAnnualRealityReportPg,
   buildAnnualReportXlsxSheets,
+  buildFleetAnnualXlsxSheets,
   renderAnnualReportPrintHtml,
   computeFuelSanityAudit,
   fuelDerivedUnits,
   resolveFuelNorm,
   resolveHireRate,
+  resolveAllHireRates,
   resolveUnitBasis,
+  isConfirmedBillStatus,
 };

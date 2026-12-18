@@ -8,7 +8,9 @@ const {
   computeFuelSanityAudit,
   resolveFuelNorm,
   resolveHireRate,
+  resolveAllHireRates,
   resolveUnitBasis,
+  isConfirmedBillStatus,
 } = require('../src/db/repos/singleVehicleAnnualReportPostgres');
 
 test('fuelDerivedUnits computes plausible HRS and KM bands accurately', () => {
@@ -72,4 +74,14 @@ test('resolveUnitBasis and resolveHireRate pick correct unit and rate from fleet
   const rate = resolveHireRate(row, 'HRS', 0);
   assert.equal(rate.unit_rate, 5150);
   assert.equal(rate.basis, 'WET');
+
+  const tiers = resolveAllHireRates({ hr_dry_cents: 435000, hr_wet_cents: 515000, hr_fw_cents: 965000 }, 'HRS');
+  assert.deepEqual(tiers, { dry: 4350, wet: 5150, fully_wet: 9650 });
+  assert.equal(resolveHireRate({ hr_dry_cents: 435000, hr_wet_cents: 515000, hr_fw_cents: 965000 }, 'HRS', 0, 'DRY').unit_rate, 4350);
+  assert.equal(resolveHireRate({ hr_dry_cents: 435000, hr_wet_cents: 515000, hr_fw_cents: 965000 }, 'HRS', 0, 'FULLY_WET').unit_rate, 9650);
+
+  assert.equal(isConfirmedBillStatus('FINAL'), true);
+  assert.equal(isConfirmedBillStatus('ISSUED'), true);
+  assert.equal(isConfirmedBillStatus('DRAFT'), false);
+  assert.equal(isConfirmedBillStatus('VOID'), false);
 });
