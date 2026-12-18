@@ -638,6 +638,206 @@ async function runDailyReminderCheck({ today } = {}) {
   return { promoted_count: promoted.length, reminders_logged: 0, summary };
 }
 
+async function lookupAssetForBulkImportPg(core, row = {}) {
+  if (row.asset_id) {
+    const a = await safeGet(core, 'SELECT id, code, registration, ec_code FROM core.assets WHERE id = ?', [Number(row.asset_id) || 0]);
+    if (a) return a;
+  }
+  const raw = String(row.vehicle || row.code || row.registration || '').trim();
+  if (!raw) return null;
+  const norm = raw.toUpperCase().replace(/[^A-Z0-9]+/g, '');
+  return safeGet(
+    core,
+    `SELECT id, code, registration, ec_code
+       FROM core.assets
+      WHERE UPPER(COALESCE(code_norm, '')) = ?
+         OR UPPER(REGEXP_REPLACE(COALESCE(code, ''), '[^A-Za-z0-9]+', '', 'g')) = ?
+         OR UPPER(REGEXP_REPLACE(COALESCE(registration, ''), '[^A-Za-z0-9]+', '', 'g')) = ?
+         OR UPPER(REGEXP_REPLACE(COALESCE(ec_code, ''), '[^A-Za-z0-9]+', '', 'g')) = ?
+      LIMIT 1`,
+    [norm, norm, norm, norm]
+  );
+}
+
+async function ensureContainerPg(core, assetId, docTypeId) {
+  let container = await safeGet(
+    core,
+    'SELECT id FROM core.vehicle_documents WHERE asset_id = ? AND doc_type_id = ? LIMIT 1',
+    [assetId, docTypeId]
+  );
+  if (container) return container;
+  await core.run(
+    `INSERT INTO core.vehicle_documents (asset_id, doc_type_id, created_at, updated_at)
+     VALUES (?, ?, NOW(), NOW())
+     ON CONFLICT (asset_id, doc_type_id) DO NOTHING`,
+    [assetId, docTypeId]
+  );
+  return safeGet(
+    core,
+    'SELECT id FROM core.vehicle_documents WHERE asset_id = ? AND doc_type_id = ? LIMIT 1',
+    [assetId, docTypeId]
+  );
+}
+
+async function bulkImport(rows, { autoVerifyDefault = false, canVerify = false, user = null } = {}) {
+  const core = coreDb();
+  const docTypes = await listDocTypes();
+  const findDocType = (raw) => {
+    const k = String(raw || '').trim().toLowerCase();
+    if (!k) return null;
+    return docTypes.find((t) => String(t.code).toLowerCase() === k || String(t.name).toLowerCase() === k) || null;
+  };
+
+  const imported = [];
+  const skipped = [];
+
+  for (let idx = 0; idx < rows.length; idx++) {
+    const r = rows[idx] || {};
+    const asset = await lookupAssetForBulkImportPg(core, r);
+    if (!asset) {
+      skipped.push({ index: idx, reason: 'vehicle_not_found', input: r.vehicle || r.code || r.registration || r.asset_id || null });
+      continue;
+    }
+
+    const docType = findDocType(r.doc_type || r.doc_type_code);
+    if (!docType) {
+      skipped.push({ index: idx, asset_id: asset.id, reason: 'invalid_doc_type', input: r.doc_type || r.doc_type_code || null });
+      continue;
+    }
+
+    const validUntil = r.valid_until ? String(r.valid_until).trim().slice(0, 10) : '';
+    if (validUntil && !/^\d{4}-\d{2}-\d{2}$/.test(validUntil)) {
+      skipped.push({ index: idx, asset_id: asset.id, doc_type: docType.code, reason: 'invalid_valid_until_date' });
+      continue;
+    }
+    if (docType.is_renewable && !validUntil) {
+      skipped.push({ index: idx, asset_id: asset.id, doc_type: docType.code, reason: 'valid_until_required' });
+      continue;
+    }
+
+    const docNumber = String(r.doc_number || '').trim()
+      || (validUntil ? `BULK-${String(docType.code).toUpperCase()}-${validUntil}` : `BULK-${String(docType.code).toUpperCase()}-${asset.id}`);
+    const validFrom = r.valid_from ? String(r.valid_from).trim().slice(0, 10) : undefined;
+    const issueDate = r.issue_date ? String(r.issue_date).trim().slice(0, 10) : undefined;
+
+    const container = await ensureContainerPg(core, Number(asset.id), Number(docType.id));
+    if (!container) {
+      skipped.push({ index: idx, asset_id: asset.id, doc_type: docType.code, reason: 'document_container_missing' });
+      continue;
+    }
+
+    const ver = await createDraftVersion(container.id, {
+      doc_number: docNumber,
+      issuer_name: r.issuer_name || null,
+      issue_date: issueDate,
+      valid_from: validFrom,
+      valid_until: validUntil || undefined,
+      cost_amount: r.cost_amount != null ? Number(r.cost_amount) : 0,
+      notes: r.notes || null,
+      status: 'pending_verification',
+    }, user);
+
+    let finalVer = ver;
+    const shouldVerify = r.verify !== undefined ? Boolean(r.verify) : autoVerifyDefault;
+    if (shouldVerify && canVerify && ver && ver.id) {
+      finalVer = await verifyVersion(ver.id, {
+        decision: 'approve',
+        notes: 'Bulk import verified',
+      }, user);
+    }
+
+    imported.push({
+      index: idx,
+      asset_id: Number(asset.id),
+      asset_code: asset.code,
+      document_id: Number(container.id),
+      version_id: Number(finalVer.id),
+      doc_type: docType.code,
+      doc_number: finalVer.doc_number,
+      valid_until: finalVer.valid_until,
+      status: finalVer.status,
+    });
+  }
+
+  return {
+    ok: true,
+    imported_count: imported.length,
+    skipped_count: skipped.length,
+    imported,
+    skipped,
+  };
+}
+
+async function bulkRenew(items, { autoVerifyDefault = false, canVerify = false, today = null, user = null } = {}) {
+  const core = coreDb();
+  const todayStr = today && /^\d{4}-\d{2}-\d{2}$/.test(today)
+    ? today
+    : new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Colombo' }).format(new Date());
+  const renewed = [];
+  const skipped = [];
+
+  for (let idx = 0; idx < items.length; idx++) {
+    const it = items[idx] || {};
+    const docId = Number(it.document_id) || 0;
+    if (!docId) {
+      skipped.push({ index: idx, reason: 'missing_document_id' });
+      continue;
+    }
+    const container = await safeGet(core, 'SELECT id, asset_id, doc_type_id FROM core.vehicle_documents WHERE id = ?', [docId]);
+    if (!container) {
+      skipped.push({ index: idx, document_id: docId, reason: 'document_not_found' });
+      continue;
+    }
+    const validUntil = it.valid_until ? String(it.valid_until).trim().slice(0, 10) : '';
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(validUntil)) {
+      skipped.push({ index: idx, document_id: docId, reason: 'invalid_valid_until_date' });
+      continue;
+    }
+
+    const validFrom = it.valid_from ? String(it.valid_from).trim().slice(0, 10) : todayStr;
+    const issueDate = it.issue_date ? String(it.issue_date).trim().slice(0, 10) : validFrom;
+    const docNumber = String(it.doc_number || '').trim() || `REN-${docId}-${validUntil}`;
+
+    const ver = await createDraftVersion(docId, {
+      doc_number: docNumber,
+      issuer_name: it.issuer_name || null,
+      issue_date: issueDate,
+      valid_from: validFrom,
+      valid_until: validUntil,
+      cost_amount: it.cost_amount != null ? Number(it.cost_amount) : 0,
+      notes: it.notes || 'Bulk statutory renewal',
+      status: 'pending_verification',
+    }, user);
+
+    let finalVer = ver;
+    const shouldVerify = it.verify !== undefined ? Boolean(it.verify) : autoVerifyDefault;
+    if (shouldVerify && canVerify && ver && ver.id) {
+      finalVer = await verifyVersion(ver.id, {
+        decision: 'approve',
+        notes: 'Bulk renewal verified',
+      }, user);
+    }
+
+    renewed.push({
+      index: idx,
+      document_id: docId,
+      asset_id: Number(container.asset_id),
+      version_id: Number(finalVer.id),
+      doc_number: finalVer.doc_number,
+      valid_until: finalVer.valid_until,
+      status: finalVer.status,
+    });
+  }
+
+  return {
+    ok: true,
+    renewed_count: renewed.length,
+    skipped_count: skipped.length,
+    renewed,
+    skipped,
+  };
+}
+
 module.exports = {
   listDocTypes,
   getFleetComplianceSummary,
@@ -660,4 +860,6 @@ module.exports = {
   verifyVersion,
   promoteFutureVersions,
   runDailyReminderCheck,
+  bulkImport,
+  bulkRenew,
 };

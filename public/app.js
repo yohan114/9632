@@ -14929,6 +14929,12 @@ async function mrnDetail(body, id) {
   const grnRows = d.grns.map((g) => {
     const photoCount = (g.photos && g.photos.length) || 0;
     const photoBtn = `<button class="sm ${photoCount > 0 ? 'badge green' : 'badge amber'}" data-grn-photo="${g.id}" data-desc="${esc(g.description || '')}" style="cursor:pointer" title="Attached Invoice / PDF / Photographic evidence">📎 ${photoCount > 0 ? photoCount + ' Doc(s)' : '+ Attach Doc'}</button> `;
+    const remQty = g.remaining != null ? Number(g.remaining) : Number(g.qty || 0);
+    const issueBtn = canGrnIssue
+      ? (remQty > 0.0001
+        ? `<button class="sm primary" data-issue-grn="${g.id}" title="Issue this received item to vehicle or job card (${num(remQty)} remaining)">⚡ Issue</button>`
+        : '<span class="badge green" style="font-size:11px">✓ Issued</span>')
+      : '';
     return `<tr>
     <td>${esc(g.grn_no || '—')}</td>
     <td style="white-space:nowrap">${g.delivery_date ? esc(String(g.delivery_date).slice(0, 10)) + inlineDelayBadgeHtml(m.req_date, g.delivery_date, false) : '<span class="muted">—</span>'}</td>
@@ -14942,7 +14948,7 @@ async function mrnDetail(body, id) {
       <a class="btn sm" href="/api/stores/grn/${g.id}/print.html" target="_blank" title="Print GRN (EC1.ST.FO.2:5:21.12)">🖨</a>
       <a class="btn sm" href="/api/stores/grn/${g.id}/download.pdf" download title="Download GRN PDF">⬇ PDF</a>
     </td>
-    ${grnCol ? `<td class="num" style="white-space:nowrap">${photoBtn}${canGrnIssue ? `<button class="sm primary" data-issue-grn="${g.id}" title="Issue this received item to vehicle or job card">⚡ Issue</button>` : ''} ${canGrnPrice ? `<button class="sm ${g.unit_price == null ? 'primary' : ''}" data-price="${g.id}">${g.unit_price == null ? 'Add price' : 'Edit'}</button>` : ''}</td>` : ''}</tr>`;
+    ${grnCol ? `<td class="num" style="white-space:nowrap">${photoBtn}${issueBtn} ${canGrnPrice ? `<button class="sm ${g.unit_price == null ? 'primary' : ''}" data-price="${g.id}">${g.unit_price == null ? 'Add price' : 'Edit'}</button>` : ''}</td>` : ''}</tr>`;
   });
   const astatus = m.approval_status || 'requested';
   // Imported/historical MRNs (no live requester) predate the approval workflow → treat as approved.
@@ -15049,10 +15055,12 @@ async function mrnDetail(body, id) {
         stock_item_id: g.stock_item_id || parentLine.stock_item_id || null,
         part_number: g.part_number || parentLine.live_part_number || parentLine.part_number || null,
         mapping_status: g.mapping_status || parentLine.mapping_status || 'PENDING_MAPPING',
+        non_stock_reason: g.non_stock_reason || parentLine.non_stock_reason || '',
         mrn_no: m.mrn_no,
         grn_no: g.grn_no,
         description: g.description,
-        qty: g.qty,
+        qty: g.remaining != null ? g.remaining : g.qty,
+        remaining: g.remaining != null ? g.remaining : g.qty,
         unit_price: g.unit_price,
         section: sectionOf(g.description),
       });

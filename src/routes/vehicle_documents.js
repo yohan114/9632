@@ -306,7 +306,7 @@ function lookupAssetForDocImport(row) {
  * POST /bulk-import
  * Bulk-import expiry dates and certificate numbers across vehicles.
  */
-router.post('/bulk-import', requireCap('vehicle_docs.renew', 'vehicle_docs.edit'), asyncHandler((req, res) => {
+router.post('/bulk-import', requireCap('vehicle_docs.renew', 'vehicle_docs.edit'), asyncHandler(async (req, res) => {
   const body = req.body || {};
   const rows = Array.isArray(body.rows) ? body.rows : null;
   if (!rows || !rows.length) {
@@ -318,6 +318,10 @@ router.post('/bulk-import', requireCap('vehicle_docs.renew', 'vehicle_docs.edit'
 
   const autoVerifyDefault = Boolean(body.auto_verify);
   const canVerify = hasCap(req.user, 'vehicle_docs.verify');
+  if (clientName === 'postgres') {
+    const out = await vdocsPg.bulkImport(rows, { autoVerifyDefault, canVerify, user: req.user });
+    return res.status(201).json(out);
+  }
   const docTypes = vdocs.listDocTypes();
   const findDocType = (raw) => {
     const k = String(raw || '').trim().toLowerCase();
@@ -421,7 +425,7 @@ router.post('/bulk-import', requireCap('vehicle_docs.renew', 'vehicle_docs.edit'
  * POST /bulk-renew
  * Stage C: Bulk renew existing document containers from Upcoming Expirations table.
  */
-router.post('/bulk-renew', requireCap('vehicle_docs.renew'), asyncHandler((req, res) => {
+router.post('/bulk-renew', requireCap('vehicle_docs.renew'), asyncHandler(async (req, res) => {
   const body = req.body || {};
   const items = Array.isArray(body.items) ? body.items : null;
   if (!items || !items.length) {
@@ -433,6 +437,15 @@ router.post('/bulk-renew', requireCap('vehicle_docs.renew'), asyncHandler((req, 
 
   const autoVerifyDefault = Boolean(body.auto_verify);
   const canVerify = hasCap(req.user, 'vehicle_docs.verify');
+  if (clientName === 'postgres') {
+    const out = await vdocsPg.bulkRenew(items, {
+      autoVerifyDefault,
+      canVerify,
+      today: body.today ? String(body.today).trim().slice(0, 10) : null,
+      user: req.user,
+    });
+    return res.status(201).json(out);
+  }
   const renewed = [];
   const skipped = [];
 

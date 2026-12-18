@@ -272,11 +272,37 @@ router.patch('/stock-master/:id/part-number', requireCap('stores.items.edit', 's
   const pn = clean(req.body?.part_number);
   if (!pn) fail(400, 'part_number is required');
   const pnNorm = pn.toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const catPrefix = clean(req.body?.category_prefix) ? clean(req.body.category_prefix).toUpperCase() : null;
+  const oemPns = req.body?.oem_part_numbers !== undefined ? (clean(req.body.oem_part_numbers) || null) : undefined;
+  const nowIso = new Date().toISOString();
   let row = await repo.get('SELECT * FROM core.stock_items WHERE id = ?', id);
   if (row) {
-    const dup = await repo.get('SELECT id FROM core.stock_items WHERE part_number_norm = ? AND id <> ?', pnNorm, id);
-    if (dup) fail(409, `Part number "${pn}" is already assigned to another stock item`);
-    await repo.run('UPDATE core.stock_items SET part_number = ?, part_number_norm = ?, updated_at = NOW() WHERE id = ?', pn, pnNorm, id);
+    const dup = await repo.get('SELECT id, name FROM core.stock_items WHERE part_number_norm = ? AND id <> ? LIMIT 1', pnNorm, id);
+    if (dup) fail(409, `Part number "${pn}" is already assigned to "${dup.name}"`);
+    await repo.run(
+      `UPDATE core.stock_items
+          SET part_number = ?,
+              part_number_norm = ?,
+              category_prefix = COALESCE(?, category_prefix),
+              oem_part_numbers = CASE WHEN ? THEN ? ELSE oem_part_numbers END,
+              updated_at = ?
+        WHERE id = ?`,
+      pn, pnNorm, catPrefix, oemPns !== undefined, oemPns !== undefined ? oemPns : null, nowIso, id
+    );
+    await repo.run(
+      `UPDATE mrn_lines
+          SET part_number = ?,
+              mapping_status = CASE WHEN COALESCE(mapping_status, 'PENDING_MAPPING') = 'NON_STOCK' THEN mapping_status ELSE 'MAPPED' END
+        WHERE stock_item_id = ?`,
+      pn, id
+    );
+    await repo.run(
+      `UPDATE grn
+          SET part_number = ?,
+              mapping_status = CASE WHEN COALESCE(mapping_status, 'PENDING_MAPPING') = 'NON_STOCK' THEN mapping_status ELSE 'MAPPED' END
+        WHERE stock_item_id = ?`,
+      pn, id
+    );
     row = await repo.get('SELECT * FROM core.stock_items WHERE id = ?', id);
   } else {
     const si = await itemById(repo, id);
@@ -286,7 +312,7 @@ router.patch('/stock-master/:id/part-number', requireCap('stores.items.edit', 's
     await repo.run('UPDATE store_items SET part_number = ? WHERE id = ?', pn, id);
     row = await itemById(repo, id);
   }
-  await repo.audit(req.user, 'stock_item', id, 'assign_part_number', { part_number: pn });
+  await repo.audit(req.user, 'stock_item', id, 'assign_part_number', { part_number: pn, category_prefix: catPrefix });
   return { ...ok(row), event: 'stock_updated', eventData: { stock_item_id: id, action: 'assign_part_number' } };
 }));
 
@@ -1101,39 +1127,97 @@ router.get('/stock/:section', read(async (repo, req) => {
   };
 }));
 
-router.get('/stock-master/prefixes', read(async () => {
+async function livePrefixPreviews(repo) {
   const { CATEGORY_PREFIXES } = require('../lib/part_number_ledger');
-  return CATEGORY_PREFIXES.map((p) => ({
-    ...p,
-    next_preview: `${p.prefix}-0001`,
-  }));
+  const rows = await repo.all("SELECT part_number FROM core.stock_items WHERE part_number IS NOT NULL AND TRIM(part_number) <> ''");
+  const maxByPrefix = new Map();
+  for (const r of rows) {
+    const m = String(r.part_number || '').trim().toUpperCase().match(/^([A-Z0-9]+)-(\d+)$/);
+    if (m) {
+      const prev = maxByPrefix.get(m[1]) || 0;
+      const n = parseInt(m[2], 10);
+      if (n > prev) maxByPrefix.set(m[1], n);
+    }
+  }
+  return CATEGORY_PREFIXES.map((p) => {
+    const nextNum = (maxByPrefix.get(String(p.prefix).toUpperCase()) || 0) + 1;
+    return {
+      ...p,
+      next_preview: `${p.prefix}-${String(nextNum).padStart(4, '0')}`,
+    };
+  });
+}
+
+router.get('/stock-master/prefixes', read(async (repo) => {
+  return livePrefixPreviews(repo);
 }));
 
 router.get('/stock-master', read(async (repo, req) => {
-  const { CATEGORY_PREFIXES } = require('../lib/part_number_ledger');
   const q = String(req.query.q || '').trim();
-  const where = q ? "WHERE (name ILIKE ? OR COALESCE(part_number,'') ILIKE ? OR COALESCE(code,'') ILIKE ?)" : '';
-  const args = q ? Array(3).fill(`%${q}%`) : [];
-  const [items, countsRow, stores] = await Promise.all([
-    repo.all(`SELECT * FROM core.stock_items ${where} ORDER BY id DESC LIMIT ?`, ...args, limitOf(req)),
+  const clauses = ['COALESCE(active, TRUE) = TRUE'];
+  const args = [];
+  if (q) {
+    const like = `%${q}%`;
+    clauses.push("(name ILIKE ? OR COALESCE(part_number,'') ILIKE ? OR COALESCE(code,'') ILIKE ? OR COALESCE(oem_part_numbers,'') ILIKE ?)");
+    args.push(like, like, like, like);
+  }
+  if (req.query.missing_part_no === '1' || req.query.missing_part_no === 'true') {
+    clauses.push("(part_number IS NULL OR TRIM(part_number) = '')");
+  }
+  if (req.query.assigned_only === '1' || req.query.assigned_only === 'true') {
+    clauses.push("(part_number IS NOT NULL AND TRIM(part_number) <> '')");
+  }
+  if (req.query.has_stock === '1' || req.query.has_stock === 'true') {
+    clauses.push('COALESCE(on_hand_qty, 0) > 0');
+  }
+  if (req.query.section) {
+    clauses.push("LOWER(COALESCE(section, '')) = LOWER(?)");
+    args.push(String(req.query.section).trim());
+  }
+  if (req.query.category_prefix) {
+    clauses.push("UPPER(COALESCE(category_prefix, '')) = UPPER(?)");
+    args.push(String(req.query.category_prefix).trim());
+  }
+  const where = `WHERE ${clauses.join(' AND ')}`;
+  const lim = Math.min(Math.max(Number(req.query.limit) || 150, 1), 500);
+  const off = Math.max(Number(req.query.offset) || 0, 0);
+
+  const [rawItems, countsRow, stores, prefixes] = await Promise.all([
+    repo.all(`
+      SELECT id::int AS id,
+             id::int AS stock_item_id,
+             code, section, name, part_no, item_key, unit,
+             COALESCE(unit_price, 0)::double precision AS unit_price,
+             part_number, part_number_norm, oem_part_numbers, category_prefix, category_id,
+             COALESCE(on_hand_qty, 0)::double precision AS on_hand_qty,
+             COALESCE(reserved_qty, 0)::double precision AS reserved_qty,
+             GREATEST(0, COALESCE(on_hand_qty, 0) - COALESCE(reserved_qty, 0))::double precision AS available_qty,
+             COALESCE(min_stock, 0)::double precision AS min_stock,
+             rack, baseline_at, stock_tracking_enabled, active, updated_at
+        FROM core.stock_items
+       ${where}
+       ORDER BY id DESC
+       LIMIT ? OFFSET ?
+    `, ...args, lim, off),
     repo.get(`
       SELECT COUNT(*)::int AS total,
              COALESCE(SUM(CASE WHEN part_number IS NOT NULL AND TRIM(part_number) <> '' THEN 1 ELSE 0 END), 0)::int AS assigned,
              COALESCE(SUM(CASE WHEN part_number IS NULL OR TRIM(part_number) = '' THEN 1 ELSE 0 END), 0)::int AS unassigned,
              COALESCE(SUM(CASE WHEN COALESCE(on_hand_qty, 0) > 0 THEN 1 ELSE 0 END), 0)::int AS baselined
-        FROM core.stock_items WHERE active IS TRUE
+        FROM core.stock_items WHERE COALESCE(active, TRUE) = TRUE
     `),
     repo.all('SELECT id, code, name, store_type FROM core.store_locations WHERE COALESCE(active, TRUE) = TRUE ORDER BY id'),
+    livePrefixPreviews(repo),
   ]);
   return {
-    items,
+    items: rawItems,
     counts: {
       total: Number(countsRow?.total || 0),
       assigned: Number(countsRow?.assigned || 0),
       unassigned: Number(countsRow?.unassigned || 0),
       baselined: Number(countsRow?.baselined || 0),
     },
-    prefixes: CATEGORY_PREFIXES.map((p) => ({ ...p, next_preview: `${p.prefix}-0001` })),
+    prefixes,
     store_id: askedStore(req) || null,
     stores,
   };
@@ -1411,7 +1495,30 @@ router.get('/mrn/:id', read(async (repo, req, access) => {
        WHERE ml.mrn_id = ?
        ORDER BY ml.id
     `, id),
-    repo.all('SELECT * FROM grn WHERE mrn_id = ? ORDER BY id', id),
+    repo.all(`
+      SELECT g.*,
+             COALESCE(g.stock_item_id, ml.stock_item_id) AS stock_item_id,
+             COALESCE(NULLIF(TRIM(g.part_number), ''), sk.part_number, ml.part_number) AS part_number,
+             COALESCE(
+               NULLIF(TRIM(g.mapping_status), ''),
+               NULLIF(TRIM(ml.mapping_status), ''),
+               CASE WHEN COALESCE(NULLIF(TRIM(g.part_number), ''), sk.part_number, ml.part_number) IS NOT NULL THEN 'MAPPED' ELSE 'PENDING_MAPPING' END
+             ) AS mapping_status,
+             ml.non_stock_reason,
+             COALESCE(iss.issued_qty, 0)::double precision AS issued_qty,
+             GREATEST(0, COALESCE(g.qty, 0) - COALESCE(iss.issued_qty, 0))::double precision AS remaining
+        FROM grn g
+        LEFT JOIN mrn_lines ml ON ml.id = g.mrn_line_id
+        LEFT JOIN core.stock_items sk ON sk.id = COALESCE(g.stock_item_id, ml.stock_item_id)
+        LEFT JOIN (
+          SELECT grn_id, COALESCE(SUM(qty), 0)::double precision AS issued_qty
+            FROM issues
+           WHERE grn_id IS NOT NULL AND NOT COALESCE(voided, FALSE)
+           GROUP BY grn_id
+        ) iss ON iss.grn_id = g.id
+       WHERE g.mrn_id = ?
+       ORDER BY g.id
+    `, id),
     repo.all('SELECT id, mtn_no, from_store_location_id, to_store_location_id, from_location, to_location, status, txn_date, chain_no FROM mtn WHERE mrn_id = ? ORDER BY id', id),
     repo.all('SELECT a.*, u.username FROM mrn_approvals a LEFT JOIN core.users u ON u.id = a.approver_id WHERE a.mrn_id = ? ORDER BY a.id', id),
     base.parent_mrn_id ? repo.get('SELECT id, mrn_no, purpose, status, approval_status FROM mrn WHERE id = ?', base.parent_mrn_id) : Promise.resolve(null),
@@ -2787,17 +2894,31 @@ router.post('/stock-issue', requireCap('stores.stock_issue', 'stores.issue'), wr
     const grn = grnId ? await repo.get('SELECT * FROM grn WHERE id = ?', grnId) : null;
     if (grnId && !grn) { skipped.push(`Receipt #${grnId} not found`); continue; }
 
-    const item = await itemById(repo, ln.store_item_id || ln.stock_item_id || grn?.store_item_id);
-    const description = clean(ln.description) || clean(ln.name) || grn?.description || item?.name;
-    if (!description) continue;
-    const cat = await category(repo, { category: ln.category || grn?.category, category_id: ln.category_id }, item);
-    const unitPrice = price(ln.unit_price !== '' && ln.unit_price != null ? ln.unit_price : (grn?.unit_price != null ? grn.unit_price : item?.unit_cost));
-    const lineTotal = unitPrice != null ? Math.round(qty * Number(unitPrice) * 100) / 100 : null;
-    const unit = clean(ln.unit) || grn?.unit || item?.unit || 'nos';
     const mrnLineId = idOf(ln.mrn_line_id) || (grn && grn.mrn_line_id ? Number(grn.mrn_line_id) : null);
-    const shelf = identity(item, description, cat.category);
+    const mrnLine = mrnLineId ? await repo.get('SELECT id, mrn_id, stock_item_id, part_number, mapping_status, non_stock_reason, store_item_id, description, unit, category FROM mrn_lines WHERE id = ?', mrnLineId) : null;
+    const mrnNoRow = (grn && grn.mrn_id) || (mrnLine && mrnLine.mrn_id)
+      ? await repo.get('SELECT mrn_no FROM mrn WHERE id = ?', Number(grn?.mrn_id || mrnLine?.mrn_id))
+      : null;
 
-    if (!b.allow_negative_override) {
+    const reqMappingStatus = clean(ln.mapping_status) || clean(grn?.mapping_status) || clean(mrnLine?.mapping_status) || null;
+    const isNonStock = reqMappingStatus === 'NON_STOCK';
+    const stockItemId = isNonStock ? null : (idOf(ln.stock_item_id) || idOf(grn?.stock_item_id) || idOf(mrnLine?.stock_item_id) || null);
+    const stockItem = stockItemId
+      ? await repo.get('SELECT id, name, part_number, section, unit, unit_price, on_hand_qty, baseline_at FROM core.stock_items WHERE id = ?', stockItemId)
+      : null;
+    const item = await itemById(repo, ln.store_item_id || grn?.store_item_id || mrnLine?.store_item_id);
+    const description = clean(ln.description) || clean(ln.name) || grn?.description || stockItem?.name || item?.name || mrnLine?.description;
+    if (!description) continue;
+    const cat = await category(repo, { category: ln.category || grn?.category || mrnLine?.category, category_id: ln.category_id }, item);
+    const unitPrice = price(ln.unit_price !== '' && ln.unit_price != null ? ln.unit_price : (grn?.unit_price != null ? grn.unit_price : (stockItem?.unit_price != null ? stockItem.unit_price : item?.unit_cost)));
+    const lineTotal = unitPrice != null ? Math.round(qty * Number(unitPrice) * 100) / 100 : null;
+    const unit = clean(ln.unit) || grn?.unit || stockItem?.unit || item?.unit || mrnLine?.unit || 'nos';
+    const partNumber = isNonStock ? null : (stockItem?.part_number || clean(ln.part_number) || clean(grn?.part_number) || clean(mrnLine?.part_number) || item?.part_number || null);
+    const mappingStatus = isNonStock ? 'NON_STOCK' : (stockItem || partNumber ? 'MAPPED' : (reqMappingStatus || 'PENDING_MAPPING'));
+    const nonStockReason = isNonStock ? (clean(ln.non_stock_reason) || clean(mrnLine?.non_stock_reason) || 'Direct / Non-Stock') : null;
+    const shelf = identity(item || (stockItem ? { id: null, name: stockItem.name, part_number: stockItem.part_number, category: cat.category } : null), description, cat.category);
+
+    if (!b.allow_negative_override && !isNonStock) {
       try {
         await checkStock(repo, req, shelf, loc, qty, { always: isFab, counted: true });
       } catch (e) {
@@ -2807,15 +2928,25 @@ router.post('/stock-issue', requireCap('stores.stock_issue', 'stores.issue'), wr
     }
 
     const issueId = await repo.insert(`
-      INSERT INTO issues (asset_id, project_id, project_id_source, job_id, grn_id, mrn_line_id,
-                          store_item_id, part_number, description, unit, qty, unit_price, line_total,
+      INSERT INTO issues (asset_id, project_id, project_id_source, job_id, grn_id, mrn_line_id, mrn_no,
+                          store_item_id, stock_item_id, part_number, mapping_status, non_stock_reason,
+                          description, unit, qty, unit_price, line_total,
                           issue_date, issued_by, received_by, category, category_id, min_id, min_no,
                           purpose, chain_no, physical_store_id, store_id)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `, assetId || null, idOf(ln.project_id) || projectId, projectSource, jobId || null, grn?.id || null, mrnLineId,
-      item?.id || null, item?.part_number || clean(ln.part_number) || null, description, unit, qty, unitPrice, lineTotal,
+      mrnNoRow?.mrn_no || clean(ln.mrn_no) || null,
+      item?.id || null, stockItem?.id || null, partNumber, mappingStatus, nonStockReason,
+      description, unit, qty, unitPrice, lineTotal,
       issueDate, issuedBy, receivedBy, cat.category, cat.category_id, minId, minNo,
       clean(ln.note) || purposeText, grn?.chain_no || clean(b.chain_no) || null, loc.id, legStore);
+
+    if (stockItem && !isNonStock && !grn) {
+      await repo.run(
+        'UPDATE core.stock_items SET on_hand_qty = GREATEST(0, COALESCE(on_hand_qty, 0) - ?), updated_at = ? WHERE id = ?',
+        qty, new Date().toISOString(), stockItem.id
+      );
+    }
 
     if (mrnLineId) {
       await repo.run('UPDATE mrn_lines SET qty_issued = COALESCE(qty_issued, 0) + ? WHERE id = ?', qty, mrnLineId);
@@ -2840,10 +2971,12 @@ router.post('/stock-issue', requireCap('stores.stock_issue', 'stores.issue'), wr
     if (savedIss) createdIssues.push(savedIss);
     done.push({
       issue_id: issueId,
-      part_number: item?.part_number || null,
-      code: item?.part_number || minNo,
+      stock_item_id: stockItem?.id || null,
+      part_number: partNumber,
+      mapping_status: mappingStatus,
+      code: partNumber || minNo,
       name: description,
-      section: shelf.section,
+      section: stockItem?.section || shelf.section,
       qty,
       unit_price: unitPrice,
       line_total: lineTotal,
@@ -3313,17 +3446,31 @@ router.get('/received', read(async (repo, req, access) => {
     params.push(like, like, like, like, like, like);
   }
   const rows = await repo.all(`
-    SELECT g.id AS grn_id, g.id, g.grn_no, g.voucher_id, g.mrn_id, g.mrn_line_id, g.store_item_id, g.stock_item_id,
-           g.part_number, g.mapping_status, g.description, g.qty, g.unit, g.unit_price, g.supplier,
+    SELECT g.id AS grn_id, g.id, g.grn_no, g.voucher_id, g.mrn_id, g.mrn_line_id, g.store_item_id,
+           COALESCE(g.stock_item_id, ml.stock_item_id) AS stock_item_id,
+           COALESCE(NULLIF(TRIM(g.part_number), ''), sk.part_number, ml.part_number) AS part_number,
+           COALESCE(
+             NULLIF(TRIM(g.mapping_status), ''),
+             NULLIF(TRIM(ml.mapping_status), ''),
+             CASE WHEN COALESCE(NULLIF(TRIM(g.part_number), ''), sk.part_number, ml.part_number) IS NOT NULL THEN 'MAPPED' ELSE 'PENDING_MAPPING' END
+           ) AS mapping_status,
+           ml.non_stock_reason,
+           g.description, g.qty, g.unit, g.unit_price, g.supplier,
            g.invoice_no, CAST(COALESCE(g.delivery_date, g.grn_date) AS TEXT) AS delivery_date,
+           CAST(COALESCE(g.delivery_date, g.grn_date) AS TEXT) AS received_date,
+           COALESCE(g.purchase_source_norm, g.purchase_source) AS source,
            g.status, g.physical_store_id, g.store_id, g.chain_no,
            m.mrn_no, m.asset_id, m.job_id, ml.category,
+           sk.section,
+           COALESCE(sk.on_hand_qty, 0)::double precision AS stock_on_hand,
+           sk.baseline_at AS effective_baseline_at,
            a.code AS asset_code, a.registration AS asset_reg, j.job_no,
            COALESCE(iss.issued_qty, 0)::double precision AS issued_qty,
            GREATEST(0, COALESCE(g.qty, 0) - COALESCE(iss.issued_qty, 0))::double precision AS remaining
       FROM grn g
       LEFT JOIN mrn m ON m.id = g.mrn_id
       LEFT JOIN mrn_lines ml ON ml.id = g.mrn_line_id
+      LEFT JOIN core.stock_items sk ON sk.id = COALESCE(g.stock_item_id, ml.stock_item_id)
       LEFT JOIN core.assets a ON a.id = m.asset_id
       LEFT JOIN job_cards j ON j.id = m.job_id
       LEFT JOIN (
@@ -3452,42 +3599,219 @@ router.post('/items/:id/txn', requireCap('stores.items.txn', 'stores.items.edit'
   return { ...created({ ok: true, item_id: item.id, txn_type: txnType, qty: qtyMag }), event: 'stock_updated', eventData: { store_item_id: item.id, action: txnType } };
 }));
 
-router.post('/stock-master/quick-create', requireCap('stores.items.edit', 'stores.items.create', 'stores.issue', 'stores.stock_issue'), write('item_quick_create', async (repo, req, access) => {
-  const b = req.body || {};
-  require_(b, 'name');
-  const loc = await storeFor(repo, req, access, idOf(b.store_id || b.physical_store_id), 'request');
-  const cat = await category(repo, b);
-  const openingQty = Number(b.opening_qty ?? b.balance ?? 0);
-  const unitCost = price(b.unit_cost) || '0.00';
-  const id = await repo.insert(`
-    INSERT INTO store_items (name, part_number, category, category_id, unit, rack, min_stock, is_general, unit_cost)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `, clean(b.name), clean(b.part_number), cat.category, cat.category_id, clean(b.unit) || 'nos',
-    clean(b.rack), Number(b.min_stock || 0), !!b.is_general, unitCost);
-  const item = await itemById(repo, id);
-  if (openingQty > 0) {
-    await move(repo, identity(item), loc, { kind: 'opening', qty: openingQty, source: 'store_items', id, date: day(), price: unitCost });
-  }
-  await repo.audit(req.user, 'store_item', id, 'quick_create', { name: item.name, part_number: item.part_number });
-  return { ...created({ ...item, balance: openingQty }), event: 'stock_updated', eventData: { store_item_id: id, action: 'quick_create' } };
-}));
-
-router.get('/stock-master/next-part-number', read(async (repo, req) => {
-  const prefix = clean(req.query.prefix) || 'SP';
-  const rows = await repo.all('SELECT part_number FROM store_items WHERE part_number ILIKE ?', `${prefix}-%`);
+async function nextCorePartNumber(repo, prefixRaw) {
+  const prefix = String(prefixRaw || 'GEN').trim().toUpperCase().replace(/[^A-Z0-9]/g, '') || 'GEN';
+  const rows = await repo.all('SELECT part_number FROM core.stock_items WHERE part_number ILIKE ?', `${prefix}-%`);
   let max = 0;
   for (const r of rows) {
     const m = String(r.part_number || '').match(/(\d+)$/);
     if (m) max = Math.max(max, Number(m[1]));
   }
-  return { prefix, next_part_number: `${prefix}-${String(max + 1).padStart(4, '0')}` };
+  return `${prefix}-${String(max + 1).padStart(4, '0')}`;
+}
+
+function normPn(v) {
+  return String(v || '').trim().toUpperCase().replace(/[^A-Z0-9]+/g, '');
+}
+
+router.post('/stock-master/bulk-assign-part-numbers', requireCap('stores.items.edit'), write('bulk_assign_part_numbers', async (repo, req) => {
+  const items = Array.isArray(req.body && req.body.items) ? req.body.items : [];
+  if (!items.length) fail(400, 'No items supplied for bulk assignment');
+  if (items.length > 500) fail(400, 'Cannot bulk-assign more than 500 part numbers per request');
+
+  const existingPns = await repo.all("SELECT id, part_number, part_number_norm FROM core.stock_items WHERE part_number IS NOT NULL AND TRIM(part_number) <> ''");
+  const maxByPrefix = new Map();
+  const usedNorm = new Map();
+  for (const r of existingPns) {
+    const idNum = Number(r.id);
+    const norm = r.part_number_norm || normPn(r.part_number);
+    if (norm) usedNorm.set(norm, idNum);
+    const m = String(r.part_number || '').trim().toUpperCase().match(/^([A-Z0-9]+)-(\d+)$/);
+    if (m) {
+      const n = parseInt(m[2], 10);
+      if (n > (maxByPrefix.get(m[1]) || 0)) maxByPrefix.set(m[1], n);
+    }
+  }
+
+  const nowIso = new Date().toISOString();
+  const updated = [];
+  for (const raw of items) {
+    const id = idOf(raw.stock_item_id || raw.id);
+    if (!id) continue;
+    const stockRow = await repo.get('SELECT id, name, category_prefix, part_number, part_number_norm FROM core.stock_items WHERE id = ?', id);
+    if (!stockRow) fail(404, `Stock item #${id} not found`);
+
+    const pref = (clean(raw.category_prefix) || clean(stockRow.category_prefix) || 'GEN').toUpperCase().replace(/[^A-Z0-9]/g, '') || 'GEN';
+    let pn = (!raw.auto && clean(raw.part_number)) ? clean(raw.part_number).toUpperCase() : '';
+    if (!pn) {
+      let nextN = (maxByPrefix.get(pref) || 0) + 1;
+      while (usedNorm.has(normPn(`${pref}-${String(nextN).padStart(4, '0')}`))) nextN++;
+      pn = `${pref}-${String(nextN).padStart(4, '0')}`;
+      maxByPrefix.set(pref, nextN);
+    }
+    const pnNorm = normPn(pn);
+    if (!pnNorm) fail(400, `Invalid Part Number for "${stockRow.name}"`);
+
+    const ownerId = usedNorm.get(pnNorm);
+    if (ownerId && ownerId !== id) {
+      fail(409, `Duplicate Part Number "${pn}" — already assigned to stock item #${ownerId}`);
+    }
+    if (stockRow.part_number_norm && usedNorm.get(stockRow.part_number_norm) === id) {
+      usedNorm.delete(stockRow.part_number_norm);
+    }
+    usedNorm.set(pnNorm, id);
+    const m = pn.match(/^([A-Z0-9]+)-(\d+)$/);
+    if (m) {
+      const n = parseInt(m[2], 10);
+      if (n > (maxByPrefix.get(m[1]) || 0)) maxByPrefix.set(m[1], n);
+    }
+
+    const oem = raw.oem_part_numbers !== undefined ? (clean(raw.oem_part_numbers) || null) : undefined;
+    await repo.run(
+      `UPDATE core.stock_items
+          SET part_number = ?,
+              part_number_norm = ?,
+              category_prefix = ?,
+              oem_part_numbers = CASE WHEN ? THEN ? ELSE oem_part_numbers END,
+              updated_at = ?
+        WHERE id = ?`,
+      pn, pnNorm, pref, oem !== undefined, oem !== undefined ? oem : null, nowIso, id
+    );
+    await repo.run(
+      `UPDATE mrn_lines
+          SET part_number = ?,
+              mapping_status = CASE WHEN COALESCE(mapping_status, 'PENDING_MAPPING') = 'NON_STOCK' THEN mapping_status ELSE 'MAPPED' END
+        WHERE stock_item_id = ?`,
+      pn, id
+    );
+    await repo.run(
+      `UPDATE grn
+          SET part_number = ?,
+              mapping_status = CASE WHEN COALESCE(mapping_status, 'PENDING_MAPPING') = 'NON_STOCK' THEN mapping_status ELSE 'MAPPED' END
+        WHERE stock_item_id = ?`,
+      pn, id
+    );
+    updated.push({ id, stock_item_id: id, part_number: pn, category_prefix: pref });
+  }
+
+  await repo.audit(req.user, 'stock_item', 0, 'bulk_assign_part_numbers', { count: updated.length });
+  return {
+    ...ok({ ok: true, count: updated.length, updated }),
+    event: 'stock_updated',
+    eventData: { action: 'bulk_assign_part_numbers', count: updated.length },
+  };
+}));
+
+router.post('/stock-master/opening-baseline', requireCap('stores.items.edit', 'stores.stock.count', 'stores.count.approve'), write('opening_baseline', async (repo, req, access) => {
+  const b = req.body || {};
+  const items = Array.isArray(b.items) ? b.items : [];
+  if (!items.length) fail(400, 'No items supplied for opening baseline');
+  const loc = await storeFor(repo, req, access, idOf(b.store_id || b.physical_store_id), 'count');
+  const baseDate = /^\d{4}-\d{2}-\d{2}$/.test(String(b.baseline_date || '')) ? String(b.baseline_date) : day();
+  const nowIso = new Date().toISOString();
+  let count = 0;
+
+  for (const it of items) {
+    const id = idOf(it.stock_item_id || it.id);
+    const qty = Number(it.qty ?? it.on_hand_qty ?? it.opening_qty);
+    if (!id || !Number.isFinite(qty) || qty < 0) continue;
+    const stockRow = await repo.get('SELECT id, name, part_number, section, unit_price FROM core.stock_items WHERE id = ?', id);
+    if (!stockRow) continue;
+    const uPrice = it.unit_price != null && it.unit_price !== '' ? price(it.unit_price) : stockRow.unit_price;
+    await repo.run(
+      `UPDATE core.stock_items
+          SET on_hand_qty = ?,
+              unit_price = COALESCE(?, unit_price),
+              baseline_at = ?,
+              updated_at = ?
+        WHERE id = ?`,
+      qty, uPrice, baseDate, nowIso, id
+    );
+    if (qty > 0) {
+      await move(repo, identity({ id: null, name: stockRow.name, part_number: stockRow.part_number, category: stockRow.section }), loc, {
+        kind: 'opening', qty, source: 'opening_baseline', id, date: baseDate, price: uPrice,
+      });
+    }
+    count++;
+  }
+
+  await repo.audit(req.user, 'stock_item', 0, 'opening_baseline', { store_id: loc.id, count, baseline_date: baseDate });
+  return {
+    ...created({ ok: true, store_id: loc.id, count, baseline_date: baseDate }),
+    event: 'stock_updated',
+    eventData: { action: 'opening_baseline', store_id: loc.id, count },
+  };
+}));
+
+router.post('/stock-master/quick-create', requireCap('stores.items.edit', 'stores.items.create', 'stores.issue', 'stores.stock_issue'), write('item_quick_create', async (repo, req, access) => {
+  const b = req.body || {};
+  require_(b, 'name');
+  const loc = await storeFor(repo, req, access, idOf(b.store_id || b.physical_store_id), 'request');
+  const name = clean(b.name);
+  const section = clean(b.section) || 'general';
+  const secPrefixMap = { oil: 'OIL', lubricants: 'OIL', filters: 'FLT', batteries: 'BAT', tyres: 'TYR', general: 'GEN', parts: 'PRT' };
+  const prefix = clean(b.category_prefix || b.prefix) || secPrefixMap[section.toLowerCase()] || 'GEN';
+  let partNumber = clean(b.part_number);
+  if (!partNumber) partNumber = await nextCorePartNumber(repo, prefix);
+  const partNumberNorm = normPn(partNumber);
+
+  const dup = await repo.get('SELECT id, name, part_number FROM core.stock_items WHERE part_number_norm = ? OR LOWER(TRIM(COALESCE(part_number, \'\'))) = LOWER(TRIM(?)) LIMIT 1', partNumberNorm, partNumber);
+  if (dup) fail(409, `Part Number "${partNumber}" is already assigned to "${dup.name}"`);
+
+  const openingQty = Math.max(0, Number(b.opening_qty ?? b.on_hand_qty ?? b.balance ?? 0) || 0);
+  const unitPrice = price(b.unit_price ?? b.unit_cost) || '0.00';
+  const unit = clean(b.unit) || 'nos';
+  const itemKey = normPn(`${section}_${name}_${partNumber}`).slice(0, 120) || partNumberNorm;
+  const maxRow = await repo.get('SELECT COALESCE(MAX(id), 0)::bigint + 1 AS next_id FROM core.stock_items');
+  const id = Number(maxRow?.next_id || 1);
+  const nowIso = new Date().toISOString();
+
+  await repo.run(`
+    INSERT INTO core.stock_items
+      (id, code, section, name, part_no, item_key, unit, unit_price, source_table, source_id,
+       active, part_number, part_number_norm, oem_part_numbers, category_prefix,
+       on_hand_qty, reserved_qty, min_stock, rack, baseline_at, stock_tracking_enabled, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'quick_create', NULL,
+            TRUE, ?, ?, ?, ?,
+            ?, 0, ?, ?, ?, 1, ?)
+  `, id, partNumber, section, name, clean(b.oem_part_numbers) || partNumber, itemKey, unit, unitPrice,
+    partNumber, partNumberNorm, clean(b.oem_part_numbers) || null, prefix,
+    openingQty, Math.max(0, Number(b.min_stock || 0) || 0), clean(b.rack) || null,
+    openingQty > 0 ? nowIso : null, nowIso);
+
+  const createdItem = await repo.get('SELECT * FROM core.stock_items WHERE id = ?', id);
+  if (openingQty > 0) {
+    await move(repo, identity({ id: null, name, part_number: partNumber, category: section }), loc, {
+      kind: 'opening', qty: openingQty, source: 'stock_items', id, date: day(), price: unitPrice,
+    });
+  }
+  await repo.audit(req.user, 'stock_item', id, 'quick_create', { name, part_number: partNumber, section });
+  return {
+    ...created({
+      ...createdItem,
+      stock_item_id: Number(createdItem.id),
+      on_hand_qty: Number(createdItem.on_hand_qty || 0),
+      balance: Number(createdItem.on_hand_qty || 0),
+    }),
+    event: 'stock_updated',
+    eventData: { stock_item_id: id, action: 'quick_create' },
+  };
+}));
+
+router.get('/stock-master/next-part-number', read(async (repo, req) => {
+  const prefix = clean(req.query.prefix) || 'GEN';
+  const nextPn = await nextCorePartNumber(repo, prefix);
+  return { prefix, next_part_number: nextPn, part_number: nextPn };
 }));
 
 router.get('/stock-master/check-part-number', read(async (repo, req) => {
   const pn = clean(req.query.part_number || req.query.q);
-  if (!pn) return { exists: false };
-  const row = await repo.get('SELECT id, name, part_number FROM store_items WHERE LOWER(TRIM(part_number)) = LOWER(TRIM(?)) LIMIT 1', pn);
-  return { exists: Boolean(row), item: row || null };
+  if (!pn) return { exists: false, available: true };
+  const excl = idOf(req.query.exclude_id);
+  const row = excl
+    ? await repo.get('SELECT id, name, part_number FROM core.stock_items WHERE (part_number_norm = ? OR LOWER(TRIM(COALESCE(part_number, \'\'))) = LOWER(TRIM(?))) AND id <> ? LIMIT 1', normPn(pn), pn, excl)
+    : await repo.get('SELECT id, name, part_number FROM core.stock_items WHERE part_number_norm = ? OR LOWER(TRIM(COALESCE(part_number, \'\'))) = LOWER(TRIM(?)) LIMIT 1', normPn(pn), pn);
+  return { exists: Boolean(row), available: !row, item: row || null };
 }));
 
 router.get('/stock-master/:id/bin-card', read(async (repo, req, access) => {
@@ -3693,21 +4017,58 @@ router.post('/mrn/line/:id/map-stock', requireCap('stores.mrn.edit', 'stores.iss
   const line = await repo.get('SELECT * FROM mrn_lines WHERE id = ?', lineId);
   if (!line) fail(404, 'MRN line not found');
   const b = req.body || {};
-  const status = clean(b.mapping_status) || (idOf(b.stock_item_id || b.store_item_id) ? 'MAPPED' : 'NON_STOCK');
-  const item = idOf(b.stock_item_id || b.store_item_id) ? await itemById(repo, b.stock_item_id || b.store_item_id) : null;
+  const stockId = idOf(b.stock_item_id || b.store_item_id);
+  const status = clean(b.mapping_status) || (stockId ? 'MAPPED' : 'NON_STOCK');
+
+  let stockItem = null;
+  if (status === 'MAPPED') {
+    if (!stockId) fail(400, 'Select a Stock Master item to map');
+    stockItem = await repo.get('SELECT * FROM core.stock_items WHERE id = ?', stockId);
+    if (!stockItem) fail(404, 'Stock Master item not found');
+  }
+  const partNo = status === 'NON_STOCK' ? null : (stockItem?.part_number || clean(b.part_number) || null);
+  const nonStockReason = status === 'NON_STOCK' ? (clean(b.non_stock_reason) || 'Direct / Non-Stock') : null;
+  const nowIso = new Date().toISOString();
+
   await repo.run(`
     UPDATE mrn_lines
-       SET store_item_id = COALESCE(?, store_item_id),
-           stock_item_id = ?,
-           part_number = COALESCE(?, part_number),
+       SET stock_item_id = ?,
+           part_number = ?,
            mapping_status = ?,
            non_stock_reason = ?,
            mapped_by = ?,
            mapped_at = ?
      WHERE id = ?
-  `, item?.id || null, item?.id || null, item?.part_number || clean(b.part_number) || null, status,
-    clean(b.non_stock_reason) || null, req.user.id, new Date().toISOString(), line.id);
-  return ok(await repo.get('SELECT * FROM mrn_lines WHERE id = ?', line.id));
+  `, stockItem ? Number(stockItem.id) : null, partNo, status, nonStockReason, req.user.id, nowIso, line.id);
+
+  // Propagate mapping to all linked GRNs for this MRN line so Direct Issue and MRN detail stay in sync
+  await repo.run(`
+    UPDATE grn
+       SET stock_item_id = ?,
+           part_number = ?,
+           mapping_status = ?
+     WHERE mrn_line_id = ?
+  `, stockItem ? Number(stockItem.id) : null, partNo, status, line.id);
+
+  const updatedLine = await repo.get('SELECT * FROM mrn_lines WHERE id = ?', line.id);
+  const normalizedStock = stockItem ? {
+    ...stockItem,
+    id: Number(stockItem.id),
+    stock_item_id: Number(stockItem.id),
+    on_hand_qty: Number(stockItem.on_hand_qty || 0),
+  } : null;
+
+  return {
+    ...ok({
+      ok: true,
+      mode: status,
+      line: updatedLine,
+      stock_item: normalizedStock,
+      non_stock_reason: nonStockReason,
+    }),
+    event: 'stock_updated',
+    eventData: { mrn_line_id: line.id, action: 'map_stock' },
+  };
 }));
 
 router.patch('/mrn/line/:id/route', requireCap('stores.mrn.edit', 'stores.mrn.approve'), write('mrn_line_route', async (repo, req) => {

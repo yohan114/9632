@@ -75,11 +75,24 @@ function totalLines(lines) {
  * @returns {Promise<{invoices:Array, totals:object}>}
  */
 async function jobProfitData(opts = {}) {
+  const isPg = connection.client === 'postgres';
   const conds = ["Status = 'Finalized'"];
-  if (opts.from) conds.push(`InvoiceDate >= ${sql.dbDate(opts.from)}`);
-  if (opts.to) conds.push(`InvoiceDate <= ${sql.dbDate(opts.to)}`);
+  const params = [];
+  if (opts.from) {
+    if (isPg) { conds.push('InvoiceDate >= ?'); params.push(String(opts.from).slice(0, 10)); }
+    else conds.push(`InvoiceDate >= ${sql.dbDate(opts.from)}`);
+  }
+  if (opts.to) {
+    if (isPg) { conds.push('InvoiceDate <= ?'); params.push(String(opts.to).slice(0, 10)); }
+    else conds.push(`InvoiceDate <= ${sql.dbDate(opts.to)}`);
+  }
   if (Array.isArray(opts.invoices) && opts.invoices.length) {
-    conds.push(`InvoiceNo IN (${opts.invoices.map((n) => sql.q(n)).join(', ')})`);
+    if (isPg) {
+      conds.push(`InvoiceNo IN (${opts.invoices.map(() => '?').join(', ')})`);
+      params.push(...opts.invoices.map((n) => String(n)));
+    } else {
+      conds.push(`InvoiceNo IN (${opts.invoices.map((n) => sql.q(n)).join(', ')})`);
+    }
   }
 
   const invs = await connection.query(
@@ -88,11 +101,13 @@ async function jobProfitData(opts = {}) {
             WarrantyFaultType,
             COALESCE(PayTechnicianLabour, 1) AS PayTechnicianLabour,
             OriginalInvoiceNo
-     FROM Invoices WHERE ${conds.join(' AND ')} ORDER BY InvoiceDate ASC, InvoiceID ASC`
+     FROM Invoices WHERE ${conds.join(' AND ')} ORDER BY InvoiceDate ASC, InvoiceID ASC`,
+    params
   );
   if (!invs.length) return { invoices: [], totals: emptyTotals() };
 
-  const ids = invs.map((i) => i.InvoiceID);
+  const ids = invs.map((i) => Number(i.InvoiceID)).filter((n) => Number.isFinite(n));
+  const idPlaceholders = isPg ? ids.map(() => '?').join(', ') : ids.join(',');
   const items = await connection.query(`
     SELECT ii.InvoiceID, ii.ItemDescription, ii.Unit, ii.Length, ii.Qty, ii.Rate,
            ii.LabourPayRate, ii.LabourPayAmount,
@@ -101,7 +116,9 @@ async function jobProfitData(opts = {}) {
            COALESCE(inv.MarketLow, 0) AS MarketLow,
            inv.ProductName, inv.SpecificationCode
     FROM InvoiceItems ii LEFT JOIN Inventory inv ON ii.InventoryID = inv.InventoryID
-    WHERE ii.InvoiceID IN (${ids.join(',')})`);
+    WHERE ii.InvoiceID IN (${idPlaceholders})`,
+    isPg ? ids : []
+  );
 
   // The Rate Card supplies the Outside Low fallback, and its own median Low/Mid
   // ratio is what a derived outside cost is scaled by.
@@ -118,8 +135,8 @@ async function jobProfitData(opts = {}) {
     SELECT lbi.InvoiceID, lb.BillID, lb.BillNo, lb.Status AS BillStatus
     FROM LabourBillItems lbi
     JOIN LabourBills lb ON lbi.BillID = lb.BillID
-    WHERE lbi.InvoiceID IN (${ids.join(',')})
-  `).catch(() => []);
+    WHERE lbi.InvoiceID IN (${idPlaceholders})
+  `, isPg ? ids : []).catch(() => []);
   const billByInv = new Map();
   for (const b of billedRows) {
     billByInv.set(b.InvoiceID, { billId: b.BillID, billNo: b.BillNo, status: b.BillStatus });
@@ -304,15 +321,18 @@ async function unpaidSummary() {
 /** Mark the technical/crimping charge paid (or unpaid) for a set of invoices. */
 async function markPaid(invoiceNumbers, paid) {
   if (!Array.isArray(invoiceNumbers) || !invoiceNumbers.length) return 0;
-  const list = invoiceNumbers.map((n) => sql.q(String(n))).join(', ');
+  const isPg = connection.client === 'postgres';
+  const cleanNums = invoiceNumbers.map((n) => String(n));
+  const ph = isPg ? cleanNums.map(() => '?').join(', ') : cleanNums.map((n) => sql.q(n)).join(', ');
 
   // Prevent bypass: if an invoice is locked in a Labour Bill, it must be settled through the bill
   const locked = await connection.query(`
     SELECT lbi.InvoiceNo, lb.BillNo, lb.Status
     FROM LabourBillItems lbi
     JOIN LabourBills lb ON lbi.BillID = lb.BillID
-    WHERE lbi.InvoiceNo IN (${list})
-  `).catch(() => []);
+    WHERE lbi.InvoiceNo IN (${ph})
+      AND UPPER(COALESCE(lb.Status, '')) NOT IN ('REJECTED', 'CANCELLED', 'VOIDED')
+  `, isPg ? cleanNums : []).catch(() => []);
   if (locked.length > 0) {
     const err = new Error(`Invoice ${locked[0].InvoiceNo} is locked under Labour Bill ${locked[0].BillNo} (${locked[0].Status}). Settle or reject through the Labour Bill approval workflow.`);
     err.code = 'INVOICE_LOCKED_IN_LABOUR_BILL';
@@ -320,9 +340,14 @@ async function markPaid(invoiceNumbers, paid) {
     throw err;
   }
 
-  const info = await connection.execute(
-    `UPDATE Invoices SET TechChargePaid = ${paid ? 1 : 0} WHERE InvoiceNo IN (${list})`
-  );
+  const info = isPg
+    ? await connection.execute(
+        `UPDATE Invoices SET TechChargePaid = ? WHERE InvoiceNo IN (${ph})`,
+        [paid ? 1 : 0, ...cleanNums]
+      )
+    : await connection.execute(
+        `UPDATE Invoices SET TechChargePaid = ${paid ? 1 : 0} WHERE InvoiceNo IN (${ph})`
+      );
   return (info && info.changes) || 0;
 }
 

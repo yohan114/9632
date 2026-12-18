@@ -1648,17 +1648,29 @@ router.get(
   }),
   fuelRepo.read(async (req, res, repo) => {
     const { status, q, search, projectId, month } = req.query;
+    const siteName = projectId
+      ? ((await repo.get(repo.client === 'postgres' ? 'SELECT name FROM core.projects WHERE id = ?' : 'SELECT name FROM projects WHERE id = ?', projectId))?.name || '')
+      : '';
+    let plan;
     if (repo.client === 'postgres') {
-      return res.json({ month: month || currentMonthStr(), rows: [], vehicles: [], summary: { total: 0, due: 0, overdue: 0 } });
+      const filtersPg = require('../db/repos/filtersPostgres');
+      plan = await filtersPg.servicePlan(req.user, {
+        month,
+        include_ok: '1',
+        include_long_overdue: '1',
+        site: siteName,
+        search: q || search || '',
+      });
+    } else {
+      const servicePlanEngine = require('../lib/service_plan_engine');
+      plan = servicePlanEngine.buildAdvancedServicePlan({
+        month,
+        includeOk: true,
+        includeLongOverdue: true,
+        site: siteName,
+        search: q || search || '',
+      });
     }
-    const servicePlanEngine = require('../lib/service_plan_engine');
-    const plan = servicePlanEngine.buildAdvancedServicePlan({
-      month,
-      includeOk: true,
-      includeLongOverdue: true,
-      site: projectId ? ((await repo.get('SELECT name FROM projects WHERE id = ?', projectId))?.name || '') : '',
-      search: q || search || '',
-    });
 
     const allRows = [
       ...(plan.breakdown_opportunities || []),

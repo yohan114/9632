@@ -873,7 +873,7 @@
             { label: 'Actions', num: true },
           ],
           rows.map((r) => {
-            const id = r.stock_item_id;
+            const id = Number(r.stock_item_id || r.id);
             const checked = PN_STATE.selectedIds.has(id) ? 'checked' : '';
             const availColor = r.available_qty > 0 ? '#047857' : (r.on_hand_qty < 0 ? 'var(--danger,#dc2626)' : '#64748b');
             return `<tr>
@@ -911,8 +911,9 @@
         if (chkAll) {
           chkAll.onchange = () => {
             rows.forEach((r) => {
-              if (chkAll.checked) PN_STATE.selectedIds.add(r.stock_item_id);
-              else PN_STATE.selectedIds.delete(r.stock_item_id);
+              const rid = Number(r.stock_item_id || r.id);
+              if (chkAll.checked) PN_STATE.selectedIds.add(rid);
+              else PN_STATE.selectedIds.delete(rid);
             });
             qsa('.pm-chk', host).forEach((el) => { el.checked = chkAll.checked; });
           };
@@ -925,7 +926,7 @@
         });
         qsa('[data-assign-pn]', host).forEach((b) => {
           b.onclick = () => {
-            const row = rows.find((x) => String(x.stock_item_id) === b.dataset.assignPn);
+            const row = rows.find((x) => String(x.stock_item_id || x.id) === b.dataset.assignPn);
             if (row) openAssignPartNumberModal(row, load);
           };
         });
@@ -950,13 +951,13 @@
     if (qs('#pm-new', host)) qs('#pm-new', host).onclick = () => openQuickCreateStockModal({ store_id: PN_STATE.storeId || undefined }, load);
     if (qs('#pm-bulk', host)) qs('#pm-bulk', host).onclick = () => {
       const picked = PN_STATE.selectedIds.size
-        ? PN_STATE.lastItems.filter((x) => PN_STATE.selectedIds.has(x.stock_item_id))
+        ? PN_STATE.lastItems.filter((x) => PN_STATE.selectedIds.has(Number(x.stock_item_id || x.id)))
         : PN_STATE.lastItems.filter((x) => !x.part_number);
       openBulkAssignModal(picked, load);
     };
     if (qs('#pm-baseline', host)) qs('#pm-baseline', host).onclick = () => {
       const picked = PN_STATE.selectedIds.size
-        ? PN_STATE.lastItems.filter((x) => PN_STATE.selectedIds.has(x.stock_item_id) && x.part_number)
+        ? PN_STATE.lastItems.filter((x) => PN_STATE.selectedIds.has(Number(x.stock_item_id || x.id)) && x.part_number)
         : null;
       openOpeningBaselineModal(picked && picked.length ? picked : null, PN_STATE.storeId || null, load);
     };

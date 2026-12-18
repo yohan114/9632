@@ -739,6 +739,105 @@ async function transitionLabourBill(id, { action, nextStatus, actor = 'system', 
   return getLabourBill(bid);
 }
 
+const EDITABLE_LABOUR_BILL_STATUSES = new Set(['GENERATED', 'PENDING', 'RETURNED', 'DRAFT']);
+
+async function recomputeLabourBillTotalsPg(bid) {
+  const items = await safeQuery('SELECT * FROM LabourBillItems WHERE BillID = ? ORDER BY InvoiceDate ASC, ItemID ASC', [bid]);
+  const totalAmount = r2(items.reduce((s, it) => s + Number(it.LineTotal || 0), 0));
+  const dates = items.map((it) => it.InvoiceDate).filter(Boolean).sort();
+  const billRow = (await safeQuery('SELECT BillNo FROM LabourBills WHERE BillID = ?', [bid]))[0] || {};
+  const contentHash = crypto.createHash('sha256').update(JSON.stringify({ billNo: billRow.BillNo || '', items })).digest('hex');
+  await connection.execute(
+    `UPDATE LabourBills
+        SET TotalAmount = ?, JobCount = ?, PeriodFrom = ?, PeriodTo = ?, ContentHash = ?, UpdatedAt = NOW()
+      WHERE BillID = ?`,
+    [totalAmount, items.length, dates[0] || null, dates[dates.length - 1] || null, contentHash, bid]
+  );
+  return { totalAmount, jobCount: items.length };
+}
+
+async function removeJobFromLabourBill(billId, itemId, { actor = 'system', role = 'workshop_supervisor', reason = '' } = {}) {
+  const bid = Number(billId);
+  const iid = Number(itemId);
+  const billRows = await safeQuery('SELECT * FROM LabourBills WHERE BillID = ?', [bid]);
+  if (!billRows.length) throw Object.assign(new Error('Labour bill not found'), { httpStatus: 404 });
+  const bill = billRows[0];
+  if (!EDITABLE_LABOUR_BILL_STATUSES.has(String(bill.Status || '').toUpperCase())) {
+    throw Object.assign(new Error(`Cannot modify jobs on a labour bill with status '${bill.Status}'.`), { httpStatus: 409 });
+  }
+  const items = await safeQuery('SELECT * FROM LabourBillItems WHERE BillID = ?', [bid]);
+  const target = items.find((x) => Number(x.ItemID) === iid || Number(x.InvoiceID) === iid);
+  if (!target) throw Object.assign(new Error('Job item not found in this labour bill'), { httpStatus: 404 });
+  if (items.length <= 1) {
+    throw Object.assign(
+      new Error('Cannot remove the only job in the bill. A labour bill must have at least one job. If this bill is not needed, return or reject it instead.'),
+      { httpStatus: 400 }
+    );
+  }
+  await connection.execute('DELETE FROM LabourBillItems WHERE BillID = ? AND ItemID = ?', [bid, Number(target.ItemID)]);
+  await recomputeLabourBillTotalsPg(bid);
+  const seqRow = await safeQuery('SELECT COALESCE(MAX(Seq), 0) AS mx FROM LabourBillApprovals WHERE BillID = ?', [bid]);
+  const nextSeq = Number((seqRow[0] && seqRow[0].mx) || 0) + 1;
+  await connection.execute(
+    `INSERT INTO LabourBillApprovals (BillID, Seq, Stage, Action, ActorID, ActorRole, Note, StatusFrom, StatusTo, At)
+     VALUES (?, ?, 'EDIT', 'REMOVE_JOB', ?, ?, ?, ?, ?, NOW())`,
+    [bid, nextSeq, actor, role, `Removed ${target.InvoiceNo}${reason ? ': ' + reason : ''}`, bill.Status, bill.Status]
+  ).catch(() => {});
+  return getLabourBill(bid);
+}
+
+async function addJobToLabourBill(billId, invoiceId, { actor = 'system', role = 'workshop_supervisor', reason = '' } = {}) {
+  const bid = Number(billId);
+  const invId = Number(invoiceId);
+  const billRows = await safeQuery('SELECT * FROM LabourBills WHERE BillID = ?', [bid]);
+  if (!billRows.length) throw Object.assign(new Error('Labour bill not found'), { httpStatus: 404 });
+  const bill = billRows[0];
+  if (!EDITABLE_LABOUR_BILL_STATUSES.has(String(bill.Status || '').toUpperCase())) {
+    throw Object.assign(new Error(`Cannot modify jobs on a labour bill with status '${bill.Status}'.`), { httpStatus: 409 });
+  }
+  const invRows = await safeQuery('SELECT * FROM Invoices WHERE InvoiceID = ?', [invId]);
+  if (!invRows.length) throw Object.assign(new Error('Invoice not found'), { httpStatus: 404 });
+  const inv = invRows[0];
+  if (String(inv.Status || '') !== 'Finalized') {
+    throw Object.assign(new Error(`Invoice status is '${inv.Status}'. Only Finalized invoices can be added to a labour bill.`), { httpStatus: 400 });
+  }
+  if (Number(inv.IsWarranty || 0) === 1 && Number(inv.PayTechnicianLabour || 0) === 0) {
+    throw Object.assign(new Error('This warranty rework invoice is marked as unpaid technician labour and cannot be added to a labour bill.'), { httpStatus: 400 });
+  }
+  if (Number(inv.TechChargePaid || 0) === 1) {
+    throw Object.assign(new Error('Invoice labour charge is already marked paid.'), { httpStatus: 400 });
+  }
+  const existingLink = await safeQuery(
+    `SELECT lbi.BillID, lb.BillNo, lb.Status
+       FROM LabourBillItems lbi
+       JOIN LabourBills lb ON lb.BillID = lbi.BillID
+      WHERE lbi.InvoiceID = ? AND UPPER(COALESCE(lb.Status, '')) NOT IN ('REJECTED', 'CANCELLED', 'VOIDED')`,
+    [invId]
+  );
+  if (existingLink.length) {
+    throw Object.assign(new Error(`Invoice ${inv.InvoiceNo} is already included in Labour Bill ${existingLink[0].BillNo}.`), { httpStatus: 409 });
+  }
+  const unbilled = await getUnbilledLabour();
+  const entry = (unbilled.allItems || []).find((x) => Number(x.InvoiceID) === invId);
+  if (!entry || Number(entry.LineTotal || 0) <= 0) {
+    throw Object.assign(new Error(`Invoice ${inv.InvoiceNo} has no billable workshop labour.`), { httpStatus: 400 });
+  }
+  await connection.execute(
+    `INSERT INTO LabourBillItems (BillID, InvoiceID, InvoiceNo, InvoiceDate, Customer, Crimping, Welding, Lathe, Technical, LineTotal)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [bid, entry.InvoiceID, entry.InvoiceNo, entry.InvoiceDate, entry.Customer, entry.Crimping, entry.Welding, entry.Lathe, entry.Technical, entry.LineTotal]
+  );
+  await recomputeLabourBillTotalsPg(bid);
+  const seqRow = await safeQuery('SELECT COALESCE(MAX(Seq), 0) AS mx FROM LabourBillApprovals WHERE BillID = ?', [bid]);
+  const nextSeq = Number((seqRow[0] && seqRow[0].mx) || 0) + 1;
+  await connection.execute(
+    `INSERT INTO LabourBillApprovals (BillID, Seq, Stage, Action, ActorID, ActorRole, Note, StatusFrom, StatusTo, At)
+     VALUES (?, ?, 'EDIT', 'ADD_JOB', ?, ?, ?, ?, ?, NOW())`,
+    [bid, nextSeq, actor, role, `Added ${entry.InvoiceNo}${reason ? ': ' + reason : ''}`, bill.Status, bill.Status]
+  ).catch(() => {});
+  return getLabourBill(bid);
+}
+
 // ===========================================================================
 // 6. PROCUREMENT & JOBS
 // ===========================================================================
@@ -815,6 +914,8 @@ module.exports = {
   getUnbilledLabour,
   createLabourBillFromInvoices,
   transitionLabourBill,
+  removeJobFromLabourBill,
+  addJobToLabourBill,
   computeCumulativeProfitSummaryPg,
   openUninvoicedGrns,
   procurementMatch,

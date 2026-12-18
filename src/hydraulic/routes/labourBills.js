@@ -313,7 +313,10 @@ router.get('/api/labour-bills/:id', async (req, res) => {
 
 async function renderLabourBillHtmlForRequest(req, res) {
   const id = parseInt(req.params.id, 10);
-  const details = labourBills.getBillDetails(id);
+  const hydPg = require('../../db/repos/hydraulicExtraPostgres');
+  const details = hydPg.isPg()
+    ? await hydPg.getLabourBill(id)
+    : labourBills.getBillDetails(id);
   if (!details) return { notFound: true };
 
   const sectionsParam = req.query.sections ? String(req.query.sections).split(',') : null;
@@ -340,7 +343,9 @@ async function renderLabourBillHtmlForRequest(req, res) {
   let cumulativeSummary = null;
   if (sections.cumulative) {
     try {
-      cumulativeSummary = await labourBills.getCumulativeProfitSummary(details.bill.PeriodTo || null);
+      cumulativeSummary = hydPg.isPg()
+        ? await hydPg.computeCumulativeProfitSummaryPg(details.bill.PeriodTo || null)
+        : await labourBills.getCumulativeProfitSummary(details.bill.PeriodTo || null);
     } catch (e) {
       console.warn('Could not compute cumulative profit summary for labour bill PDF:', e.message);
     }
@@ -439,11 +444,18 @@ router.delete('/api/labour-bills/:id/items/:itemId', async (req, res) => {
       return res.status(403).json({ error: 'Only Workshop Supervisor or Admin can modify jobs in a labour bill.' });
     }
     const reason = (req.body && req.body.reason) || req.query.reason || '';
-    const result = await labourBills.removeJobFromBill(id, itemId, {
-      actor: getActor(req),
-      role: stageActorRole(req, 'workshop_supervisor'),
-      reason,
-    });
+    const hydPg = require('../../db/repos/hydraulicExtraPostgres');
+    const result = hydPg.isPg()
+      ? await hydPg.removeJobFromLabourBill(id, itemId, {
+          actor: getActor(req),
+          role: stageActorRole(req, 'workshop_supervisor'),
+          reason,
+        })
+      : await labourBills.removeJobFromBill(id, itemId, {
+          actor: getActor(req),
+          role: stageActorRole(req, 'workshop_supervisor'),
+          reason,
+        });
     res.json(result);
   } catch (err) {
     res.status(err.httpStatus || 400).json({ error: err.message, code: err.code });
@@ -460,11 +472,18 @@ router.post('/api/labour-bills/:id/items', async (req, res) => {
     const invoiceId = parseInt(req.body && req.body.invoiceId, 10);
     if (!invoiceId) return res.status(400).json({ error: 'invoiceId is required' });
     const reason = req.body && req.body.reason;
-    const result = await labourBills.addJobToBill(id, invoiceId, {
-      actor: getActor(req),
-      role: stageActorRole(req, 'workshop_supervisor'),
-      reason,
-    });
+    const hydPg = require('../../db/repos/hydraulicExtraPostgres');
+    const result = hydPg.isPg()
+      ? await hydPg.addJobToLabourBill(id, invoiceId, {
+          actor: getActor(req),
+          role: stageActorRole(req, 'workshop_supervisor'),
+          reason,
+        })
+      : await labourBills.addJobToBill(id, invoiceId, {
+          actor: getActor(req),
+          role: stageActorRole(req, 'workshop_supervisor'),
+          reason,
+        });
     res.json(result);
   } catch (err) {
     res.status(err.httpStatus || 400).json({ error: err.message, code: err.code });
