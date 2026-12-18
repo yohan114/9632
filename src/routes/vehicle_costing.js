@@ -1058,4 +1058,50 @@ router.delete('/driver-costs/:id', requireAuth, requireModule('costing', 'edit')
   res.json({ ok: true, id });
 }));
 
+// ===========================================================================
+// 5. SINGLE-VEHICLE ANNUAL P&L, MAINTENANCE, FUEL & WORKING HRS/KM REPORT
+// ===========================================================================
+router.get('/annual-report', requireAuth, requireModule('costing'), asyncHandler(async (req, res) => {
+  const b2Pg = require('../db/repos/batchB2Postgres');
+  if (!b2Pg.isPg()) {
+    return res.status(501).json({ error: 'Single-Vehicle Annual P&L Report requires PostgreSQL mode.' });
+  }
+  const annualPg = require('../db/repos/singleVehicleAnnualReportPostgres');
+  const rep = await annualPg.buildSingleVehicleAnnualReportPg(req.user, req.query || {});
+  res.json(rep);
+}));
+
+router.get('/annual-report/export.xlsx', requireAuth, requireModule('costing'), asyncHandler(async (req, res) => {
+  const b2Pg = require('../db/repos/batchB2Postgres');
+  if (!b2Pg.isPg()) {
+    return res.status(501).json({ error: 'Single-Vehicle Annual P&L Export requires PostgreSQL mode.' });
+  }
+  const annualPg = require('../db/repos/singleVehicleAnnualReportPostgres');
+  const { sendXlsx } = require('../lib/export');
+  const rep = await annualPg.buildSingleVehicleAnnualReportPg(req.user, req.query || {});
+  const slug = String(rep.asset.code || rep.asset.id).replace(/[^A-Za-z0-9_-]+/g, '_');
+  return sendXlsx(res, `Annual-Vehicle-PnL-${slug}-${rep.year}.xlsx`, annualPg.buildAnnualReportXlsxSheets(rep));
+}));
+
+router.get('/annual-report/print.html', requireAuth, requireModule('costing'), asyncHandler(async (req, res) => {
+  const b2Pg = require('../db/repos/batchB2Postgres');
+  if (!b2Pg.isPg()) {
+    return res.status(501).send('Single-Vehicle Annual P&L Print requires PostgreSQL mode.');
+  }
+  const annualPg = require('../db/repos/singleVehicleAnnualReportPostgres');
+  const rep = await annualPg.buildSingleVehicleAnnualReportPg(req.user, req.query || {});
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  res.send(annualPg.renderAnnualReportPrintHtml(rep));
+}));
+
+router.get('/annual-anomalies', requireAuth, requireModule('costing'), asyncHandler(async (req, res) => {
+  const b2Pg = require('../db/repos/batchB2Postgres');
+  if (!b2Pg.isPg()) {
+    return res.status(501).json({ error: 'Annual Fuel-vs-Revenue Anomaly Audit requires PostgreSQL mode.' });
+  }
+  const annualPg = require('../db/repos/singleVehicleAnnualReportPostgres');
+  const out = await annualPg.scanAnnualFuelRevenueAnomaliesPg(req.user, req.query || {});
+  res.json(out);
+}));
+
 module.exports = router;

@@ -66,6 +66,7 @@
       <div class="tabs" style="display:flex;gap:4px;margin-bottom:16px;border-bottom:1px solid var(--border);flex-wrap:wrap">
         <button class="tab active" id="tab_fleet_summary" style="padding:8px 16px;font-weight:600;border:none;background:none;cursor:pointer;border-bottom:2px solid var(--primary,#0066ff)">📊 Fleet Summary</button>
         <button class="tab" id="tab_single_vehicle" style="padding:8px 16px;font-weight:600;border:none;background:none;cursor:pointer;color:var(--muted)">🚗 Single Vehicle Report</button>
+        <button class="tab" id="tab_annual_vehicle" style="padding:8px 16px;font-weight:600;border:none;background:none;cursor:pointer;color:var(--muted)">📅 Annual P&amp;L, Fuel &amp; Hrs/KM</button>
         <button class="tab" id="tab_revenue" style="padding:8px 16px;font-weight:600;border:none;background:none;cursor:pointer;color:var(--muted)">💵 Hiring Revenue</button>
         <button class="tab" id="tab_driver_costs" style="padding:8px 16px;font-weight:600;border:none;background:none;cursor:pointer;color:var(--muted)">👨‍✈️ Driver &amp; Other Costs</button>
         <button class="tab" id="tab_hydraulic_recon" style="padding:8px 16px;font-weight:600;border:none;background:none;cursor:pointer;color:var(--muted)">⚖️ Hydraulic Reconciliation</button>
@@ -77,7 +78,7 @@
 
     function setActiveTab(tabId) {
       currentTab = tabId;
-      ['fleet_summary', 'single_vehicle', 'revenue', 'driver_costs', 'hydraulic_recon'].forEach(t => {
+      ['fleet_summary', 'single_vehicle', 'annual_vehicle', 'revenue', 'driver_costs', 'hydraulic_recon'].forEach(t => {
         const btn = qs('#tab_' + t);
         if (btn) {
           if (t === tabId.replace(/-/g, '_')) {
@@ -96,6 +97,7 @@
 
     qs('#tab_fleet_summary').onclick = () => setActiveTab('fleet-summary');
     qs('#tab_single_vehicle').onclick = () => setActiveTab('single-vehicle');
+    qs('#tab_annual_vehicle').onclick = () => setActiveTab('annual-vehicle');
     qs('#tab_revenue').onclick = () => setActiveTab('revenue');
     qs('#tab_driver_costs').onclick = () => setActiveTab('driver-costs');
     qs('#tab_hydraulic_recon').onclick = () => setActiveTab('hydraulic-recon');
@@ -133,6 +135,8 @@
           await renderFleetSummaryTab(container);
         } else if (currentTab === 'single-vehicle') {
           await renderSingleVehicleTab(container);
+        } else if (currentTab === 'annual-vehicle') {
+          await renderAnnualVehicleTab(container);
         } else if (currentTab === 'revenue') {
           await renderRevenueTab(container);
         } else if (currentTab === 'driver-costs') {
@@ -1035,11 +1039,269 @@
       });
     }
 
+    let annualYear = Number(String(selectedMonth || '2026').slice(0, 4)) || new Date().getFullYear();
+    let annualRevenueBasis = 'earned';
+    let annualSubMode = 'vehicle'; // 'vehicle' | 'anomalies'
+
+    async function renderAnnualVehicleTab(container) {
+      let assets = [];
+      try {
+        const res = await api('/assets?limit=1500');
+        assets = Array.isArray(res) ? res : (res.assets || res.rows || []);
+      } catch (_) {}
+      if (!selectedVehicleId && assets.length) {
+        selectedVehicleId = assets[0].id;
+      }
+
+      const yearOpts = [annualYear + 1, annualYear, annualYear - 1, annualYear - 2]
+        .filter((y, idx, arr) => arr.indexOf(y) === idx && y >= 2023)
+        .map((y) => `<option value="${y}" ${y === annualYear ? 'selected' : ''}>${y}</option>`)
+        .join('');
+
+      container.innerHTML = `
+        <div class="card" style="padding:14px 16px;margin-bottom:14px;display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+          <div style="display:flex;gap:6px;align-items:center">
+            <button class="btn sm ${annualSubMode === 'vehicle' ? 'primary' : ''}" id="ann_mode_vehicle">🚗 Single Vehicle Annual P&amp;L</button>
+            <button class="btn sm ${annualSubMode === 'anomalies' ? 'primary' : ''}" id="ann_mode_anomalies" style="${annualSubMode === 'anomalies' ? '' : 'border-color:#d97706;color:#b45309'}">⚠️ Fuel vs Revenue Anomaly Audit</button>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center;margin-left:auto;flex-wrap:wrap">
+            <label style="font-size:12px;font-weight:600">Year:</label>
+            <select id="ann_year" class="input sm" style="width:90px">${yearOpts}</select>
+            ${annualSubMode === 'vehicle' ? `
+              <label style="font-size:12px;font-weight:600">Vehicle:</label>
+              <select id="ann_asset" class="input sm" style="min-width:220px;max-width:300px">
+                ${assets.map((a) => `<option value="${a.id}" ${String(a.id) === String(selectedVehicleId) ? 'selected' : ''}>${esc(a.code)}${a.registration ? ' · ' + esc(a.registration) : ''}${a.category ? ' (' + esc(a.category) + ')' : ''}</option>`).join('')}
+              </select>
+              <label style="font-size:12px;font-weight:600">Revenue:</label>
+              <select id="ann_rev_basis" class="input sm" style="width:185px">
+                <option value="earned" ${annualRevenueBasis === 'earned' ? 'selected' : ''}>Fuel-Validated Earned</option>
+                <option value="billed" ${annualRevenueBasis === 'billed' ? 'selected' : ''}>Contractual Billed</option>
+              </select>
+              <a class="btn sm" id="ann_print_btn" target="_blank" href="/api/vehicle-costing/annual-report/print.html?asset_id=${encodeURIComponent(selectedVehicleId || '')}&year=${annualYear}&revenue_basis=${annualRevenueBasis}">🖨 Print / PDF</a>
+              <a class="btn sm" id="ann_xlsx_btn" href="/api/vehicle-costing/annual-report/export.xlsx?asset_id=${encodeURIComponent(selectedVehicleId || '')}&year=${annualYear}&revenue_basis=${annualRevenueBasis}">📥 Export Excel</a>
+            ` : ''}
+          </div>
+        </div>
+        <div id="ann_body"><div class="card muted" style="padding:24px;text-align:center">Loading annual analytics…</div></div>
+      `;
+
+      qs('#ann_mode_vehicle', container).onclick = () => { annualSubMode = 'vehicle'; renderAnnualVehicleTab(container); };
+      qs('#ann_mode_anomalies', container).onclick = () => { annualSubMode = 'anomalies'; renderAnnualVehicleTab(container); };
+      qs('#ann_year', container).onchange = (e) => { annualYear = Number(e.target.value) || annualYear; renderAnnualVehicleTab(container); };
+      if (qs('#ann_asset', container)) {
+        qs('#ann_asset', container).onchange = (e) => { selectedVehicleId = e.target.value; renderAnnualVehicleTab(container); };
+      }
+      if (qs('#ann_rev_basis', container)) {
+        qs('#ann_rev_basis', container).onchange = (e) => { annualRevenueBasis = e.target.value; renderAnnualVehicleTab(container); };
+      }
+
+      const bodyEl = qs('#ann_body', container);
+      const moneyC = (v) => 'Rs ' + (Number(v) || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
+      if (annualSubMode === 'anomalies') {
+        const qsProj = selectedProjectId ? `&project_id=${encodeURIComponent(selectedProjectId)}` : '';
+        const scan = await api(`/vehicle-costing/annual-anomalies?year=${annualYear}${qsProj}`);
+        const rows = scan.flagged || [];
+        bodyEl.innerHTML = `
+          <div class="card" style="padding:16px">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;flex-wrap:wrap;gap:8px">
+              <div>
+                <h3 style="margin:0;font-size:16px">⚠️ ${annualYear} Fuel-vs-Revenue Anomaly Audit</h3>
+                <div class="muted" style="font-size:12px">Flags vehicles whose billed revenue exceeds what their annual fuel burn &amp; standard consumption norm physically support (e.g., minimum standby hours).</div>
+              </div>
+              <div style="text-align:right">
+                <span class="badge red" style="font-size:12px">${rows.length} Flagged of ${scan.total_billed_assets || 0} Billed Vehicles</span>
+                <div style="font-size:12px;margin-top:4px;font-weight:700;color:#b91c1c">Total Standby / Unvalidated Gap: ${moneyC(scan.total_revenue_gap_lkr || 0)}</div>
+              </div>
+            </div>
+            <div style="overflow-x:auto">
+              <table class="table" style="width:100%;font-size:12.5px">
+                <thead>
+                  <tr>
+                    <th>Vehicle</th><th>Category / Site</th><th>Status</th>
+                    <th style="text-align:right">Fuel (L)</th>
+                    <th style="text-align:right">Actual / Fuel Max</th>
+                    <th style="text-align:right">Billed Units</th>
+                    <th style="text-align:right">Billed Rev</th>
+                    <th style="text-align:right">Earned Est.</th>
+                    <th style="text-align:right">Revenue Gap</th>
+                    <th></th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${rows.length === 0 ? '<tr><td colspan="10" class="muted" style="text-align:center;padding:18px">No fuel-vs-revenue anomalies detected for this year.</td></tr>' :
+                    rows.map((r) => `<tr>
+                      <td><b>${esc(r.code)}</b>${r.registration ? `<div class="muted" style="font-size:11px">${esc(r.registration)}</div>` : ''}</td>
+                      <td>${esc(r.category)}<div class="muted" style="font-size:11px">${esc(r.project_name)}</div></td>
+                      <td><span class="badge ${r.status === 'MINIMUM_BILLING_INFLATION' ? 'red' : 'amber'}">${esc(r.status.replace(/_/g, ' '))}</span></td>
+                      <td style="text-align:right;font-weight:600">${num(r.fuel_litres)} L</td>
+                      <td style="text-align:right">${num(r.actual_units)} / ${r.fuel_max_units > 0 ? num(r.fuel_max_units) : '—'} ${esc(r.unit_basis)}</td>
+                      <td style="text-align:right;font-weight:700;color:#b91c1c">${num(r.billable_units)} ${esc(r.unit_basis)}</td>
+                      <td style="text-align:right">${moneyC(r.billed_revenue)}</td>
+                      <td style="text-align:right;color:#047857;font-weight:600">${moneyC(r.estimated_earned_revenue)}</td>
+                      <td style="text-align:right;color:#b91c1c;font-weight:700">${moneyC(r.revenue_gap)}</td>
+                      <td><button class="btn sm primary ann-open-veh" data-aid="${r.asset_id}">Inspect →</button></td>
+                    </tr>`).join('')}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        `;
+        qsa('.ann-open-veh', bodyEl).forEach((btn) => {
+          btn.onclick = () => {
+            selectedVehicleId = btn.dataset.aid;
+            annualSubMode = 'vehicle';
+            renderAnnualVehicleTab(container);
+          };
+        });
+        return;
+      }
+
+      if (!selectedVehicleId) {
+        bodyEl.innerHTML = '<div class="card muted" style="padding:24px;text-align:center">Select a vehicle above to generate its Annual P&amp;L, Fuel &amp; Working Hrs/KM report.</div>';
+        return;
+      }
+
+      const rep = await api(`/vehicle-costing/annual-report?asset_id=${encodeURIComponent(selectedVehicleId)}&year=${annualYear}&revenue_basis=${annualRevenueBasis}`);
+      const ul = rep.rate_card.unit_label;
+      const sa = rep.sanity_audit || {};
+      const bannerStyle = sa.validated
+        ? 'background:rgba(5,150,105,0.1);border:1px solid #059669;color:#065f46'
+        : (sa.status === 'MINIMUM_BILLING_INFLATION'
+          ? 'background:rgba(220,38,38,0.09);border:1px solid #dc2626;color:#991b1b'
+          : 'background:rgba(217,119,6,0.1);border:1px solid #d97706;color:#92400e');
+      const srcSummary = Object.entries(rep.working_units.source_months || {})
+        .map(([k, v]) => `${k.replace(/_/g, ' ')}: ${v}m`).join(' · ') || 'No active months';
+
+      bodyEl.innerHTML = `
+        <div style="padding:12px 14px;border-radius:8px;margin-bottom:14px;${bannerStyle}">
+          <div style="font-weight:700;font-size:13.5px">${sa.validated ? '✅' : '⚠️'} Fuel-Revenue Sanity Audit — ${esc(sa.status || '')}</div>
+          <div style="font-size:12.5px;margin-top:3px">${esc(sa.headline || '')}</div>
+          ${sa.revenue_gap_lkr > 0 ? `<div style="font-size:12px;margin-top:4px">Contractual Billed: <b>${moneyC(rep.revenue.contractual_billed_revenue)}</b> (Active Work ${moneyC(rep.revenue.active_billed_revenue)} + Standby Minimum Top-Up ${moneyC(rep.revenue.standby_minimum_topup)}) vs. Fuel-Validated Earned: <b>${moneyC(rep.revenue.earned_work_revenue)}</b> · Variance: <b>${moneyC(sa.revenue_gap_lkr)}</b></div>` : ''}
+        </div>
+
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px;margin-bottom:16px">
+          <div class="card" style="padding:12px">
+            <div class="muted" style="font-size:11px;font-weight:600;text-transform:uppercase">Total Working ${esc(ul)} (${rep.year})</div>
+            <div style="font-size:20px;font-weight:800;margin-top:4px">${num(rep.working_units.total_verified)} ${esc(ul)}</div>
+            <div class="muted" style="font-size:11px;margin-top:3px">Fuel Max: ${num(rep.working_units.total_fuel_max)} · Billed: ${num(rep.working_units.total_billable_billed)}</div>
+            <div class="muted" style="font-size:10.5px">${esc(srcSummary)}</div>
+          </div>
+          <div class="card" style="padding:12px">
+            <div class="muted" style="font-size:11px;font-weight:600;text-transform:uppercase">Annual Fuel Burn</div>
+            <div style="font-size:20px;font-weight:800;margin-top:4px;color:#4f46e5">${num(rep.fuel.total_litres)} L</div>
+            <div class="muted" style="font-size:11px;margin-top:3px">${moneyC(rep.fuel.total_cost)} (avg ${moneyC(rep.fuel.avg_price_per_litre)}/L)</div>
+            <div class="muted" style="font-size:10.5px">Actual: <b>${rep.fuel.actual_burn_rate ?? '—'} ${esc(rep.fuel.burn_rate_unit)}</b> · Norm: ${rep.fuel.norm_burn_rate ?? '—'}</div>
+          </div>
+          <div class="card" style="padding:12px">
+            <div class="muted" style="font-size:11px;font-weight:600;text-transform:uppercase">Earned Work Revenue</div>
+            <div style="font-size:20px;font-weight:800;margin-top:4px;color:#0284c7">${moneyC(rep.revenue.earned_work_revenue)}</div>
+            <div class="muted" style="font-size:11px;margin-top:3px">Rate: ${moneyC(rep.rate_card.hire_rate)} / ${esc(ul)} (${esc(rep.rate_card.hire_rate_basis)})</div>
+            <div class="muted" style="font-size:10.5px">Billed: ${moneyC(rep.revenue.contractual_billed_revenue)}</div>
+          </div>
+          <div class="card" style="padding:12px">
+            <div class="muted" style="font-size:11px;font-weight:600;text-transform:uppercase">Total Annual Cost</div>
+            <div style="font-size:20px;font-weight:800;margin-top:4px;color:#b45309">${moneyC(rep.costs.grand_total_cost)}</div>
+            <div class="muted" style="font-size:11px;margin-top:3px">Cost / ${esc(ul)}: <b>${moneyC(rep.unit_economics.total_cost_per_unit)}</b></div>
+            <div class="muted" style="font-size:10.5px">Maint: ${moneyC(rep.costs.maintenance_total)} · Fuel: ${moneyC(rep.costs.fuel_cost)}</div>
+          </div>
+          <div class="card" style="padding:12px">
+            <div class="muted" style="font-size:11px;font-weight:600;text-transform:uppercase">Net Profit (${annualRevenueBasis === 'billed' ? 'Billed' : 'Earned'})</div>
+            <div style="font-size:20px;font-weight:800;margin-top:4px;color:${rep.pnl.active_net_profit >= 0 ? '#059669' : '#dc2626'}">${moneyC(rep.pnl.active_net_profit)}</div>
+            <div class="muted" style="font-size:11px;margin-top:3px">Earned: ${moneyC(rep.pnl.net_profit_earned)} (${rep.pnl.roi_earned_pct ?? '—'}% ROI)</div>
+            <div class="muted" style="font-size:10.5px">Billed: ${moneyC(rep.pnl.net_profit_billed)}</div>
+          </div>
+        </div>
+
+        <div class="card" style="padding:16px;margin-bottom:14px">
+          <h3 style="margin:0 0 10px 0;font-size:15px">1 · 12-Month Breakdown (Jan–Dec ${rep.year})</h3>
+          <div style="overflow-x:auto">
+            <table class="table" style="width:100%;font-size:12px">
+              <thead>
+                <tr>
+                  <th>Month</th>
+                  <th style="text-align:right">Working ${esc(ul)}</th>
+                  <th>Source</th>
+                  <th style="text-align:right">Billed ${esc(ul)}</th>
+                  <th style="text-align:right">Fuel (L)</th>
+                  <th style="text-align:right">Fuel Cost</th>
+                  <th style="text-align:right">Earned Rev</th>
+                  <th style="text-align:right">Billed Rev</th>
+                  <th style="text-align:right">Maintenance</th>
+                  <th style="text-align:right">Driver/Other</th>
+                  <th style="text-align:right">Total Cost</th>
+                  <th style="text-align:right">Net (${annualRevenueBasis === 'billed' ? 'Billed' : 'Earned'})</th>
+                  <th>Flag</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${rep.monthly.map((mRow) => {
+                  const np = annualRevenueBasis === 'billed' ? mRow.net_profit_billed : mRow.net_profit_earned;
+                  const fBadge = mRow.flag === 'INFLATED'
+                    ? '<span class="badge red">INFLATED</span>'
+                    : (mRow.flag === 'NO_FUEL' ? '<span class="badge amber">NO FUEL</span>' : '<span class="muted">OK</span>');
+                  return `<tr>
+                    <td><b>${esc(mRow.label)}</b></td>
+                    <td style="text-align:right;font-weight:600">${num(mRow.working_units)}</td>
+                    <td class="muted" style="font-size:11px">${esc(mRow.unit_source)}</td>
+                    <td style="text-align:right">${num(mRow.billable_units)}</td>
+                    <td style="text-align:right">${num(mRow.fuel_litres)}</td>
+                    <td style="text-align:right">${moneyC(mRow.fuel_cost)}</td>
+                    <td style="text-align:right;color:#0284c7;font-weight:600">${moneyC(mRow.earned_revenue)}</td>
+                    <td style="text-align:right">${moneyC(mRow.billed_revenue)}</td>
+                    <td style="text-align:right">${moneyC(mRow.maintenance_total)}</td>
+                    <td style="text-align:right">${moneyC(mRow.driver_other_cost)}</td>
+                    <td style="text-align:right;font-weight:600">${moneyC(mRow.total_cost)}</td>
+                    <td style="text-align:right;font-weight:700;color:${np >= 0 ? '#059669' : '#dc2626'}">${moneyC(np)}</td>
+                    <td>${fBadge}</td>
+                  </tr>`;
+                }).join('')}
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:14px">
+          <div class="card" style="padding:16px">
+            <h3 style="margin:0 0 10px 0;font-size:15px">2 · Annual Cost Breakdown (Zero Double-Count)</h3>
+            <table class="table" style="width:100%;font-size:12.5px">
+              <thead><tr><th>Cost Stream</th><th style="text-align:right">Annual (LKR)</th><th style="text-align:right">Per ${esc(ul)}</th></tr></thead>
+              <tbody>
+                <tr><td>Repair Job Cards (Labour + Parts + Oil)</td><td style="text-align:right">${moneyC(rep.costs.repair_job_cards)}</td><td style="text-align:right">${rep.working_units.total_verified > 0 ? moneyC(rep.costs.repair_job_cards / rep.working_units.total_verified) : '—'}</td></tr>
+                <tr><td>Preventive Services</td><td style="text-align:right">${moneyC(rep.costs.preventive_services)}</td><td style="text-align:right">${rep.working_units.total_verified > 0 ? moneyC(rep.costs.preventive_services / rep.working_units.total_verified) : '—'}</td></tr>
+                <tr><td>Direct Store &amp; General Stock Issues</td><td style="text-align:right">${moneyC(rep.costs.direct_store_general)}</td><td style="text-align:right">${rep.working_units.total_verified > 0 ? moneyC(rep.costs.direct_store_general / rep.working_units.total_verified) : '—'}</td></tr>
+                <tr><td>Direct Oil / Lubricants</td><td style="text-align:right">${moneyC(rep.costs.direct_oil_lubricants)}</td><td style="text-align:right">${rep.working_units.total_verified > 0 ? moneyC(rep.costs.direct_oil_lubricants / rep.working_units.total_verified) : '—'}</td></tr>
+                <tr><td>Tyres &amp; Batteries</td><td style="text-align:right">${moneyC(rep.costs.tyres_batteries)}</td><td style="text-align:right">${rep.working_units.total_verified > 0 ? moneyC(rep.costs.tyres_batteries / rep.working_units.total_verified) : '—'}</td></tr>
+                <tr><td>Hydraulic Internal Hoses</td><td style="text-align:right">${moneyC(rep.costs.hydraulic_hoses)}</td><td style="text-align:right">${rep.working_units.total_verified > 0 ? moneyC(rep.costs.hydraulic_hoses / rep.working_units.total_verified) : '—'}</td></tr>
+                <tr><td>Fuel Burn (${num(rep.fuel.total_litres)} L)</td><td style="text-align:right">${moneyC(rep.costs.fuel_cost)}</td><td style="text-align:right">${moneyC(rep.unit_economics.fuel_cost_per_unit)}</td></tr>
+                <tr><td>Driver &amp; Other Costs</td><td style="text-align:right">${moneyC(rep.costs.driver_other_cost)}</td><td style="text-align:right">${moneyC(rep.unit_economics.driver_cost_per_unit)}</td></tr>
+                <tr style="font-weight:800;border-top:2px solid var(--border)"><td>TOTAL OPERATING COST</td><td style="text-align:right">${moneyC(rep.costs.grand_total_cost)}</td><td style="text-align:right">${moneyC(rep.unit_economics.total_cost_per_unit)}</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="card" style="padding:16px">
+            <h3 style="margin:0 0 10px 0;font-size:15px">3 · Maintenance &amp; Fleet Bills (${rep.job_cards.length} Jobs · ${rep.service_jobs.length} Services · ${rep.fleet_bills.length} Bills)</h3>
+            <div style="max-height:320px;overflow-y:auto">
+              <table class="table" style="width:100%;font-size:12px">
+                <thead><tr><th>Date / Mo</th><th>Type / Ref</th><th>Details</th><th style="text-align:right">Amount</th></tr></thead>
+                <tbody>
+                  ${rep.job_cards.slice(0, 15).map((j) => `<tr><td>${esc(j.job_date)}</td><td><span class="badge amber">Job</span> ${esc(j.job_no)}</td><td>${esc(String(j.description || '').slice(0, 50))}</td><td style="text-align:right">${moneyC(j.total_cost)}</td></tr>`).join('')}
+                  ${rep.service_jobs.slice(0, 15).map((sv) => `<tr><td>${esc(sv.service_date)}</td><td><span class="badge blue">Svc</span> ${esc(sv.job_no || 'SVC-' + sv.id)}</td><td>${esc(sv.service_type || 'Service')}</td><td style="text-align:right">${moneyC(sv.grand_total)}</td></tr>`).join('')}
+                  ${rep.fleet_bills.map((b) => `<tr><td>${rep.year}-${String(b.month).padStart(2, '0')}</td><td><span class="badge green">Bill</span> ${esc(b.invoice_number || '')}</td><td>Actual ${num(b.actual_units)} / Billed ${num(b.billable_units)}</td><td style="text-align:right">${moneyC(b.billed_lkr)}</td></tr>`).join('')}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
     // Initial load (respect optional ?tab= query in hash, e.g. #/vehicle-costing?tab=hydraulic-recon)
     const hashQuery = String(location.hash || '').split('?')[1] || '';
     const spInit = new URLSearchParams(hashQuery);
     const reqTab = spInit.get('tab');
-    const validTabs = ['fleet-summary', 'single-vehicle', 'revenue', 'driver-costs', 'hydraulic-recon'];
+    const validTabs = ['fleet-summary', 'single-vehicle', 'annual-vehicle', 'revenue', 'driver-costs', 'hydraulic-recon'];
     if (reqTab && validTabs.includes(reqTab)) {
       setActiveTab(reqTab);
     } else {
