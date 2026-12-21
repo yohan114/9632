@@ -2489,32 +2489,32 @@ async function workshopBudgetPrintHtmlPg(req, baseYear, targetYear) {
   return { html: buildWorkshopBudgetPrintHtml(plan), plan };
 }
 
-async function fleetVehiclesAnnualPg(req, year) {
+async function fleetVehiclesAnnualPg(req, year, options = {}) {
   const va = require('./vehicleAnnualReportPostgres');
-  return va.buildFleetVehiclesAnnualPg(req, year);
+  return va.buildFleetVehiclesAnnualPg(req, year, options);
 }
 
-async function fleetVehiclesAnnualWorkbookPg(req, year) {
-  const fleet = await fleetVehiclesAnnualPg(req, year);
+async function fleetVehiclesAnnualWorkbookPg(req, year, options = {}) {
+  const fleet = await fleetVehiclesAnnualPg(req, year, options);
   const { buildFleetVehiclesAnnualWorkbook } = require('../../lib/vehicle_annual_report_export');
   const wb = await buildFleetVehiclesAnnualWorkbook(fleet);
   return { wb, fleet };
 }
 
-async function singleVehicleAnnualPg(req, assetId, year) {
+async function singleVehicleAnnualPg(req, assetId, year, options = {}) {
   const va = require('./vehicleAnnualReportPostgres');
-  return va.buildSingleVehicleAnnualPg(req, assetId, year);
+  return va.buildSingleVehicleAnnualPg(req, assetId, year, options);
 }
 
-async function singleVehicleAnnualWorkbookPg(req, assetId, year) {
-  const dossier = await singleVehicleAnnualPg(req, assetId, year);
+async function singleVehicleAnnualWorkbookPg(req, assetId, year, options = {}) {
+  const dossier = await singleVehicleAnnualPg(req, assetId, year, options);
   const { buildSingleVehicleAnnualWorkbook } = require('../../lib/vehicle_annual_report_export');
   const wb = await buildSingleVehicleAnnualWorkbook(dossier);
   return { wb, dossier };
 }
 
-async function singleVehicleAnnualPrintHtmlPg(req, assetId, year) {
-  const dossier = await singleVehicleAnnualPg(req, assetId, year);
+async function singleVehicleAnnualPrintHtmlPg(req, assetId, year, options = {}) {
+  const dossier = await singleVehicleAnnualPg(req, assetId, year, options);
   const { buildSingleVehicleAnnualPrintHtml } = require('../../lib/vehicle_annual_report_export');
   return { html: buildSingleVehicleAnnualPrintHtml(dossier), dossier };
 }

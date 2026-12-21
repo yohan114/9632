@@ -2975,16 +2975,24 @@ router.get('/budget/print.html', requireAuth, requireModule('reports'), asyncHan
 }));
 
 // --- Single-Vehicle & Fleet Annual P&L, Fuel & Utilization Reports (PG) ---
+function vehicleAnnualOpts(q = {}) {
+  return {
+    gala_mode: q.gala_mode === 'final_only' ? 'final_only' : 'protected',
+    rate_mode: q.rate_mode === 'wet' ? 'wet' : 'dry',
+    include_direct_parts: q.include_direct_parts === '1' || q.include_direct_parts === 'true',
+  };
+}
+
 router.get('/vehicle-annual/fleet', requireAuth, requireModule('reports'), asyncHandler(async (req, res) => {
   const year = toInt(req.query.year) || new Date().getFullYear();
   if (!reportsRepo.isPg()) return res.status(501).json({ error: 'Vehicle Annual Report requires PostgreSQL mode' });
-  res.json(await reportsExtrasPg.fleetVehiclesAnnualPg(req, year));
+  res.json(await reportsExtrasPg.fleetVehiclesAnnualPg(req, year, vehicleAnnualOpts(req.query)));
 }));
 
 router.get('/vehicle-annual/fleet.xlsx', requireAuth, requireModule('reports'), asyncHandler(async (req, res) => {
   const year = toInt(req.query.year) || new Date().getFullYear();
   if (!reportsRepo.isPg()) return res.status(501).json({ error: 'Vehicle Annual Report requires PostgreSQL mode' });
-  const { wb } = await reportsExtrasPg.fleetVehiclesAnnualWorkbookPg(req, year);
+  const { wb } = await reportsExtrasPg.fleetVehiclesAnnualWorkbookPg(req, year, vehicleAnnualOpts(req.query));
   res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
   res.setHeader('Content-Disposition', `attachment; filename="Fleet-Vehicle-Annual-PL-${year}.xlsx"`);
   await wb.xlsx.write(res);
@@ -2996,7 +3004,7 @@ router.get('/vehicle-annual/asset/:assetId', requireAuth, requireModule('reports
   const assetId = toInt(req.params.assetId);
   if (!assetId) return res.status(400).json({ error: 'Valid assetId is required' });
   if (!reportsRepo.isPg()) return res.status(501).json({ error: 'Vehicle Annual Report requires PostgreSQL mode' });
-  res.json(await reportsExtrasPg.singleVehicleAnnualPg(req, assetId, year));
+  res.json(await reportsExtrasPg.singleVehicleAnnualPg(req, assetId, year, vehicleAnnualOpts(req.query)));
 }));
 
 router.get('/vehicle-annual/asset/:assetId/export.xlsx', requireAuth, requireModule('reports'), asyncHandler(async (req, res) => {
@@ -3004,7 +3012,7 @@ router.get('/vehicle-annual/asset/:assetId/export.xlsx', requireAuth, requireMod
   const assetId = toInt(req.params.assetId);
   if (!assetId) return res.status(400).json({ error: 'Valid assetId is required' });
   if (!reportsRepo.isPg()) return res.status(501).json({ error: 'Vehicle Annual Report requires PostgreSQL mode' });
-  const { wb, dossier } = await reportsExtrasPg.singleVehicleAnnualWorkbookPg(req, assetId, year);
+  const { wb, dossier } = await reportsExtrasPg.singleVehicleAnnualWorkbookPg(req, assetId, year, vehicleAnnualOpts(req.query));
   const slug = String(dossier.asset.vehicle || `Asset-${assetId}`).replace(/[^A-Za-z0-9_-]+/g, '_');
   res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
   res.setHeader('Content-Disposition', `attachment; filename="Vehicle-Annual-Report-${slug}-${year}.xlsx"`);
@@ -3017,7 +3025,7 @@ router.get('/vehicle-annual/asset/:assetId/print.html', requireAuth, requireModu
   const assetId = toInt(req.params.assetId);
   if (!assetId) return res.status(400).json({ error: 'Valid assetId is required' });
   if (!reportsRepo.isPg()) return res.status(501).json({ error: 'Vehicle Annual Report requires PostgreSQL mode' });
-  const { html } = await reportsExtrasPg.singleVehicleAnnualPrintHtmlPg(req, assetId, year);
+  const { html } = await reportsExtrasPg.singleVehicleAnnualPrintHtmlPg(req, assetId, year, vehicleAnnualOpts(req.query));
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
   res.send(html);
 }));
