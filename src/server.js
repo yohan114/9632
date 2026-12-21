@@ -80,6 +80,10 @@ const isUploadRoute = (req) => {
     p.includes('/fleet/documents') ||
     p.includes('/signature') ||
     p.includes('/inspections') ||
+    p === '/api/stores/grn' ||
+    p.startsWith('/api/stores/grn/') ||
+    p === '/api/stores/grn-vouchers' ||
+    p.startsWith('/api/stores/grn-vouchers/') ||
     p.startsWith('/api/hydraulic/inventory/import') ||
     p.startsWith('/api/hydraulic/pricing/import') ||
     p.includes('/running-charts')

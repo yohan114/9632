@@ -56,6 +56,17 @@ async function storeFor(repo, req, access, id, action) {
 function askedStore(req) {
   return idOf(req.headers['x-store-location-id'] || req.query.store_location_id || req.query.physical_store_id);
 }
+async function askedGrnStore(repo, req, access) {
+  const explicitQuery = idOf(req.query.store_location_id || req.query.physical_store_id);
+  if (explicitQuery) return explicitQuery;
+  const hdr = idOf(req.headers['x-store-location-id']);
+  if (!hdr) return null;
+  if (access.global) {
+    const loc = await location(repo, hdr);
+    if (loc && loc.store_type === 'MAIN_STORE') return null;
+  }
+  return hdr;
+}
 function storeFilter(access, requested, column) {
   if (requested) { access.assert(requested, 'view'); return { sql: `${column} = ?`, args: [requested] }; }
   if (access.global) return { sql: 'TRUE', args: [] };
@@ -621,67 +632,125 @@ router.get('/mrn/counts', read(async (repo) => {
   };
 }));
 
-router.get('/grn/counts', read(async (repo) => {
+router.get('/grn/counts', read(async (repo, req, access) => {
+  const filter = storeFilter(access, await askedGrnStore(repo, req, access), 'g.physical_store_id');
+  const where = filter.sql !== 'TRUE' ? `WHERE ${filter.sql}` : '';
+  const st = "COALESCE(g.status, gv.status, 'pending_approval')";
   const r = await repo.get(`
-    SELECT COUNT(*)::int AS all,
-           COALESCE(SUM(CASE WHEN status = 'pending_approval' THEN 1 ELSE 0 END), 0)::int AS to_approve,
-           COALESCE(SUM(CASE WHEN unit_price IS NULL THEN 1 ELSE 0 END), 0)::int AS to_price,
-           COALESCE(SUM(CASE WHEN status = 'approved' THEN 1 ELSE 0 END), 0)::int AS approved,
-           COALESCE(SUM(CASE WHEN status = 'rejected' THEN 1 ELSE 0 END), 0)::int AS rejected
-      FROM grn
-  `) || {};
-  const to_approve = Number(r.to_approve || 0);
-  const to_price = Number(r.to_price || 0);
+    SELECT COUNT(*)::int AS "all",
+           COALESCE(SUM(CASE WHEN (${st} = 'pending_approval' OR g.unit_price IS NULL) AND ${st} <> 'rejected' THEN 1 ELSE 0 END), 0)::int AS all_todo,
+           COALESCE(SUM(CASE WHEN g.unit_price IS NULL AND ${st} <> 'rejected' THEN 1 ELSE 0 END), 0)::int AS to_price,
+           COALESCE(SUM(CASE WHEN g.unit_price IS NOT NULL AND ${st} = 'pending_approval' THEN 1 ELSE 0 END), 0)::int AS to_approve,
+           COALESCE(SUM(CASE WHEN ${st} = 'approved' THEN 1 ELSE 0 END), 0)::int AS approved,
+           COALESCE(SUM(CASE WHEN ${st} = 'rejected' THEN 1 ELSE 0 END), 0)::int AS rejected
+      FROM grn g
+      LEFT JOIN grn_vouchers gv ON gv.id = g.voucher_id
+      ${where}
+  `, ...filter.args) || {};
   return {
     all: Number(r.all || 0),
-    all_todo: to_approve + to_price,
-    to_approve,
-    to_price,
+    all_todo: Number(r.all_todo || 0),
+    to_approve: Number(r.to_approve || 0),
+    to_price: Number(r.to_price || 0),
     approved: Number(r.approved || 0),
     rejected: Number(r.rejected || 0),
   };
 }));
 
 router.get('/grn/awaiting-count', read(async (repo) => {
-  const rows = await repo.all(`
-    SELECT COALESCE(ml.purchase_source, m.purchase_source, 'unspecified') AS source, COUNT(*)::int AS count
-      FROM mrn_lines ml JOIN mrn m ON m.id = ml.mrn_id
-     WHERE m.approval_status = 'approved' AND COALESCE(ml.is_cancelled, FALSE) IS NOT TRUE
-       AND COALESCE(ml.qty_received, 0) < COALESCE(ml.qty, 0) - 0.001
-     GROUP BY 1 ORDER BY count DESC
-  `);
-  const total = rows.reduce((s, r) => s + Number(r.count || 0), 0);
-  return { awaiting: total, awaiting_grn: total, total, by_source: rows.map((r) => ({ source: r.source, count: Number(r.count || 0) })) };
+  const [bySource, totalGrn, awaitingGrn] = await Promise.all([
+    repo.all(`
+      SELECT COALESCE(g.purchase_source_norm, g.purchase_source, '(unset)') AS source, COUNT(*)::int AS awaiting
+        FROM grn g
+       WHERE g.unit_price IS NULL AND COALESCE(g.status, 'received') <> 'rejected'
+       GROUP BY 1 ORDER BY awaiting DESC
+    `),
+    repo.get('SELECT COUNT(*)::int AS c FROM grn'),
+    repo.get(`
+      SELECT COUNT(*)::int AS c
+        FROM mrn_lines ml JOIN mrn m ON m.id = ml.mrn_id
+       WHERE COALESCE(m.approval_status, '') <> 'rejected' AND COALESCE(ml.is_cancelled, FALSE) IS NOT TRUE
+         AND COALESCE(ml.qty_received, 0) < COALESCE(ml.qty, 0) - 0.001
+    `),
+  ]);
+  const awaiting = bySource.reduce((s, r) => s + Number(r.awaiting || 0), 0);
+  return {
+    awaiting,
+    total: Number(totalGrn?.c || 0),
+    awaiting_grn: Number(awaitingGrn?.c || 0),
+    by_source: bySource.map((r) => ({ source: r.source, awaiting: Number(r.awaiting || 0), count: Number(r.awaiting || 0) })),
+  };
 }));
 
 router.get('/awaiting-grn', read(async (repo, req) => {
+  const clauses = [
+    "COALESCE(m.approval_status, '') <> 'rejected'",
+    'COALESCE(ml.is_cancelled, FALSE) IS NOT TRUE',
+    'COALESCE(ml.qty_received, 0) < COALESCE(ml.qty, 0) - 0.001',
+  ];
+  const params = [];
+  if (req.query.source && purchaseSources.includes(req.query.source)) {
+    clauses.push('COALESCE(ml.purchase_source, m.purchase_source) = ?');
+    params.push(String(req.query.source));
+  }
+  const q = clean(req.query.q);
+  if (q) {
+    const like = `%${q}%`;
+    clauses.push("(COALESCE(m.mrn_no,'') ILIKE ? OR COALESCE(ml.description,'') ILIKE ? OR COALESCE(a.code,'') ILIKE ? OR COALESCE(a.registration,'') ILIKE ? OR COALESCE(j.job_no,'') ILIKE ?)");
+    params.push(like, like, like, like, like);
+  }
   return repo.all(`
     SELECT ml.id, ml.mrn_id, m.mrn_no, m.req_date, m.requested_by, ml.description, ml.qty,
            COALESCE(ml.qty_received, 0) AS qty_received, ml.unit, ml.category,
            COALESCE(ml.purchase_source, m.purchase_source) AS purchase_source,
-           a.code AS asset_code, j.job_no
+           a.code AS asset_code, a.registration AS asset_reg, j.job_no
       FROM mrn_lines ml
       JOIN mrn m ON m.id = ml.mrn_id
       LEFT JOIN core.assets a ON a.id = m.asset_id
       LEFT JOIN job_cards j ON j.id = m.job_id
-     WHERE m.approval_status = 'approved' AND COALESCE(ml.is_cancelled, FALSE) IS NOT TRUE
-       AND COALESCE(ml.qty_received, 0) < COALESCE(ml.qty, 0) - 0.001
+     WHERE ${clauses.join(' AND ')}
      ORDER BY m.req_date DESC, ml.id DESC
      LIMIT ?
-  `, limitOf(req));
+  `, ...params, limitOf(req));
 }));
 
-router.get('/awaiting-price', read(async (repo, req) => {
+router.get('/awaiting-price', read(async (repo, req, access) => {
+  const filter = storeFilter(access, await askedGrnStore(repo, req, access), 'g.physical_store_id');
+  const clauses = ['(g.unit_price IS NULL OR g.unit_price <= 0)', "COALESCE(g.status, 'pending_approval') <> 'rejected'"];
+  const params = [];
+  if (filter.sql !== 'TRUE') { clauses.push(filter.sql); params.push(...filter.args); }
+  const src = req.query.source;
+  if (src === 'unsourced') {
+    clauses.push('COALESCE(g.purchase_source_norm, g.purchase_source, ml.purchase_source, m.purchase_source) IS NULL');
+  } else if (src && purchaseSources.includes(src)) {
+    clauses.push('COALESCE(g.purchase_source_norm, g.purchase_source, ml.purchase_source, m.purchase_source) = ?');
+    params.push(String(src));
+  }
+  const q = clean(req.query.q);
+  if (q) {
+    const like = `%${q}%`;
+    clauses.push(`(COALESCE(g.grn_no,'') ILIKE ? OR COALESCE(g.description,'') ILIKE ? OR COALESCE(g.supplier,'') ILIKE ?
+      OR COALESCE(g.invoice_no,'') ILIKE ? OR COALESCE(g.part_number,'') ILIKE ? OR COALESCE(g.received_part_no,'') ILIKE ?
+      OR COALESCE(m.mrn_no,'') ILIKE ? OR COALESCE(a.code,'') ILIKE ? OR COALESCE(a.registration,'') ILIKE ? OR COALESCE(j.job_no,'') ILIKE ?)`);
+    for (let i = 0; i < 10; i++) params.push(like);
+  }
   return repo.all(`
-    SELECT g.id, g.grn_no, g.mrn_id, g.mrn_line_id, g.description, g.qty, g.unit, g.supplier,
-           g.invoice_no, g.delivery_date, g.grn_date, g.purchase_source, m.mrn_no, a.code AS asset_code
+    SELECT g.id, g.grn_no, g.grn_date, g.mrn_id, g.mrn_line_id, g.store_item_id,
+           g.description, g.received_part_no, g.qty, g.unit, g.supplier,
+           g.invoice_no, g.invoice_date, g.delivery_date, g.purchase_source,
+           COALESCE(g.purchase_source_norm, g.purchase_source, ml.purchase_source, m.purchase_source) AS source,
+           ml.category, m.mrn_no, m.req_date, a.code AS asset_code, a.registration AS asset_reg, j.job_no,
+           ((SELECT COUNT(*)::int FROM line_evidence_photos p WHERE p.entity_type = 'grn' AND p.entity_id = g.id)
+            + CASE WHEN g.mrn_line_id IS NOT NULL THEN (SELECT COUNT(*)::int FROM mrn_line_invoices i WHERE i.mrn_line_id = g.mrn_line_id) ELSE 0 END) AS attachment_count
       FROM grn g
       LEFT JOIN mrn m ON m.id = g.mrn_id
+      LEFT JOIN mrn_lines ml ON ml.id = g.mrn_line_id
       LEFT JOIN core.assets a ON a.id = m.asset_id
-     WHERE g.unit_price IS NULL
+      LEFT JOIN job_cards j ON j.id = m.job_id
+     WHERE ${clauses.join(' AND ')}
      ORDER BY g.id DESC
      LIMIT ?
-  `, limitOf(req));
+  `, ...params, limitOf(req));
 }));
 
 router.get('/issues/counts', read(async (repo) => {
@@ -907,20 +976,45 @@ router.get('/general-job', read(async (repo) => {
 }));
 
 router.get('/pending', read(async (repo, req) => {
+  const outer = [];
+  const params = [];
+  const src = req.query.source;
+  if (src === 'unsourced') outer.push('source IS NULL');
+  else if (src && purchaseSources.includes(src)) { outer.push('source = ?'); params.push(String(src)); }
+  if (req.query.status === 'partial') outer.push("status = 'partial'");
+  else if (req.query.status === 'not_received') outer.push("status = 'not_received'");
+  const q = clean(req.query.q);
+  if (q) {
+    const like = `%${q}%`;
+    outer.push("(COALESCE(mrn_no,'') ILIKE ? OR COALESCE(description,'') ILIKE ? OR COALESCE(asset_code,'') ILIKE ? OR COALESCE(asset_reg,'') ILIKE ? OR COALESCE(job_no,'') ILIKE ? OR COALESCE(supplier,'') ILIKE ?)");
+    params.push(like, like, like, like, like, like);
+  }
+  const where = outer.length ? `WHERE ${outer.join(' AND ')}` : '';
   return repo.all(`
-    SELECT ml.id, ml.mrn_id, m.mrn_no, m.req_date, m.requested_by, m.approval_status, m.status AS mrn_status,
-           ml.description, ml.qty, COALESCE(ml.qty_received, 0) AS qty_received, ml.unit, ml.category,
-           a.code AS asset_code, j.job_no
-      FROM mrn_lines ml
-      JOIN mrn m ON m.id = ml.mrn_id
-      LEFT JOIN core.assets a ON a.id = m.asset_id
-      LEFT JOIN job_cards j ON j.id = m.job_id
-     WHERE COALESCE(ml.is_cancelled, FALSE) IS NOT TRUE
-       AND m.approval_status <> 'rejected' AND m.status NOT IN ('closed','cancelled')
-       AND COALESCE(ml.qty_received, 0) < COALESCE(ml.qty, 0) - 0.001
-     ORDER BY m.req_date DESC, ml.id DESC
-     LIMIT ?
-  `, limitOf(req));
+    SELECT * FROM (
+      SELECT ml.id, ml.mrn_id, m.mrn_no, m.req_date, m.requested_by, m.approval_status, m.status AS mrn_status,
+             ml.description, ml.qty, ml.qty AS ordered,
+             COALESCE(ml.qty_received, 0) AS qty_received, COALESCE(ml.qty_received, 0) AS received,
+             GREATEST(0, COALESCE(ml.qty, 0) - COALESCE(ml.qty_received, 0)) AS pending,
+             ml.unit, ml.category, ml.supply_route,
+             CASE WHEN COALESCE(ml.qty_received, 0) > 0 THEN 'partial' ELSE 'not_received' END AS status,
+             COALESCE((SELECT COALESCE(g.purchase_source_norm, g.purchase_source) FROM grn g WHERE g.mrn_line_id = ml.id AND COALESCE(g.purchase_source_norm, g.purchase_source) IS NOT NULL LIMIT 1), ml.purchase_source, m.purchase_source) AS source,
+             (SELECT g.supplier FROM grn g WHERE g.mrn_line_id = ml.id AND g.supplier IS NOT NULL LIMIT 1) AS supplier,
+             (SELECT MIN(COALESCE(g.delivery_date, g.grn_date)) FROM grn g WHERE g.mrn_line_id = ml.id AND COALESCE(g.qty, 0) > 0) AS first_received,
+             (SELECT MAX(COALESCE(g.delivery_date, g.grn_date)) FROM grn g WHERE g.mrn_line_id = ml.id AND COALESCE(g.qty, 0) > 0) AS last_received,
+             a.code AS asset_code, a.registration AS asset_reg, j.job_no
+        FROM mrn_lines ml
+        JOIN mrn m ON m.id = ml.mrn_id
+        LEFT JOIN core.assets a ON a.id = m.asset_id
+        LEFT JOIN job_cards j ON j.id = m.job_id
+       WHERE COALESCE(ml.is_cancelled, FALSE) IS NOT TRUE
+         AND COALESCE(m.approval_status, '') <> 'rejected' AND COALESCE(m.status, '') NOT IN ('closed','cancelled')
+         AND COALESCE(ml.qty_received, 0) < COALESCE(ml.qty, 0) - 0.001
+    ) sub
+    ${where}
+    ORDER BY req_date DESC, id DESC
+    LIMIT ?
+  `, ...params, limitOf(req));
 }));
 
 router.get('/pending/summary', read(async (repo) => {
@@ -1224,15 +1318,24 @@ router.get('/stock-master', read(async (repo, req) => {
 }));
 
 router.get('/unpriced-job-parts', read(async (repo, req) => {
+  const clauses = ['(jp.unit_price IS NULL OR jp.unit_price <= 0)'];
+  const params = [];
+  const q = clean(req.query.q);
+  if (q) {
+    const like = `%${q}%`;
+    clauses.push("(COALESCE(j.job_no,'') ILIKE ? OR COALESCE(jp.description,'') ILIKE ? OR COALESCE(a.code,'') ILIKE ? OR COALESCE(a.registration,'') ILIKE ?)");
+    params.push(like, like, like, like);
+  }
   return repo.all(`
-    SELECT jp.*, j.job_no, a.code AS asset_code
+    SELECT jp.*, j.job_no, j.status AS job_status, j.requested_at AS job_date,
+           a.code AS asset_code, a.registration AS asset_reg
       FROM job_parts jp
       JOIN job_cards j ON j.id = jp.job_id
       LEFT JOIN core.assets a ON a.id = j.asset_id
-     WHERE jp.unit_price IS NULL OR jp.unit_price <= 0
+     WHERE ${clauses.join(' AND ')}
      ORDER BY jp.id DESC
      LIMIT ?
-  `, limitOf(req));
+  `, ...params, limitOf(req));
 }));
 
 const MRN_SORTS = {
@@ -1527,20 +1630,57 @@ router.get('/mrn/:id', read(async (repo, req, access) => {
 
   const lineIds = lines.map((l) => Number(l.id)).filter(Boolean);
   const grnIds = grns.map((g) => Number(g.id)).filter(Boolean);
-  const [linePhotos, grnPhotos] = await Promise.all([
+  const [linePhotos, grnPhotos, lineInvoices] = await Promise.all([
     lineIds.length
-      ? repo.all(`SELECT * FROM line_evidence_photos WHERE entity_type = 'mrn_line' AND entity_id IN (${marks(lineIds)}) ORDER BY id`, ...lineIds)
+      ? repo.all(
+          `SELECT p.*, COALESCE(u.full_name, u.username) AS uploaded_by_name
+             FROM line_evidence_photos p LEFT JOIN core.users u ON u.id = p.uploaded_by
+            WHERE p.entity_type = 'mrn_line' AND p.entity_id IN (${marks(lineIds)}) ORDER BY p.id`,
+          ...lineIds
+        )
       : Promise.resolve([]),
     grnIds.length
-      ? repo.all(`SELECT * FROM line_evidence_photos WHERE entity_type = 'grn' AND entity_id IN (${marks(grnIds)}) ORDER BY id`, ...grnIds)
+      ? repo.all(
+          `SELECT p.*, COALESCE(u.full_name, u.username) AS uploaded_by_name
+             FROM line_evidence_photos p LEFT JOIN core.users u ON u.id = p.uploaded_by
+            WHERE p.entity_type = 'grn' AND p.entity_id IN (${marks(grnIds)}) ORDER BY p.id`,
+          ...grnIds
+        )
+      : Promise.resolve([]),
+    lineIds.length
+      ? repo.all(
+          `SELECT i.id, i.mrn_line_id, i.seq, i.image, i.note, i.uploaded_by, i.uploaded_at,
+                  COALESCE(u.full_name, u.username) AS uploaded_by_name
+             FROM mrn_line_invoices i LEFT JOIN core.users u ON u.id = i.uploaded_by
+            WHERE i.mrn_line_id IN (${marks(lineIds)}) ORDER BY i.seq, i.id`,
+          ...lineIds
+        ).catch(() => [])
       : Promise.resolve([]),
   ]);
   const lpMap = new Map();
-  for (const p of linePhotos) { const k = Number(p.entity_id); if (!lpMap.has(k)) lpMap.set(k, []); lpMap.get(k).push(p); }
+  for (const p of linePhotos) {
+    const k = Number(p.entity_id);
+    if (!lpMap.has(k)) lpMap.set(k, []);
+    lpMap.get(k).push(enrichEvidenceRow(p, repo.schema));
+  }
   const gpMap = new Map();
-  for (const p of grnPhotos) { const k = Number(p.entity_id); if (!gpMap.has(k)) gpMap.set(k, []); gpMap.get(k).push(p); }
+  for (const p of grnPhotos) {
+    const k = Number(p.entity_id);
+    if (!gpMap.has(k)) gpMap.set(k, []);
+    gpMap.get(k).push(enrichEvidenceRow(p, repo.schema));
+  }
+  const invMap = new Map();
+  for (const inv of lineInvoices) {
+    const k = Number(inv.mrn_line_id);
+    if (!invMap.has(k)) invMap.set(k, []);
+    invMap.get(k).push(formatPurchasingInvoiceRow(inv));
+  }
   for (const l of lines) l.photos = lpMap.get(Number(l.id)) || [];
-  for (const g of grns) g.photos = gpMap.get(Number(g.id)) || [];
+  for (const g of grns) {
+    const ownPhotos = gpMap.get(Number(g.id)) || [];
+    const invPhotos = g.mrn_line_id ? (invMap.get(Number(g.mrn_line_id)) || []) : [];
+    g.photos = ownPhotos.concat(invPhotos);
+  }
 
   return {
     mrn: mrn || base,
@@ -1774,14 +1914,14 @@ async function requestLink(repo, access, mrnValue, lineValue) {
 }
 
 router.get('/grn', read(async (repo, req, access) => {
-  const filter = storeFilter(access, askedStore(req), 'g.physical_store_id');
+  const filter = storeFilter(access, await askedGrnStore(repo, req, access), 'g.physical_store_id');
   const clauses = [];
   const params = [];
   if (filter.sql !== 'TRUE') { clauses.push(filter.sql); params.push(...filter.args); }
   if (req.query.mrn_id) { clauses.push('g.mrn_id = ?'); params.push(toInt(req.query.mrn_id)); }
   if (req.query.awaiting === '1') clauses.push('g.unit_price IS NULL');
   if (req.query.source && purchaseSources.includes(req.query.source)) {
-    clauses.push('g.purchase_source_norm = ?');
+    clauses.push('COALESCE(g.purchase_source_norm, g.purchase_source) = ?');
     params.push(String(req.query.source));
   }
   if (req.query.status) {
@@ -1803,28 +1943,104 @@ router.get('/grn', read(async (repo, req, access) => {
   const q = String(req.query.q || '').trim();
   if (q) {
     const like = `%${q}%`;
-    clauses.push("(COALESCE(g.grn_no,'') ILIKE ? OR COALESCE(g.description,'') ILIKE ? OR COALESCE(g.supplier,'') ILIKE ? OR COALESCE(m.mrn_no,'') ILIKE ? OR COALESCE(a.code,'') ILIKE ?)");
-    params.push(like, like, like, like, like);
+    clauses.push(`(COALESCE(g.grn_no,'') ILIKE ? OR COALESCE(g.description,'') ILIKE ? OR COALESCE(g.supplier,'') ILIKE ?
+      OR COALESCE(g.invoice_no,'') ILIKE ? OR COALESCE(g.po_no,'') ILIKE ? OR COALESCE(g.delivery_note_no,'') ILIKE ?
+      OR COALESCE(g.part_number,'') ILIKE ? OR COALESCE(g.received_part_no,'') ILIKE ? OR COALESCE(g.chain_no,'') ILIKE ?
+      OR COALESCE(m.mrn_no,'') ILIKE ? OR COALESCE(a.code,'') ILIKE ? OR COALESCE(a.registration,'') ILIKE ?
+      OR COALESCE(a.ec_code,'') ILIKE ? OR COALESCE(j.job_no,'') ILIKE ?)`);
+    for (let i = 0; i < 14; i++) params.push(like);
   }
   const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
   return repo.all(`
     SELECT g.*,
            m.mrn_no, m.req_date AS mrn_req_date,
-           a.code AS asset_code,
+           a.code AS asset_code, a.registration AS asset_reg,
+           j.job_no,
            COALESCE(g.status, gv.status, 'pending_approval') AS grn_status,
            sl.name AS physical_store_name, sl.code AS physical_store_code, sl.store_type AS physical_store_type,
-           0::int AS attachment_count
+           ((SELECT COUNT(*)::int FROM line_evidence_photos p WHERE p.entity_type = 'grn' AND p.entity_id = g.id)
+            + CASE WHEN g.mrn_line_id IS NOT NULL THEN (SELECT COUNT(*)::int FROM mrn_line_invoices i WHERE i.mrn_line_id = g.mrn_line_id) ELSE 0 END) AS attachment_count
       FROM grn g
       LEFT JOIN grn_vouchers gv ON gv.id = g.voucher_id
       LEFT JOIN mrn m ON m.id = g.mrn_id
       LEFT JOIN core.assets a ON a.id = m.asset_id
+      LEFT JOIN job_cards j ON j.id = m.job_id
       LEFT JOIN core.store_locations sl ON sl.id = g.physical_store_id
       ${where}
      ORDER BY g.id DESC
      LIMIT ?
   `, ...params, limitOf(req));
 }));
-router.get('/grn/:id', read((repo, req, access) => document(repo, 'grn', req.params.id, access)));
+
+router.get('/grn/:id', read(async (repo, req, access) => {
+  const base = await document(repo, 'grn', req.params.id, access);
+  const g = await repo.get(`
+    SELECT g.*, m.mrn_no, m.req_date AS mrn_req_date,
+           a.code AS asset_code, a.registration AS asset_reg, j.job_no,
+           COALESCE(g.status, gv.status, 'pending_approval') AS grn_status
+      FROM grn g
+      LEFT JOIN grn_vouchers gv ON gv.id = g.voucher_id
+      LEFT JOIN mrn m ON m.id = g.mrn_id
+      LEFT JOIN core.assets a ON a.id = m.asset_id
+      LEFT JOIN job_cards j ON j.id = m.job_id
+     WHERE g.id = ?
+  `, base.id) || base;
+
+  let voucher = null;
+  let lines = [g];
+  let approvals = [];
+  if (g.voucher_id) {
+    voucher = await repo.get('SELECT * FROM grn_vouchers WHERE id = ?', g.voucher_id);
+    if (voucher) {
+      lines = await repo.all(`
+        SELECT g.*, m.mrn_no, a.code AS asset_code, a.registration AS asset_reg
+          FROM grn g
+          LEFT JOIN mrn m ON m.id = g.mrn_id
+          LEFT JOIN core.assets a ON a.id = m.asset_id
+         WHERE g.voucher_id = ? OR (g.grn_no IS NOT NULL AND g.grn_no <> '' AND g.grn_no = ?)
+         ORDER BY g.id
+      `, voucher.id, voucher.grn_no || '');
+      approvals = await repo.all(
+        `SELECT a.*, u.username FROM grn_approvals a LEFT JOIN core.users u ON u.id = a.approver_id WHERE a.voucher_id = ? ORDER BY a.id`,
+        voucher.id
+      );
+    }
+  }
+  if (!voucher) {
+    voucher = {
+      id: g.voucher_id || g.id,
+      grn_no: g.grn_no,
+      received_date: g.delivery_date || g.grn_date,
+      supplier: g.supplier,
+      invoice_no: g.invoice_no,
+      po_no: g.po_no || null,
+      status: g.grn_status || g.status || 'pending_approval',
+      prepared_by: g.prepared_by || 'Storekeeper',
+      prepared_sig: g.prepared_sig || null,
+      approved_by: g.approved_by || null,
+      approved_sig: g.approved_sig || null,
+      approved_at: g.approved_at || null,
+      rejection_reason: g.rejection_reason || null,
+    };
+  }
+  const seenPaths = new Set();
+  const allAttachments = [];
+  for (const l of lines) {
+    const lPhotos = await listEvidencePhotos(repo, 'grn', l.id);
+    l.photos = lPhotos;
+    l.attachments = lPhotos;
+    for (const p of lPhotos) {
+      const key = p.file_path || p.url || String(p.id);
+      if (!seenPaths.has(key)) {
+        seenPaths.add(key);
+        allAttachments.push(p);
+      }
+    }
+  }
+  g.photos = allAttachments;
+  g.attachments = allAttachments;
+  return { ...g, grn: g, voucher, lines, approvals, photos: allAttachments, attachments: allAttachments };
+}));
 
 router.post('/grn', requireCap('stores.grn.receive'), write('grn_receive', async (repo, req, access) => {
   const b = req.body;
@@ -1857,23 +2073,106 @@ router.post('/grn', requireCap('stores.grn.receive'), write('grn_receive', async
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, mrn.chain_no, mrn.id, line.id, id, description,
     expected || qty + short, qty, short, clean(b.discrepancy_reason || b.reason) || 'Short delivery on receipt', req.user.id);
   }
+  if (Array.isArray(b.attachments) && b.attachments.length) {
+    await saveBatchGrnAttachmentsPg(repo, req, [id], b.attachments, 'invoice');
+  }
   await move(repo, identity(item, description, line?.category), loc, { kind: 'in', qty, price: amount, date, source: 'grn', id,
     ref: clean(b.grn_no) || mrn?.mrn_no, asset: mrn?.asset_id, job: mrn?.job_id, line: line?.id });
   const receipt = await document(repo, 'grn', id, access);
   if (amount != null) await cascadePrice(repo, receipt, amount);
-  await repo.audit(req.user, 'grn', id, 'create', { physical_store_id: loc.id });
-  return created(receipt);
+  await repo.audit(req.user, 'grn', id, 'create', { physical_store_id: loc.id, attachments_count: Array.isArray(b.attachments) ? b.attachments.length : 0 });
+  return { ...created(receipt), event: 'stock_updated', eventData: { grn_id: id, action: 'create' } };
 }));
 
 router.patch('/grn/:id', requireCap('stores.grn.edit'), write('grn_edit', async (repo, req, access) => {
+  const b = req.body || {};
   const receipt = await document(repo, 'grn', req.params.id, access);
-  access.assert(receipt.physical_store_id, 'receive');
-  require_(req.body, 'unit_price');
-  const amount = price(req.body.unit_price);
-  await repo.run('UPDATE grn SET unit_price = ?, priced_at = ? WHERE id = ?', amount, new Date().toISOString(), receipt.id);
-  await cascadePrice(repo, receipt, amount);
-  await repo.audit(req.user, 'grn', receipt.id, 'update', { unit_price: amount });
-  return ok(await document(repo, 'grn', receipt.id, access));
+  if (receipt.physical_store_id && !access.global && !access.can(receipt.physical_store_id, 'receive') && !access.can(receipt.physical_store_id, 'view')) {
+    access.assert(receipt.physical_store_id, 'receive');
+  }
+  if (b.purchase_source !== undefined && b.purchase_source && !purchaseSources.includes(String(b.purchase_source))) {
+    fail(400, 'Invalid purchase_source');
+  }
+
+  const sets = [];
+  const params = [];
+  let newAmount;
+  const hasPriceNow = b.unit_price !== undefined && b.unit_price !== '' && b.unit_price !== null;
+  if (b.unit_price !== undefined) {
+    newAmount = price(b.unit_price);
+    sets.push('unit_price = ?');
+    params.push(newAmount);
+    if (newAmount != null && receipt.unit_price == null && !receipt.priced_at) {
+      sets.push('priced_at = ?');
+      params.push(new Date().toISOString());
+    }
+  }
+  for (const col of ['supplier', 'invoice_no', 'grn_no', 'received_part_no', 'po_no', 'delivery_note_no']) {
+    if (b[col] !== undefined) {
+      sets.push(`${col} = ?`);
+      params.push(clean(b[col]));
+    }
+  }
+  for (const col of ['invoice_date', 'delivery_date', 'grn_date']) {
+    if (b[col] !== undefined) {
+      const val = clean(b[col]);
+      if (val && !/^\d{4}-\d{2}-\d{2}$/.test(val)) fail(400, `${col} must be YYYY-MM-DD`);
+      sets.push(`${col} = ?`);
+      params.push(val);
+    }
+  }
+  if (b.purchase_source !== undefined) {
+    const src = clean(b.purchase_source);
+    sets.push('purchase_source = ?', 'purchase_source_norm = ?');
+    params.push(src, src);
+  }
+  if (b.physical_store_id !== undefined) {
+    const pId = idOf(b.physical_store_id);
+    if (pId) {
+      const loc = await storeFor(repo, req, access, pId, 'receive');
+      sets.push('physical_store_id = ?', 'store_id = ?');
+      params.push(loc.id, await legacyStore(repo, loc));
+    } else if (access.global) {
+      sets.push('physical_store_id = NULL');
+    }
+  }
+
+  if (Array.isArray(b.attachments) && b.attachments.length) {
+    await saveBatchGrnAttachmentsPg(repo, req, [receipt.id], b.attachments, 'invoice');
+  }
+  if (hasPriceNow) {
+    await enforceGrnDocOrOverride(repo, req, [receipt.id], {
+      entity: 'grn',
+      entityId: receipt.id,
+      action: 'override_missing_doc_pricing',
+      verb: 'pricing',
+      after: { grn_no: receipt.grn_no, unit_price: newAmount },
+    });
+  }
+
+  if (sets.length) {
+    await repo.run(`UPDATE grn SET ${sets.join(', ')} WHERE id = ?`, ...params, receipt.id);
+  }
+  if (b.delivery_date !== undefined && clean(b.delivery_date)) {
+    await repo.run("UPDATE stock_moves SET txn_date = ? WHERE source_table = 'grn' AND source_id = ?", clean(b.delivery_date), receipt.id);
+  }
+  if (b.grn_no !== undefined) {
+    await repo.run("UPDATE stock_moves SET ref = ? WHERE source_table = 'grn' AND source_id = ?", clean(b.grn_no), receipt.id);
+  }
+  if (hasPriceNow && newAmount != null) {
+    await cascadePrice(repo, receipt, newAmount);
+  }
+
+  const after = await document(repo, 'grn', receipt.id, access);
+  after.attachments = await listEvidencePhotos(repo, 'grn', receipt.id);
+  await repo.audit(req.user, 'grn', receipt.id, 'update', {
+    unit_price: after.unit_price,
+    supplier: after.supplier,
+    invoice_no: after.invoice_no,
+    invoice_date: after.invoice_date,
+    purchase_source: after.purchase_source,
+  });
+  return { ...ok(after), event: 'stock_updated', eventData: { grn_id: receipt.id, action: 'update' } };
 }));
 
 router.get('/issues', read(async (repo, req, access) => {
@@ -2485,20 +2784,77 @@ const path = require('path');
 const crypto = require('crypto');
 const appConfig = require('../config');
 
+const EVIDENCE_MIME_TO_EXT = new Map([
+  ['application/pdf', 'pdf'],
+  ['image/jpeg', 'jpg'],
+  ['image/jpg', 'jpg'],
+  ['image/png', 'png'],
+  ['image/webp', 'webp'],
+  ['image/gif', 'gif'],
+  ['application/msword', 'doc'],
+  ['application/vnd.openxmlformats-officedocument.wordprocessingml.document', 'docx'],
+  ['application/vnd.ms-excel', 'xls'],
+  ['application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', 'xlsx'],
+  ['text/plain', 'txt'],
+  ['text/csv', 'csv'],
+]);
+const EVIDENCE_EXT_TO_MIME = new Map([
+  ['.pdf', 'application/pdf'],
+  ['.jpg', 'image/jpeg'],
+  ['.jpeg', 'image/jpeg'],
+  ['.png', 'image/png'],
+  ['.webp', 'image/webp'],
+  ['.gif', 'image/gif'],
+  ['.doc', 'application/msword'],
+  ['.docx', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'],
+  ['.xls', 'application/vnd.ms-excel'],
+  ['.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'],
+  ['.txt', 'text/plain'],
+  ['.csv', 'text/csv'],
+]);
+
 function decodeEvidenceData(body = {}) {
-  const raw = body.data_url || body.dataUrl || body.photo || body.file || body.base64 || '';
+  const raw = body.data_url || body.dataUrl || body.photo || body.image || body.file || body.base64 || '';
   if (!raw || typeof raw !== 'string') return null;
-  const m = /^data:([a-zA-Z0-9.+/-]*);base64,(.+)$/i.exec(raw.trim());
-  const mime = (m && m[1]) || body.mime_type || body.mimeType || 'image/jpeg';
-  const b64 = m ? m[2] : raw.trim();
+  const m = /^data:([a-zA-Z0-9.+/-]*)(?:;[^,]*)?;base64,([\s\S]+)$/i.exec(raw.trim());
+  const rawName = clean(body.filename || body.file_name) || '';
+  const rawMime = String((m && m[1]) || body.mime_type || body.mimeType || '').trim().toLowerCase();
+  const extFromName = path.extname(rawName).toLowerCase();
+  const mime = EVIDENCE_MIME_TO_EXT.has(rawMime)
+    ? rawMime
+    : (EVIDENCE_EXT_TO_MIME.get(extFromName) || rawMime || 'image/jpeg');
+  const b64 = (m ? m[2] : raw).replace(/\s+/g, '');
   const buf = Buffer.from(b64, 'base64');
   if (!buf.length || buf.length > 15 * 1024 * 1024) return null;
-  const extMap = { 'image/jpeg': 'jpg', 'image/jpg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/gif': 'gif', 'application/pdf': 'pdf' };
-  const ext = extMap[mime.toLowerCase()] || path.extname(body.filename || body.file_name || '').replace(/^\./, '') || 'jpg';
-  return { buffer: buf, mime, ext, fileName: clean(body.filename || body.file_name) || `evidence.${ext}` };
+  const ext = EVIDENCE_MIME_TO_EXT.get(mime);
+  if (!ext) return null;
+  return { buffer: buf, mime, ext, fileName: rawName || `evidence.${ext}` };
 }
 
-function enrichEvidenceRow(r) {
+function formatPurchasingInvoiceRow(inv) {
+  return {
+    id: `mrn_inv_${inv.id}`,
+    entity_type: 'mrn_line_invoice',
+    entity_id: Number(inv.mrn_line_id),
+    source: 'mrn_line_invoice',
+    kind: 'invoice',
+    file_path: null,
+    file_name: `Purchasing Invoice #${(Number(inv.seq) || 0) + 1}.jpg`,
+    mime_type: 'image/jpeg',
+    file_size: inv.image ? Math.round((String(inv.image).length * 3) / 4) : 0,
+    caption: inv.note || 'Uploaded by Purchasing Officer',
+    uploaded_by: inv.uploaded_by,
+    uploaded_at: inv.uploaded_at,
+    uploaded_by_name: inv.uploaded_by_name || 'Purchasing',
+    is_pdf: false,
+    is_image: true,
+    is_purchasing_invoice: true,
+    exists_on_disk: true,
+    url: inv.image,
+  };
+}
+
+function enrichEvidenceRow(r, schema = null) {
   if (!r) return null;
   const mime = String(r.mime_type || '').toLowerCase();
   const fname = String(r.file_name || '');
@@ -2508,6 +2864,7 @@ function enrichEvidenceRow(r) {
   const uploadBase = path.resolve(appConfig.uploadDir);
   const abs = rel ? path.resolve(uploadBase, rel) : '';
   const existsOnDisk = Boolean(abs && (abs === uploadBase || abs.startsWith(uploadBase + path.sep)) && fs.existsSync(abs));
+  const wsSuffix = schema ? `?ws=${encodeURIComponent(schema)}` : '';
   return {
     ...r,
     id: r.id != null ? Number(r.id) : r.id,
@@ -2516,7 +2873,7 @@ function enrichEvidenceRow(r) {
     is_pdf: isPdf,
     is_image: isImage,
     exists_on_disk: existsOnDisk,
-    url: r.url || `/api/stores/evidence-photos/${r.id}/raw`,
+    url: r.url || `/api/stores/evidence-photos/${r.id}/raw${wsSuffix}`,
   };
 }
 
@@ -2531,7 +2888,7 @@ async function listEvidencePhotos(repo, entityType, entityId) {
       WHERE p.entity_type = ? AND p.entity_id = ?
       ORDER BY p.id ASC`,
     eType, eId
-  )).map(enrichEvidenceRow);
+  )).map((row) => enrichEvidenceRow(row, repo.schema));
 
   if (eType === 'grn') {
     const grn = await repo.get('SELECT id, mrn_line_id FROM grn WHERE id = ?', eId);
@@ -2546,47 +2903,69 @@ async function listEvidencePhotos(repo, entityType, entityId) {
         Number(grn.mrn_line_id)
       ).catch(() => []);
       for (const inv of mInvoices) {
-        rows.push({
-          id: `mrn_inv_${inv.id}`,
-          entity_type: 'mrn_line_invoice',
-          entity_id: Number(inv.mrn_line_id),
-          source: 'mrn_line_invoice',
-          kind: 'invoice',
-          file_path: null,
-          file_name: `Purchasing Invoice #${(Number(inv.seq) || 0) + 1}.jpg`,
-          mime_type: 'image/jpeg',
-          file_size: inv.image ? Math.round((String(inv.image).length * 3) / 4) : 0,
-          caption: inv.note || 'Uploaded by Purchasing Officer',
-          uploaded_by: inv.uploaded_by,
-          uploaded_at: inv.uploaded_at,
-          uploaded_by_name: inv.uploaded_by_name || 'Purchasing',
-          is_pdf: false,
-          is_image: true,
-          is_purchasing_invoice: true,
-          exists_on_disk: true,
-          url: inv.image,
-        });
+        rows.push(formatPurchasingInvoiceRow(inv));
       }
     }
   }
   return rows;
 }
 
-async function addEvidencePhoto(repo, req, entityType, entityId) {
-  const decoded = decodeEvidenceData(req.body || {});
+async function addEvidencePhoto(repo, req, entityType, entityId, payloadOverride = null) {
+  const eId = idOf(entityId);
+  if (!eId) fail(400, 'Invalid entity ID');
+  if (entityType === 'grn') {
+    const exists = await repo.get('SELECT id, voucher_id, grn_no FROM grn WHERE id = ?', eId);
+    if (!exists) fail(404, 'GRN record not found');
+  } else if (entityType === 'mrn_line') {
+    const exists = await repo.get('SELECT id FROM mrn_lines WHERE id = ?', eId);
+    if (!exists) fail(404, 'MRN line not found');
+  }
+  const srcBody = payloadOverride || req.body || {};
+  const decoded = decodeEvidenceData(srcBody);
   if (!decoded) fail(400, 'Valid photo/document base64 payload required');
   const safeName = decoded.fileName.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 120);
-  const stored = `${Date.now()}_${crypto.randomBytes(4).toString('hex')}_${safeName}`;
-  const relPath = `evidence/${entityType}/${entityId}/${stored}`;
+  const stored = `${Date.now()}_${crypto.randomBytes(6).toString('hex')}.${decoded.ext}`;
+  const relPath = `evidence/${entityType}/${eId}/${stored}`;
   const absPath = path.resolve(appConfig.uploadDir, relPath);
   fs.mkdirSync(path.dirname(absPath), { recursive: true });
   fs.writeFileSync(absPath, decoded.buffer);
+  const kind = clean(srcBody.kind) || (entityType === 'grn' ? 'invoice' : 'general');
+  const caption = clean(srcBody.caption || srcBody.note);
+  const userId = req.user ? req.user.id : null;
   const id = await repo.insert(
     `INSERT INTO line_evidence_photos (entity_type, entity_id, kind, file_path, file_name, mime_type, file_size, caption, uploaded_by)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    entityType, Number(entityId), clean(req.body?.kind) || 'general', relPath, safeName,
-    decoded.mime, decoded.buffer.length, clean(req.body?.caption), req.user ? req.user.id : null
+    entityType, eId, kind, relPath, safeName,
+    decoded.mime, decoded.buffer.length, caption, userId
   );
+
+  // Propagate to sibling GRN lines sharing the same voucher or GRN number
+  if (entityType === 'grn') {
+    const grnRow = await repo.get('SELECT id, voucher_id, grn_no FROM grn WHERE id = ?', eId);
+    if (grnRow && (grnRow.voucher_id || grnRow.grn_no)) {
+      const siblings = await repo.all(
+        `SELECT id FROM grn
+          WHERE id <> ?
+            AND ((voucher_id IS NOT NULL AND voucher_id = ?)
+              OR (grn_no IS NOT NULL AND grn_no <> '' AND grn_no = ?))`,
+        eId, grnRow.voucher_id || -1, grnRow.grn_no || ''
+      );
+      for (const sib of siblings) {
+        const already = await repo.get(
+          "SELECT id FROM line_evidence_photos WHERE entity_type = 'grn' AND entity_id = ? AND file_path = ?",
+          sib.id, relPath
+        );
+        if (!already) {
+          await repo.run(
+            `INSERT INTO line_evidence_photos (entity_type, entity_id, kind, file_path, file_name, mime_type, file_size, caption, uploaded_by)
+             VALUES ('grn', ?, ?, ?, ?, ?, ?, ?, ?)`,
+            sib.id, kind, relPath, safeName, decoded.mime, decoded.buffer.length, caption, userId
+          );
+        }
+      }
+    }
+  }
+
   const row = await repo.get(
     `SELECT p.*, COALESCE(u.full_name, u.username) AS uploaded_by_name
        FROM line_evidence_photos p
@@ -2594,7 +2973,77 @@ async function addEvidencePhoto(repo, req, entityType, entityId) {
       WHERE p.id = ?`,
     id
   );
-  return enrichEvidenceRow(row);
+  return enrichEvidenceRow(row, repo.schema);
+}
+
+async function saveBatchGrnAttachmentsPg(repo, req, grnIds = [], attachments = [], defaultKind = 'invoice') {
+  const cleanIds = Array.from(new Set((grnIds || []).map(idOf).filter(Boolean)));
+  if (!cleanIds.length || !Array.isArray(attachments) || !attachments.length) return [];
+  const saved = [];
+  const primaryId = cleanIds[0];
+  const userId = req.user ? req.user.id : null;
+  for (const att of attachments) {
+    if (!att) continue;
+    const hasRaw = att.data_url || att.dataUrl || att.photo || att.image || att.file || att.base64;
+    if (!hasRaw) continue;
+    const first = await addEvidencePhoto(repo, req, 'grn', primaryId, {
+      ...att,
+      kind: att.kind || defaultKind,
+    });
+    saved.push(first);
+    for (let i = 1; i < cleanIds.length; i++) {
+      const targetId = cleanIds[i];
+      const already = await repo.get(
+        "SELECT id FROM line_evidence_photos WHERE entity_type = 'grn' AND entity_id = ? AND file_path = ?",
+        targetId, first.file_path
+      );
+      if (!already) {
+        await repo.run(
+          `INSERT INTO line_evidence_photos (entity_type, entity_id, kind, file_path, file_name, mime_type, file_size, caption, uploaded_by)
+           VALUES ('grn', ?, ?, ?, ?, ?, ?, ?, ?)`,
+          targetId, first.kind, first.file_path, first.file_name, first.mime_type, first.file_size, first.caption, userId
+        );
+      }
+    }
+  }
+  return saved;
+}
+
+async function enforceGrnDocOrOverride(repo, req, grnIds, { entity, entityId, action, verb, after }) {
+  let hasDoc = false;
+  for (const gid of grnIds) {
+    const docs = await listEvidencePhotos(repo, 'grn', gid);
+    if (docs.length > 0) { hasDoc = true; break; }
+  }
+  if (hasDoc) return;
+  const b = req.body || {};
+  if (!b.allow_without_doc) {
+    fail(400, `Please attach the Supplier Invoice, Delivery Note, or supporting document (Image/PDF) when ${verb} this GRN, or tick the provisional override checkbox.`, {
+      code: 'MISSING_GRN_DOCUMENT',
+    });
+  }
+  if (!hasCap(req.user, 'stores.grn.override_doc') && !isAdmin(req.user)) {
+    fail(403, `Your role does not allow ${verb} GRN without invoice or delivery document.`, {
+      code: 'FORBIDDEN_DOC_OVERRIDE',
+    });
+  }
+  const reason = clean(b.override_reason || b.reason);
+  if (!reason) {
+    fail(400, `A reason is required when ${verb} a GRN without supporting invoice/delivery documents.`, {
+      code: 'DOC_OVERRIDE_REASON_REQUIRED',
+    });
+  }
+  await repo.audit(req.user, entity, entityId, action, after, reason);
+}
+
+function unlinkIfUnreferenced(filePath) {
+  if (!filePath) return;
+  const uploadBase = path.resolve(appConfig.uploadDir);
+  const rel = String(filePath).replace(/^\/?uploads[\\/]/, '').replace(/^\/+/, '');
+  const abs = path.resolve(uploadBase, rel);
+  if (abs.startsWith(uploadBase + path.sep) && fs.existsSync(abs)) {
+    try { fs.unlinkSync(abs); } catch (_) {}
+  }
 }
 
 router.get(['/mrn-lines/:id/photos', '/mrn/line/:id/photos'], read((repo, req) => listEvidencePhotos(repo, 'mrn_line', req.params.id)));
@@ -2603,26 +3052,71 @@ router.post(['/mrn-lines/:id/photos', '/mrn/line/:id/photos'], write('mrn_line_p
   return created(photo);
 }));
 router.delete(['/mrn-lines/:id/photos/:photoId', '/mrn/line/:id/photos/:photoId'], write('mrn_line_photo_del', async (repo, req) => {
-  const p = await repo.get('SELECT * FROM line_evidence_photos WHERE id = ? AND entity_type = \'mrn_line\' AND entity_id = ?', idOf(req.params.photoId), idOf(req.params.id));
+  const p = await repo.get("SELECT * FROM line_evidence_photos WHERE id = ? AND entity_type = 'mrn_line' AND entity_id = ?", idOf(req.params.photoId), idOf(req.params.id));
   if (!p) fail(404, 'Photo not found');
+  const canDel = isAdmin(req.user) || Number(p.uploaded_by) === Number(req.user.id) || hasCap(req.user, 'stores.mrn.edit', 'stores.mrn.approve');
+  if (!canDel) fail(403, 'Permission denied: cannot delete another user’s evidence photo');
   await repo.run('DELETE FROM line_evidence_photos WHERE id = ?', p.id);
-  return ok({ ok: true, deleted_id: p.id });
+  const rem = await repo.get('SELECT COUNT(*)::int AS c FROM line_evidence_photos WHERE file_path = ?', p.file_path);
+  if (!rem || Number(rem.c) === 0) unlinkIfUnreferenced(p.file_path);
+  return ok({ ok: true, id: p.id, deleted_id: p.id });
 }));
-router.get('/grn/:id/photos', read((repo, req) => listEvidencePhotos(repo, 'grn', req.params.id)));
-router.post('/grn/:id/photos', write('grn_photo', async (repo, req) => {
-  const photo = await addEvidencePhoto(repo, req, 'grn', idOf(req.params.id));
-  return created(photo);
+router.get('/grn/:id/photos', read(async (repo, req, access) => {
+  const g = await document(repo, 'grn', req.params.id, access);
+  return listEvidencePhotos(repo, 'grn', g.id);
 }));
-router.delete('/grn/:id/photos/:photoId', write('grn_photo_del', async (repo, req) => {
-  const p = await repo.get('SELECT * FROM line_evidence_photos WHERE id = ? AND entity_type = \'grn\' AND entity_id = ?', idOf(req.params.photoId), idOf(req.params.id));
+router.post('/grn/:id/photos', write('grn_photo', async (repo, req, access) => {
+  const g = await document(repo, 'grn', req.params.id, access);
+  const photo = await addEvidencePhoto(repo, req, 'grn', g.id);
+  return { ...created(photo), event: 'stock_updated', eventData: { grn_id: g.id, action: 'photo_add' } };
+}));
+router.delete('/grn/:id/photos/:photoId', write('grn_photo_del', async (repo, req, access) => {
+  const g = await document(repo, 'grn', req.params.id, access);
+  const p = await repo.get("SELECT * FROM line_evidence_photos WHERE id = ? AND entity_type = 'grn' AND entity_id = ?", idOf(req.params.photoId), g.id);
   if (!p) fail(404, 'Photo not found');
+  const canDel = isAdmin(req.user) || Number(p.uploaded_by) === Number(req.user.id) || hasCap(req.user, 'stores.grn.receive', 'stores.grn.edit');
+  if (!canDel) fail(403, 'Permission denied: cannot delete another user’s evidence photo');
   await repo.run('DELETE FROM line_evidence_photos WHERE id = ?', p.id);
-  return ok({ ok: true, deleted_id: p.id });
+  const rem = await repo.get('SELECT COUNT(*)::int AS c FROM line_evidence_photos WHERE file_path = ?', p.file_path);
+  if (!rem || Number(rem.c) === 0) unlinkIfUnreferenced(p.file_path);
+  return { ...ok({ ok: true, id: p.id, deleted_id: p.id }), event: 'stock_updated', eventData: { grn_id: g.id, action: 'photo_delete' } };
 }));
 router.get('/evidence-photos/:photoId/raw', asyncHandler(async (req, res) => {
-  const repo = await storesRepo.forUser(req.user);
-  const p = await repo.get('SELECT * FROM line_evidence_photos WHERE id = ?', idOf(req.params.photoId));
+  let repo = await storesRepo.forUser(req.user);
+  const requestedWs = clean(req.query.ws)?.toLowerCase();
+  if (requestedWs && ['cw', 'mtr'].includes(requestedWs) && requestedWs !== repo.schema) {
+    const canSwitchWs = isAdmin(req.user) || hasCap(req.user, 'workshops.all', 'stores.all');
+    if (canSwitchWs) {
+      repo = repo.forWorkshop(requestedWs);
+    } else {
+      const wsRow = await repo.coreDb().get('SELECT id FROM core.workshops WHERE LOWER(code) = ?', [requestedWs]);
+      if (wsRow && await scope.mayReadAsync(req.user, Number(wsRow.id), 'mrn')) {
+        repo = repo.forWorkshop(requestedWs);
+      } else {
+        return res.status(403).json({ error: 'Forbidden: Evidence photo belongs to another workshop' });
+      }
+    }
+  }
+  const photoId = idOf(req.params.photoId);
+  let p = photoId ? await repo.get('SELECT * FROM line_evidence_photos WHERE id = ?', photoId) : null;
+  if (!p && photoId && !requestedWs && (isAdmin(req.user) || hasCap(req.user, 'workshops.all', 'stores.all'))) {
+    const altSchema = repo.schema === 'cw' ? 'mtr' : 'cw';
+    const altRepo = repo.forWorkshop(altSchema);
+    const altP = await altRepo.get('SELECT * FROM line_evidence_photos WHERE id = ?', photoId);
+    if (altP) { repo = altRepo; p = altP; }
+  }
   if (!p || !p.file_path) return res.status(404).json({ error: 'Photo not found' });
+
+  const access = await storeScope(repo, req.user);
+  if (!access.global) {
+    if (p.entity_type === 'grn') {
+      await document(repo, 'grn', p.entity_id, access);
+    } else if (p.entity_type === 'mrn_line') {
+      const ln = await repo.get('SELECT mrn_id FROM mrn_lines WHERE id = ?', p.entity_id);
+      if (ln) await document(repo, 'mrn', ln.mrn_id, access);
+    }
+  }
+
   const uploadBase = path.resolve(appConfig.uploadDir);
   const rel = String(p.file_path).replace(/^\/?uploads[\\/]/, '').replace(/^\/+/, '');
   const abs = path.resolve(uploadBase, rel);
@@ -2632,7 +3126,7 @@ router.get('/evidence-photos/:photoId/raw', asyncHandler(async (req, res) => {
   const ext = path.extname(abs).toLowerCase();
   const safeName = String(p.file_name || path.basename(abs) || 'document').replace(/[^a-zA-Z0-9._-]/g, '_');
   const disp = req.query.download === '1' ? 'attachment' : 'inline';
-  const mime = p.mime_type || (ext === '.pdf' ? 'application/pdf' : 'application/octet-stream');
+  const mime = p.mime_type || EVIDENCE_EXT_TO_MIME.get(ext) || 'application/octet-stream';
   res.setHeader('Content-Type', mime);
   res.setHeader('Content-Disposition', `${disp}; filename="${safeName}"`);
   res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -3223,7 +3717,7 @@ router.post('/min/:id/sign', requireCap('stores.issue'), write('min_sign', async
 // ===========================================================================
 
 router.get('/grn-vouchers', read(async (repo, req, access) => {
-  const filter = storeFilter(access, askedStore(req), 'v.physical_store_id');
+  const filter = storeFilter(access, await askedGrnStore(repo, req, access), 'v.physical_store_id');
   const clauses = [];
   const params = [];
   if (filter.sql !== 'TRUE') { clauses.push(filter.sql); params.push(...filter.args); }
@@ -3237,8 +3731,9 @@ router.get('/grn-vouchers', read(async (repo, req, access) => {
   const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
   return repo.all(`
     SELECT v.*,
-           (SELECT COUNT(*)::int FROM grn g WHERE g.voucher_id = v.id) AS line_count,
-           (SELECT COALESCE(SUM(g.qty * COALESCE(g.unit_price, 0)), 0)::double precision FROM grn g WHERE g.voucher_id = v.id) AS total_value
+           (SELECT COUNT(*)::int FROM grn g WHERE g.voucher_id = v.id OR (g.grn_no IS NOT NULL AND g.grn_no <> '' AND g.grn_no = v.grn_no)) AS line_count,
+           (SELECT COALESCE(SUM(g.qty * COALESCE(g.unit_price, 0)), 0)::double precision FROM grn g WHERE g.voucher_id = v.id OR (g.grn_no IS NOT NULL AND g.grn_no <> '' AND g.grn_no = v.grn_no)) AS total_value,
+           (SELECT COUNT(DISTINCT p.file_path)::int FROM line_evidence_photos p JOIN grn g ON p.entity_type = 'grn' AND p.entity_id = g.id WHERE g.voucher_id = v.id OR (g.grn_no IS NOT NULL AND g.grn_no <> '' AND g.grn_no = v.grn_no)) AS attachment_count
       FROM grn_vouchers v
       ${where}
      ORDER BY v.id DESC
@@ -3256,14 +3751,26 @@ router.get('/grn-vouchers/:id', read(async (repo, req) => {
       FROM grn g
       LEFT JOIN mrn m ON m.id = g.mrn_id
       LEFT JOIN core.assets a ON a.id = m.asset_id
-     WHERE g.voucher_id = ?
+     WHERE g.voucher_id = ? OR (g.grn_no IS NOT NULL AND g.grn_no <> '' AND g.grn_no = ?)
      ORDER BY g.id
-  `, voucher.id);
+  `, voucher.id, voucher.grn_no || '');
   const approvals = await repo.all(`
     SELECT a.*, u.username FROM grn_approvals a LEFT JOIN core.users u ON u.id = a.approver_id
      WHERE a.voucher_id = ? ORDER BY a.id
-  `, voucher.id).catch(() => []);
-  return { voucher, lines, approvals };
+  `, voucher.id);
+  const seen = new Set();
+  const attachments = [];
+  for (const l of lines) {
+    const lPhotos = await listEvidencePhotos(repo, 'grn', l.id);
+    l.photos = lPhotos;
+    l.attachments = lPhotos;
+    for (const p of lPhotos) {
+      const key = p.file_path || p.url || String(p.id);
+      if (!seen.has(key)) { seen.add(key); attachments.push(p); }
+    }
+  }
+  voucher.attachments = attachments;
+  return { voucher, lines, approvals, attachments };
 }));
 
 router.post('/grn-vouchers', requireCap('stores.grn.receive'), write('grn_voucher_create', async (repo, req, access) => {
@@ -3283,7 +3790,6 @@ router.post('/grn-vouchers', requireCap('stores.grn.receive'), write('grn_vouche
   const grnIds = Array.isArray(b.grn_ids) ? b.grn_ids.map(idOf).filter(Boolean) : [];
   const lines = Array.isArray(b.lines) ? b.lines : [];
   const loc = await storeFor(repo, req, access, idOf(b.physical_store_id || b.store_location_id), 'receive');
-  const legStore = await legacyStore(repo, loc);
 
   let chainNo = clean(b.chain_no);
   if (!chainNo) {
@@ -3309,7 +3815,7 @@ router.post('/grn-vouchers', requireCap('stores.grn.receive'), write('grn_vouche
   await repo.run(`
     INSERT INTO grn_approvals (voucher_id, stage, role, approver_id, signed_name, signature, decision, reason)
     VALUES (?, 'prepare', 'storekeeper', ?, ?, ?, 'approved', 'Goods received, counted and inspected')
-  `, voucherId, req.user.id, preparedBy, preparedSig).catch(() => {});
+  `, voucherId, req.user.id, preparedBy, preparedSig);
 
   const createdIds = [];
   for (const ln of lines) {
@@ -3361,40 +3867,63 @@ router.post('/grn-vouchers', requireCap('stores.grn.receive'), write('grn_vouche
     await repo.run('UPDATE grn SET voucher_id = ?, grn_no = COALESCE(grn_no, ?) WHERE id = ?', voucherId, grnNo, gid);
   }
 
-  await repo.audit(req.user, 'grn_voucher', voucherId, 'create', { grn_no: grnNo, lines: createdIds.length + grnIds.length });
+  const allAffected = createdIds.concat(grnIds);
+  if (allAffected.length && Array.isArray(b.attachments) && b.attachments.length) {
+    await saveBatchGrnAttachmentsPg(repo, req, allAffected, b.attachments, 'invoice');
+  }
+
+  await repo.audit(req.user, 'grn_voucher', voucherId, 'create', { grn_no: grnNo, lines: allAffected.length, attachments_count: Array.isArray(b.attachments) ? b.attachments.length : 0 });
   const voucher = await repo.get('SELECT * FROM grn_vouchers WHERE id = ?', voucherId);
   return { ...created({ ...voucher, id: voucherId, grn_no: grnNo, created_grn_ids: createdIds }), event: 'stock_updated', eventData: { voucher_id: voucherId, action: 'grn_voucher' } };
 }));
 
 router.post('/grn-vouchers/:id/approve', requireCap('stores.grn.approve'), write('grn_voucher_approve', async (repo, req) => {
-  const id = idOf(req.params.id);
-  const v = await repo.get('SELECT * FROM grn_vouchers WHERE id = ?', id);
+  const raw = String(req.params.id || '');
+  const id = idOf(raw) || -1;
+  const v = await repo.get('SELECT * FROM grn_vouchers WHERE id = ? OR grn_no = ? LIMIT 1', id, raw);
   if (!v) fail(404, 'GRN voucher not found');
+  if (v.status === 'approved') fail(409, 'Already approved');
+  const vLines = await repo.all('SELECT id FROM grn WHERE voucher_id = ? OR (grn_no IS NOT NULL AND grn_no <> \'\' AND grn_no = ?)', v.id, v.grn_no || '');
+  const vGrnIds = vLines.map((l) => Number(l.id)).filter(Boolean);
+  if (Array.isArray(req.body?.attachments) && req.body.attachments.length && vGrnIds.length) {
+    await saveBatchGrnAttachmentsPg(repo, req, vGrnIds, req.body.attachments, 'invoice');
+  }
+  if (vGrnIds.length) {
+    await enforceGrnDocOrOverride(repo, req, vGrnIds, {
+      entity: 'grn_voucher',
+      entityId: v.id,
+      action: 'override_missing_doc',
+      verb: 'approving',
+      after: { grn_no: v.grn_no, voucher_id: v.id },
+    });
+  }
   const actor = await signer(repo, req.user, 'stores.grn.approve', req.body?.stand_in_for);
   const sig = clean(req.body?.signature) || actor.signature;
   const desig = clean(req.body?.approved_designation) || 'Store In-Charge';
   await repo.run(`UPDATE grn_vouchers SET status = 'approved', approved_by = ?, approved_sig = ?, approved_at = NOW(), approved_designation = ? WHERE id = ?`,
     actor.name, sig, desig, v.id);
-  await repo.run(`UPDATE grn SET status = 'approved', approved_by = ?, approved_sig = ?, approved_at = NOW() WHERE voucher_id = ?`,
-    actor.name, sig, v.id);
+  await repo.run(`UPDATE grn SET status = 'approved', approved_by = ?, approved_sig = ?, approved_at = NOW() WHERE voucher_id = ? OR (grn_no IS NOT NULL AND grn_no <> '' AND grn_no = ?)`,
+    actor.name, sig, v.id, v.grn_no || '');
   await repo.run(`INSERT INTO grn_approvals (voucher_id, stage, role, approver_id, signed_name, signature, decision, reason)
-    VALUES (?, 'approve', 'manager', ?, ?, ?, 'approved', ?)`, v.id, req.user.id, actor.name, sig, clean(req.body?.reason)).catch(() => {});
+    VALUES (?, 'approve', 'manager', ?, ?, ?, 'approved', ?)`, v.id, req.user.id, actor.name, sig, clean(req.body?.reason));
   await repo.audit(req.user, 'grn_voucher', v.id, 'approve', { approved_by: actor.name });
   return { ...ok(await repo.get('SELECT * FROM grn_vouchers WHERE id = ?', v.id)), event: 'stock_updated', eventData: { voucher_id: v.id, action: 'approve' } };
 }));
 
 router.post('/grn-vouchers/:id/reject', requireCap('stores.grn.reject', 'stores.grn.approve'), write('grn_voucher_reject', async (repo, req) => {
-  const id = idOf(req.params.id);
-  const v = await repo.get('SELECT * FROM grn_vouchers WHERE id = ?', id);
+  const raw = String(req.params.id || '');
+  const id = idOf(raw) || -1;
+  const v = await repo.get('SELECT * FROM grn_vouchers WHERE id = ? OR grn_no = ? LIMIT 1', id, raw);
   if (!v) fail(404, 'GRN voucher not found');
-  const reason = clean(req.body?.reason) || 'Rejected';
+  const reason = clean(req.body?.reason);
+  if (!reason) fail(400, 'A reason is required to reject');
   const actor = await signer(repo, req.user);
   await repo.run(`UPDATE grn_vouchers SET status = 'rejected', rejection_reason = ? WHERE id = ?`, reason, v.id);
-  await repo.run(`UPDATE grn SET status = 'rejected', rejection_reason = ? WHERE voucher_id = ?`, reason, v.id);
+  await repo.run(`UPDATE grn SET status = 'rejected', rejection_reason = ? WHERE voucher_id = ? OR (grn_no IS NOT NULL AND grn_no <> '' AND grn_no = ?)`, reason, v.id, v.grn_no || '');
   await repo.run(`INSERT INTO grn_approvals (voucher_id, stage, role, approver_id, signed_name, signature, decision, reason)
-    VALUES (?, 'approve', 'manager', ?, ?, ?, 'rejected', ?)`, v.id, req.user.id, actor.name, clean(req.body?.signature) || actor.signature, reason).catch(() => {});
+    VALUES (?, 'approve', 'manager', ?, ?, ?, 'rejected', ?)`, v.id, req.user.id, actor.name, clean(req.body?.signature) || actor.signature, reason);
   await repo.audit(req.user, 'grn_voucher', v.id, 'reject', { reason });
-  return ok(await repo.get('SELECT * FROM grn_vouchers WHERE id = ?', v.id));
+  return { ...ok(await repo.get('SELECT * FROM grn_vouchers WHERE id = ?', v.id)), event: 'stock_updated', eventData: { voucher_id: v.id, action: 'reject' } };
 }));
 
 router.post('/grn-vouchers/:id/sign', requireCap('stores.grn.receive', 'stores.grn.approve'), write('grn_voucher_sign', async (repo, req) => {
@@ -3416,23 +3945,45 @@ router.post('/grn-vouchers/:id/sign', requireCap('stores.grn.receive', 'stores.g
 
 router.post('/grn/:id/approve', requireCap('stores.grn.approve'), write('grn_approve', async (repo, req, access) => {
   const g = await document(repo, 'grn', req.params.id, access);
+  if (Array.isArray(req.body?.attachments) && req.body.attachments.length) {
+    await saveBatchGrnAttachmentsPg(repo, req, [g.id], req.body.attachments, 'invoice');
+  }
+  await enforceGrnDocOrOverride(repo, req, [g.id], {
+    entity: 'grn',
+    entityId: g.id,
+    action: 'override_missing_doc',
+    verb: 'approving',
+    after: { grn_no: g.grn_no, id: g.id },
+  });
   const actor = await signer(repo, req.user, 'stores.grn.approve', req.body?.stand_in_for);
   const sig = clean(req.body?.signature) || actor.signature;
   await repo.run(`UPDATE grn SET status = 'approved', approved_by = ?, approved_sig = ?, approved_at = NOW() WHERE id = ?`, actor.name, sig, g.id);
+  if (g.voucher_id) {
+    await repo.run(`UPDATE grn_vouchers SET status = 'approved', approved_by = ?, approved_sig = ?, approved_at = NOW() WHERE id = ?`, actor.name, sig, g.voucher_id);
+    await repo.run(`INSERT INTO grn_approvals (voucher_id, stage, role, approver_id, signed_name, signature, decision, reason)
+      VALUES (?, 'approve', 'manager', ?, ?, ?, 'approved', ?)`, g.voucher_id, req.user.id, actor.name, sig, clean(req.body?.reason));
+  }
   await repo.audit(req.user, 'grn', g.id, 'approve', { approved_by: actor.name });
   return { ...ok(await document(repo, 'grn', g.id, access)), event: 'stock_updated', eventData: { grn_id: g.id, action: 'approve' } };
 }));
 
 router.post('/grn/:id/reject', requireCap('stores.grn.reject', 'stores.grn.approve'), write('grn_reject', async (repo, req, access) => {
   const g = await document(repo, 'grn', req.params.id, access);
-  const reason = clean(req.body?.reason) || 'Rejected';
+  const reason = clean(req.body?.reason);
+  if (!reason) fail(400, 'A reason is required to reject');
+  const actor = await signer(repo, req.user);
   await repo.run(`UPDATE grn SET status = 'rejected', rejection_reason = ? WHERE id = ?`, reason, g.id);
+  if (g.voucher_id) {
+    await repo.run(`UPDATE grn_vouchers SET status = 'rejected', rejection_reason = ? WHERE id = ?`, reason, g.voucher_id);
+    await repo.run(`INSERT INTO grn_approvals (voucher_id, stage, role, approver_id, signed_name, signature, decision, reason)
+      VALUES (?, 'approve', 'manager', ?, ?, ?, 'rejected', ?)`, g.voucher_id, req.user.id, actor.name, clean(req.body?.signature) || actor.signature, reason);
+  }
   await repo.audit(req.user, 'grn', g.id, 'reject', { reason });
-  return ok(await document(repo, 'grn', g.id, access));
+  return { ...ok(await document(repo, 'grn', g.id, access)), event: 'stock_updated', eventData: { grn_id: g.id, action: 'reject' } };
 }));
 
 router.get('/received', read(async (repo, req, access) => {
-  const filter = storeFilter(access, askedStore(req), 'g.physical_store_id');
+  const filter = storeFilter(access, await askedGrnStore(repo, req, access), 'g.physical_store_id');
   const clauses = ["COALESCE(g.status, 'received') <> 'rejected'"];
   const params = [];
   if (filter.sql !== 'TRUE') { clauses.push(filter.sql); params.push(...filter.args); }
@@ -3442,8 +3993,11 @@ router.get('/received', read(async (repo, req, access) => {
   const q = clean(req.query.q);
   if (q) {
     const like = `%${q}%`;
-    clauses.push("(COALESCE(g.description,'') ILIKE ? OR COALESCE(g.grn_no,'') ILIKE ? OR COALESCE(m.mrn_no,'') ILIKE ? OR COALESCE(g.supplier,'') ILIKE ? OR COALESCE(a.code,'') ILIKE ? OR COALESCE(a.registration,'') ILIKE ?)");
-    params.push(like, like, like, like, like, like);
+    clauses.push(`(COALESCE(g.description,'') ILIKE ? OR COALESCE(g.grn_no,'') ILIKE ? OR COALESCE(m.mrn_no,'') ILIKE ?
+      OR COALESCE(g.supplier,'') ILIKE ? OR COALESCE(g.invoice_no,'') ILIKE ? OR COALESCE(g.part_number,'') ILIKE ?
+      OR COALESCE(g.received_part_no,'') ILIKE ? OR COALESCE(g.chain_no,'') ILIKE ? OR COALESCE(sk.part_number,'') ILIKE ?
+      OR COALESCE(ml.part_number,'') ILIKE ? OR COALESCE(a.code,'') ILIKE ? OR COALESCE(a.registration,'') ILIKE ? OR COALESCE(j.job_no,'') ILIKE ?)`);
+    for (let i = 0; i < 13; i++) params.push(like);
   }
   const rows = await repo.all(`
     SELECT g.id AS grn_id, g.id, g.grn_no, g.voucher_id, g.mrn_id, g.mrn_line_id, g.store_item_id,
@@ -3455,7 +4009,7 @@ router.get('/received', read(async (repo, req, access) => {
              CASE WHEN COALESCE(NULLIF(TRIM(g.part_number), ''), sk.part_number, ml.part_number) IS NOT NULL THEN 'MAPPED' ELSE 'PENDING_MAPPING' END
            ) AS mapping_status,
            ml.non_stock_reason,
-           g.description, g.qty, g.unit, g.unit_price, g.supplier,
+           g.description, g.received_part_no, g.qty, g.unit, g.unit_price, g.supplier,
            g.invoice_no, CAST(COALESCE(g.delivery_date, g.grn_date) AS TEXT) AS delivery_date,
            CAST(COALESCE(g.delivery_date, g.grn_date) AS TEXT) AS received_date,
            COALESCE(g.purchase_source_norm, g.purchase_source) AS source,
@@ -3464,7 +4018,9 @@ router.get('/received', read(async (repo, req, access) => {
            sk.section,
            COALESCE(sk.on_hand_qty, 0)::double precision AS stock_on_hand,
            sk.baseline_at AS effective_baseline_at,
-           a.code AS asset_code, a.registration AS asset_reg, j.job_no,
+           a.code AS asset_code, a.registration AS asset_reg,
+           COALESCE(a.registration, a.code) AS vehicle,
+           j.job_no,
            COALESCE(iss.issued_qty, 0)::double precision AS issued_qty,
            GREATEST(0, COALESCE(g.qty, 0) - COALESCE(iss.issued_qty, 0))::double precision AS remaining
       FROM grn g
@@ -3491,9 +4047,9 @@ router.post('/grn/bulk-receive', requireCap('stores.grn.receive'), write('grn_bu
   const b = req.body || {};
   const rows = Array.isArray(b.rows) ? b.rows : [];
   if (!rows.length) fail(400, 'Nothing to receive');
-  const bulkLoc = await storeFor(repo, req, access, idOf(b.physical_store_id || b.store_location_id), 'receive');
-  const bulkLeg = await legacyStore(repo, bulkLoc);
+  const bulkLocId = idOf(b.physical_store_id || b.store_location_id);
   const createdIds = [];
+  const mrnIds = new Set();
   const skipped = [];
 
   for (const r of rows) {
@@ -3501,22 +4057,45 @@ router.post('/grn/bulk-receive', requireCap('stores.grn.receive'), write('grn_bu
     const qty = Number(r.qty || 0);
     if (!lineId || !(qty > 0)) continue;
     const { mrn, line } = await requestLink(repo, access, r.mrn_id, lineId);
-    if (!line) { skipped.push(`Line #${lineId} not found`); continue; }
+    if (!line) { skipped.push({ mrn_line_id: lineId, reason: `Line #${lineId} not found` }); continue; }
+    if (/tyre|batter/i.test(line.category || '') && !isAdmin(req.user) && !['edit', 'full'].includes(req.user.permissions?.tb_grn)) {
+      skipped.push({ mrn_line_id: lineId, reason: 'your role may not take tyres or batteries into stores' });
+      continue;
+    }
+    const alreadyRec = Number(line.qty_received || 0);
+    const orderedQty = Number(line.qty || 0);
+    if (alreadyRec + qty > orderedQty + 0.0001) {
+      skipped.push({ mrn_line_id: lineId, reason: `would exceed the requested ${orderedQty} (already ${alreadyRec})` });
+      continue;
+    }
+    const rowLoc = await storeFor(
+      repo, req, access,
+      idOf(r.physical_store_id || r.store_location_id) || bulkLocId || line.target_store_location_id || mrn.target_store_location_id,
+      'receive'
+    );
+    const rowLeg = await legacyStore(repo, rowLoc);
     const item = await itemById(repo, r.store_item_id || line.store_item_id);
     const desc = clean(r.description) || line.description || item?.name;
     const unitPrice = price(r.unit_price !== '' && r.unit_price != null ? r.unit_price : null);
     const source = clean(r.purchase_source || b.purchase_source || line.purchase_source);
+    if (source && !purchaseSources.includes(source)) {
+      skipped.push({ mrn_line_id: lineId, reason: 'Invalid purchase_source' });
+      continue;
+    }
     const date = /^\d{4}-\d{2}-\d{2}$/.test(String(r.delivery_date || b.delivery_date || '')) ? String(r.delivery_date || b.delivery_date) : day();
+    const grnDate = /^\d{4}-\d{2}-\d{2}$/.test(String(r.grn_date || b.grn_date || '')) ? String(r.grn_date || b.grn_date) : date;
     const grnNo = clean(r.grn_no || b.grn_no) || await nextNo(repo, 'grn', 'grn_no', 'GRN-');
+    const receivedPart = clean(r.received_part_no);
     const gid = await repo.insert(`
-      INSERT INTO grn (status, grn_no, grn_date, mrn_id, mrn_line_id, store_item_id, description, qty, unit,
+      INSERT INTO grn (status, grn_no, grn_date, mrn_id, mrn_line_id, store_item_id, description, received_part_no, qty, unit,
                        unit_price, supplier, invoice_no, invoice_date, delivery_date, purchase_source, purchase_source_norm,
                        chain_no, store_id, physical_store_id)
-      VALUES ('pending_approval', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `, grnNo, date, mrn.id, line.id, item?.id || null, desc, qty, clean(r.unit) || line.unit || item?.unit || 'nos',
+      VALUES ('pending_approval', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `, grnNo, grnDate, mrn.id, line.id, item?.id || null, desc, receivedPart, qty, clean(r.unit) || line.unit || item?.unit || 'nos',
       unitPrice, clean(r.supplier || b.supplier), clean(r.invoice_no || b.invoice_no), r.invoice_date || b.invoice_date || null,
-      date, source, source, mrn.chain_no || null, bulkLeg, bulkLoc.id);
+      date, source, source, mrn.chain_no || null, rowLeg, rowLoc.id);
     createdIds.push(gid);
+    mrnIds.add(Number(mrn.id));
 
     await repo.run('UPDATE mrn_lines SET qty_received = COALESCE(qty_received, 0) + ? WHERE id = ?', qty, line.id);
     await repo.run(`
@@ -3525,7 +4104,10 @@ router.post('/grn/bulk-receive', requireCap('stores.grn.receive'), write('grn_bu
       ) THEN 'partially_received' ELSE 'received' END
        WHERE id = ? AND status <> 'closed'
     `, mrn.id, mrn.id);
-    await move(repo, identity(item, desc, line.category), bulkLoc, {
+    if (Array.isArray(r.attachments) && r.attachments.length) {
+      await saveBatchGrnAttachmentsPg(repo, req, [gid], r.attachments, 'invoice');
+    }
+    await move(repo, identity(item, desc, line.category), rowLoc, {
       kind: 'in', qty, price: unitPrice, date, source: 'grn', id: gid,
       ref: grnNo, asset: mrn.asset_id || null, job: mrn.job_id || null, line: line.id,
     });
@@ -3534,25 +4116,76 @@ router.post('/grn/bulk-receive', requireCap('stores.grn.receive'), write('grn_bu
       await cascadePrice(repo, rec, unitPrice);
     }
   }
-  await repo.audit(req.user, 'grn', null, 'bulk_receive', { count: createdIds.length });
-  return { ...created({ ok: true, count: createdIds.length, created: createdIds, skipped }), event: 'stock_updated', eventData: { action: 'bulk_receive', count: createdIds.length } };
+  if (createdIds.length) {
+    await repo.audit(req.user, 'grn', null, 'bulk_receive', { count: createdIds.length, mrns: [...mrnIds] });
+  }
+  return {
+    ...created({ ok: true, received: createdIds.length, count: createdIds.length, mrns: mrnIds.size, created: createdIds, skipped }),
+    event: 'stock_updated',
+    eventData: { action: 'bulk_receive', count: createdIds.length },
+  };
 }));
 
 router.post('/grn/bulk-price', requireCap('stores.grn.edit'), write('grn_bulk_price', async (repo, req, access) => {
   const rows = Array.isArray(req.body?.rows) ? req.body.rows : [];
   if (!rows.length) fail(400, 'Nothing to save');
   let saved = 0;
+  let jobsRefreshed = 0;
+  let jobPartsUpdated = 0;
   for (const r of rows) {
     const id = idOf(r.id);
-    if (!id || r.unit_price === '' || r.unit_price == null) continue;
-    const amt = price(r.unit_price);
+    if (!id) continue;
     const rec = await document(repo, 'grn', id, access);
-    await repo.run('UPDATE grn SET unit_price = ?, priced_at = ? WHERE id = ?', amt, new Date().toISOString(), rec.id);
-    await cascadePrice(repo, rec, amt);
+    const sets = [];
+    const params = [];
+    let amt = null;
+    const hasPriceNow = r.unit_price !== undefined && r.unit_price !== '' && r.unit_price !== null;
+    if (r.unit_price !== undefined) {
+      amt = price(r.unit_price);
+      sets.push('unit_price = ?');
+      params.push(amt);
+      if (amt != null && rec.unit_price == null && !rec.priced_at) {
+        sets.push('priced_at = ?');
+        params.push(new Date().toISOString());
+      }
+    }
+    for (const col of ['supplier', 'invoice_no', 'grn_no', 'received_part_no']) {
+      if (r[col] !== undefined) { sets.push(`${col} = ?`); params.push(clean(r[col])); }
+    }
+    for (const col of ['invoice_date', 'grn_date', 'delivery_date']) {
+      if (r[col] !== undefined) {
+        const val = clean(r[col]);
+        if (val && !/^\d{4}-\d{2}-\d{2}$/.test(val)) fail(400, `${col} must be YYYY-MM-DD`);
+        sets.push(`${col} = ?`);
+        params.push(val);
+      }
+    }
+    if (r.purchase_source !== undefined) {
+      const src = clean(r.purchase_source);
+      if (src && !purchaseSources.includes(src)) continue;
+      sets.push('purchase_source = ?', 'purchase_source_norm = ?');
+      params.push(src, src);
+    }
+    const hasAtts = Array.isArray(r.attachments) && r.attachments.length > 0;
+    if (!sets.length && !hasAtts) continue;
+    if (sets.length) {
+      await repo.run(`UPDATE grn SET ${sets.join(', ')} WHERE id = ?`, ...params, rec.id);
+    }
+    if (r.delivery_date !== undefined && clean(r.delivery_date)) {
+      await repo.run("UPDATE stock_moves SET txn_date = ? WHERE source_table = 'grn' AND source_id = ?", clean(r.delivery_date), rec.id);
+    }
+    if (hasAtts) {
+      await saveBatchGrnAttachmentsPg(repo, req, [rec.id], r.attachments, 'invoice');
+    }
+    if (hasPriceNow && amt != null) {
+      const casc = await cascadePrice(repo, rec, amt);
+      jobsRefreshed += casc?.jobsRefreshed || 0;
+      jobPartsUpdated += casc?.jobPartsUpdated || 0;
+    }
     saved++;
   }
-  await repo.audit(req.user, 'grn', null, 'bulk_price', { saved });
-  return ok({ ok: true, saved });
+  if (saved) await repo.audit(req.user, 'grn', null, 'bulk_price', { saved, jobs_refreshed: jobsRefreshed, job_parts_updated: jobPartsUpdated });
+  return { ...ok({ ok: true, saved, jobs_refreshed: jobsRefreshed, job_parts_updated: jobPartsUpdated }), event: 'stock_updated', eventData: { action: 'bulk_price', saved } };
 }));
 
 router.post('/job-parts/bulk-price', requireCap('stores.grn.edit'), write('job_parts_bulk_price', async (repo, req) => {

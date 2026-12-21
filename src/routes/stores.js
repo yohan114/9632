@@ -62,6 +62,17 @@ function listStoreId(req, { physical = false } = {}) {
   return req.user && !req.user.isAllSitesMode ? toInt(req.user.activeStoreId) : null;
 }
 
+// GRN list & count endpoints: when a Main Store / Admin user is operating in Central Main Stores
+// All-Sites mode (`req.user.isAllSitesMode === true`), the automatic `X-Store-Location-Id: 1`
+// context header must NOT hide Main Workshop (id=2), site-store, or legacy (NULL) GRNs.
+// An explicit query parameter (?store_location_id= or ?physical_store_id=) still narrows to one store.
+function grnListStoreId(req) {
+  const explicitQuery = req.query.store_location_id || req.query.physical_store_id;
+  if (explicitQuery) return toInt(explicitQuery);
+  if (req.user && req.user.isAllSitesMode) return null;
+  return listStoreId(req, { physical: true });
+}
+
 /**
  * Resolve optional store location filter for GRN / Issue list & count endpoints.
  * Head-office users in All-Sites mode (`isAllSitesMode`) see across all stores unless
@@ -1965,7 +1976,10 @@ router.get('/grn', asyncHandler((req, res) => {
   const params = [];
   if (req.query.mrn_id) { clauses.push('g.mrn_id = ?'); params.push(toInt(req.query.mrn_id)); }
   if (req.query.awaiting === '1') clauses.push('g.unit_price IS NULL');
-  if (req.query.source && PURCHASE_SOURCES.includes(req.query.source)) { clauses.push('g.purchase_source_norm = ?'); params.push(req.query.source); }
+  if (req.query.source && PURCHASE_SOURCES.includes(req.query.source)) {
+    clauses.push('COALESCE(g.purchase_source_norm, g.purchase_source) = ?');
+    params.push(req.query.source);
+  }
   if (req.query.status) {
     clauses.push("COALESCE(g.status, gv.status, 'pending_approval') = ?");
     params.push(req.query.status);
@@ -1984,20 +1998,22 @@ router.get('/grn', asyncHandler((req, res) => {
       clauses.push("COALESCE(g.status, gv.status, 'pending_approval') = 'rejected'");
     }
   }
-  const activeStoreLocId = listStoreId(req, { physical: true });
+  const activeStoreLocId = grnListStoreId(req);
   if (activeStoreLocId) {
     clauses.push('g.physical_store_id = ?');
     params.push(activeStoreLocId);
   }
   if (req.query.q && String(req.query.q).trim()) {
     const like = '%' + String(req.query.q).trim() + '%';
-    clauses.push('(g.grn_no LIKE ? OR g.description LIKE ? OR g.supplier LIKE ? OR m.mrn_no LIKE ? OR a.code LIKE ?)');
-    params.push(like, like, like, like, like);
+    clauses.push(`(g.grn_no LIKE ? OR g.description LIKE ? OR g.supplier LIKE ? OR g.invoice_no LIKE ? OR g.po_no LIKE ?
+      OR g.delivery_note_no LIKE ? OR g.part_number LIKE ? OR g.received_part_no LIKE ? OR g.chain_no LIKE ?
+      OR m.mrn_no LIKE ? OR a.code LIKE ? OR a.registration LIKE ? OR a.ec_code LIKE ? OR j.job_no LIKE ?)`);
+    for (let i = 0; i < 14; i++) params.push(like);
   }
   { const own = ownWsCond(req.user, GRN_WS); if (own) clauses.push(own); }   // Step 2c
   const where = clauses.length ? 'WHERE ' + clauses.join(' AND ') : '';
   res.json(all(
-    `SELECT g.*, m.mrn_no, m.req_date AS mrn_req_date, a.code AS asset_code,
+    `SELECT g.*, m.mrn_no, m.req_date AS mrn_req_date, a.code AS asset_code, a.registration AS asset_reg, j.job_no,
             COALESCE(g.status, gv.status, 'pending_approval') AS grn_status,
             sl.name AS physical_store_name, sl.code AS physical_store_code, sl.store_type AS physical_store_type,
             ((SELECT COUNT(*) FROM line_evidence_photos p WHERE p.entity_type = 'grn' AND p.entity_id = g.id)
@@ -2006,12 +2022,13 @@ router.get('/grn', asyncHandler((req, res) => {
        LEFT JOIN grn_vouchers gv ON gv.id = g.voucher_id
        LEFT JOIN mrn m ON m.id = g.mrn_id
        LEFT JOIN assets a ON a.id = m.asset_id
+       LEFT JOIN job_cards j ON j.id = m.job_id
        LEFT JOIN store_locations sl ON sl.id = g.physical_store_id
        ${where} ORDER BY g.id DESC LIMIT ${toInt(req.query.limit, 500)}`, ...params));
 }));
 
 router.get('/grn/counts', asyncHandler((req, res) => {
-  const activeStoreLocId = listStoreId(req, { physical: true });
+  const activeStoreLocId = grnListStoreId(req);
   const storeClause = activeStoreLocId ? ` AND g.physical_store_id = ${activeStoreLocId}` : '';
   const FROM = `FROM grn g LEFT JOIN grn_vouchers gv ON gv.id = g.voucher_id LEFT JOIN mrn m ON m.id = g.mrn_id`;
   const own = `${ownWs(req.user, GRN_WS)}${storeClause}`;   // Step 2c
@@ -2135,14 +2152,14 @@ function awaitingPriceRows(query, user) {
   }
   if (query.q && String(query.q).trim()) {
     const like = '%' + String(query.q).trim() + '%';
-    clauses.push('(g.grn_no LIKE ? OR g.description LIKE ? OR g.supplier LIKE ? OR m.mrn_no LIKE ? OR a.code LIKE ?)');
-    params.push(like, like, like, like, like);
+    clauses.push('(g.grn_no LIKE ? OR g.description LIKE ? OR g.supplier LIKE ? OR g.invoice_no LIKE ? OR g.part_number LIKE ? OR g.received_part_no LIKE ? OR m.mrn_no LIKE ? OR a.code LIKE ? OR a.registration LIKE ? OR j.job_no LIKE ?)');
+    for (let i = 0; i < 10; i++) params.push(like);
   }
   return all(
     `SELECT g.id, g.grn_no, g.grn_date, g.store_item_id, g.description, g.received_part_no, g.qty, g.supplier, g.invoice_no, g.invoice_date, g.delivery_date,
             COALESCE(g.purchase_source_norm, ml.purchase_source, m.purchase_source) AS source,
             COALESCE(ml.category, si.category) AS category,
-            m.id AS mrn_id, m.mrn_no, m.req_date, a.code AS asset_code,
+            m.id AS mrn_id, m.mrn_no, m.req_date, a.code AS asset_code, j.job_no,
             ((SELECT COUNT(*) FROM line_evidence_photos p WHERE p.entity_type = 'grn' AND p.entity_id = g.id)
              + CASE WHEN g.mrn_line_id IS NOT NULL THEN (SELECT COUNT(*) FROM mrn_line_invoices i WHERE i.mrn_line_id = g.mrn_line_id) ELSE 0 END) AS attachment_count
        FROM grn g
@@ -2150,6 +2167,7 @@ function awaitingPriceRows(query, user) {
        LEFT JOIN mrn_lines ml ON ml.id = g.mrn_line_id
        LEFT JOIN store_items si ON si.id = g.store_item_id
        LEFT JOIN assets a ON a.id = m.asset_id
+       LEFT JOIN job_cards j ON j.id = m.job_id
       WHERE ${clauses.join(' AND ')}
       ORDER BY source, COALESCE(g.delivery_date, g.created_at) DESC, g.id DESC
       LIMIT ${toInt(query.limit, 2000)}`, ...params);

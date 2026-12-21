@@ -198,40 +198,98 @@ async function checkStock(repo, req, shelf, loc, qty, { always = false, counted 
 // Keep prices as decimal strings at the write boundary. PostgreSQL stores them as NUMERIC(14,2).
 function price(value) {
   if (value == null || value === '') return null;
-  const match = /^(\d{1,12})(?:\.(\d{1,2}))?$/.exec(String(value).trim());
-  if (!match) fail(400, 'Unit price must be a non-negative LKR amount with at most two decimal places');
-  return `${match[1]}.${(match[2] || '').padEnd(2, '0')}`;
+  const raw = String(value).trim();
+  const num = Number(raw);
+  if (!Number.isFinite(num) || num < 0 || num > 999999999999.99) {
+    fail(400, 'Unit price must be a non-negative LKR amount');
+  }
+  const exact = /^(\d{1,12})(?:\.(\d{1,2}))?$/.exec(raw);
+  if (exact) return `${exact[1]}.${(exact[2] || '').padEnd(2, '0')}`;
+  return (Math.round(num * 100) / 100).toFixed(2);
 }
 
 async function refreshCosts(repo, jobs, issues) {
-  for (const id of [...new Set(jobs.filter(Boolean))].sort((a, b) => a - b)) await refreshJobTotalsAsync(repo, id);
+  const uniqueJobs = [...new Set(jobs.filter(Boolean).map(Number).filter((n) => n > 0))].sort((a, b) => a - b);
+  for (const id of uniqueJobs) await refreshJobTotalsAsync(repo, id);
   const buckets = new Map();
   for (const { asset_id, issue_date } of issues) {
     if (!asset_id || !issue_date) continue;
-    const [year, month] = issue_date.split('-').map(Number);
-    buckets.set(`${asset_id}:${year}:${month}`, [asset_id, year, month]);
+    const dateStr = issue_date instanceof Date ? issue_date.toISOString().slice(0, 10) : String(issue_date).slice(0, 10);
+    const [year, month] = dateStr.split('-').map(Number);
+    if (year && month) buckets.set(`${asset_id}:${year}:${month}`, [asset_id, year, month]);
   }
   for (const args of buckets.values()) await recalcVehicleMonthAsync(repo, ...args);
+  return uniqueJobs.length;
 }
 
 async function cascadePrice(repo, receipt, amount) {
-  const { id, mrn_line_id: line, store_item_id: item } = receipt;
-  const issues = await repo.all(`UPDATE issues SET unit_price = ?, grn_id = CASE WHEN mrn_line_id = ? THEN COALESCE(grn_id, ?) ELSE grn_id END
-    WHERE grn_id = ? OR mrn_line_id = ? OR (store_item_id = ? AND COALESCE(unit_price, 0) <= 0)
-    RETURNING id, job_id, asset_id, issue_date`, amount, line, id, id, line, item);
+  const { id, mrn_line_id: line, store_item_id: item, description } = receipt;
+  const issues = await repo.all(
+    `UPDATE issues
+        SET unit_price = ?,
+            line_total = ROUND((qty * ?)::numeric, 2),
+            grn_id = CASE WHEN mrn_line_id = ? THEN COALESCE(grn_id, ?) ELSE grn_id END
+      WHERE grn_id = ?
+         OR (? IS NOT NULL AND mrn_line_id = ?)
+         OR (? IS NOT NULL AND store_item_id = ? AND COALESCE(unit_price, 0) <= 0)
+      RETURNING id, job_id, asset_id, issue_date, qty, description`,
+    amount, amount, line, id, id, line, line, item, item
+  );
+  let jobPartsUpdated = 0;
   for (const issue of issues) {
     await repo.run("UPDATE stock_moves SET unit_price = ? WHERE source_table = 'issues' AND source_id = ?", amount, issue.id);
     await repo.run('UPDATE general_item_txns SET unit_price = ? WHERE source_issue_id = ?', amount, issue.id);
+    if (issue.job_id) {
+      const hasJp = await repo.get(
+        `SELECT id FROM job_parts
+          WHERE job_id = ?
+            AND ((source_type = 'issue' AND source_id = ?)
+              OR (source_type = 'grn' AND source_id = ?)
+              OR (? IS NOT NULL AND mrn_line_id = ?))
+          LIMIT 1`,
+        issue.job_id, issue.id, id, line, line
+      );
+      if (!hasJp) {
+        const hasGit = await repo.get('SELECT id FROM general_item_txns WHERE source_issue_id = ? LIMIT 1', issue.id);
+        if (!hasGit) {
+          await repo.run(
+            `INSERT INTO job_parts (job_id, mrn_line_id, description, qty, unit_price, source_type, source_id)
+             VALUES (?, ?, ?, ?, ?, 'issue', ?)`,
+            issue.job_id, line || null, issue.description || description || 'Store Issue', issue.qty || 1, amount, issue.id
+          );
+          jobPartsUpdated++;
+        }
+      }
+    }
   }
   const ids = issues.map((i) => i.id);
-  const parts = await repo.all(`UPDATE job_parts SET unit_price = ? WHERE (source_type = 'grn' AND source_id = ?) OR mrn_line_id = ?
-    ${ids.length ? `OR (source_type = 'issue' AND source_id IN (${marks(ids)}))` : ''} RETURNING job_id`, amount, id, line, ...ids);
-  const general = await repo.all(`UPDATE general_item_txns SET unit_price = ? WHERE store_item_id = ?
-    AND COALESCE(unit_price, 0) <= 0 RETURNING job_id`, amount, item);
-  await repo.run('UPDATE store_items SET unit_cost = ? WHERE id = ?', amount, item);
+  const parts = await repo.all(
+    `UPDATE job_parts SET unit_price = ?
+      WHERE (source_type = 'grn' AND source_id = ?)
+         OR (? IS NOT NULL AND mrn_line_id = ?)
+         ${ids.length ? `OR (source_type = 'issue' AND source_id IN (${marks(ids)}))` : ''}
+      RETURNING job_id`,
+    amount, id, line, line, ...ids
+  );
+  jobPartsUpdated += parts.length;
+  const general = item
+    ? await repo.all(
+        `UPDATE general_item_txns SET unit_price = ?
+          WHERE store_item_id = ? AND COALESCE(unit_price, 0) <= 0
+          RETURNING job_id`,
+        amount, item
+      )
+    : [];
+  if (item) {
+    await repo.run('UPDATE store_items SET unit_cost = ? WHERE id = ?', amount, item);
+  } else if (description) {
+    const matched = await repo.get('SELECT id FROM store_items WHERE LOWER(TRIM(name)) = LOWER(TRIM(?)) LIMIT 1', description);
+    if (matched) await repo.run('UPDATE store_items SET unit_cost = ? WHERE id = ?', amount, matched.id);
+  }
   await repo.run("UPDATE stock_moves SET unit_price = ? WHERE source_table = 'grn' AND source_id = ?", amount, id);
   const mrn = receipt.mrn_id && await repo.get('SELECT job_id FROM mrn WHERE id = ?', receipt.mrn_id);
-  await refreshCosts(repo, [...parts, ...issues, ...general].map((r) => r.job_id).concat(mrn?.job_id), issues);
+  const jobsRefreshed = await refreshCosts(repo, [...parts, ...issues, ...general].map((r) => r.job_id).concat(mrn?.job_id), issues);
+  return { issuesUpdated: issues.length, jobPartsUpdated, jobsRefreshed };
 }
 
 module.exports = { fail, clean, day, marks, idOf, storeScope, location, workshopStore, legacyStore, workshopId,

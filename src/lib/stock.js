@@ -1057,9 +1057,11 @@ function receivedLines({ assetId, jobId, mrn, q, limit = 200, includeDone = fals
   if (jobId) { where.push('(m.job_id = ? OR jp.job_id = ?)'); p.push(jobId, jobId); }
   if (mrn) { where.push('m.mrn_no LIKE ?'); p.push('%' + String(mrn).trim() + '%'); }
   if (q) {
-    where.push("(COALESCE(g.description, ml.description) LIKE ? OR m.mrn_no LIKE ? OR g.grn_no LIKE ? OR a.code LIKE ? OR a.registration LIKE ?)");
+    where.push(`(COALESCE(g.description, ml.description) LIKE ? OR m.mrn_no LIKE ? OR g.grn_no LIKE ?
+      OR g.supplier LIKE ? OR g.invoice_no LIKE ? OR g.part_number LIKE ? OR g.received_part_no LIKE ?
+      OR g.chain_no LIKE ? OR sk.part_number LIKE ? OR a.code LIKE ? OR a.registration LIKE ? OR jc.job_no LIKE ?)`);
     const like = '%' + String(q).trim() + '%';
-    p.push(like, like, like, like, like);
+    for (let i = 0; i < 12; i++) p.push(like);
   }
   if (!where.length && !allowEmpty) return [];
   // Physical location or legacy store filter

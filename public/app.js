@@ -9998,32 +9998,59 @@ routes.stores = async (c, parts = []) => {
     body.innerHTML = `
       <div class="toolbar">
         ${canCreate ? '<button class="primary" id="gnew">+ New GRN</button>' : ''}
-        <input id="gq" type="search" placeholder="Search GRN / item / supplier / MRN…" value="${esc(cur.q)}" style="max-width:240px">
+        <input id="gq" type="search" placeholder="Search GRN / MRN / invoice / part no / supplier / vehicle…" value="${esc(cur.q)}" style="max-width:300px">
         <select id="gsrc" style="max-width:150px"><option value="">All sources</option><option value="head_office" ${cur.src === 'head_office' ? 'selected' : ''}>Head Office</option><option value="local_purchase" ${cur.src === 'local_purchase' ? 'selected' : ''}>Local Purchase</option></select>
         <a class="btn sm" id="gaxls" href="#" title="Excel list of items received without a price (one sheet per source)">⬇ Excel — awaiting price</a>
         <a class="btn sm" id="gaprint" href="#" target="_blank" title="Printable / Save-as-PDF list of items awaiting a price">🖨 PDF — awaiting price</a>
         <div class="spacer"></div><span class="muted" id="gcount"></span>
       </div>
       <div class="pill-row" style="margin:0 0 10px;flex-wrap:wrap;gap:6px">
-        ${GRN_STEPS.map(([k, l]) => `<button class="sm ${k === cur.step ? 'primary' : ''}" data-gstep="${k}">${esc(l)}${counts[k] != null ? ` <span class="badge">${counts[k]}</span>` : ''}</button>`).join('')}
+        ${GRN_STEPS.map(([k, l]) => `<button class="sm ${k === cur.step ? 'primary' : ''}" data-gstep="${k}">${esc(l)}${counts[k] != null ? ` <span class="badge" data-gstep-cnt="${k}">${counts[k]}</span>` : ` <span class="badge" data-gstep-cnt="${k}" style="display:none">0</span>`}</button>`).join('')}
       </div>
       <p class="muted" id="gawaitsum" style="margin:0 0 8px"></p>
       <div id="gtable"><div class="muted">Loading…</div></div>`;
-    const load = async () => {
+    let loadSeq = 0;
+    const refreshCounts = () => {
+      api('/stores/grn/counts').then((c) => {
+        if (!c) return;
+        qsa('[data-gstep-cnt]', body).forEach((el) => {
+          const k = el.dataset.gstepCnt;
+          if (c[k] != null) { el.textContent = c[k]; el.style.display = ''; }
+        });
+      }).catch(() => {});
+      api('/stores/grn/awaiting-count').then((c) => {
+        const bits = (c.by_source || []).filter((s) => s.source !== '(unset)').map((s) => `${sourceLabel(s.source)}: ${num(s.awaiting != null ? s.awaiting : s.count)}`).join('  ·  ');
+        const el = qs('#gawaitsum', body); if (el) el.innerHTML = bits ? `⏳ Awaiting price — ${bits}  ·  ${num(c.awaiting_grn)} item(s) awaiting receipt` : '';
+      }).catch(() => {});
+    };
+    const load = async (alsoRefreshCounts = false) => {
+      const seq = ++loadSeq;
+      if (alsoRefreshCounts) refreshCounts();
       const q = qs('#gq', body).value.trim(), src = qs('#gsrc', body).value;
       const sp_ = new URLSearchParams({ tab: 'flow', sub: 'grn', step: cur.step });
       if (q) sp_.set('q', q);
       if (src) sp_.set('source', src);
       history.replaceState(null, '', '#/stores?' + sp_.toString());
 
-      const rq = (src ? '&source=' + src : '') + (q ? '&q=' + encodeURIComponent(q) : '') + (cur.step ? '&step=' + cur.step : '');
+      // When searching from the default "All to do" view, widen to all statuses so approved & historical GRNs are searchable immediately.
+      const widenedSearch = Boolean(q && cur.step === 'all_todo');
+      const effectiveStep = widenedSearch ? 'all' : cur.step;
+      const rq = (src ? '&source=' + encodeURIComponent(src) : '') + (q ? '&q=' + encodeURIComponent(q) : '') + (effectiveStep ? '&step=' + encodeURIComponent(effectiveStep) : '');
       qs('#gaxls', body).href = '/api/stores/awaiting-price/export.xlsx?x=1' + (src ? '&source=' + src : '') + (q ? '&q=' + encodeURIComponent(q) : '');
       qs('#gaprint', body).href = '/api/stores/awaiting-price/print.html?x=1' + (src ? '&source=' + src : '') + (q ? '&q=' + encodeURIComponent(q) : '');
       const whichSrc = src ? sourceLabel(src) : 'all sources';
       qs('#gaxls', body).textContent = `⬇ Excel — awaiting price (${whichSrc})`;
       qs('#gaprint', body).textContent = `🖨 PDF — awaiting price (${whichSrc})`;
-      const list = await api('/stores/grn?limit=500' + rq);
-      qs('#gcount', body).textContent = `${list.length}${list.length === 500 ? '+' : ''} record${list.length === 1 ? '' : 's'}`;
+      let list;
+      try {
+        list = await api('/stores/grn?limit=500' + rq);
+      } catch (e) {
+        if (seq !== loadSeq) return;
+        qs('#gtable', body).innerHTML = `<div class="card err">${esc(e.message || 'Failed to load GRN records')}</div>`;
+        return;
+      }
+      if (seq !== loadSeq) return;
+      qs('#gcount', body).textContent = `${list.length}${list.length === 500 ? '+' : ''} record${list.length === 1 ? '' : 's'}${widenedSearch ? ' (searching all statuses)' : ''}`;
       qs('#gtable', body).innerHTML = list.length ? tableWrap(
         [{ label: 'GRN No' }, { label: 'Delivery & Item', cls: 'desc-col' }, { label: 'Qty & Price' }, { label: 'Progress' }, { label: 'Status' }, { label: 'Document' }].concat(canRx || canApp ? [{ label: 'Actions', num: true }] : []),
         list.map((g) => {
@@ -10052,7 +10079,7 @@ routes.stores = async (c, parts = []) => {
             ${g.chain_no ? `<br><span class="badge purple" style="font-size:10px">${esc(g.chain_no)}</span>` : ''}
             <div class="muted" style="font-size:11px">${fmtD(g.delivery_date)}</div></td>
           <td class="desc-col"><b>${esc(g.description || '')}</b>
-            ${g.supplier ? `<div class="muted" style="font-size:11px">Supplier: ${esc(g.supplier)}</div>` : ''}
+            ${g.supplier ? `<div class="muted" style="font-size:11px">Supplier: ${esc(g.supplier)}${g.invoice_no ? ` · Inv: ${esc(g.invoice_no)}` : ''}</div>` : (g.invoice_no ? `<div class="muted" style="font-size:11px">Inv: ${esc(g.invoice_no)}</div>` : '')}
             ${g.mrn_no ? `<div style="font-size:11px">MRN: <a href="#/stores?tab=mrn&id=${g.mrn_id}">${esc(g.mrn_no)}</a>${g.asset_code ? ` · <span class="stamp">${esc(g.asset_code)}</span>` : ''}</div>` : ''}</td>
           <td><b>${num(g.qty)} ${esc(g.unit || 'nos')}</b>
             <div style="font-size:11px">${g.unit_price == null ? '<span class="badge amber">awaiting price</span>' : money(g.unit_price) + ` · Total: <b>${money((Number(g.qty) || 0) * g.unit_price)}</b>`}</div></td>
@@ -10069,36 +10096,34 @@ routes.stores = async (c, parts = []) => {
           ${canRx || canApp ? `<td class="num" style="white-space:nowrap">${actBtns}</td>` : ''}</tr>`;
         }), { scroll: true })
         : '<div class="card"><p class="muted">No Goods Received Notes match this view.</p></div>';
-      if (canRx) qsa('[data-price]', qs('#gtable', body)).forEach((btn) => btn.onclick = () => grnPriceModal(list.find((x) => String(x.id) === btn.dataset.price), load));
-      qsa('[data-grn-detail]', qs('#gtable', body)).forEach((btn) => btn.onclick = () => grnApprovalModal(list.find((x) => String(x.id) === btn.dataset.grnDetail), load));
+      const reloadAll = () => load(true);
+      if (canRx) qsa('[data-price]', qs('#gtable', body)).forEach((btn) => btn.onclick = () => grnPriceModal(list.find((x) => String(x.id) === btn.dataset.price), reloadAll));
+      qsa('[data-grn-detail]', qs('#gtable', body)).forEach((btn) => btn.onclick = () => grnApprovalModal(list.find((x) => String(x.id) === btn.dataset.grnDetail), reloadAll));
       qsa('[data-grn-docs]', qs('#gtable', body)).forEach((btn) => btn.onclick = () => {
         const g = list.find((x) => String(x.id) === btn.dataset.grnDocs);
-        if (g) openGrnDocumentsModal(g.id, g.grn_no || ('GRN-' + g.id), load);
+        if (g) openGrnDocumentsModal(g.id, g.grn_no || ('GRN-' + g.id), reloadAll);
       });
-      qsa('[data-grn-app]', qs('#gtable', body)).forEach((btn) => btn.onclick = () => grnSignModal(list.find((x) => String(x.id) === btn.dataset.grnApp), 'approve', load));
-      qsa('[data-grn-rej]', qs('#gtable', body)).forEach((btn) => btn.onclick = () => grnSignModal(list.find((x) => String(x.id) === btn.dataset.grnRej), 'reject', load));
+      qsa('[data-grn-app]', qs('#gtable', body)).forEach((btn) => btn.onclick = () => grnSignModal(list.find((x) => String(x.id) === btn.dataset.grnApp), 'approve', reloadAll));
+      qsa('[data-grn-rej]', qs('#gtable', body)).forEach((btn) => btn.onclick = () => grnSignModal(list.find((x) => String(x.id) === btn.dataset.grnRej), 'reject', reloadAll));
       qsa('[data-grn-issue]', qs('#gtable', body)).forEach((btn) => {
         btn.onclick = () => {
           const g = list.find((x) => String(x.id) === btn.dataset.grnIssue);
-          if (g) newIssueModal(load, { grn_id: g.id, grn_no: g.grn_no, mrn_no: g.mrn_no, description: g.description, unit_price: g.unit_price, qty: g.qty });
+          if (g) newIssueModal(reloadAll, { grn_id: g.id, grn_no: g.grn_no, mrn_no: g.mrn_no, description: g.description, unit_price: g.unit_price, qty: g.qty });
         };
       });
     };
-    api('/stores/grn/awaiting-count').then((c) => {
-      const bits = (c.by_source || []).filter((s) => s.source !== '(unset)').map((s) => `${sourceLabel(s.source)}: ${num(s.awaiting)}`).join('  ·  ');
-      const el = qs('#gawaitsum', body); if (el) el.innerHTML = bits ? `⏳ Awaiting price — ${bits}  ·  ${num(c.awaiting_grn)} item(s) awaiting receipt` : '';
-    }).catch(() => { });
-    let gdeb; qs('#gq', body).oninput = () => { clearTimeout(gdeb); gdeb = setTimeout(load, 250); };
-    qs('#gsrc', body).onchange = load;
+    refreshCounts();
+    let gdeb; qs('#gq', body).oninput = () => { clearTimeout(gdeb); gdeb = setTimeout(() => load(false), 250); };
+    qs('#gsrc', body).onchange = () => load(false);
     qsa('[data-gstep]', body).forEach((b) => {
       b.onclick = () => {
         cur.step = b.dataset.gstep;
         qsa('[data-gstep]', body).forEach((x) => x.classList.toggle('primary', x === b));
-        load();
+        load(false);
       };
     });
-    if (qs('#gnew', body)) qs('#gnew', body).onclick = () => newGrnModal(load);
-    await load();
+    if (qs('#gnew', body)) qs('#gnew', body).onclick = () => newGrnModal(() => load(true));
+    await load(false);
   } else if (tab === 'awaiting') {
     const fmtD = (d) => (d ? String(d).slice(0, 10) : '—');
     body.innerHTML = `
@@ -12680,6 +12705,9 @@ function grnAttachmentBoxHtml(prefix = 'gatt', { required = false, showOverride 
           <input type="checkbox" id="${esc(prefix)}-override" style="width:auto;margin:0" />
           ${esc(overrideLabel)}
         </label>
+        <div id="${esc(prefix)}-override-reason-wrap" style="display:none;margin-top:6px">
+          <input type="text" id="${esc(prefix)}-override-reason" placeholder="Reason invoice/document is unavailable (required) *" style="font-size:12px;padding:5px 8px;width:100%" />
+        </div>
       ` : ''}
     </div>
   `;
@@ -12693,6 +12721,14 @@ function wireGrnAttachmentBox(container, prefix = 'gatt') {
   const statusEl = qs(`#${prefix}-status`, container);
   const listEl = qs(`#${prefix}-list`, container);
   const overrideChk = qs(`#${prefix}-override`, container);
+  const overrideReasonWrap = qs(`#${prefix}-override-reason-wrap`, container);
+  const overrideReasonInp = qs(`#${prefix}-override-reason`, container);
+  if (overrideChk && overrideReasonWrap) {
+    overrideChk.onchange = () => {
+      overrideReasonWrap.style.display = overrideChk.checked ? 'block' : 'none';
+      if (overrideChk.checked && overrideReasonInp) overrideReasonInp.focus();
+    };
+  }
 
   const renderQueue = () => {
     if (!listEl) return;
@@ -12759,6 +12795,7 @@ function wireGrnAttachmentBox(container, prefix = 'gatt') {
   return {
     getAttachments: () => queued.slice(),
     isOverrideChecked: () => !!(overrideChk && overrideChk.checked),
+    getOverrideReason: () => (overrideReasonInp ? overrideReasonInp.value.trim() : ''),
     clear: () => { queued.length = 0; renderQueue(); }
   };
 }
@@ -15530,7 +15567,7 @@ async function grnPriceModal(g, onDone) {
     ${field('Invoice date', 'invoice_date', { type: 'date', value: (g.invoice_date || '').slice(0, 10) })}
     ${field('Purchase source', 'purchase_source', { type: 'select', options: SOURCE_OPTS, value: g.purchase_source || '' })}
     <div style="margin-top:10px">
-      <div style="font-weight:600;font-size:12.5px;margin-bottom:6px">Attached Supplier Invoice / Documents (${existingDocs.length})</div>
+      <div style="font-weight:600;font-size:12.5px;margin-bottom:6px">Attached Supplier Invoice / Documents (<span id="gprice-doc-count">${existingDocs.length}</span>)</div>
       <div id="gprice-existing-docs">${renderGrnAttachmentsListHtml(existingDocs, { canDelete: true })}</div>
       ${grnAttachmentBoxHtml('gprice', {
         required: existingDocs.length === 0,
@@ -15542,18 +15579,27 @@ async function grnPriceModal(g, onDone) {
     <div style="margin-top:12px;text-align:right"><button class="primary" id="s">Save price &amp; document</button></div>`,
     (mb, close) => {
       const attCtrl = wireGrnAttachmentBox(mb, 'gprice');
-      bindGrnAttachmentsListEvents(qs('#gprice-existing-docs', mb), g.id, async () => {
+      const existingBox = qs('#gprice-existing-docs', mb);
+      const docCountEl = qs('#gprice-doc-count', mb);
+      const refreshExistingDocs = async () => {
         existingDocs = await api('/stores/grn/' + g.id + '/photos').catch(() => []);
-        qs('#gprice-existing-docs', mb).innerHTML = renderGrnAttachmentsListHtml(existingDocs, { canDelete: true });
-      });
+        if (docCountEl) docCountEl.textContent = String(existingDocs.length);
+        existingBox.innerHTML = renderGrnAttachmentsListHtml(existingDocs, { canDelete: true });
+        bindGrnAttachmentsListEvents(existingBox, g.id, refreshExistingDocs);
+      };
+      bindGrnAttachmentsListEvents(existingBox, g.id, refreshExistingDocs);
 
       qs('#s', mb).onclick = async () => {
         const f = formData(mb);
         if (f.unit_price === '' || Number(f.unit_price) < 0 || isNaN(Number(f.unit_price))) return toast('Enter a valid unit price', 'err');
         const newFiles = attCtrl.getAttachments();
         const allowWithoutDoc = attCtrl.isOverrideChecked();
+        const overrideReason = attCtrl.getOverrideReason();
         if (!existingDocs.length && !newFiles.length && !allowWithoutDoc) {
           return toast('Please attach the Supplier Invoice / supporting document (Image or PDF), or tick the provisional override checkbox.', 'err');
+        }
+        if (!existingDocs.length && !newFiles.length && allowWithoutDoc && !overrideReason) {
+          return toast('Please enter a reason for saving provisional price without invoice/document.', 'err');
         }
         try {
           await api('/stores/grn/' + g.id, {
@@ -15562,6 +15608,7 @@ async function grnPriceModal(g, onDone) {
               invoice_date: f.invoice_date, purchase_source: f.purchase_source || undefined,
               attachments: newFiles,
               allow_without_doc: allowWithoutDoc,
+              override_reason: overrideReason || undefined,
             }
           });
           toast('Price saved'); close(); if (onDone) onDone();
@@ -15626,8 +15673,12 @@ async function grnSignModal(g, action, onDone) {
       if (action === 'reject' && !String(f.reason || '').trim()) return toast('A reason is required to reject', 'err');
       const newFiles = signAtt ? signAtt.getAttachments() : [];
       const allowWithoutDoc = signAtt ? signAtt.isOverrideChecked() : false;
+      const overrideReason = (signAtt ? signAtt.getOverrideReason() : '') || String(f.reason || '').trim();
       if (action === 'approve' && !existingDocs.length && !newFiles.length && !allowWithoutDoc) {
         return toast('Please attach the Supplier Invoice / supporting document (Image or PDF) before approving, or tick the override checkbox.', 'err');
+      }
+      if (action === 'approve' && !existingDocs.length && !newFiles.length && allowWithoutDoc && !overrideReason) {
+        return toast('Please enter a reason for approving without attached invoice/document.', 'err');
       }
       const signature = (withSig && pad && !pad.isEmpty()) ? pad.dataURL() : undefined;
       try {
@@ -15638,6 +15689,7 @@ async function grnSignModal(g, action, onDone) {
             signature,
             attachments: newFiles,
             allow_without_doc: allowWithoutDoc || existingDocs.length > 0,
+            override_reason: overrideReason || undefined,
           }
         });
         toast('GRN ' + (action === 'reject' ? 'rejected' : 'approved · e-signed'));
@@ -24308,17 +24360,19 @@ routes.reports = async (c) => {
     <div class="card section" id="va-card" style="border-top:3px solid #2563eb">
       <div class="toolbar" style="margin-top:0;flex-wrap:wrap;gap:8px">
         <div>
-          <h3 style="margin:0">🚛 Single-Vehicle Annual P&amp;L, Maintenance, Fuel &amp; Working Hrs/KM Report</h3>
-          <span class="muted" style="font-weight:400;font-size:12px">— Total Year Revenue vs Total Cost · Repair Count &amp; Downtime · Service Count · Total Fuel Litres &amp; Cost · 4-Tier Approx Working Hrs/KM · Unit Economics (Rs/hr or Rs/km)</span>
+          <h3 style="margin:0">🚛 Single-Vehicle Annual P&amp;L, Maintenance, Fuel &amp; Working Hrs/KM Report (Audit-Grade 8-Sheet)</h3>
+          <span class="muted" style="font-weight:400;font-size:12px">— Galagedara Protected Actuals + Hybrid Off-Site Fuel Derivation · Zero Hidden Maintenance Gap · Fuel-Physics Guard · 100% Fuel Conservation</span>
         </div>
         <div class="spacer"></div>
         <div><label>Year</label><select id="va-year"></select></div>
-        <input id="va-search" type="search" placeholder="Filter vehicle / type / site…" style="width:190px">
+        <div><label>Galagedara</label><select id="va-gala-mode"><option value="protected" selected>Protected (May–Dec)</option><option value="final_only">FINAL Only</option></select></div>
+        <div><label>Rate Basis</label><select id="va-rate-mode"><option value="dry" selected>DRY Rates</option><option value="wet">WET Rates</option></select></div>
+        <input id="va-search" type="search" placeholder="Filter vehicle / type / site…" style="width:180px">
         <button class="sm primary" id="va-load">▶ Load Fleet P&amp;L</button>
-        <a class="btn primary sm" id="va-fleet-xlsx" href="#">⬇ All-Vehicles Excel</a>
+        <a class="btn primary sm" id="va-fleet-xlsx" href="#">⬇ 8-Sheet Fleet Excel</a>
       </div>
       <div id="va-kpis" style="margin-top:8px"></div>
-      <div id="va-body" class="muted" style="font-size:12px">Click <b>Load Fleet P&amp;L</b> to rank all active vehicles for the year, then click any vehicle to open its full 6-sheet Single-Vehicle Annual Dossier &amp; Printable Scorecard.</div>
+      <div id="va-body" class="muted" style="font-size:12px">Click <b>Load Fleet P&amp;L</b> to rank all own-fleet vehicles with Galagedara protection, Hybrid fuel-derived attribution, and Fuel-Physics outlier guards, or download the <b>8-Sheet Audit-Grade Excel</b>.</div>
       <div id="va-detail" style="display:none;margin-top:14px;border-top:2px solid #2563eb;padding-top:12px"></div>
     </div>
     <div class="card section">
@@ -25325,6 +25379,8 @@ routes.reports = async (c) => {
 
   // ---- Single-Vehicle & Fleet Annual P&L, Fuel & Working Hrs/KM Report -----
   const vaYear = qs('#va-year', c);
+  const vaGalaMode = qs('#va-gala-mode', c);
+  const vaRateMode = qs('#va-rate-mode', c);
   const vaSearch = qs('#va-search', c);
   const vaLoad = qs('#va-load', c);
   const vaFleetXlsx = qs('#va-fleet-xlsx', c);
@@ -25339,19 +25395,27 @@ routes.reports = async (c) => {
       vaYear.appendChild(o);
     }
     let vaFleet = null;
+    const vaQueryStr = () => {
+      const gm = vaGalaMode ? vaGalaMode.value : 'protected';
+      const rm = vaRateMode ? vaRateMode.value : 'dry';
+      return `year=${vaYear.value}&gala_mode=${encodeURIComponent(gm)}&rate_mode=${encodeURIComponent(rm)}`;
+    };
     const syncVaLinks = () => {
-      vaFleetXlsx.href = `/api/reports/vehicle-annual/fleet.xlsx?year=${vaYear.value}`;
+      vaFleetXlsx.href = `/api/reports/vehicle-annual/fleet.xlsx?${vaQueryStr()}`;
     };
     syncVaLinks();
     vaYear.onchange = syncVaLinks;
+    if (vaGalaMode) vaGalaMode.onchange = syncVaLinks;
+    if (vaRateMode) vaRateMode.onchange = syncVaLinks;
 
     const openSingleVehicleDossier = async (assetId) => {
+      const qsStr = vaQueryStr();
       const y = vaYear.value;
       vaDetail.style.display = 'block';
       vaDetail.innerHTML = '<div class="muted">Loading single-vehicle annual dossier…</div>';
       vaDetail.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
       try {
-        const d = await api(`/reports/vehicle-annual/asset/${assetId}?year=${y}`);
+        const d = await api(`/reports/vehicle-annual/asset/${assetId}?${qsStr}`);
         const A = d.asset, S = d.summary;
         const pos = S.net_profit >= 0;
         let dTab = 'mo';
@@ -25359,11 +25423,11 @@ routes.reports = async (c) => {
           <div class="toolbar" style="margin:0 0 8px;flex-wrap:wrap;gap:8px">
             <div>
               <h4 style="margin:0;color:#0f2744">📋 ${esc(A.vehicle)} — ${esc(A.asset_type || 'Asset')} (${esc(A.brand)} ${esc(A.model_no)}) · FY ${y}</h4>
-              <span class="muted" style="font-size:12px">Project: <b>${esc(A.project || 'Unassigned')}</b> · Verdict: <b>${esc(S.verdict)}</b> · Working Source: <b>${esc(S.worked_source)}</b></span>
+              <span class="muted" style="font-size:12px">Project: <b>${esc(A.project || 'Unassigned')}</b> · Regime: <b>${esc(S.revenue_regime || '')}</b> · Verdict: <b>${esc(S.verdict)}</b> · Working Source: <b>${esc(S.worked_source)}</b>${S.physics_flag && S.physics_flag !== 'OK' ? ` · <span style="color:#c5221f;font-weight:700">⚠ ${esc(S.physics_flag)}</span>` : ''}</span>
             </div>
             <div class="spacer"></div>
-            <a class="btn sm" href="/api/reports/vehicle-annual/asset/${A.id}/print.html?year=${y}" target="_blank">🖨 Print / PDF Scorecard</a>
-            <a class="btn primary sm" href="/api/reports/vehicle-annual/asset/${A.id}/export.xlsx?year=${y}">⬇ 6-Sheet Vehicle Excel</a>
+            <a class="btn sm" href="/api/reports/vehicle-annual/asset/${A.id}/print.html?${qsStr}" target="_blank">🖨 Print / PDF Scorecard</a>
+            <a class="btn primary sm" href="/api/reports/vehicle-annual/asset/${A.id}/export.xlsx?${qsStr}">⬇ 6-Sheet Vehicle Excel</a>
             <button class="sm" id="va-close-det">✕ Close</button>
           </div>
           <div class="grid" style="grid-template-columns:repeat(auto-fit, minmax(165px, 1fr));gap:8px;margin-bottom:10px">
@@ -25419,18 +25483,19 @@ routes.reports = async (c) => {
         ? vaFleet.vehicles.filter((v) => `${v.vehicle} ${v.asset_type} ${v.project} ${v.verdict}`.toLowerCase().includes(q))
         : vaFleet.vehicles;
       const rows = list.slice(0, 150).map((v) => `<tr>
-        <td><a href="#" class="va-open-veh" data-id="${v.asset_id}" style="font-weight:700;text-decoration:underline">${esc(v.vehicle)}</a><div class="muted" style="font-size:11px">${esc(v.asset_type)} · ${esc(v.project || '—')}</div></td>
-        <td class="num">${money(v.revenue)}</td>
+        <td><a href="#" class="va-open-veh" data-id="${v.asset_id}" style="font-weight:700;text-decoration:underline">${esc(v.vehicle)}</a><div class="muted" style="font-size:11px">${esc(v.asset_type)} · ${esc(v.project || '—')}</div><div class="muted" style="font-size:10px">${esc(v.revenue_regime || '')}${v.physics_flag && v.physics_flag !== 'OK' ? ` · <span style="color:#c5221f;font-weight:700">⚠ ${esc(v.physics_flag)}</span>` : ''}</div></td>
+        <td class="num"><b>${money(v.revenue)}</b>${v.gala_revenue > 0 ? `<div class="muted" style="font-size:10px">Gala ${money(v.gala_revenue)}</div>` : ''}</td>
         <td class="num">${v.repair_count} <span class="muted">(${money(v.repair_cost)})</span></td>
         <td class="num">${v.service_count} <span class="muted">(${money(v.service_cost)})</span></td>
+        <td class="num">${money(v.other_maint_cost || 0)}<div class="muted" style="font-size:10px">Oil/Gen/T&amp;B</div></td>
         <td class="num">${num(v.fuel_litres)} L<div class="muted" style="font-size:11px">${money(v.fuel_cost)}</div></td>
         <td class="num"><b>${money(v.total_cost)}</b></td>
         <td class="num" style="color:${v.net_profit >= 0 ? '#137333' : '#c5221f'}"><b>${money(v.net_profit)}</b><div class="muted" style="font-size:11px">${v.margin_pct}%</div></td>
         <td class="num"><b>${num(v.worked_units)} ${esc(v.worked_unit_label)}</b><div class="muted" style="font-size:10px">${esc(v.worked_source)}</div></td>
         <td style="text-align:center;font-size:11px;font-weight:700">${esc(v.verdict)}</td>
       </tr>`);
-      vaBody.innerHTML = `<p class="muted" style="margin:4px 0 6px">Showing ${Math.min(150, list.length)} of ${list.length} matching vehicles — <b>click any vehicle name</b> to open its full Single-Vehicle Annual Dossier &amp; 6-Sheet Excel.</p>` +
-        tableWrap([{ label: 'Vehicle / Type / Site' }, { label: 'Year Revenue', num: true }, { label: 'Repairs (# / Rs)', num: true }, { label: 'Services (# / Rs)', num: true }, { label: 'Year Fuel (L / Rs)', num: true }, { label: 'Total Cost', num: true }, { label: 'Net Profit', num: true }, { label: 'Approx Work', num: true }, { label: 'Verdict' }], rows, { scroll: true });
+      vaBody.innerHTML = `<p class="muted" style="margin:4px 0 6px">Showing ${Math.min(150, list.length)} of ${list.length} own-fleet vehicles — <b>click any vehicle name</b> to open its Single-Vehicle Annual Dossier. Download <b>8-Sheet Fleet Excel</b> for full Reconciliation, Galagedara/Hybrid, Physics Anomalies, Excluded Non-Fleet &amp; Rate Gaps tabs.</p>` +
+        tableWrap([{ label: 'Vehicle / Type / Regime' }, { label: 'Year Revenue', num: true }, { label: 'Repairs (# / Rs)', num: true }, { label: 'Services (# / Rs)', num: true }, { label: 'Other Maint.', num: true }, { label: 'Year Fuel (L / Rs)', num: true }, { label: 'Total Cost', num: true }, { label: 'Net Profit', num: true }, { label: 'Guarded Work', num: true }, { label: 'Verdict' }], rows, { scroll: true });
       qsa('.va-open-veh', vaBody).forEach((a) => {
         a.onclick = (ev) => { ev.preventDefault(); openSingleVehicleDossier(Number(a.dataset.id)); };
       });
@@ -25441,16 +25506,17 @@ routes.reports = async (c) => {
       syncVaLinks();
       vaLoad.disabled = true;
       vaLoad.textContent = '⏳ Loading Fleet…';
-      vaBody.innerHTML = '<div class="muted">Aggregating annual revenue, repairs, services, fuel &amp; working hours/km for all vehicles…</div>';
+      vaBody.innerHTML = '<div class="muted">Aggregating month-grain Galagedara actuals, fuel-derived revenue, 6-bucket maintenance &amp; physics-guarded working hrs/km…</div>';
       try {
-        vaFleet = await api(`/reports/vehicle-annual/fleet?year=${vaYear.value}`);
+        vaFleet = await api(`/reports/vehicle-annual/fleet?${vaQueryStr()}`);
         const T = vaFleet.totals;
+        const R = vaFleet.reconciliation || {};
         vaKpis.innerHTML = `
           <div class="grid" style="grid-template-columns:repeat(auto-fit, minmax(175px, 1fr));gap:8px">
-            <div class="card stat" style="padding:9px 11px;border-top:3px solid #16a34a"><span class="n" style="font-size:15px;color:#137333">${money(T.total_revenue)}</span><span class="l">Total Fleet Revenue (${vaYear.value})</span><div class="muted" style="font-size:11px">${T.earning_vehicles} earning of ${T.active_vehicles} active vehicles</div></div>
-            <div class="card stat" style="padding:9px 11px;border-top:3px solid #0f2744"><span class="n" style="font-size:15px">${money(T.total_cost)}</span><span class="l">Total Fleet Operating Cost</span><div class="muted" style="font-size:11px">Maint ${money(T.total_maintenance_cost)} + Fuel ${money(T.total_fuel_cost)}</div></div>
-            <div class="card stat" style="padding:9px 11px;border-top:3px solid ${T.net_profit >= 0 ? '#16a34a' : '#dc2626'}"><span class="n" style="font-size:15px;color:${T.net_profit >= 0 ? '#137333' : '#c5221f'}">${money(T.net_profit)}</span><span class="l">Fleet Net Profit (${T.margin_pct}%)</span><div class="muted" style="font-size:11px">⭐ ${T.star_earners} Star Earners · ⚠ ${T.loss_makers} Loss-Making</div></div>
-            <div class="card stat" style="padding:9px 11px;border-top:3px solid #2563eb"><span class="n" style="font-size:15px">${num(T.total_fuel_litres)} L</span><span class="l">Total Annual Fuel</span><div class="muted" style="font-size:11px">${num(T.total_fuel_slips)} slips · ${num(T.total_repairs)} Repairs · ${num(T.total_services)} Services</div></div>
+            <div class="card stat" style="padding:9px 11px;border-top:3px solid #16a34a"><span class="n" style="font-size:15px;color:#137333">${money(T.total_revenue)}</span><span class="l">Own-Fleet Revenue (${vaYear.value})</span><div class="muted" style="font-size:11px">Gala ${money(T.total_gala_revenue)} · Derived/Other ${money((T.total_fuel_derived_revenue || 0) + (T.total_confirmed_other_revenue || 0))}</div></div>
+            <div class="card stat" style="padding:9px 11px;border-top:3px solid #0f2744"><span class="n" style="font-size:15px">${money(T.total_cost)}</span><span class="l">Own-Fleet Operating Cost</span><div class="muted" style="font-size:11px">Maint ${money(T.total_maintenance_cost)} (Other ${money(T.total_other_maint_cost || 0)}) + Fuel ${money(T.total_fuel_cost)}</div></div>
+            <div class="card stat" style="padding:9px 11px;border-top:3px solid ${T.net_profit >= 0 ? '#16a34a' : '#dc2626'}"><span class="n" style="font-size:15px;color:${T.net_profit >= 0 ? '#137333' : '#c5221f'}">${money(T.net_profit)}</span><span class="l">Fleet Net Profit (${T.margin_pct}%)</span><div class="muted" style="font-size:11px">⭐ ${T.star_earners} Star · ⚠ ${T.loss_makers} Loss · 🛡 ${T.physics_anomalies_count || 0} Guard Flags</div></div>
+            <div class="card stat" style="padding:9px 11px;border-top:3px solid #2563eb"><span class="n" style="font-size:15px">${num(T.total_fuel_litres)} L</span><span class="l">Own-Fleet Fuel (100% Conserved)</span><div class="muted" style="font-size:11px">+ ${num(R.excluded_non_fleet_fuel_litres || 0)} L Non-Fleet (${T.excluded_non_fleet_count || 0} accts) · ${T.rate_gaps_count || 0} Rate Gaps</div></div>
           </div>`;
         renderVaFleet();
       } catch (e) {
