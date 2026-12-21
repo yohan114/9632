@@ -3693,4 +3693,38 @@ router.post('/sync-to-costing', requireAuth, requireCap('hire.billing.generate',
   });
 }));
 
+// ===========================================================================
+// SMART GALAGEDARA-FORMULA ONE-BY-ONE BILL REBUILDER & APPROVAL WORKBENCH
+// ===========================================================================
+router.get('/rebuilder/vehicles', requireAuth, requireCap('hire.bills.view', 'costing.view'), asyncHandler(async (req, res) => {
+  const { clientName } = require('../db/adapter');
+  if (clientName !== 'postgres') return res.status(501).json({ error: 'Smart Bill Rebuilder requires PostgreSQL mode.' });
+  const reb = require('../db/repos/smartBillRebuilderPostgres');
+  res.json(await reb.listRebuilderVehiclesPg(req.user, req.query || {}));
+}));
+
+router.get('/rebuilder/vehicle/:assetId', requireAuth, requireCap('hire.bills.view', 'costing.view'), asyncHandler(async (req, res) => {
+  const { clientName } = require('../db/adapter');
+  if (clientName !== 'postgres') return res.status(501).json({ error: 'Smart Bill Rebuilder requires PostgreSQL mode.' });
+  const reb = require('../db/repos/smartBillRebuilderPostgres');
+  res.json(await reb.getVehicleBillProposalPg(req.user, { ...(req.query || {}), asset_id: req.params.assetId }));
+}));
+
+router.post('/rebuilder/vehicle/:assetId/approve', requireAuth, requireCap('hire.bills.create', 'hire.bills.edit', 'hire.bills.approve'), asyncHandler(async (req, res) => {
+  const { clientName } = require('../db/adapter');
+  if (clientName !== 'postgres') return res.status(501).json({ error: 'Smart Bill Rebuilder requires PostgreSQL mode.' });
+  const reb = require('../db/repos/smartBillRebuilderPostgres');
+  const out = await reb.approveVehicleBillsPg(req.user, req.params.assetId, req.body || {});
+  emitter.emit('data_changed', { type: 'fleet_bills', asset_id: Number(req.params.assetId), action: 'rebuilder_approve' });
+  res.json(out);
+}));
+
+router.get('/rebuilder/export.xlsx', requireAuth, requireCap('hire.bills.view', 'costing.view'), asyncHandler(async (req, res) => {
+  const { clientName } = require('../db/adapter');
+  if (clientName !== 'postgres') return res.status(501).json({ error: 'Smart Bill Rebuilder export requires PostgreSQL mode.' });
+  const reb = require('../db/repos/smartBillRebuilderPostgres');
+  const list = await reb.listRebuilderVehiclesPg(req.user, req.query || {});
+  return sendXlsx(res, `Smart-Bill-Rebuilder-Queue-${list.year}.xlsx`, reb.exportProposalsXlsxSheets(list));
+}));
+
 module.exports = router;

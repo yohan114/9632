@@ -110,6 +110,7 @@
       <!-- 5-Tab Bar -->
       <div class="tabs" id="hire_tabs" style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:16px;border-bottom:2px solid var(--border);padding-bottom:8px">
         <button class="btn sm" data-tab="bills">📑 Rental Bills &amp; Revisions</button>
+        <button class="btn sm" data-tab="rebuilder" style="border-color:#0284c7;color:#0369a1;font-weight:700">⚡ Smart Bill Rebuilder (Check &amp; Approve)</button>
         <button class="btn sm" data-tab="rates">🏷️ Rate Cards &amp; Consumption Bands</button>
         <button class="btn sm" data-tab="allocations">📍 Site Allocator Console</button>
         <button class="btn sm" data-tab="breakdowns">🛠️ Breakdown Monitoring</button>
@@ -179,6 +180,7 @@
       qsa('#hire_tabs button').forEach((b) => b.classList.toggle('primary', b.getAttribute('data-tab') === t));
       const box = qs('#hire_tab_content');
       if (t === 'bills') renderBillsTab(box);
+      else if (t === 'rebuilder') renderRebuilderTab(box);
       else if (t === 'rates') renderRatesTab(box);
       else if (t === 'allocations') renderAllocationsTab(box);
       else if (t === 'breakdowns') renderBreakdownsTab(box);
@@ -3301,6 +3303,286 @@
       } catch (err) {
         box.innerHTML = `<div class="card err" style="padding:24px">${esc(err.message)}</div>`;
       }
+    }
+
+    let rebYear = curYear;
+    let rebSite = '';
+    let rebStatus = 'needs_review';
+    let rebSearch = '';
+    let rebRateTier = 'WET';
+    let rebMinMode = 'actual';
+    let rebSelectedAssetId = null;
+
+    async function renderRebuilderTab(box) {
+      const catalog = await loadSitesCatalog();
+      const siteOpts = buildSiteSelectOptionsHtml(catalog, rebSite || 'ALL', { allowAll: true, allValue: '', allLabel: 'All Sites (Galagedara Protected)', includeSubSites: false });
+      const yearOpts = [curYear + 1, curYear, curYear - 1]
+        .filter((y, idx, arr) => arr.indexOf(y) === idx && y >= 2023)
+        .map((y) => `<option value="${y}" ${y === rebYear ? 'selected' : ''}>${y}</option>`).join('');
+
+      const qParams = new URLSearchParams({ year: String(rebYear), status: rebStatus });
+      if (rebSite) qParams.set('project_id', rebSite);
+      if (rebSearch) qParams.set('q', rebSearch);
+
+      box.innerHTML = '<div class="card muted" style="padding:24px;text-align:center">Scanning fuel-issued vehicles…</div>';
+      let queueData;
+      try {
+        queueData = await api('/hire/rebuilder/vehicles?' + qParams.toString());
+      } catch (err) {
+        box.innerHTML = `<div class="card err" style="padding:20px">${esc(err.message)}</div>`;
+        return;
+      }
+
+      const counts = queueData.counts || {};
+      const items = queueData.items || [];
+      if (!rebSelectedAssetId || !items.some((x) => String(x.asset_id) === String(rebSelectedAssetId))) {
+        rebSelectedAssetId = items.length ? items[0].asset_id : null;
+      }
+
+      box.innerHTML = `
+        <div style="padding:10px 14px;border-radius:8px;margin-bottom:12px;background:rgba(5,150,105,0.09);border:1px solid #059669;color:#065f46;font-size:12.5px">
+          <b>🔒 Galagedara Site Protection Active:</b> All Galagedara bills (<code>Galagedara Site</code> &amp; <code>CEP-03 F (Galagedara)</code>, May onwards — including DRAFT &amp; FINAL) and all already-confirmed <code>FINAL</code> bills are <b>100% locked &amp; read-only</b>. Review and approve remaining fuel-issued vehicles one by one below.
+        </div>
+
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;margin-bottom:12px">
+          <div class="card" style="padding:10px 12px"><div class="muted" style="font-size:11px;font-weight:600">FUEL-ISSUED VEHICLES (${rebYear})</div><div style="font-size:19px;font-weight:800">${counts.total_fuel_vehicles || 0}</div></div>
+          <div class="card" style="padding:10px 12px"><div class="muted" style="font-size:11px;font-weight:600">NEEDS REVIEW</div><div style="font-size:19px;font-weight:800;color:#b45309">${counts.needs_review || 0}</div><div class="muted" style="font-size:11px">${counts.has_wrong_drafts || 0} with bad drafts</div></div>
+          <div class="card" style="padding:10px 12px"><div class="muted" style="font-size:11px;font-weight:600">APPROVED / PROTECTED</div><div style="font-size:19px;font-weight:800;color:#059669">${(counts.approved || 0) + (counts.galagedara_protected || 0)}</div><div class="muted" style="font-size:11px">${counts.galagedara_protected || 0} Galagedara 🔒</div></div>
+          <div class="card" style="padding:10px 12px"><div class="muted" style="font-size:11px;font-weight:600">BAD DRAFTS TO CLEAN</div><div style="font-size:17px;font-weight:800;color:#dc2626">${fmtLkr(counts.total_bad_drafts_lkr || 0)}</div></div>
+          <div class="card" style="padding:10px 12px"><div class="muted" style="font-size:11px;font-weight:600">EST. REALISTIC PROPOSED</div><div style="font-size:17px;font-weight:800;color:#0284c7">${fmtLkr(counts.total_est_proposed_lkr || 0)}</div></div>
+        </div>
+
+        <div class="card" style="padding:12px 14px;margin-bottom:12px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <select id="reb_year" class="input sm" style="width:82px">${yearOpts}</select>
+          <select id="reb_site" class="input sm" style="max-width:220px">${siteOpts}</select>
+          <select id="reb_status" class="input sm" style="width:185px">
+            <option value="needs_review" ${rebStatus === 'needs_review' ? 'selected' : ''}>Needs Review (${counts.needs_review || 0})</option>
+            <option value="has_wrong_drafts" ${rebStatus === 'has_wrong_drafts' ? 'selected' : ''}>Has Bad Drafts (${counts.has_wrong_drafts || 0})</option>
+            <option value="missing_rate_card" ${rebStatus === 'missing_rate_card' ? 'selected' : ''}>Missing Rate Card (${counts.missing_rate_card || 0})</option>
+            <option value="approved" ${rebStatus === 'approved' ? 'selected' : ''}>Approved (${counts.approved || 0})</option>
+            <option value="galagedara_protected" ${rebStatus === 'galagedara_protected' ? 'selected' : ''}>Galagedara Protected (${counts.galagedara_protected || 0})</option>
+            <option value="all" ${rebStatus === 'all' ? 'selected' : ''}>All Fuel Vehicles (${counts.total_fuel_vehicles || 0})</option>
+          </select>
+          <input type="search" id="reb_q" class="input sm" value="${esc(rebSearch)}" placeholder="Search code / reg…" style="width:165px">
+          <span style="margin-left:auto;display:flex;gap:6px;align-items:center">
+            <label style="font-size:11.5px;font-weight:600">Rate:</label>
+            <select id="reb_tier" class="input sm" style="width:105px">
+              <option value="WET" ${rebRateTier === 'WET' ? 'selected' : ''}>WET (Std)</option>
+              <option value="DRY" ${rebRateTier === 'DRY' ? 'selected' : ''}>DRY</option>
+              <option value="FULLY_WET" ${rebRateTier === 'FULLY_WET' ? 'selected' : ''}>FULLY WET</option>
+            </select>
+            <label style="font-size:11.5px;font-weight:600">Min:</label>
+            <select id="reb_min" class="input sm" style="width:130px">
+              <option value="actual" ${rebMinMode === 'actual' ? 'selected' : ''}>Actual Work Only</option>
+              <option value="prorated" ${rebMinMode === 'prorated' ? 'selected' : ''}>Pro-Rated Min</option>
+            </select>
+            <a class="btn sm" href="/api/hire/rebuilder/export.xlsx?${qParams.toString()}">📥 Export Queue</a>
+          </span>
+        </div>
+
+        <div style="display:grid;grid-template-columns:minmax(270px,330px) 1fr;gap:12px;align-items:start">
+          <div class="card" style="padding:8px;max-height:66vh;overflow-y:auto">
+            <div style="font-size:12px;font-weight:700;padding:4px 6px 8px;border-bottom:1px solid var(--border)">Queue (${items.length} vehicles)</div>
+            ${items.length === 0 ? '<div class="muted" style="padding:18px;text-align:center">No vehicles in this filter.</div>' :
+              items.map((it) => {
+                const active = String(it.asset_id) === String(rebSelectedAssetId);
+                const badge = it.queue_status === 'GALAGEDARA_PROTECTED'
+                  ? '<span class="badge green">🔒 Galagedara</span>'
+                  : (it.queue_status === 'APPROVED'
+                    ? '<span class="badge green">✓ Final</span>'
+                    : (it.queue_status === 'HAS_WRONG_DRAFTS'
+                      ? '<span class="badge red">Bad Drafts</span>'
+                      : (it.queue_status === 'MISSING_RATE_CARD' ? '<span class="badge amber">No Rate</span>' : '<span class="badge blue">Unbilled</span>')));
+                return `<div class="reb-q-item" data-aid="${it.asset_id}" style="padding:8px 10px;border-bottom:1px solid var(--border);cursor:pointer;border-radius:6px;${active ? 'background:rgba(2,132,199,0.12);border-left:3px solid #0284c7' : ''}">
+                  <div style="display:flex;justify-content:space-between;align-items:center;gap:4px">
+                    <b>${esc(it.code)}${it.registration ? ' · ' + esc(it.registration) : ''}</b>
+                    ${badge}
+                  </div>
+                  <div class="muted" style="font-size:11px;margin-top:2px">${esc(it.project_name)} · ${fmtNum(it.fuel_litres, 0)} L · ${it.fuel_months}m</div>
+                  <div style="font-size:11.5px;margin-top:2px;display:flex;justify-content:space-between">
+                    <span style="color:#0284c7;font-weight:600">Est: ${fmtLkr(it.est_proposed_lkr)}</span>
+                    ${it.bad_draft_lkr > 0 ? `<span style="color:#dc2626;text-decoration:line-through;font-size:11px">${fmtLkr(it.bad_draft_lkr)}</span>` : ''}
+                  </div>
+                </div>`;
+              }).join('')}
+          </div>
+
+          <div id="reb_detail_pane" class="card" style="padding:16px">
+            <div class="muted" style="padding:24px;text-align:center">Select a vehicle on the left to review and approve its monthly bills.</div>
+          </div>
+        </div>
+      `;
+
+      qs('#reb_year', box).onchange = (e) => { rebYear = Number(e.target.value) || curYear; renderRebuilderTab(box); };
+      qs('#reb_site', box).onchange = (e) => { rebSite = e.target.value; renderRebuilderTab(box); };
+      qs('#reb_status', box).onchange = (e) => { rebStatus = e.target.value; renderRebuilderTab(box); };
+      qs('#reb_tier', box).onchange = (e) => { rebRateTier = e.target.value; if (rebSelectedAssetId) loadVehicleProposal(rebSelectedAssetId); };
+      qs('#reb_min', box).onchange = (e) => { rebMinMode = e.target.value; if (rebSelectedAssetId) loadVehicleProposal(rebSelectedAssetId); };
+      let qDeb;
+      qs('#reb_q', box).oninput = (e) => { rebSearch = e.target.value.trim(); clearTimeout(qDeb); qDeb = setTimeout(() => renderRebuilderTab(box), 260); };
+      qsa('.reb-q-item', box).forEach((el) => {
+        el.onclick = () => {
+          rebSelectedAssetId = Number(el.dataset.aid);
+          qsa('.reb-q-item', box).forEach((x) => { x.style.background = ''; x.style.borderLeft = ''; });
+          el.style.background = 'rgba(2,132,199,0.12)';
+          el.style.borderLeft = '3px solid #0284c7';
+          loadVehicleProposal(rebSelectedAssetId);
+        };
+      });
+
+      async function loadVehicleProposal(assetId) {
+        const pane = qs('#reb_detail_pane', box);
+        if (!pane || !assetId) return;
+        pane.innerHTML = '<div class="muted" style="padding:24px;text-align:center">Calculating Galagedara-formula monthly proposal…</div>';
+        let prop;
+        try {
+          prop = await api(`/hire/rebuilder/vehicle/${assetId}?year=${rebYear}&rate_tier=${rebRateTier}&min_mode=${rebMinMode}`);
+        } catch (err) {
+          pane.innerHTML = `<div class="err" style="padding:16px">${esc(err.message)}</div>`;
+          return;
+        }
+
+        const ul = prop.rate_card.unit_label;
+        const mRows = prop.months || [];
+
+        const drawDetail = () => {
+          const actionable = mRows.filter((r) => !r.locked && !r.skip);
+          const propTotal = actionable.reduce((s, r) => s + (r.action === 'VOID_GHOST_DRAFT' ? 0 : Math.round(Number(r.proposed_billable_units || 0) * Number(r.unit_rate || 0) * 100) / 100), 0);
+          const oldDraftTotal = actionable.reduce((s, r) => s + Number(r.old_draft_lkr || 0), 0);
+
+          pane.innerHTML = `
+            <div style="display:flex;justify-content:space-between;align-items:flex-start;flex-wrap:wrap;gap:10px;margin-bottom:12px;padding-bottom:10px;border-bottom:1px solid var(--border)">
+              <div>
+                <h3 style="margin:0;font-size:17px">${esc(prop.asset.code)}${prop.asset.registration ? ' · ' + esc(prop.asset.registration) : ''} <span class="muted" style="font-size:13px;font-weight:500">(${esc(prop.asset.category)})</span></h3>
+                <div class="muted" style="font-size:12px;margin-top:3px">
+                  Site: <b>${esc(prop.asset.project_name)}</b> ·
+                  Rate (${esc(prop.rate_card.rate_tier)}): <b>${fmtLkr(prop.rate_card.hire_rate)}/${esc(ul)}</b> ·
+                  Norm: <b>${prop.rate_card.fuel_norm ? esc(prop.rate_card.fuel_norm.label) : 'None'}</b> ·
+                  Total Fuel: <b>${fmtNum(prop.summary.total_fuel_litres, 1)} L</b> (${fmtNum(prop.summary.total_verified_units, 1)} ${esc(ul)})
+                </div>
+              </div>
+              <div style="display:flex;gap:6px;flex-wrap:wrap">
+                <button class="btn sm" id="reb_skip_btn">⏭ Next Vehicle →</button>
+                <button class="btn sm primary" id="reb_approve_btn" ${actionable.length === 0 ? 'disabled' : ''} style="background:#059669;border-color:#059669">✅ Approve &amp; Post ${actionable.length} Month(s)</button>
+              </div>
+            </div>
+
+            <div style="display:flex;gap:16px;flex-wrap:wrap;margin-bottom:12px;font-size:12.5px">
+              <div>Old Bad Drafts (Actionable): <b style="color:#dc2626">${fmtLkr(oldDraftTotal)}</b></div>
+              <div>Proposed Realistic Total: <b style="color:#0284c7">${fmtLkr(propTotal)}</b></div>
+              <div>Confirmed / Protected: <b style="color:#059669">${fmtLkr(prop.summary.confirmed_total_lkr)}</b></div>
+              ${oldDraftTotal > propTotal ? `<div>Inflation Removed: <b style="color:#059669">${fmtLkr(oldDraftTotal - propTotal)}</b></div>` : ''}
+            </div>
+
+            <div style="overflow-x:auto">
+              <table class="table" style="width:100%;font-size:12px">
+                <thead>
+                  <tr>
+                    <th>Mo</th><th>Site</th>
+                    <th style="text-align:right">Fuel (L)</th>
+                    <th style="text-align:right">Verified ${esc(ul)}</th>
+                    <th style="text-align:right">BD Days</th>
+                    <th>Mode</th>
+                    <th style="text-align:right">Billable ${esc(ul)}</th>
+                    <th style="text-align:right">Rate (LKR)</th>
+                    <th style="text-align:right">Old Draft</th>
+                    <th style="text-align:right">Proposed</th>
+                    <th>Action</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${mRows.length === 0 ? '<tr><td colspan="11" class="muted" style="text-align:center;padding:18px">No fuel-issued or billed months for this year.</td></tr>' :
+                    mRows.map((r, idx) => {
+                      const lineTotal = r.action === 'VOID_GHOST_DRAFT' ? 0 : Math.round(Number(r.proposed_billable_units || 0) * Number(r.unit_rate || 0) * 100) / 100;
+                      const actBadge = r.action === 'GALAGEDARA_PROTECTED'
+                        ? '<span class="badge green">🔒 Galagedara</span>'
+                        : (r.action === 'ALREADY_FINAL'
+                          ? '<span class="badge green">🔒 Final</span>'
+                          : (r.action === 'VOID_GHOST_DRAFT'
+                            ? '<span class="badge red">Void 0L Draft</span>'
+                            : (r.action === 'REPLACE_DRAFT' ? '<span class="badge amber">Replace Draft</span>' : '<span class="badge blue">Create Final</span>')));
+                      return `<tr style="${r.locked ? 'opacity:0.75;background:rgba(5,150,105,0.04)' : (r.action === 'VOID_GHOST_DRAFT' ? 'background:rgba(220,38,38,0.05)' : '')}">
+                        <td><b>${esc(r.label)}</b></td>
+                        <td style="font-size:11px">${esc(r.project_name)}</td>
+                        <td style="text-align:right">${fmtNum(r.fuel_litres, 1)}</td>
+                        <td style="text-align:right">${fmtNum(r.verified_units, 1)}<div class="muted" style="font-size:10px">${esc(r.unit_source)}</div></td>
+                        <td style="text-align:right">${r.breakdown_days}d</td>
+                        <td>
+                          ${r.locked || r.action === 'VOID_GHOST_DRAFT' ? `<span class="muted" style="font-size:11px">${esc(r.bill_mode)}</span>` : `
+                            <select class="input sm reb-mode-sel" data-i="${idx}" style="font-size:11px;padding:2px 4px">
+                              <option value="ACTUAL_ONLY" ${r.bill_mode === 'ACTUAL_ONLY' ? 'selected' : ''}>Actual Only</option>
+                              <option value="PRORATED_MIN" ${r.bill_mode === 'PRORATED_MIN' ? 'selected' : ''}>Pro-Rated Min (${fmtNum(r.prorated_min_units, 0)})</option>
+                            </select>
+                          `}
+                        </td>
+                        <td style="text-align:right">
+                          ${r.locked || r.action === 'VOID_GHOST_DRAFT' ? fmtNum(r.proposed_billable_units, 1) : `<input type="number" step="0.1" min="0" class="input sm reb-units-in" data-i="${idx}" value="${r.proposed_billable_units}" style="width:74px;text-align:right;padding:2px 4px">`}
+                        </td>
+                        <td style="text-align:right">
+                          ${r.locked || r.action === 'VOID_GHOST_DRAFT' ? fmtLkr(r.unit_rate) : `<input type="number" step="1" min="0" class="input sm reb-rate-in" data-i="${idx}" value="${r.unit_rate}" style="width:82px;text-align:right;padding:2px 4px">`}
+                        </td>
+                        <td style="text-align:right;${r.old_draft_lkr > 0 ? 'color:#dc2626;text-decoration:line-through' : ''}" class="${r.old_draft_lkr > 0 ? '' : 'muted'}">${r.old_draft_lkr > 0 ? fmtLkr(r.old_draft_lkr) : '—'}</td>
+                        <td style="text-align:right;font-weight:700;color:#0284c7">${r.locked ? fmtLkr(r.proposed_rental_lkr) : fmtLkr(lineTotal)}</td>
+                        <td style="white-space:nowrap">${actBadge}</td>
+                      </tr>`;
+                    }).join('')}
+                </tbody>
+              </table>
+            </div>
+          `;
+
+          qsa('.reb-mode-sel', pane).forEach((el) => {
+            el.onchange = () => {
+              const row = mRows[+el.dataset.i];
+              row.bill_mode = el.value;
+              row.proposed_billable_units = el.value === 'PRORATED_MIN' ? Math.max(row.verified_units, row.prorated_min_units) : row.verified_units;
+              drawDetail();
+            };
+          });
+          qsa('.reb-units-in', pane).forEach((el) => {
+            el.onchange = () => { mRows[+el.dataset.i].proposed_billable_units = Number(el.value) || 0; drawDetail(); };
+          });
+          qsa('.reb-rate-in', pane).forEach((el) => {
+            el.onchange = () => { mRows[+el.dataset.i].unit_rate = Number(el.value) || 0; drawDetail(); };
+          });
+
+          const goNext = () => {
+            const curIdx = items.findIndex((x) => String(x.asset_id) === String(assetId));
+            const nextItem = items[curIdx + 1] || items[0];
+            if (nextItem && String(nextItem.asset_id) !== String(assetId)) {
+              rebSelectedAssetId = nextItem.asset_id;
+              renderRebuilderTab(box);
+            } else {
+              renderRebuilderTab(box);
+            }
+          };
+
+          qs('#reb_skip_btn', pane).onclick = goNext;
+          qs('#reb_approve_btn', pane).onclick = async () => {
+            const btn = qs('#reb_approve_btn', pane);
+            btn.disabled = true;
+            try {
+              const payload = {
+                year: rebYear,
+                months: mRows.filter((r) => !r.locked).map((r) => ({
+                  ...r,
+                  unit_basis: prop.rate_card.unit_basis,
+                  rate_tier: rebRateTier,
+                })),
+              };
+              const res = await api(`/hire/rebuilder/vehicle/${assetId}/approve`, { method: 'POST', body: payload });
+              notify(`✓ ${prop.asset.code}: Posted ${res.created_count} FINAL bill(s), voided ${res.voided_draft_count} bad draft(s)${res.skipped_protected ? ` (${res.skipped_protected} protected skipped)` : ''}.`, 'ok');
+              goNext();
+            } catch (err) {
+              notify(err.message || 'Approval failed', 'err');
+              btn.disabled = false;
+            }
+          };
+        };
+        drawDetail();
+      }
+
+      if (rebSelectedAssetId) await loadVehicleProposal(rebSelectedAssetId);
     }
 
     switchTab(activeTab);

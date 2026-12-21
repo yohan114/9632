@@ -1070,6 +1070,7 @@
             <button class="btn sm ${annualSubMode === 'fleet' ? 'primary' : ''}" id="ann_mode_fleet">📊 Fleet Annual P&amp;L (All Vehicles)</button>
             <button class="btn sm ${annualSubMode === 'vehicle' ? 'primary' : ''}" id="ann_mode_vehicle">🚗 Single Vehicle Annual P&amp;L</button>
             <button class="btn sm ${annualSubMode === 'anomalies' ? 'primary' : ''}" id="ann_mode_anomalies" style="${annualSubMode === 'anomalies' ? '' : 'border-color:#d97706;color:#b45309'}">⚠️ Fuel vs Revenue Audit</button>
+            <a class="btn sm" href="#/hire-billing?tab=rebuilder" style="border-color:#0284c7;color:#0369a1;font-weight:600">⚡ Rebuild &amp; Approve Bills →</a>
           </div>
           <div style="display:flex;gap:8px;align-items:center;margin-left:auto;flex-wrap:wrap">
             <label style="font-size:12px;font-weight:600">Year:</label>
