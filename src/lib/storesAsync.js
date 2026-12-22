@@ -19,18 +19,66 @@ async function storeScope(repo, user) {
     WHERE a.user_id = ? ORDER BY l.id`, user.id);
   const global = isAdmin(user) || hasCap(user, 'stores.all', 'workshops.all') ||
     (user.roles.includes('main_storekeeper') && assigned.some((s) => s.active && s.can_view && s.store_type === 'MAIN_STORE'));
-  const locations = new Map(assigned.filter((s) => s.active).map((s) => [s.id, s]));
-  const primary = (await repo.get('SELECT store_location_id FROM users WHERE id = ?', user.id))?.store_location_id;
+  const locations = new Map(assigned.filter((s) => Boolean(s.active)).map((s) => [Number(s.id), s]));
+  const explicitIds = new Set(assigned.map((s) => Number(s.id)));
+  const primaryRaw = (await repo.get('SELECT store_location_id FROM users WHERE id = ?', user.id))?.store_location_id;
+  const primary = primaryRaw != null ? Number(primaryRaw) : null;
   // Explicit assignments take precedence, including revoked action grants and inactive locations.
   if (!assigned.length) {
     const home = primary ? await location(repo, primary) : await workshopStore(repo, user.workshop_id);
-    if (home) locations.set(home.id, { ...home, can_view: 1, can_request: 1, can_receive: 1, can_issue: 1, can_dispatch: 1 });
+    if (home) locations.set(Number(home.id), { ...home, can_view: 1, can_request: 1, can_receive: 1, can_issue: 1, can_dispatch: 1 });
+  } else {
+    // Co-located Central Workshop stores (1 = MAIN-STORES, 2 = MAIN-WORKSHOP):
+    // Central staff assigned to either central store (and not locked to a remote site store > 2)
+    // can access both co-located stores, without overriding any explicit row in store_location_access.
+    const activeIds = [...locations.values()].filter((s) => Boolean(s.can_view)).map((s) => Number(s.id));
+    const hasCentral = activeIds.includes(1) || activeIds.includes(2);
+    const hasSiteStore = activeIds.some((sid) => sid > 2);
+    if (hasCentral && !hasSiteStore) {
+      for (const sid of [1, 2]) {
+        if (!explicitIds.has(sid)) {
+          const extra = await location(repo, sid);
+          if (extra) locations.set(Number(extra.id), { ...extra, can_view: 1, can_request: 1, can_receive: 1, can_issue: 1, can_dispatch: 1 });
+        }
+      }
+    }
   }
-  const ids = [...locations.values()].filter((s) => s.can_view).map((s) => s.id);
-  const can = (id, action = 'view') => global || locations.get(id)?.[`can_${action}`] === 1;
+  const viewable = [...locations.values()].filter((s) => Boolean(s.can_view));
+  const ids = viewable.map((s) => Number(s.id));
+  const can = (id, action = 'view') => global || Boolean(locations.get(Number(id))?.[`can_${action}`]);
+
+  const explicitActive = user.activeContext?.activeStoreExplicit && user.activeStoreId;
+  const isMainKeeper = Array.isArray(user.roles) && user.roles.includes('main_storekeeper');
+  const userWsId = user.activeWorkshopId || user.workshop_id || null;
+  const workshopMatched = !isMainKeeper && userWsId
+    ? (viewable.find((s) => Number(s.workshop_id) === Number(userWsId) && s.is_default)
+      || viewable.find((s) => Number(s.workshop_id) === Number(userWsId)))
+    : null;
+  const mainStoreMatched = isMainKeeper
+    ? viewable.find((s) => s.store_type === 'MAIN_STORE')
+    : null;
+  const defaultStoreMatched = viewable.find((s) => s.is_default);
+
+  let resolvedPrimary;
+  if (explicitActive && (ids.includes(user.activeStoreId) || global)) {
+    resolvedPrimary = user.activeStoreId;
+  } else if (ids.includes(primary)) {
+    resolvedPrimary = primary;
+  } else if (mainStoreMatched) {
+    resolvedPrimary = mainStoreMatched.id;
+  } else if (workshopMatched) {
+    resolvedPrimary = workshopMatched.id;
+  } else if (defaultStoreMatched) {
+    resolvedPrimary = defaultStoreMatched.id;
+  } else if (ids.includes(user.activeStoreId) || (global && user.activeStoreId)) {
+    resolvedPrimary = user.activeStoreId;
+  } else {
+    resolvedPrimary = ids[0];
+  }
+
   return {
     global, ids, can,
-    primary: ids.includes(user.activeStoreId) || global && user.activeStoreId ? user.activeStoreId : ids.includes(primary) ? primary : ids[0],
+    primary: resolvedPrimary != null ? Number(resolvedPrimary) : undefined,
     assert(id, action) {
       if (!id || !can(id, action)) fail(403, `Tenancy / store boundary violation: You do not have authorization to ${action} in store ${id || '(unassigned)'}.`);
     },
@@ -81,7 +129,7 @@ async function assetId(repo, body, side = '') {
     if (!await repo.get('SELECT id FROM assets WHERE id = ?', id)) fail(400, 'Unknown asset');
     return id;
   }
-  const value = clean(body[`${prefix}asset_code`] || body[`${prefix}vehicle`]);
+  const value = clean(body[`${prefix}asset_code`] || body[`${prefix}vehicle`] || body[`${prefix}asset`]);
   return value ? (await resolveAsset(value, { record: false }, repo.coreDb())).assetId : null;
 }
 
@@ -224,30 +272,46 @@ async function refreshCosts(repo, jobs, issues) {
 
 async function cascadePrice(repo, receipt, amount) {
   const { id, mrn_line_id: line, store_item_id: item, description } = receipt;
+  const issueSets = ['unit_price = ?', 'line_total = ROUND((qty * ?)::numeric, 2)'];
+  const issueParams = [amount, amount];
+  if (line != null) {
+    issueSets.push('grn_id = CASE WHEN mrn_line_id = ? THEN COALESCE(grn_id, ?) ELSE grn_id END');
+    issueParams.push(line, id);
+  }
+  const issueWhere = ['grn_id = ?'];
+  issueParams.push(id);
+  if (line != null) {
+    issueWhere.push('mrn_line_id = ?');
+    issueParams.push(line);
+  }
+  if (item != null) {
+    issueWhere.push('(store_item_id = ? AND COALESCE(unit_price, 0) <= 0)');
+    issueParams.push(item);
+  }
   const issues = await repo.all(
     `UPDATE issues
-        SET unit_price = ?,
-            line_total = ROUND((qty * ?)::numeric, 2),
-            grn_id = CASE WHEN mrn_line_id = ? THEN COALESCE(grn_id, ?) ELSE grn_id END
-      WHERE grn_id = ?
-         OR (? IS NOT NULL AND mrn_line_id = ?)
-         OR (? IS NOT NULL AND store_item_id = ? AND COALESCE(unit_price, 0) <= 0)
+        SET ${issueSets.join(', ')}
+      WHERE ${issueWhere.join(' OR ')}
       RETURNING id, job_id, asset_id, issue_date, qty, description`,
-    amount, amount, line, id, id, line, line, item, item
+    ...issueParams
   );
   let jobPartsUpdated = 0;
   for (const issue of issues) {
     await repo.run("UPDATE stock_moves SET unit_price = ? WHERE source_table = 'issues' AND source_id = ?", amount, issue.id);
     await repo.run('UPDATE general_item_txns SET unit_price = ? WHERE source_issue_id = ?', amount, issue.id);
     if (issue.job_id) {
+      const jpConds = ["(source_type = 'issue' AND source_id = ?)", "(source_type = 'grn' AND source_id = ?)"];
+      const jpArgs = [issue.job_id, issue.id, id];
+      if (line != null) {
+        jpConds.push('mrn_line_id = ?');
+        jpArgs.push(line);
+      }
       const hasJp = await repo.get(
         `SELECT id FROM job_parts
           WHERE job_id = ?
-            AND ((source_type = 'issue' AND source_id = ?)
-              OR (source_type = 'grn' AND source_id = ?)
-              OR (? IS NOT NULL AND mrn_line_id = ?))
+            AND (${jpConds.join(' OR ')})
           LIMIT 1`,
-        issue.job_id, issue.id, id, line, line
+        ...jpArgs
       );
       if (!hasJp) {
         const hasGit = await repo.get('SELECT id FROM general_item_txns WHERE source_issue_id = ? LIMIT 1', issue.id);
@@ -263,13 +327,21 @@ async function cascadePrice(repo, receipt, amount) {
     }
   }
   const ids = issues.map((i) => i.id);
+  const partWhere = ["(source_type = 'grn' AND source_id = ?)"];
+  const partParams = [amount, id];
+  if (line != null) {
+    partWhere.push('mrn_line_id = ?');
+    partParams.push(line);
+  }
+  if (ids.length) {
+    partWhere.push(`(source_type = 'issue' AND source_id IN (${marks(ids)}))`);
+    partParams.push(...ids);
+  }
   const parts = await repo.all(
     `UPDATE job_parts SET unit_price = ?
-      WHERE (source_type = 'grn' AND source_id = ?)
-         OR (? IS NOT NULL AND mrn_line_id = ?)
-         ${ids.length ? `OR (source_type = 'issue' AND source_id IN (${marks(ids)}))` : ''}
+      WHERE ${partWhere.join(' OR ')}
       RETURNING job_id`,
-    amount, id, line, line, ...ids
+    ...partParams
   );
   jobPartsUpdated += parts.length;
   const general = item

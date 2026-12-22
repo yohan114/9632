@@ -60,6 +60,7 @@ const authenticate = asyncHandler(async (req, res, next) => {
     id: session.user_id, username: session.username, fullName: session.full_name,
     roles: await repo.rolesForUser(session.user_id), access_until: session.access_until || null,
     approval_limit: session.approval_limit ?? null, workshop_id: session.workshop_id || null,
+    store_location_id: session.store_location_id ?? null,
     project_id: session.project_id ?? null, bulk_tank_id: session.bulk_tank_id ?? null,
     hide_stock: Boolean(session.hide_stock), fuel_role: session.fuel_role || null,
   };

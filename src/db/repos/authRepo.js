@@ -127,6 +127,144 @@ async function requiredByRoles(roles) {
   return Boolean(await coreDb().get(`SELECT 1 FROM core.roles WHERE require_mfa = 1 AND COALESCE(active, TRUE)
     AND name IN (${marks(roles)}) LIMIT 1`, roles));
 }
+async function listUserStores(user, db = coreDb()) {
+  if (!user || !user.id) return [];
+  const rows = await db.all(`
+    SELECT a.store_location_id, a.can_view, a.can_request, a.can_issue, a.can_receive, a.can_dispatch, a.can_count,
+           l.name AS store_name, l.code AS store_code, l.store_type, l.workshop_id, l.project_id,
+           l.is_default, l.active AS store_active
+      FROM core.store_location_access a
+      JOIN core.store_locations l ON l.id = a.store_location_id
+     WHERE a.user_id = ?
+     ORDER BY l.id
+  `, [user.id]).catch((err) => {
+    if (/no such table|does not exist/i.test(String(err && err.message))) return [];
+    throw err;
+  });
+
+  const normalized = rows.map((r) => {
+    const n = normalizeRow(r);
+    return {
+      ...n,
+      store_location_id: Number(n.store_location_id),
+      workshop_id: n.workshop_id != null ? Number(n.workshop_id) : null,
+      project_id: n.project_id != null ? Number(n.project_id) : null,
+      is_default: Number(Boolean(n.is_default)),
+      store_active: Number(n.store_active == null ? 1 : Boolean(n.store_active)),
+      can_view: Number(Boolean(n.can_view)),
+      can_request: Number(Boolean(n.can_request)),
+      can_issue: Number(Boolean(n.can_issue)),
+      can_receive: Number(Boolean(n.can_receive)),
+      can_dispatch: Number(Boolean(n.can_dispatch)),
+      can_count: Number(Boolean(n.can_count)),
+    };
+  });
+
+  const explicitIds = new Set(normalized.map((s) => s.store_location_id));
+  const activeStores = normalized.filter((s) => s.store_active === 1 && s.can_view === 1);
+
+  // Co-located Central Workshop stores (1 = MAIN-STORES, 2 = MAIN-WORKSHOP):
+  // Central users assigned to either central store (and not locked to a remote site store > 2)
+  // can access both co-located central stores, without overriding any explicit row.
+  const hasCentral = activeStores.some((s) => s.store_location_id === 1 || s.store_location_id === 2);
+  const hasSiteOnly = activeStores.some((s) => s.store_location_id > 2);
+  if (hasCentral && !hasSiteOnly) {
+    const missingCentral = [1, 2].filter((sid) => !explicitIds.has(sid));
+    if (missingCentral.length) {
+      const extras = await db.all(
+        `SELECT id AS store_location_id, name AS store_name, code AS store_code, store_type,
+                workshop_id, project_id, is_default, active AS store_active
+           FROM core.store_locations
+          WHERE id IN (${marks(missingCentral)}) AND active = TRUE`,
+        missingCentral
+      ).catch(() => []);
+      for (const extra of extras) {
+        const n = normalizeRow(extra);
+        activeStores.push({
+          ...n,
+          store_location_id: Number(n.store_location_id),
+          workshop_id: n.workshop_id != null ? Number(n.workshop_id) : null,
+          project_id: n.project_id != null ? Number(n.project_id) : null,
+          is_default: Number(Boolean(n.is_default)),
+          store_active: 1,
+          can_view: 1,
+          can_request: 1,
+          can_issue: 1,
+          can_receive: 1,
+          can_dispatch: 1,
+          can_count: 1,
+        });
+      }
+    }
+  }
+
+  // Fallback when the user has zero explicit rows in store_location_access:
+  // use explicit users.store_location_id or the workshop's primary store.
+  if (!normalized.length && !activeStores.length) {
+    let fallback = null;
+    if (user.store_location_id) {
+      fallback = await db.get(
+        `SELECT id AS store_location_id, name AS store_name, code AS store_code, store_type,
+                workshop_id, project_id, is_default, active AS store_active
+           FROM core.store_locations WHERE id = ? AND active = TRUE`,
+        [Number(user.store_location_id)]
+      ).catch(() => null);
+    }
+    if (!fallback && user.workshop_id) {
+      fallback = await db.get(
+        `SELECT l.id AS store_location_id, l.name AS store_name, l.code AS store_code, l.store_type,
+                l.workshop_id, l.project_id, l.is_default, l.active AS store_active
+           FROM core.store_location_mappings m
+           JOIN core.store_locations l ON l.id = m.store_location_id
+          WHERE m.legacy_store_id = ? AND l.active = TRUE
+          ORDER BY m.is_primary DESC, m.id LIMIT 1`,
+        [Number(user.workshop_id)]
+      ).catch(() => null) || await db.get(
+        `SELECT id AS store_location_id, name AS store_name, code AS store_code, store_type,
+                workshop_id, project_id, is_default, active AS store_active
+           FROM core.store_locations WHERE workshop_id = ? AND active = TRUE
+          ORDER BY is_default DESC, id LIMIT 1`,
+        [Number(user.workshop_id)]
+      ).catch(() => null);
+    }
+    if (fallback) {
+      const n = normalizeRow(fallback);
+      activeStores.push({
+        ...n,
+        store_location_id: Number(n.store_location_id),
+        workshop_id: n.workshop_id != null ? Number(n.workshop_id) : null,
+        project_id: n.project_id != null ? Number(n.project_id) : null,
+        is_default: Number(Boolean(n.is_default)),
+        store_active: 1,
+        can_view: 1,
+        can_request: 1,
+        can_issue: 1,
+        can_receive: 1,
+        can_dispatch: 1,
+        can_count: 1,
+      });
+    }
+  }
+
+  const roles = Array.isArray(user.roles) ? user.roles : [];
+  const isMainKeeper = roles.includes('main_storekeeper');
+  const preferredId = user.store_location_id ? Number(user.store_location_id) : null;
+  const userWsId = user.workshop_id ? Number(user.workshop_id) : null;
+
+  const rank = (s) => {
+    if (preferredId && s.store_location_id === preferredId) return 0;
+    if (isMainKeeper && s.store_type === 'MAIN_STORE') return 1;
+    if (!isMainKeeper && userWsId && s.workshop_id === userWsId) return s.is_default ? 1 : 2;
+    if (!isMainKeeper && s.store_type === 'SITE_STORE') return 3;
+    if (s.is_default) return 4;
+    if (s.store_type === 'MAIN_WORKSHOP_STORE') return 5;
+    if (s.store_type === 'MAIN_STORE') return 6;
+    return 7;
+  };
+  activeStores.sort((a, b) => rank(a) - rank(b) || a.store_location_id - b.store_location_id);
+  return activeStores;
+}
+
 async function getUserAccess(user, { includeContext = true, db = coreDb() } = {}) {
   const roles = user.roles || [];
   const accessPromise = roles.includes('admin')
@@ -136,20 +274,29 @@ async function getUserAccess(user, { includeContext = true, db = coreDb() } = {}
     })
     : grantsFor(user, db);
   if (!includeContext) return accessPromise;
-  const [access, rows, mfaReq] = await Promise.all([
+  const [access, rows, mfaReq, storeLocations] = await Promise.all([
     accessPromise,
-    coreDb().all(`SELECT w.id FROM core.user_workshops uw JOIN core.workshops w ON w.id = uw.workshop_id
+    db.all(`SELECT w.id FROM core.user_workshops uw JOIN core.workshops w ON w.id = uw.workshop_id
       WHERE uw.user_id = ? AND w.active = TRUE`, [user.id]).catch((err) => {
       if (/no such table|does not exist/i.test(String(err && err.message))) return [];
       throw err;
     }),
     !user.mfa_enabled ? requiredByRoles(roles) : Promise.resolve(false),
+    listUserStores({ ...user, roles }, db),
   ]);
   const home = !rows.length && user.workshop_id
-    ? await coreDb().get('SELECT id FROM core.workshops WHERE id = ?', [user.workshop_id]).catch(() => null)
+    ? await db.get('SELECT id FROM core.workshops WHERE id = ?', [user.workshop_id]).catch(() => null)
     : null;
-  return { ...access, workshop_ids: rows.length ? rows.map(({ id }) => Number(id)) : home ? [Number(home.id)] : [],
-    mfaSetupRequired: !user.mfa_enabled && Boolean(mfaReq) };
+  const primaryStoreId = storeLocations.length
+    ? storeLocations[0].store_location_id
+    : (user.store_location_id ? Number(user.store_location_id) : null);
+  return {
+    ...access,
+    workshop_ids: rows.length ? rows.map(({ id }) => Number(id)) : home ? [Number(home.id)] : [],
+    storeLocations,
+    primaryStoreId,
+    mfaSetupRequired: !user.mfa_enabled && Boolean(mfaReq),
+  };
 }
 
 const time = (db, column) => db.client === 'postgres'
@@ -166,10 +313,11 @@ async function createSession(userId, req, { mfaVerified = false } = {}) {
 }
 async function sessionByToken(token) {
   const db = coreDb();
+  const storeCol = db.client === 'postgres' ? ', u.store_location_id' : '';
   const row = normalizeRow(await db.get(`
     SELECT s.*, u.username, u.full_name, u.active, u.must_change_password, u.mfa_enabled,
            u.access_until, u.approval_limit, u.workshop_id, u.project_id, u.bulk_tank_id,
-           u.hide_stock, u.fuel_role
+           u.hide_stock, u.fuel_role${storeCol}
       FROM core.sessions s
       JOIN core.users u ON u.id = s.user_id
      WHERE s.token = ? AND ${time(db, 's.expires_at')} > ${currentTime(db)}
@@ -307,7 +455,7 @@ async function consumeChallenge(token) {
     AND ${time(db, 'expires_at')} > ${currentTime(db)}`, [token, CHALLENGE_ATTEMPTS])).changes;
 }
 
-module.exports = { coreDb, normalizeRow, toDbTime, createUser, userByUsername, userById, rolesForUser, getUserAccess, auditAsync,
+module.exports = { coreDb, normalizeRow, toDbTime, createUser, userByUsername, userById, rolesForUser, listUserStores, getUserAccess, auditAsync,
   createSession, sessionByToken, sessionById, touchSession, revokeSession, destroySession, revokeSessions, listSessions,
   beginMfaSetup, enrollMfa, checkMfa, clearMfa, requiredByRoles, mfaStatus, newRecoveryCodes,
   createChallenge, getChallenge, failChallenge, consumeChallenge, CHALLENGE_ATTEMPTS };

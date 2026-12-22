@@ -97,16 +97,34 @@ async function workshopFields(user) {
 
 async function postgresWorkshopFields(user) {
   const core = repo.coreDb();
-  const [workshops, separation] = await Promise.all([
+  const [workshops, separation, userStores] = await Promise.all([
     core.all(`SELECT id, code, name, is_default, active FROM ${core.table('workshops')}
               WHERE active = TRUE OR is_default = TRUE ORDER BY id`),
     core.get(`SELECT value FROM ${core.table('settings')} WHERE key = ?`, ['workshops_separate']),
+    Array.isArray(user.storeLocations) && user.storeLocations.length
+      ? Promise.resolve(user.storeLocations)
+      : repo.listUserStores(user, core),
   ]);
   const active = workshops.filter((w) => w.active);
   const home = active.find((w) => Number(w.id) === Number(user.workshop_id)) || workshops.find((w) => w.is_default);
   const workshop = home ? { id: Number(home.id), code: home.code, name: home.name } : null;
   const workshopsMulti = active.length > 1;
-  const headOffice = user.roles.includes('admin') || user.caps.includes('workshops.all');
+  const roles = Array.isArray(user.roles) ? user.roles : [];
+  const caps = Array.isArray(user.caps) ? user.caps : [];
+  const headOffice = roles.includes('admin') || caps.includes('workshops.all');
+  const hasMainStoreGrant = roles.includes('main_storekeeper')
+    && userStores.some((s) => s.store_type === 'MAIN_STORE' && Boolean(s.can_view) && s.store_active !== 0 && s.store_active !== false);
+  const isMainStore = headOffice || caps.includes('stores.all') || hasMainStoreGrant;
+
+  const primaryStore = (userStores && userStores.length > 0)
+    ? (user.activeContext?.activeStoreExplicit && user.activeStoreId
+      ? (userStores.find((s) => Number(s.store_location_id) === Number(user.activeStoreId)) || userStores[0])
+      : userStores[0])
+    : null;
+  const storeLocationId = primaryStore
+    ? Number(primaryStore.store_location_id)
+    : (user.store_location_id ? Number(user.store_location_id) : null);
+  const storeName = primaryStore?.store_name || workshop?.name || 'Central Main Stores';
   const contextWorkshop = !user.isAllSitesMode && user.activeStoreId && user.activeWorkshopId;
   const workshopsSeen = contextWorkshop ? [contextWorkshop]
     : (workshopsMulti && separation?.value === '1' && !headOffice ? (workshop ? [workshop.id] : []) : null);
@@ -118,10 +136,10 @@ async function postgresWorkshopFields(user) {
     fuelScope = await fuelOps.scopeOperations(fRepo).getFuelScope(user);
   } catch (_) {}
   return {
-    isMainStore: headOffice || user.caps.includes('stores.all'),
-    storeType: null,
-    activeWorkshopId: contextWorkshop || workshop?.id || null,
-    activeProjectId: user.project_id ?? null,
+    isMainStore,
+    storeType: primaryStore ? primaryStore.store_type : null,
+    activeWorkshopId: contextWorkshop || primaryStore?.workshop_id || workshop?.id || null,
+    activeProjectId: user.project_id != null ? user.project_id : (primaryStore?.project_id ?? null),
     assignedProjectId: user.project_id ?? null,
     assignedTankId: user.bulk_tank_id ?? null,
     hideStock: !!user.hide_stock,
@@ -129,13 +147,13 @@ async function postgresWorkshopFields(user) {
     fuelScope,
     workshop,
     workshopsMulti,
-    storeLocations: [],
-    primaryStore: null,
-    storeLocationId: null,
-    storeName: workshop?.name || 'Central Main Stores',
+    storeLocations: userStores,
+    primaryStore,
+    storeLocationId,
+    storeName,
     seesAllWorkshops: workshopsSeen == null,
     workshopsSeen,
-    ownStore: null,
+    ownStore: isMainStore ? null : storeLocationId,
   };
 }
 
@@ -156,13 +174,14 @@ async function startSession(req, res, user, { mfaVerified = false, extra = {} } 
     access_until: user.access_until,
     approval_limit: user.approval_limit,
     workshop_id: user.workshop_id,
+    store_location_id: user.store_location_id ?? null,
     project_id: user.project_id != null ? user.project_id : null,
     bulk_tank_id: user.bulk_tank_id != null ? user.bulk_tank_id : null,
     hide_stock: !!user.hide_stock,
     fuel_role: user.fuel_role || null,
     mfa_enabled: user.mfa_enabled,
   };
-  const { caps, permissions, workshop_ids, mfaSetupRequired } = await repo.getUserAccess(uObj);
+  const { caps, permissions, workshop_ids, storeLocations, primaryStoreId, mfaSetupRequired } = await repo.getUserAccess(uObj);
   return res.json({
     id: user.id,
     username: user.username,
@@ -176,7 +195,7 @@ async function startSession(req, res, user, { mfaVerified = false, extra = {} } 
     mfaEnabled: !!user.mfa_enabled,
     mfaSetupRequired,
     sessionPolicy: sessionPolicy(),
-    ...await workshopFields({ ...uObj, caps, workshop_ids }),
+    ...await workshopFields({ ...uObj, caps, workshop_ids, storeLocations, primaryStoreId }),
     ...extra,
   });
 }

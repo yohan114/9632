@@ -81,7 +81,10 @@ async function document(repo, type, id, access) {
   if (!row) fail(404, `${type.toUpperCase()} not found`);
   const ids = type === 'mtn' ? [row.from_store_location_id, row.to_store_location_id]
     : [row.target_store_location_id || row.physical_store_id];
-  if (!access.global && !ids.some((id) => id && access.can(id))) fail(403, 'Tenancy boundary violation: document belongs to another store');
+  const hasStoreId = ids.some(Boolean);
+  if (!access.global && (hasStoreId ? !ids.some((sid) => sid && access.can(sid)) : !access.ids.length)) {
+    fail(403, 'Tenancy boundary violation: document belongs to another store');
+  }
   return row;
 }
 
@@ -2232,11 +2235,14 @@ router.post('/issues', requireCap('stores.issue'), write('issue_create', async (
   if (!jobId) fail(400, 'Select the job card this issue belongs to');
   const job = await jobFor(repo, req, jobId, 'issue');
   const fabrication = job.type === 'fabrication';
-  const loc = await storeFor(repo, req, access, fabrication ? job.issue_store_location_id || 1
-    : idOf(b.physical_store_id || b.store_location_id) || (idOf(b.store_id) && (await workshopStore(repo, idOf(b.store_id)))?.id), 'issue');
   const grn = idOf(b.grn_id) && await document(repo, 'grn', b.grn_id, access);
   const { mrn, line } = await requestLink(repo, access, grn?.mrn_id, b.mrn_line_id || grn?.mrn_line_id);
-  if (grn && grn.physical_store_id !== loc.id) fail(403, 'The receipt belongs to another store');
+  const loc = await storeFor(repo, req, access, fabrication ? job.issue_store_location_id || 1
+    : idOf(b.physical_store_id || b.store_location_id)
+      || (idOf(b.store_id) && (await workshopStore(repo, idOf(b.store_id)))?.id)
+      || grn?.physical_store_id
+      || askedStore(req), 'issue');
+  if (grn && grn.physical_store_id && grn.physical_store_id !== loc.id) fail(403, 'The receipt belongs to another store');
   const item = await itemById(repo, b.store_item_id || grn?.store_item_id || line?.store_item_id);
   if (grn?.store_item_id && item?.id !== grn.store_item_id) fail(400, 'The selected item does not match the receipt');
   const cat = await category(repo, b, item);
@@ -3065,7 +3071,7 @@ router.get('/grn/:id/photos', read(async (repo, req, access) => {
   const g = await document(repo, 'grn', req.params.id, access);
   return listEvidencePhotos(repo, 'grn', g.id);
 }));
-router.post('/grn/:id/photos', write('grn_photo', async (repo, req, access) => {
+router.post('/grn/:id/photos', requireCap('stores.grn.receive', 'stores.grn.edit', 'stores.grn.approve'), write('grn_photo', async (repo, req, access) => {
   const g = await document(repo, 'grn', req.params.id, access);
   const photo = await addEvidencePhoto(repo, req, 'grn', g.id);
   return { ...created(photo), event: 'stock_updated', eventData: { grn_id: g.id, action: 'photo_add' } };
@@ -3280,12 +3286,85 @@ router.get('/awaiting-price/export.xlsx', asyncHandler(async (req, res) => {
 
 router.get('/stock-items/search', read(async (repo, req, access) => {
   const rows = await items(repo, req, access);
-  return rows.map((r) => ({
-    ...r,
-    item_key: identity(r).key,
-    section: identity(r).section,
-    code: r.part_number || r.code || '',
-  }));
+  const q = clean(req.query.q);
+  let masterRows = [];
+  try {
+    const clauses = ['COALESCE(active, TRUE) = TRUE'];
+    const args = [];
+    if (q) {
+      clauses.push('(name ILIKE ? OR COALESCE(part_number, \'\') ILIKE ? OR COALESCE(oem_part_numbers, \'\') ILIKE ? OR COALESCE(code, \'\') ILIKE ?)');
+      args.push(...Array(4).fill(`%${q}%`));
+    }
+    masterRows = await repo.all(
+      `SELECT id, code, name, part_number, oem_part_numbers, section, unit, unit_price, on_hand_qty, baseline_at
+         FROM core.stock_items
+        WHERE ${clauses.join(' AND ')}
+        ORDER BY CASE WHEN part_number IS NOT NULL AND TRIM(part_number) <> '' THEN 0 ELSE 1 END, name
+        LIMIT ?`,
+      ...args, limitOf(req)
+    );
+  } catch (_) {
+    masterRows = [];
+  }
+
+  const masterByPn = new Map();
+  const masterByName = new Map();
+  for (const m of masterRows) {
+    if (m.part_number && String(m.part_number).trim()) {
+      masterByPn.set(String(m.part_number).trim().toUpperCase(), m);
+    }
+    if (m.name && String(m.name).trim()) {
+      const key = String(m.name).trim().toLowerCase();
+      if (!masterByName.has(key)) masterByName.set(key, m);
+    }
+  }
+
+  const matchedMasterIds = new Set();
+  const enriched = rows.map((r) => {
+    const pnKey = r.part_number ? String(r.part_number).trim().toUpperCase() : '';
+    const nameKey = r.name ? String(r.name).trim().toLowerCase() : '';
+    const master = (pnKey && masterByPn.get(pnKey)) || (nameKey && masterByName.get(nameKey)) || null;
+    if (master) matchedMasterIds.add(Number(master.id));
+    const partNumber = (master && master.part_number) || r.part_number || null;
+    const onHand = r.balance != null ? Number(r.balance) : Number(master?.on_hand_qty || 0);
+    return {
+      ...r,
+      store_item_id: r.id,
+      stock_item_id: master ? Number(master.id) : null,
+      part_number: partNumber,
+      oem_part_numbers: master?.oem_part_numbers || null,
+      on_hand_qty: onHand,
+      available_qty: onHand,
+      item_key: identity(r).key,
+      section: master?.section || identity(r).section,
+      code: partNumber || r.code || master?.code || '',
+    };
+  });
+
+  // Include matching Part-Numbered core.stock_items that do not yet have a store_items row.
+  for (const m of masterRows) {
+    if (matchedMasterIds.has(Number(m.id))) continue;
+    if (!m.part_number && !q) continue;
+    enriched.push({
+      id: Number(m.id),
+      store_item_id: null,
+      stock_item_id: Number(m.id),
+      name: m.name,
+      part_number: m.part_number || null,
+      oem_part_numbers: m.oem_part_numbers || null,
+      unit: m.unit || 'nos',
+      unit_cost: m.unit_price != null ? Number(m.unit_price) : null,
+      unit_price: m.unit_price != null ? Number(m.unit_price) : null,
+      balance: Number(m.on_hand_qty || 0),
+      on_hand_qty: Number(m.on_hand_qty || 0),
+      available_qty: Number(m.on_hand_qty || 0),
+      item_key: identity({ name: m.name, part_number: m.part_number }).key,
+      section: m.section || 'general',
+      code: m.part_number || m.code || '',
+    });
+  }
+
+  return enriched;
 }));
 
 router.get('/issue-categories', read(async (repo) => {
@@ -3364,7 +3443,11 @@ router.post('/stock-issue', requireCap('stores.stock_issue', 'stores.issue'), wr
   const minNo = clean(b.min_no) || await nextNo(repo, 'min_notes', 'min_no', 'MIN-');
   const purposeText = clean(b.purpose) || landedOn || (job ? `Job Card ${job.job_no}` : 'Store Issue');
   const isFab = job && job.type === 'fabrication';
-  const loc = await storeFor(repo, req, access, isFab ? (job.issue_store_location_id || 1) : idOf(b.physical_store_id || b.store_location_id), 'issue');
+  const firstGrnId = lines.map((ln) => idOf(ln.grn_id)).find(Boolean);
+  const firstGrn = firstGrnId ? await repo.get('SELECT physical_store_id FROM grn WHERE id = ?', firstGrnId) : null;
+  const loc = await storeFor(repo, req, access, isFab
+    ? (job.issue_store_location_id || 1)
+    : (idOf(b.physical_store_id || b.store_location_id) || firstGrn?.physical_store_id || askedStore(req)), 'issue');
   const legStore = await legacyStore(repo, loc);
   const wsId = await workshopId(repo, req.user);
   const projectId = idOf(b.project_id) || (job && job.project_id ? Number(job.project_id) : null) || loc.project_id || null;
@@ -3387,6 +3470,9 @@ router.post('/stock-issue', requireCap('stores.stock_issue', 'stores.issue'), wr
     const grnId = idOf(ln.grn_id);
     const grn = grnId ? await repo.get('SELECT * FROM grn WHERE id = ?', grnId) : null;
     if (grnId && !grn) { skipped.push(`Receipt #${grnId} not found`); continue; }
+    if (grn && grn.physical_store_id && !access.global && !access.can(grn.physical_store_id, 'issue')) {
+      fail(403, 'The receipt belongs to another store');
+    }
 
     const mrnLineId = idOf(ln.mrn_line_id) || (grn && grn.mrn_line_id ? Number(grn.mrn_line_id) : null);
     const mrnLine = mrnLineId ? await repo.get('SELECT id, mrn_id, stock_item_id, part_number, mapping_status, non_stock_reason, store_item_id, description, unit, category FROM mrn_lines WHERE id = ?', mrnLineId) : null;
@@ -3576,7 +3662,11 @@ router.post('/min', requireCap('stores.issue'), write('min_create', async (repo,
     if (!assetId && job.asset_id) assetId = Number(job.asset_id);
   }
   const isFab = job && job.type === 'fabrication';
-  const loc = await storeFor(repo, req, access, isFab ? (job.issue_store_location_id || 1) : idOf(b.physical_store_id || b.store_location_id), 'issue');
+  const firstGrnId = lines.map((ln) => idOf(ln.grn_id)).find(Boolean);
+  const firstGrn = firstGrnId ? await repo.get('SELECT physical_store_id FROM grn WHERE id = ?', firstGrnId) : null;
+  const loc = await storeFor(repo, req, access, isFab
+    ? (job.issue_store_location_id || 1)
+    : (idOf(b.physical_store_id || b.store_location_id) || firstGrn?.physical_store_id || askedStore(req)), 'issue');
   const legStore = await legacyStore(repo, loc);
   const wsId = (job && job.workshop_id) || await workshopId(repo, req.user);
   const projectId = idOf(b.project_id) || (job && job.project_id) || loc.project_id || null;

@@ -9687,11 +9687,23 @@ async function newGrnModal(onDone) {
   } catch (e) {
     locations = [];
   }
-  const locOpts = locations.map((l) => ({ value: l.id, label: `${l.code} — ${l.name} (${l.store_type || 'store'})` }));
+  const hasGlobalStores = isAdmin() || !!(ME && ME.caps && (ME.caps['stores.all'] || ME.caps['workshops.all']));
+  const myReceiveIds = (!hasGlobalStores && ME && Array.isArray(ME.storeLocations) && ME.storeLocations.length)
+    ? new Set(ME.storeLocations.filter((s) => s.can_receive !== 0).map((s) => Number(s.store_location_id || s.id)))
+    : null;
+  const allowedLocations = (myReceiveIds && myReceiveIds.size)
+    ? locations.filter((l) => myReceiveIds.has(Number(l.id)))
+    : locations;
+  const displayLocations = allowedLocations.length ? allowedLocations : locations;
+  const locOpts = displayLocations.map((l) => ({ value: l.id, label: `${l.code} — ${l.name} (${l.store_type || 'store'})` }));
   if (!locOpts.length) {
-    locOpts.push({ value: 1, label: 'MAIN-STORES — Central Main Stores (main_store)' });
     locOpts.push({ value: 2, label: 'MAIN-WORKSHOP — Main Workshop Stores (workshop_store)' });
+    locOpts.push({ value: 1, label: 'MAIN-STORES — Central Main Stores (main_store)' });
   }
+  const preferredGrnStore = (ME && (ME.storeLocationId || (ME.primaryStore && ME.primaryStore.store_location_id))) || null;
+  const defaultGrnLocId = (preferredGrnStore && locOpts.some((o) => Number(o.value) === Number(preferredGrnStore)))
+    ? Number(preferredGrnStore)
+    : Number(locOpts[0].value);
 
   let pendingMrnLines = [];
   try {
@@ -9712,7 +9724,7 @@ async function newGrnModal(onDone) {
         ${fld('Invoice No', 'invoice_no', { placeholder: 'e.g. INV-9901' })}
         ${fld('Invoice Date', 'invoice_date', { type: 'date' })}
         ${fld('Purchase Source', 'purchase_source', { type: 'select', options: SOURCE_OPTS, value: 'local_purchase' })}
-        ${fld('Receiving Destination Store *', 'physical_store_id', { type: 'select', options: locOpts, value: 2 })}
+        ${fld('Receiving Destination Store *', 'physical_store_id', { type: 'select', options: locOpts, value: defaultGrnLocId })}
         ${fld('Project / Workshop Site', 'project_site', { value: 'Central Workshop — Badalgama' })}
       </div>
     </div>
@@ -9815,10 +9827,10 @@ async function newGrnModal(onDone) {
       if (srcSel && storeSel) {
         srcSel.addEventListener('change', () => {
           if (srcSel.value === 'head_office') {
-            const ms = locations.find((l) => l.store_type === 'main_store' || l.code === 'MAIN-STORES');
+            const ms = displayLocations.find((l) => String(l.store_type || '').toUpperCase() === 'MAIN_STORE' || l.code === 'MAIN-STORES');
             if (ms) storeSel.value = ms.id;
           } else if (srcSel.value === 'local_purchase') {
-            const ws = locations.find((l) => l.code === 'MAIN-WORKSHOP' || l.store_type === 'workshop_store');
+            const ws = displayLocations.find((l) => l.code === 'MAIN-WORKSHOP' || String(l.store_type || '').toUpperCase() === 'MAIN_WORKSHOP_STORE');
             if (ws) storeSel.value = ws.id;
           }
         });
@@ -15467,12 +15479,25 @@ async function mrnSignModal(mrn, action, onDone) {
 async function receiveModal(mrn, lineId, desc, remaining, onDone) {
   let locations = [];
   try { locations = await api('/store-locations'); } catch (e) { locations = []; }
-  const defaultLocId = mrn.target_store_location_id || (mrn.purchase_source === 'head_office' ? 1 : 2);
-  const locOpts = locations.map((l) => ({ value: l.id, label: `${l.code} — ${l.name} (${l.store_type || 'store'})` }));
+  const hasGlobalStores = isAdmin() || !!(ME && ME.caps && (ME.caps['stores.all'] || ME.caps['workshops.all']));
+  const myReceiveIds = (!hasGlobalStores && ME && Array.isArray(ME.storeLocations) && ME.storeLocations.length)
+    ? new Set(ME.storeLocations.filter((s) => s.can_receive !== 0).map((s) => Number(s.store_location_id || s.id)))
+    : null;
+  const allowedLocations = (myReceiveIds && myReceiveIds.size)
+    ? locations.filter((l) => myReceiveIds.has(Number(l.id)))
+    : locations;
+  const displayLocations = allowedLocations.length ? allowedLocations : locations;
+  const locOpts = displayLocations.map((l) => ({ value: l.id, label: `${l.code} — ${l.name} (${l.store_type || 'store'})` }));
   if (!locOpts.length) {
-    locOpts.push({ value: 1, label: 'MAIN-STORES — Central Main Stores' });
     locOpts.push({ value: 2, label: 'MAIN-WORKSHOP — Main Workshop Stores' });
+    locOpts.push({ value: 1, label: 'MAIN-STORES — Central Main Stores' });
   }
+  const preferredRecStore = mrn.target_store_location_id
+    || (ME && (ME.storeLocationId || (ME.primaryStore && ME.primaryStore.store_location_id)))
+    || (mrn.purchase_source === 'head_office' ? 1 : 2);
+  const defaultLocId = locOpts.some((o) => Number(o.value) === Number(preferredRecStore))
+    ? Number(preferredRecStore)
+    : Number(locOpts[0].value);
 
   modal('Receive against MRN ' + mrn.mrn_no, `
     <p class="muted">${esc(desc)} — remaining <b>${esc(remaining)}</b>${mrn.chain_no ? ` · <span class="badge purple">Chain: ${esc(mrn.chain_no)}</span>` : ''}</p>
@@ -15497,10 +15522,10 @@ async function receiveModal(mrn, lineId, desc, remaining, onDone) {
       if (srcSel && storeSel) {
         srcSel.addEventListener('change', () => {
           if (srcSel.value === 'head_office') {
-            const ms = locations.find((l) => l.store_type === 'main_store' || l.code === 'MAIN-STORES');
+            const ms = displayLocations.find((l) => String(l.store_type || '').toUpperCase() === 'MAIN_STORE' || l.code === 'MAIN-STORES');
             if (ms) storeSel.value = ms.id;
           } else if (srcSel.value === 'local_purchase') {
-            const ws = locations.find((l) => l.code === 'MAIN-WORKSHOP' || l.store_type === 'workshop_store');
+            const ws = displayLocations.find((l) => l.code === 'MAIN-WORKSHOP' || String(l.store_type || '').toUpperCase() === 'MAIN_WORKSHOP_STORE');
             if (ws) storeSel.value = ws.id;
           }
         });
@@ -15559,6 +15584,8 @@ async function grnPriceModal(g, onDone) {
     existingDocs = await api('/stores/grn/' + g.id + '/photos');
   } catch (e) {}
 
+  const canOverrideDoc = canDo('stores.grn.override_doc');
+
   modal((g.unit_price == null ? 'Add price — GRN ' : 'Edit price — GRN ') + (g.grn_no || ''), `
     <p class="muted">${esc(g.description || '')} — qty ${num(g.qty)}</p>
     ${field('Unit price (Rs) *', 'unit_price', { type: 'number', value: g.unit_price == null ? '' : g.unit_price })}
@@ -15571,7 +15598,7 @@ async function grnPriceModal(g, onDone) {
       <div id="gprice-existing-docs">${renderGrnAttachmentsListHtml(existingDocs, { canDelete: true })}</div>
       ${grnAttachmentBoxHtml('gprice', {
         required: existingDocs.length === 0,
-        showOverride: existingDocs.length === 0,
+        showOverride: existingDocs.length === 0 && canOverrideDoc,
         overrideLabel: 'Invoice document not physically available yet — allow saving provisional price without attachment',
         title: existingDocs.length ? '+ Attach Additional Invoice / Document' : '📎 Attach Supplier Invoice / Supporting Document (Image or PDF)'
       })}
@@ -15593,10 +15620,12 @@ async function grnPriceModal(g, onDone) {
         const f = formData(mb);
         if (f.unit_price === '' || Number(f.unit_price) < 0 || isNaN(Number(f.unit_price))) return toast('Enter a valid unit price', 'err');
         const newFiles = attCtrl.getAttachments();
-        const allowWithoutDoc = attCtrl.isOverrideChecked();
+        const allowWithoutDoc = canOverrideDoc && attCtrl.isOverrideChecked();
         const overrideReason = attCtrl.getOverrideReason();
         if (!existingDocs.length && !newFiles.length && !allowWithoutDoc) {
-          return toast('Please attach the Supplier Invoice / supporting document (Image or PDF), or tick the provisional override checkbox.', 'err');
+          return toast(canOverrideDoc
+            ? 'Please attach the Supplier Invoice / supporting document (Image or PDF), or tick the provisional override checkbox.'
+            : 'Please attach the Supplier Invoice / supporting document (Image or PDF) before saving the price.', 'err');
         }
         if (!existingDocs.length && !newFiles.length && allowWithoutDoc && !overrideReason) {
           return toast('Please enter a reason for saving provisional price without invoice/document.', 'err');
@@ -16313,7 +16342,7 @@ function wireMrnLine(row) {
       const q = input.value.trim();
       if (q.length < 2) return close();
       let rows = [];
-      try { rows = await api('/stores/items/search?q=' + encodeURIComponent(q) + '&limit=15'); } catch (e) { return; }
+      try { rows = await api('/stores/stock-items/search?q=' + encodeURIComponent(q) + '&limit=15'); } catch (e) { return; }
       menu.innerHTML = rows.length
         ? rows.map((r) => {
             const avail = Number(r.available_qty || 0);
@@ -16427,7 +16456,9 @@ async function newMrnModal(opts = {}) {
         mrn_no: d.mrn_no, req_date: d.req_date, request_type: t.type,
         asset_id: t.type === 'vehicle' ? (t.asset_id || undefined) : undefined,
         asset: t.type === 'vehicle' && !t.asset_id ? t.asset : undefined,
+        asset_code: t.type === 'vehicle' && !t.asset_id ? t.asset : undefined,
         job_id: t.type === 'vehicle' ? (t.job_id || undefined) : undefined,
+        target_store_location_id: (ME && (ME.storeLocationId || (ME.primaryStore && ME.primaryStore.store_location_id))) || undefined,
         purchase_source: d.supply_route === 'head_office' ? 'head_office' : (d.supply_route === 'local_purchase' ? 'local_purchase' : undefined),
         supply_route: d.supply_route || 'main_store',
         purpose: d.purpose, required_date: d.required_date, requested_by: d.requested_by,
@@ -16678,13 +16709,16 @@ function newIssueModal(onDone, prefill) {
 
         grandEl.textContent = hasPriced ? `Grand Total: ${money(grandTotal)}` : '';
 
-        if (unmappedCount > 0 || shortBlockedCount > 0) {
-          const msgs = [];
-          if (unmappedCount > 0) msgs.push(`<b>${unmappedCount} line${unmappedCount === 1 ? '' : 's'}</b> must be mapped to a unique Stock Part Number (or marked Direct / Non-Stock) before issuing.`);
-          if (shortBlockedCount > 0) msgs.push(`<b>${shortBlockedCount} line${shortBlockedCount === 1 ? '' : 's'}</b> exceed live On-Hand stock.`);
+        if (shortBlockedCount > 0) {
+          const msgs = [`<b>${shortBlockedCount} line${shortBlockedCount === 1 ? '' : 's'}</b> exceed live On-Hand stock.`];
+          if (unmappedCount > 0) msgs.push(`<b>${unmappedCount} line${unmappedCount === 1 ? '' : 's'}</b> do not have a Part Number mapped yet.`);
           gateBanner.innerHTML = '⛔ ' + msgs.join(' ');
           gateBanner.style.display = 'block';
           saveBtn.disabled = true;
+        } else if (unmappedCount > 0) {
+          gateBanner.innerHTML = `⚠ <b>${unmappedCount} line${unmappedCount === 1 ? '' : 's'}</b> do not have a Stock Master Part Number yet. You can map a Part Number above or proceed to record the issue now.`;
+          gateBanner.style.display = 'block';
+          saveBtn.disabled = false;
         } else {
           gateBanner.style.display = 'none';
           saveBtn.disabled = false;
@@ -16785,12 +16819,13 @@ function newIssueModal(onDone, prefill) {
       drawLines();
 
       const addLine = (it) => {
-        const dup = lines.find((l) => (it.grn_id ? l.grn_id === it.grn_id : (!l.grn_id && (l.stock_item_id || l.id) === (it.stock_item_id || it.id))));
+        const dup = lines.find((l) => (it.grn_id ? l.grn_id === it.grn_id : (!l.grn_id && (l.stock_item_id || l.store_item_id || l.id) === (it.stock_item_id || it.store_item_id || it.id))));
         if (dup) { dup.qty = Math.round((dup.qty + 1) * 100) / 100; toast((dup.part_number || dup.code) + ' — qty is now ' + num(dup.qty)); }
         else {
           lines.push({
             ...it,
-            stock_item_id: it.stock_item_id || (it.grn_id ? null : it.id),
+            store_item_id: it.store_item_id || (!it.grn_id && !it.stock_item_id ? it.id : null),
+            stock_item_id: it.stock_item_id || null,
             part_number: it.part_number || null,
             mapping_status: it.part_number ? 'MAPPED' : (it.mapping_status || 'PENDING_MAPPING'),
             qty: 1,
@@ -16927,7 +16962,12 @@ function newIssueModal(onDone, prefill) {
           qs('#ni-recipient', body)?.focus();
           return toast('Enter Recipient Name (item getting person)', 'err');
         }
-        const payload = { issue_date: d.issue_date, issued_by: d.issued_by, received_by: receivedBy };
+        const payload = {
+          issue_date: d.issue_date,
+          issued_by: d.issued_by,
+          received_by: receivedBy,
+          physical_store_id: (ME && (ME.storeLocationId || (ME.primaryStore && ME.primaryStore.store_location_id))) || undefined,
+        };
         let where = '';
         if (mode === 'job') {
           const j = getJob();
@@ -16942,7 +16982,9 @@ function newIssueModal(onDone, prefill) {
         payload.lines = use.map((l) => ({
           grn_id: l.grn_id || undefined,
           mrn_line_id: l.mrn_line_id || undefined,
-          stock_item_id: l.mapping_status === 'NON_STOCK' ? undefined : (l.stock_item_id || (!l.grn_id ? l.id : undefined)),
+          store_item_id: l.store_item_id || undefined,
+          stock_item_id: l.mapping_status === 'NON_STOCK' ? undefined : (l.stock_item_id || undefined),
+          part_number: l.mapping_status === 'NON_STOCK' ? undefined : (l.part_number || undefined),
           mapping_status: l.mapping_status || undefined,
           non_stock_reason: l.non_stock_reason || undefined,
           description: l.name,

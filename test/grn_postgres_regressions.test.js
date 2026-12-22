@@ -473,3 +473,42 @@ test('Bug 3 (PG): PATCH /grn/:id on NULL-store GRN, metadata persistence, cascad
   const v2Row = dbs.cw.prepare('SELECT status FROM grn_vouchers WHERE id = ?').get(v2Id);
   assert.equal(v2Row.status, 'approved', 'Approving line GRN must sync parent grn_vouchers status');
 });
+
+test('Bug 4 (PG 42P18 guard): No untyped ? IS [NOT] NULL placeholders in storesAsync/storesPostgres and GRN 8764-shaped cascadePrice works', async () => {
+  // Static guard: PostgreSQL 16 throws 42P18 ("could not determine data type of parameter $N")
+  // on bare `? IS NOT NULL` / `? IS NULL` predicates.
+  for (const rel of ['src/lib/storesAsync.js', 'src/routes/storesPostgres.js']) {
+    const src = fs.readFileSync(path.join(__dirname, '..', rel), 'utf8');
+    const bad = src.match(/\?\s+IS\s+(?:NOT\s+)?NULL/gi) || [];
+    assert.deepEqual(bad, [], `${rel} contains untyped PG parameter predicate(s): ${bad.join(', ')}`);
+  }
+
+  // GRN 8764 shape: store_item_id = NULL, mrn_line_id = 201, physical_store_id = 1, inline attachment + price
+  dbs.cw.prepare(`
+    INSERT INTO grn (id, status, grn_no, grn_date, delivery_date, mrn_id, mrn_line_id, store_item_id, description, qty, unit, unit_price, supplier, invoice_no, purchase_source, purchase_source_norm, physical_store_id)
+    VALUES (8764, 'received', NULL, '2026-12-20', '2026-12-20', 200, 201, NULL, 'Unlinked Store Item Part', 1, 'nos', NULL, NULL, NULL, 'local_purchase', 'local_purchase', 1)
+  `).run();
+
+  const patch8764 = await reqJson('PATCH', '/api/stores/grn/8764', {
+    unit_price: 2450,
+    supplier: 'Lanka Parts',
+    invoice_no: 'INV-8764',
+    attachments: [{ dataUrl: TINY_PNG, filename: 'wa_invoice_8764.png', mimeType: 'image/png', kind: 'invoice' }],
+  });
+  assert.equal(patch8764.status, 200, JSON.stringify(patch8764.data));
+  assert.equal(Number(patch8764.data.unit_price), 2450);
+  assert.equal(patch8764.data.invoice_no, 'INV-8764');
+  assert.ok(Array.isArray(patch8764.data.attachments) && patch8764.data.attachments.length === 1);
+
+  // Also test GRN with BOTH mrn_line_id = NULL and store_item_id = NULL
+  dbs.cw.prepare(`
+    INSERT INTO grn (id, status, grn_no, grn_date, delivery_date, mrn_id, mrn_line_id, store_item_id, description, qty, unit, unit_price, purchase_source, purchase_source_norm, physical_store_id)
+    VALUES (8765, 'received', 'GRN-8765', '2026-12-20', '2026-12-20', NULL, NULL, NULL, 'Standalone Item', 1, 'nos', NULL, 'local_purchase', 'local_purchase', 1)
+  `).run();
+  const patch8765 = await reqJson('PATCH', '/api/stores/grn/8765', {
+    unit_price: 990,
+    attachments: [{ dataUrl: TINY_PNG, filename: 'wa_invoice_8765.png', mimeType: 'image/png', kind: 'invoice' }],
+  });
+  assert.equal(patch8765.status, 200, JSON.stringify(patch8765.data));
+  assert.equal(Number(patch8765.data.unit_price), 990);
+});

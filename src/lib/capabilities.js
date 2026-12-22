@@ -204,7 +204,7 @@ const CAPABILITIES = [
   C('stores.all', 'stores', 'Access all stores and central stock network (Main Store oversight)', ['main_storekeeper', 'manager', 'operational_manager'], 'stores', 'stores', '03', 'Inventory'),
 
   // ---- 16. Stores Documents & Transactions (Z_WO_SDOC) ---------------------------------------
-  C('stores.mrn.create', 'stores', 'Raise a Material Requisition Note (MRN)', SITE_STORE_STAFF.concat(['workshop', 'assistant_transport_manager']), 'stores', 'stores', '01', 'Inventory'),
+  C('stores.mrn.create', 'stores', 'Raise a Material Requisition Note (MRN)', SITE_STORE_STAFF.concat(['workshop', 'assistant_transport_manager']), null, 'stores', '01', 'Inventory'),
   C('stores.mrn.edit', 'stores', 'Change or cancel an open MRN', SITE_STORE_STAFF.concat(['workshop']), 'stores', 'stores', '02', 'Inventory'),
   C('stores.mrn.certify', 'stores', 'Certify an MRN (workshop step)', ['workshop'], null, 'stores', 'A1', 'Inventory'),
   C('stores.mrn.site_authority', 'stores', 'Review and approve/reject material demand as Site Authority', ALL_MANAGERS.concat(['workshop', 'engineer']), null, 'stores', '10', 'Inventory'),
