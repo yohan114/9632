@@ -790,6 +790,7 @@
             ${canIssueFuel ? '<button class="btn primary" id="btn_top_issue_fuel">⛽ Issue Fuel</button>' : ''}
             ${canViewReadings ? '<a href="#/fuel-readings" class="btn">📟 Meter Readings</a>' : ''}
             ${canViewReports ? '<a href="#/fuel-reports" class="btn">📊 Consumption Graphs & PM Plan</a>' : ''}
+            ${canViewReports ? '<a href="#/fuel-reports?tab=working-fleet" class="btn">🚛 Working Fleet Register</a>' : ''}
             ${canViewHire ? '<a href="#/hire-billing" class="btn">🏷️ Costing & Rate Cards</a>' : ''}
           </div>
         </div>
@@ -1220,6 +1221,8 @@
       qs('#btn_fi_prev', box).onclick = () => { if (offset >= limit) { offset -= limit; loadIssues(); } };
       qs('#btn_fi_next', box).onclick = () => { offset += limit; loadIssues(); };
 
+      const initialIssueSearch = queryParams.get('search') || '';
+      if (initialIssueSearch) qs('#fi_search', box).value = initialIssueSearch;
       loadIssues();
     }
 

@@ -48,6 +48,7 @@
         <button class="btn sm" data-tab="band-health">🎯 Econ–Typ–Heavy Band Health Chart</button>
         <button class="btn sm" data-tab="service-planner">🔧 Dual-Basis Service &amp; Filter Planner</button>
         <button class="btn sm" data-tab="statement">📑 Printable Monthly Statement</button>
+        <button class="btn sm" data-tab="working-fleet">🚛 Working Vehicles &amp; Machinery</button>
       </div>
 
       <div id="fr_tab_body"></div>
@@ -60,7 +61,13 @@
       if (t === 'graphs') renderGraphsTab(box);
       else if (t === 'band-health') renderBandHealthTab(box);
       else if (t === 'service-planner') renderServicePlannerTab(box);
-      else renderStatementTab(box);
+      else if (t === 'working-fleet') {
+        if (typeof window.renderWorkingFleetReportTab === 'function') {
+          window.renderWorkingFleetReportTab(box);
+        } else {
+          box.innerHTML = `<div class="card err" style="padding:18px">Working Fleet Report module failed to load. Hard-refresh the browser.</div>`;
+        }
+      } else renderStatementTab(box);
     }
 
     qsa('#fr_tabs button').forEach((b) => {

@@ -2120,6 +2120,253 @@ router.get(
 );
 
 // ---------------------------------------------------------------------------
+// 11b. Fuel-Confirmed Working Vehicles & Machinery Register
+// ---------------------------------------------------------------------------
+
+const workingFleetCore = require('../lib/fuel/working_fleet_report_core');
+const workingFleetSqlite = require('../lib/fuel/working_fleet_report');
+const workingFleetPg = require('../db/repos/workingFleetFuelReportPostgres');
+const workingFleetExport = require('../lib/fuel/working_fleet_report_export');
+
+const workingFleetAccess = fuelRepo.requireFuelAccess({
+  sections: 'fuel_reports',
+  level: 'view',
+  caps: ['fuel.reports.view'],
+});
+
+async function loadWorkingFleetDataset(req, repo) {
+  if (repo.client === 'postgres') {
+    return workingFleetPg.buildWorkingFleetReportPg(repo, req.user, req.query);
+  }
+  return workingFleetSqlite.buildWorkingFleetReportSqlite(req.user, req.query);
+}
+
+router.get(
+  '/working-fleet/summary',
+  requireAuth,
+  workingFleetAccess,
+  fuelRepo.read(async (req, res, repo) => {
+    const ds = await loadWorkingFleetDataset(req, repo);
+    res.json({
+      runMeta: ds.runMeta,
+      summary: ds.summary,
+      reconciliation: ds.reconciliation,
+      filterOptions: ds.filterOptions,
+      classificationSummary: ds.classificationSummary,
+      hiredCrossCut: ds.hiredCrossCut,
+      ownershipSummary: ds.ownershipSummary,
+      exceptionCounts: ds.exceptionCounts,
+    });
+  })
+);
+
+router.get(
+  '/working-fleet/daily',
+  requireAuth,
+  workingFleetAccess,
+  fuelRepo.read(async (req, res, repo) => {
+    const ds = await loadWorkingFleetDataset(req, repo);
+    const view = String(req.query.view || 'asset-site').trim().toLowerCase();
+    const { page = 1, pageSize = 50, sortBy, sortDirection = 'asc', day } = req.query;
+
+    if (view === 'site-day' || view === 'day-site') {
+      let rows = ds.dailySiteSummary;
+      if (day) rows = rows.filter((r) => r.date === String(day).slice(0, 10));
+      rows = workingFleetCore.sortRows(rows, sortBy || 'date', sortDirection, {
+        date: 'date',
+        project: 'projectName',
+        vehicles: 'vehicles',
+        machinery: 'machinery',
+        assets: 'totalUniqueAssets',
+        slips: 'issueCount',
+        litres: 'totalLitres',
+        cost: 'totalCostLkr',
+      });
+      const paged = workingFleetCore.paginateRows(rows, page, pageSize);
+      return res.json({
+        view: 'site-day',
+        runMeta: ds.runMeta,
+        summary: ds.summary,
+        rows: paged.rows,
+        pagination: paged.pagination,
+      });
+    }
+
+    let rows = ds.dailyRows;
+    if (day) rows = rows.filter((r) => r.date === String(day).slice(0, 10));
+    rows = workingFleetCore.sortRows(rows, sortBy || 'date', sortDirection, {
+      date: 'date',
+      project: 'operatingProjectName',
+      asset: 'assetDisplay',
+      assetCode: 'assetCode',
+      category: 'category',
+      slips: 'issueCount',
+      litres: 'totalLitres',
+      cost: 'totalCostLkr',
+      status: 'operationStatus',
+    });
+    const paged = workingFleetCore.paginateRows(rows, page, pageSize);
+    return res.json({
+      view: 'asset-site',
+      runMeta: ds.runMeta,
+      summary: ds.summary,
+      rows: paged.rows,
+      pagination: paged.pagination,
+    });
+  })
+);
+
+router.get(
+  '/working-fleet/assets',
+  requireAuth,
+  workingFleetAccess,
+  fuelRepo.read(async (req, res, repo) => {
+    const ds = await loadWorkingFleetDataset(req, repo);
+    const view = String(req.query.view || 'working').trim().toLowerCase();
+    const { page = 1, pageSize = 50, sortBy, sortDirection = 'asc' } = req.query;
+
+    if (view === 'no-fuel') {
+      const rows = workingFleetCore.sortRows(ds.noFuelAssets, sortBy || 'assetCode', sortDirection, {
+        assetCode: 'assetCode',
+        asset: 'assetDisplay',
+        category: 'category',
+        project: 'currentProjectName',
+        status: 'lifecycleStatus',
+      });
+      const paged = workingFleetCore.paginateRows(rows, page, pageSize);
+      return res.json({
+        view: 'no-fuel',
+        runMeta: ds.runMeta,
+        rows: paged.rows,
+        pagination: paged.pagination,
+      });
+    }
+
+    const rows = workingFleetCore.sortRows(ds.uniqueAssets, sortBy || 'assetCode', sortDirection, {
+      assetCode: 'assetCode',
+      asset: 'assetDisplay',
+      activeDays: 'activeDays',
+      lastFuelDate: 'lastFuelDate',
+      firstFuelDate: 'firstFuelDate',
+      litres: 'totalLitres',
+      cost: 'totalCostLkr',
+      sitesVisited: 'sitesVisited',
+      slips: 'issueCount',
+      category: 'category',
+      status: 'operationStatus',
+    });
+    const paged = workingFleetCore.paginateRows(rows, page, pageSize);
+    return res.json({
+      view: 'working',
+      runMeta: ds.runMeta,
+      summary: ds.summary,
+      rows: paged.rows,
+      pagination: paged.pagination,
+    });
+  })
+);
+
+router.get(
+  '/working-fleet/sites',
+  requireAuth,
+  workingFleetAccess,
+  fuelRepo.read(async (req, res, repo) => {
+    const ds = await loadWorkingFleetDataset(req, repo);
+    const { sortBy, sortDirection = 'desc' } = req.query;
+    const sites = workingFleetCore.sortRows(ds.siteSummary, sortBy || 'litres', sortDirection, {
+      litres: 'totalLitres',
+      cost: 'totalCostLkr',
+      assets: 'totalUniqueAssets',
+      slips: 'issueCount',
+      days: 'distinctActiveDays',
+      project: 'projectName',
+    });
+    res.json({
+      runMeta: ds.runMeta,
+      summary: ds.summary,
+      reconciliation: ds.reconciliation,
+      sites,
+    });
+  })
+);
+
+router.get(
+  '/working-fleet/exceptions',
+  requireAuth,
+  workingFleetAccess,
+  fuelRepo.read(async (req, res, repo) => {
+    const ds = await loadWorkingFleetDataset(req, repo);
+    const view = String(req.query.view || 'exceptions').trim().toLowerCase();
+    const { page = 1, pageSize = 50, type, severity } = req.query;
+
+    if (view === 'evidence') {
+      const rows = ds.evidenceRows;
+      const paged = workingFleetCore.paginateRows(rows, page, pageSize);
+      return res.json({
+        view: 'evidence',
+        runMeta: ds.runMeta,
+        summary: ds.summary,
+        rows: paged.rows,
+        pagination: paged.pagination,
+      });
+    }
+
+    let rows = ds.exceptions;
+    if (type) rows = rows.filter((x) => x.type === String(type).trim().toUpperCase());
+    if (severity) rows = rows.filter((x) => x.severity === String(severity).trim().toUpperCase());
+    const paged = workingFleetCore.paginateRows(rows, page, pageSize);
+    return res.json({
+      view: 'exceptions',
+      runMeta: ds.runMeta,
+      exceptionCounts: ds.exceptionCounts,
+      rows: paged.rows,
+      pagination: paged.pagination,
+    });
+  })
+);
+
+router.get(
+  '/working-fleet/export.xlsx',
+  requireAuth,
+  workingFleetAccess,
+  fuelRepo.read(async (req, res, repo) => {
+    const ds = await loadWorkingFleetDataset(req, repo);
+    const maxExportRows = Number(process.env.WORKING_FLEET_MAX_EXPORT_ROWS) || 250000;
+    if (ds.sourceIssues.length > maxExportRows) {
+      return res.status(413).json({
+        error: `Export contains ${ds.sourceIssues.length} qualifying fuel issue rows, which exceeds the configured safety limit (${maxExportRows}). Narrow the date range or site filter.`,
+        rowCount: ds.sourceIssues.length,
+        maxExportRows,
+      });
+    }
+    const wb = await workingFleetExport.buildWorkingFleetWorkbook(ds);
+    const safeName = `Working-Fleet-Register-${ds.runMeta.fromDate}-to-${ds.runMeta.toDate}.xlsx`.replace(/[^A-Za-z0-9._-]/g, '_');
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
+    res.setHeader('X-Report-Run-Id', ds.runMeta.runId);
+    await wb.xlsx.write(res);
+    return res.end();
+  })
+);
+
+router.get(
+  '/working-fleet/print.html',
+  requireAuth,
+  workingFleetAccess,
+  fuelRepo.read(async (req, res, repo) => {
+    const ds = await loadWorkingFleetDataset(req, repo);
+    const maxPrintRows = Number(process.env.WORKING_FLEET_MAX_PRINT_ROWS) || 50000;
+    if (ds.sourceIssues.length > maxPrintRows) {
+      return res.status(413).send(`<!doctype html><html><body><h2>Report too large for single browser print (${ds.sourceIssues.length} rows; limit ${maxPrintRows})</h2><p>Narrow the date range or site filter, or use the 11-sheet Excel download.</p></body></html>`);
+    }
+    const html = workingFleetExport.buildWorkingFleetPrintHtml(ds);
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('X-Report-Run-Id', ds.runMeta.runId);
+    return res.send(html);
+  })
+);
+
+// ---------------------------------------------------------------------------
 // 12. Fuel Anomaly & Integrity Alerts
 // ---------------------------------------------------------------------------
 
