@@ -126,7 +126,8 @@ interface InvoicesPageProps {
 }
 
 export const InvoicesPage: React.FC<InvoicesPageProps> = ({ initialFilter, initialInvoiceId }) => {
-  const { isManager, isAdmin, canWrite } = useAuth();
+  const { isManager, isAdmin, canWrite, hasPermission } = useAuth();
+  const canVoidPayment = isAdmin || hasPermission('receipt.correct');
   const host = useHost();
 
   // List state
@@ -173,6 +174,23 @@ export const InvoicesPage: React.FC<InvoicesPageProps> = ({ initialFilter, initi
   const [payNotes, setPayNotes] = useState<string>('');
   const [paySubmitting, setPaySubmitting] = useState<boolean>(false);
   const [payError, setPayError] = useState<string | null>(null);
+
+  // Payment history & void state (View Invoice modal)
+  const [invoicePayments, setInvoicePayments] = useState<Array<{
+    PaymentID: number;
+    Amount: number;
+    PaymentDate: string;
+    Method?: string | null;
+    Notes?: string | null;
+    VoidedAt?: string | null;
+    VoidedBy?: string | null;
+    VoidReason?: string | null;
+  }>>([]);
+  const [loadingPayments, setLoadingPayments] = useState<boolean>(false);
+  const [voidingPaymentId, setVoidingPaymentId] = useState<number | null>(null);
+  const [voidReason, setVoidReason] = useState<string>('');
+  const [voidSubmitting, setVoidSubmitting] = useState<boolean>(false);
+  const [voidError, setVoidError] = useState<string | null>(null);
 
   const openPaymentModal = (inv: Invoice) => {
     setPayInvoice(inv);
@@ -877,10 +895,17 @@ export const InvoicesPage: React.FC<InvoicesPageProps> = ({ initialFilter, initi
       setPayError('Please enter a valid payment amount greater than 0.');
       return;
     }
+    const previousPaid = round2(payInvoice.AmountPaid || 0);
     setPaySubmitting(true);
     setPayError(null);
     try {
-      await apiRequest(`/invoices/${payInvoice.InvoiceID}/payments`, {
+      const res = await apiRequest<{
+        success?: boolean;
+        paymentId?: number;
+        amountPaid?: number;
+        balance?: number;
+        status?: string;
+      }>(`/invoices/${payInvoice.InvoiceID}/payments`, {
         method: 'POST',
         body: JSON.stringify({
           amount: amt,
@@ -889,11 +914,22 @@ export const InvoicesPage: React.FC<InvoicesPageProps> = ({ initialFilter, initi
           notes: payNotes.trim(),
         }),
       });
+      if (typeof res?.amountPaid === 'number' && round2(res.amountPaid) <= previousPaid + 0.004) {
+        setPayError(
+          `Payment #${res.paymentId ?? ''} was saved, but Amount Paid remained ${formatLKR(res.amountPaid)}. Refresh and check Payment History before retrying.`
+        );
+        await loadInvoices();
+        return;
+      }
       const targetId = payInvoice.InvoiceID;
       setPayInvoice(null);
+      notify(
+        `Payment of ${formatLKR(amt)} recorded — Status: ${res?.status || 'Updated'}, Balance: ${formatLKR(res?.balance ?? 0)}.`,
+        'ok'
+      );
       await loadInvoices();
       if (selectedInvoice && selectedInvoice.InvoiceID === targetId) {
-        handleViewInvoice(targetId);
+        await handleViewInvoice(targetId);
       }
     } catch (err: any) {
       setPayError(err.message || 'Failed to record payment');
@@ -902,12 +938,68 @@ export const InvoicesPage: React.FC<InvoicesPageProps> = ({ initialFilter, initi
     }
   };
 
+  // Load payment history for an invoice
+  const loadInvoicePayments = useCallback(async (invoiceId: number) => {
+    setLoadingPayments(true);
+    try {
+      const res = await apiRequest<{ payments?: Array<any> }>(`/invoices/${invoiceId}/payments`);
+      setInvoicePayments(Array.isArray(res?.payments) ? res.payments : []);
+    } catch {
+      setInvoicePayments([]);
+    } finally {
+      setLoadingPayments(false);
+    }
+  }, []);
+
+  // Void a mistaken payment
+  const handleVoidPayment = async (paymentId: number) => {
+    const trimmed = voidReason.trim();
+    if (!trimmed) {
+      setVoidError('Please enter a reason for voiding this payment.');
+      return;
+    }
+    setVoidSubmitting(true);
+    setVoidError(null);
+    try {
+      const res = await apiRequest<{
+        amountPaid?: number;
+        balance?: number;
+        status?: string;
+        paymentStatus?: string;
+      }>(`/payments/${paymentId}/void`, {
+        method: 'POST',
+        body: JSON.stringify({ reason: trimmed }),
+      });
+      setVoidingPaymentId(null);
+      setVoidReason('');
+      notify(
+        `Payment #${paymentId} voided — Status: ${res?.status || res?.paymentStatus || 'Updated'}, Balance: ${formatLKR(res?.balance ?? 0)}.`,
+        'ok'
+      );
+      await loadInvoices();
+      if (selectedInvoice) {
+        await handleViewInvoice(selectedInvoice.InvoiceID);
+      }
+    } catch (err: any) {
+      setVoidError(err.message || 'Failed to void payment');
+    } finally {
+      setVoidSubmitting(false);
+    }
+  };
+
   // View Invoice Details
   const handleViewInvoice = useCallback(async (invoiceId: number) => {
     setCompareData(null);
+    setInvoicePayments([]);
+    setVoidingPaymentId(null);
+    setVoidReason('');
+    setVoidError(null);
     try {
       const inv = await apiRequest<Invoice>(`/invoices/${invoiceId}`);
       setSelectedInvoice(inv);
+      if (inv.IsInternal !== 1 && inv.IsWarranty !== 1) {
+        void loadInvoicePayments(invoiceId);
+      }
       if (isManager || isAdmin) {
         try {
           const comp = await apiRequest(`/invoices/${invoiceId}/compare`);
@@ -917,7 +1009,7 @@ export const InvoicesPage: React.FC<InvoicesPageProps> = ({ initialFilter, initi
     } catch (err: any) {
       notify(err.message || 'Could not fetch invoice details');
     }
-  }, [isManager, isAdmin]);
+  }, [isManager, isAdmin, loadInvoicePayments]);
 
   useEffect(() => {
     const queryInvoiceId = Number(host.getQueryParam('invoiceId'));
@@ -3136,6 +3228,129 @@ export const InvoicesPage: React.FC<InvoicesPageProps> = ({ initialFilter, initi
                 </div>
               </div>
 
+              {/* Payment History (Commercial / External invoices) */}
+              {selectedInvoice.IsInternal !== 1 && selectedInvoice.IsWarranty !== 1 && (
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between">
+                    <h4 className="text-xs font-bold text-slate-600 uppercase tracking-wider flex items-center gap-1.5">
+                      <DollarSign className="w-3.5 h-3.5 text-emerald-600" /> Payment History
+                    </h4>
+                    {loadingPayments && <Loader2 className="w-3.5 h-3.5 text-slate-400 animate-spin" />}
+                  </div>
+
+                  {invoicePayments.length === 0 ? (
+                    <div className="text-xs text-slate-400 border border-dashed border-slate-200 rounded-2xl px-4 py-3 text-center">
+                      {loadingPayments ? 'Loading payments...' : 'No customer payments recorded yet.'}
+                    </div>
+                  ) : (
+                    <div className="border border-slate-200 rounded-2xl overflow-hidden">
+                      <table className="w-full text-left text-xs">
+                        <thead className="bg-slate-50 border-b border-slate-200 font-semibold text-slate-600">
+                          <tr>
+                            <th className="py-2 px-3">Date</th>
+                            <th className="py-2 px-3">Method</th>
+                            <th className="py-2 px-3">Notes / Ref</th>
+                            <th className="py-2 px-3 text-right">Amount</th>
+                            <th className="py-2 px-3 text-center">Status</th>
+                            {canVoidPayment && <th className="py-2 px-3 text-right">Action</th>}
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {invoicePayments.map((p) => {
+                            const isVoided = Boolean(p.VoidedAt);
+                            return (
+                              <React.Fragment key={p.PaymentID}>
+                                <tr className={isVoided ? 'bg-slate-50/70 text-slate-400' : ''}>
+                                  <td className="py-2 px-3 whitespace-nowrap">{formatDate(p.PaymentDate)}</td>
+                                  <td className="py-2 px-3 whitespace-nowrap">{p.Method || 'Cash'}</td>
+                                  <td className="py-2 px-3">
+                                    {p.Notes || '—'}
+                                    {isVoided && p.VoidReason && (
+                                      <div className="text-[10px] text-rose-500 mt-0.5">Void reason: {p.VoidReason}</div>
+                                    )}
+                                  </td>
+                                  <td className={`py-2 px-3 text-right font-semibold whitespace-nowrap ${isVoided ? 'line-through' : 'text-emerald-700'}`}>
+                                    {formatLKR(p.Amount)}
+                                  </td>
+                                  <td className="py-2 px-3 text-center whitespace-nowrap">
+                                    {isVoided ? (
+                                      <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-rose-50 text-rose-600 border border-rose-200">
+                                        Voided
+                                      </span>
+                                    ) : (
+                                      <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                        Active
+                                      </span>
+                                    )}
+                                  </td>
+                                  {canVoidPayment && (
+                                    <td className="py-2 px-3 text-right whitespace-nowrap">
+                                      {!isVoided && (
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setVoidingPaymentId(voidingPaymentId === p.PaymentID ? null : p.PaymentID);
+                                            setVoidReason('');
+                                            setVoidError(null);
+                                          }}
+                                          className="px-2 py-1 text-[11px] font-semibold text-rose-600 hover:bg-rose-50 border border-rose-200 rounded-lg transition"
+                                        >
+                                          Void
+                                        </button>
+                                      )}
+                                    </td>
+                                  )}
+                                </tr>
+                                {voidingPaymentId === p.PaymentID && !isVoided && (
+                                  <tr className="bg-rose-50/50">
+                                    <td colSpan={canVoidPayment ? 6 : 5} className="p-3 space-y-2">
+                                      {voidError && (
+                                        <div className="text-[11px] text-rose-700 font-medium">{voidError}</div>
+                                      )}
+                                      <div className="flex flex-col sm:flex-row gap-2 items-stretch sm:items-center">
+                                        <input
+                                          type="text"
+                                          value={voidReason}
+                                          onChange={(e) => setVoidReason(e.target.value)}
+                                          placeholder="Reason for voiding this payment (required)..."
+                                          className="flex-1 px-3 py-1.5 bg-white border border-rose-200 rounded-lg text-xs focus:outline-none focus:ring-2 focus:ring-rose-500/20"
+                                        />
+                                        <div className="flex gap-1.5 justify-end">
+                                          <button
+                                            type="button"
+                                            onClick={() => {
+                                              setVoidingPaymentId(null);
+                                              setVoidReason('');
+                                              setVoidError(null);
+                                            }}
+                                            className="px-2.5 py-1.5 border border-slate-200 bg-white rounded-lg text-[11px] font-semibold text-slate-600 hover:bg-slate-50"
+                                          >
+                                            Cancel
+                                          </button>
+                                          <button
+                                            type="button"
+                                            disabled={voidSubmitting}
+                                            onClick={() => void handleVoidPayment(p.PaymentID)}
+                                            className="px-3 py-1.5 bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white rounded-lg text-[11px] font-bold flex items-center gap-1"
+                                          >
+                                            {voidSubmitting && <Loader2 className="w-3 h-3 animate-spin" />}
+                                            Confirm Void
+                                          </button>
+                                        </div>
+                                      </div>
+                                    </td>
+                                  </tr>
+                                )}
+                              </React.Fragment>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              )}
+
               {/* Manager & Admin Profit / Price Analysis view */}
               {(isManager || isAdmin) && compareData && compareData.profit && (
                 <div className="bg-emerald-50/60 border border-emerald-200 rounded-2xl p-4 space-y-2">
@@ -3324,6 +3539,8 @@ export const InvoicesPage: React.FC<InvoicesPageProps> = ({ initialFilter, initi
                 <input
                   type="number"
                   step="0.01"
+                  min="0.01"
+                  max={round2(Math.max(0, payInvoice.Balance != null ? payInvoice.Balance : (payInvoice.GrandTotal - (payInvoice.AmountPaid || 0)))) || undefined}
                   required
                   value={payAmount}
                   onChange={(e) => setPayAmount(e.target.value === '' ? '' : parseFloat(e.target.value))}

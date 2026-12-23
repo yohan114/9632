@@ -288,13 +288,15 @@ router.get('/api/invoices/:id', async (req, res) => {
         const isInternal = Boolean(invoice[0].IsInternal);
         const isWarranty = Boolean(invoice[0].IsWarranty);
         const pay = billing.paymentStatus(invoice[0].GrandTotal, invoice[0].AmountPaid);
+        const derivedStatus = invoice[0].Status === 'Finalized'
+            ? (isWarranty ? 'Warranty' : (isInternal ? 'Internal' : pay.status))
+            : invoice[0].Status;
         res.json({
             ...invoice[0],
             items,
             Balance: invoice[0].Status === 'Finalized' && !isInternal && !isWarranty ? pay.balance : 0,
-            PaymentStatusDerived: invoice[0].Status === 'Finalized'
-                ? (isWarranty ? 'Warranty' : (isInternal ? 'Internal' : pay.status))
-                : invoice[0].Status,
+            PaymentStatus: derivedStatus,
+            PaymentStatusDerived: derivedStatus,
         });
     } catch (err) {
         res.status(500).json({ error: err.message });

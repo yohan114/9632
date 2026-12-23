@@ -105,9 +105,10 @@ function carriedValues(original) {
  */
 async function livePaidTotal(invoiceId) {
   const rows = await connection.query(
-    `SELECT SUM(Amount) AS total FROM Payments WHERE InvoiceID = ${sql.n(invoiceId)} AND VoidedAt IS NULL`
+    `SELECT COALESCE(SUM(Amount), 0) AS total_paid FROM Payments WHERE InvoiceID = ${sql.n(invoiceId)} AND VoidedAt IS NULL`
   );
-  return money.round2(money.num(rows[0] && rows[0].total));
+  const row = rows && rows[0];
+  return money.round2(money.num(row && (row.total_paid ?? row.TotalPaid ?? row.total ?? row.Total)));
 }
 
 /**
@@ -173,8 +174,8 @@ async function voidPayment(paymentId, opts = {}) {
     db.prepare('UPDATE Payments SET VoidedAt = ?, VoidedBy = ?, VoidReason = ? WHERE PaymentID = ?')
       .run(nowStamp(), opts.actor || null, opts.reason || null, money.num(paymentId));
     const row = db.prepare(
-      'SELECT SUM(Amount) AS total FROM Payments WHERE InvoiceID = ? AND VoidedAt IS NULL').get(invoiceId);
-    const paid = money.round2(money.num(row && row.total));
+      'SELECT SUM(Amount) AS total_paid FROM Payments WHERE InvoiceID = ? AND VoidedAt IS NULL').get(invoiceId);
+    const paid = money.round2(money.num(row && row.total_paid));
     const status = billing.paymentStatus(grandTotal, paid);
     db.prepare('UPDATE Invoices SET AmountPaid = ?, PaymentStatus = ? WHERE InvoiceID = ?')
       .run(status.amountPaid, status.status, invoiceId);

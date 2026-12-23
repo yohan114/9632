@@ -60,8 +60,14 @@ router.get('/api/labour-bills', async (req, res) => {
 
 async function renderLabourBillsSummaryHtmlForRequest(req) {
   const includeJobs = req.query.includeJobs === '1' || req.query.includeJobs === 'true';
-  const data = labourBills.listBills(req.query);
-  const enriched = await labourBills.enrichBillsWithProfit(data.bills, { includeItems: includeJobs });
+  const hydPg = require('../../db/repos/hydraulicExtraPostgres');
+  let enriched;
+  if (hydPg.isPg()) {
+    enriched = await hydPg.listLabourBills({ ...(req.query || {}), includeJobs: includeJobs ? '1' : '0' });
+  } else {
+    const data = labourBills.listBills(req.query);
+    enriched = await labourBills.enrichBillsWithProfit(data.bills, { includeItems: includeJobs });
+  }
 
   const filterParts = [];
   if (req.query.ids) {
@@ -79,7 +85,9 @@ async function renderLabourBillsSummaryHtmlForRequest(req) {
     : filterParts.join(' · ');
 
   const cumulativeCutoff = req.query.to ? String(req.query.to).trim().slice(0, 10) : null;
-  const cumulativeSummary = await labourBills.getCumulativeProfitSummary(cumulativeCutoff);
+  const cumulativeSummary = hydPg.isPg()
+    ? await hydPg.computeCumulativeProfitSummaryPg(cumulativeCutoff)
+    : await labourBills.getCumulativeProfitSummary(cumulativeCutoff);
 
   const html = buildLabourBillsSummaryHtml(enriched.bills, enriched.summaryTotals, {
     filterLabel,
@@ -93,20 +101,6 @@ async function renderLabourBillsSummaryHtmlForRequest(req) {
 // 1c. Consolidated Bill-by-Bill Total Profit & Total Jobs Print-ready HTML
 router.get('/api/labour-bills/summary/html', async (req, res) => {
   try {
-    const hydPg = require('../../db/repos/hydraulicExtraPostgres');
-    if (hydPg.isPg()) {
-      const includeJobs = req.query.includeJobs === '1' || req.query.includeJobs === 'true';
-      const data = await hydPg.listLabourBills({ ...(req.query || {}), includeJobs: includeJobs ? '1' : '0' });
-      const cumulativeSummary = await hydPg.computeCumulativeProfitSummaryPg(req.query.to ? String(req.query.to).slice(0, 10) : null);
-      const html = buildLabourBillsSummaryHtml(data.bills, data.summaryTotals, {
-        filterLabel: req.query.label ? String(req.query.label).trim().slice(0, 80) : `All Labour Bills (${data.bills.length})`,
-        includeJobs,
-        generatedBy: getActor(req),
-        cumulativeSummary,
-      });
-      res.setHeader('Content-Type', 'text/html; charset=utf-8');
-      return res.send(injectPrintToolbar(html, 'Labour Bills — Bill-by-Bill Profit & Jobs Summary'));
-    }
     const out = await renderLabourBillsSummaryHtmlForRequest(req);
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     res.send(injectPrintToolbar(out.html, 'Labour Bills — Bill-by-Bill Profit & Jobs Summary'));
@@ -118,10 +112,6 @@ router.get('/api/labour-bills/summary/html', async (req, res) => {
 // 1d. Consolidated Bill-by-Bill Total Profit & Total Jobs PDF (Puppeteer or print-ready HTML fallback)
 router.get('/api/labour-bills/summary/pdf', async (req, res) => {
   try {
-    const hydPg = require('../../db/repos/hydraulicExtraPostgres');
-    if (hydPg.isPg()) {
-      return res.status(501).json({ error: 'PDF export is not available in PostgreSQL mode.', code: 'PDF_UNAVAILABLE' });
-    }
     const out = await renderLabourBillsSummaryHtmlForRequest(req);
     if (!pdf.isAvailable()) {
       if (wantsBrowserHtml(req)) {
@@ -499,7 +489,7 @@ router.post('/api/labour-bills/:id/certify', async (req, res) => {
     }
     const hydPg = require('../../db/repos/hydraulicExtraPostgres');
     if (hydPg.isPg()) {
-      const updated = await hydPg.transitionLabourBill(id, { action: 'CERTIFIED', nextStatus: 'CERTIFIED', actor: getActor(req), role: stageActorRole(req, 'workshop_supervisor'), note: req.body && req.body.note });
+      const updated = await hydPg.transitionLabourBill(id, { stage: 'WORKSHOP', action: 'CERTIFY', nextStatus: 'CERTIFIED', actor: getActor(req), role: stageActorRole(req, 'workshop_supervisor'), note: req.body && req.body.note });
       return res.json({ success: true, bill: updated.bill, integrity: updated.integrity });
     }
     const updated = await labourBills.certifyBill(id, {
@@ -522,7 +512,7 @@ router.post('/api/labour-bills/:id/approve-om', async (req, res) => {
     }
     const hydPg = require('../../db/repos/hydraulicExtraPostgres');
     if (hydPg.isPg()) {
-      const updated = await hydPg.transitionLabourBill(id, { action: 'OM_APPROVED', nextStatus: 'OM_APPROVED', actor: getActor(req), role: stageActorRole(req, 'operations_manager'), note: req.body && req.body.note });
+      const updated = await hydPg.transitionLabourBill(id, { stage: 'OM', action: 'APPROVE', nextStatus: 'OM_APPROVED', actor: getActor(req), role: stageActorRole(req, 'operations_manager'), note: req.body && req.body.note });
       return res.json({ success: true, bill: updated.bill, integrity: updated.integrity });
     }
     const updated = await labourBills.approveOmBill(id, {
@@ -545,7 +535,7 @@ router.post('/api/labour-bills/:id/approve-ho', async (req, res) => {
     }
     const hydPg = require('../../db/repos/hydraulicExtraPostgres');
     if (hydPg.isPg()) {
-      const updated = await hydPg.transitionLabourBill(id, { action: 'HO_APPROVED', nextStatus: 'HO_APPROVED', actor: getActor(req), role: stageActorRole(req, 'ho_accounts'), note: req.body && req.body.note });
+      const updated = await hydPg.transitionLabourBill(id, { stage: 'HO_ACCOUNTS', action: 'APPROVE', nextStatus: 'HO_APPROVED', actor: getActor(req), role: stageActorRole(req, 'ho_accounts'), note: req.body && req.body.note });
       return res.json({ success: true, bill: updated.bill, integrity: updated.integrity });
     }
     const updated = await labourBills.approveHoBill(id, {
@@ -569,7 +559,7 @@ router.post('/api/labour-bills/:id/reject', async (req, res) => {
     const reason = req.body && req.body.reason;
     const hydPg = require('../../db/repos/hydraulicExtraPostgres');
     if (hydPg.isPg()) {
-      const updated = await hydPg.transitionLabourBill(id, { action: 'REJECTED', nextStatus: 'REJECTED', actor: getActor(req), role: getRole(req), note: reason });
+      const updated = await hydPg.transitionLabourBill(id, { stage: 'REVIEW', action: 'REJECT', nextStatus: 'RETURNED', actor: getActor(req), role: getRole(req), note: reason });
       return res.json({ success: true, bill: updated.bill, integrity: updated.integrity });
     }
     const updated = await labourBills.rejectBill(id, {
@@ -593,7 +583,7 @@ router.post('/api/labour-bills/:id/pay', async (req, res) => {
     const b = req.body || {};
     const hydPg = require('../../db/repos/hydraulicExtraPostgres');
     if (hydPg.isPg()) {
-      const updated = await hydPg.transitionLabourBill(id, { action: 'PAID', nextStatus: 'PAID', actor: getActor(req), role: stageActorRole(req, 'workshop_accounts'), note: b.notes, payment: b });
+      const updated = await hydPg.transitionLabourBill(id, { stage: 'ACCOUNTS', action: 'PAY_CLOSE', nextStatus: 'CLOSED', actor: getActor(req), role: stageActorRole(req, 'workshop_accounts'), note: b.notes, payment: b });
       return res.json({ success: true, bill: updated.bill, integrity: updated.integrity });
     }
     const updated = await labourBills.payAndCloseBill(id, {

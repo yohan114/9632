@@ -15,6 +15,148 @@ const path = require('path');
 const config = require('../config');
 const { clientName } = require('../db/adapter');
 
+function translateHydraulicSql(sql, meta) {
+  let out = String(sql || '')
+    .replace(/\bNow\s*\(\s*\)/gi, 'NOW()')
+    .replace(/\bdatetime\(\s*'now'\s*(?:,\s*'localtime'\s*)?\)/gi, 'NOW()')
+    .replace(/\bdate\(\s*'now'\s*(?:,\s*'localtime'\s*)?\)/gi, 'CURRENT_DATE')
+    .replace(/\bIFNULL\s*\(/gi, 'COALESCE(')
+    .replace(/\bstrftime\s*\(\s*'%Y-%m'\s*,\s*([^)]+)\)/gi, "TO_CHAR(CAST($1 AS TIMESTAMP), 'YYYY-MM')")
+    .replace(/\bstrftime\s*\(\s*'%Y-%m-%d'\s*,\s*([^)]+)\)/gi, "TO_CHAR(CAST($1 AS TIMESTAMP), 'YYYY-MM-DD')");
+
+  const KEYWORDS = new Set([
+    'select', 'from', 'where', 'join', 'left', 'right', 'inner', 'outer', 'cross', 'on', 'as', 'and', 'or', 'not',
+    'in', 'is', 'null', 'true', 'false', 'order', 'by', 'group', 'having', 'limit', 'offset', 'asc', 'desc',
+    'distinct', 'case', 'when', 'then', 'else', 'end', 'count', 'sum', 'avg', 'min', 'max', 'coalesce', 'round',
+    'cast', 'like', 'ilike', 'between', 'exists', 'union', 'all', 'insert', 'into', 'values', 'update', 'set',
+    'delete', 'create', 'table', 'if', 'returning', 'conflict', 'do', 'nothing', 'now', 'current_date',
+    'current_timestamp', 'to_char', 'timestamp', 'numeric', 'decimal', 'text', 'varchar', 'integer', 'int', 'bigint', 'real', 'float', 'boolean', 'double', 'precision',
+    'date', 'substr', 'substring', 'upper', 'lower', 'trim', 'length', 'abs', 'replace', 'nullif', 'with',
+  ]);
+
+  // Track mixed-case SQL aliases declared with `AS Alias` so later ORDER BY / GROUP BY references preserve case in PostgreSQL.
+  const mixedAliases = new Map();
+  const aliasScan = out.replace(/'(?:''|[^'])*'/g, "''");
+  for (const m of aliasScan.matchAll(/\bAS\s+"?([A-Za-z_][A-Za-z0-9_]*)"?/gi)) {
+    const a = m[1];
+    const al = a.toLowerCase();
+    if (/[A-Z]/.test(a) && !KEYWORDS.has(al)) mixedAliases.set(al, a);
+  }
+
+  // Tokenize skipping single-quoted strings and double-quoted identifiers
+  const tableCtx = new Set(['from', 'join', 'into', 'update']);
+  let res = '';
+  let i = 0;
+  let prevWord = '';
+  let afterDot = false;
+  while (i < out.length) {
+    const ch = out[i];
+    if (ch === "'" || ch === '"') {
+      const q = ch;
+      let j = i + 1;
+      while (j < out.length) {
+        if (out[j] === q) {
+          if (out[j + 1] === q) { j += 2; continue; }
+          j++;
+          break;
+        }
+        j++;
+      }
+      res += out.slice(i, j);
+      afterDot = false;
+      i = j;
+      continue;
+    }
+    if (ch === '[') {
+      const end = out.indexOf(']', i + 1);
+      if (end > i + 1) {
+        const inner = out.slice(i + 1, end).trim();
+        const low = inner.toLowerCase();
+        const resolved = meta.exactColumns.has(inner) ? inner : (meta.columns.get(low) || meta.tables.get(low) || inner);
+        res += `"${resolved}"`;
+        prevWord = low;
+        afterDot = false;
+        i = end + 1;
+        continue;
+      }
+    }
+    if (/[A-Za-z_]/.test(ch)) {
+      let j = i + 1;
+      while (j < out.length && /[A-Za-z0-9_]/.test(out[j])) j++;
+      const tok = out.slice(i, j);
+      const low = tok.toLowerCase();
+      const nextCh = out[j];
+      if (!afterDot && tableCtx.has(prevWord) && meta.tables.has(low)) {
+        res += `"hydraulic"."${meta.tables.get(low)}"`;
+      } else if (!afterDot && prevWord === 'as' && !KEYWORDS.has(low)) {
+        // Preserve declared alias casing so lowercase aliases (e.g. `AS total`) are never
+        // hijacked by PascalCase column names from other tables (e.g. PurchaseBills."Total").
+        res += /[A-Z]/.test(tok) ? `"${tok}"` : tok;
+      } else if (!afterDot && nextCh === '.' && meta.tables.has(low)) {
+        res += `"${meta.tables.get(low)}"`;
+      } else if (afterDot && meta.columns.has(low)) {
+        res += `"${meta.exactColumns.has(tok) ? tok : meta.columns.get(low)}"`;
+      } else if (!afterDot && !KEYWORDS.has(low) && nextCh !== '(' && nextCh !== '.' && meta.columns.has(low) && !meta.tables.has(low)) {
+        res += `"${meta.exactColumns.has(tok) ? tok : meta.columns.get(low)}"`;
+      } else if (!afterDot && !KEYWORDS.has(low) && nextCh !== '(' && nextCh !== '.' && mixedAliases.has(low) && !meta.tables.has(low)) {
+        res += `"${mixedAliases.get(low)}"`;
+      } else {
+        res += tok;
+      }
+      prevWord = low;
+      afterDot = false;
+      i = j;
+      continue;
+    }
+    if (ch === '.') afterDot = true;
+    else if (!/\s/.test(ch)) {
+      afterDot = false;
+      if (ch !== '(') prevWord = '';
+    }
+    res += ch;
+    i++;
+  }
+  return res;
+}
+
+const NUMERIC_ALIAS_RE = /(?:id|qty|quantity|rate|price|cost|amount|total|paid|balance|debit|credit|count|cnt|hours|length|margin|profit|gap|discount|tax|subtotal|vat|sscl|warranty|internal|labour|active|enabled|level|days|jobs|no_count|roundoff)$/i;
+
+function coerceNumericRows(rows, meta) {
+  if (!Array.isArray(rows) || !rows.length) return rows;
+  for (const row of rows) {
+    if (!row || typeof row !== 'object') continue;
+    for (const [k, v] of Object.entries(row)) {
+      if (typeof v !== 'string' || v === '') continue;
+      const kl = k.toLowerCase();
+      if (meta.numericColumns.has(kl) || (NUMERIC_ALIAS_RE.test(k) && /^-?\d+(?:\.\d+)?$/.test(v))) {
+        const n = Number(v);
+        if (Number.isFinite(n)) row[k] = n;
+      }
+    }
+  }
+  return rows;
+}
+
+function prepareHydraulicExecuteSql(sql, meta) {
+  let translated = translateHydraulicSql(sql, meta);
+  if (/^\s*INSERT\s+INTO\s+"hydraulic"\."([^"]+)"/i.test(translated) && !/\bRETURNING\b/i.test(translated)) {
+    const m = /^\s*INSERT\s+INTO\s+"hydraulic"\."([^"]+)"/i.exec(translated);
+    const pk = m && meta.pks.get(m[1].toLowerCase());
+    if (pk) {
+      translated = `${translated.replace(/;\s*$/, '')} RETURNING "${pk}" AS id`;
+    }
+  }
+  return translated;
+}
+
+function normalizeExecResult(res) {
+  if (res && typeof res.lastInsertRowid === 'string' && /^\d+$/.test(res.lastInsertRowid)) {
+    const n = Number(res.lastInsertRowid);
+    if (Number.isSafeInteger(n)) return { ...res, lastInsertRowid: n };
+  }
+  return res;
+}
+
 if (clientName === 'postgres') {
   const { runtimeDb } = require('../db/runtime');
 
@@ -59,141 +201,38 @@ if (clientName === 'postgres') {
     return metaPromise;
   }
 
-  function translateHydraulicSql(sql, meta) {
-    let out = String(sql || '')
-      .replace(/\bNow\s*\(\s*\)/gi, 'NOW()')
-      .replace(/\bdatetime\(\s*'now'\s*(?:,\s*'localtime'\s*)?\)/gi, 'NOW()')
-      .replace(/\bdate\(\s*'now'\s*(?:,\s*'localtime'\s*)?\)/gi, 'CURRENT_DATE')
-      .replace(/\bIFNULL\s*\(/gi, 'COALESCE(')
-      .replace(/\bstrftime\s*\(\s*'%Y-%m'\s*,\s*([^)]+)\)/gi, "TO_CHAR(CAST($1 AS TIMESTAMP), 'YYYY-MM')")
-      .replace(/\bstrftime\s*\(\s*'%Y-%m-%d'\s*,\s*([^)]+)\)/gi, "TO_CHAR(CAST($1 AS TIMESTAMP), 'YYYY-MM-DD')");
-
-    const KEYWORDS = new Set([
-      'select', 'from', 'where', 'join', 'left', 'right', 'inner', 'outer', 'cross', 'on', 'as', 'and', 'or', 'not',
-      'in', 'is', 'null', 'true', 'false', 'order', 'by', 'group', 'having', 'limit', 'offset', 'asc', 'desc',
-      'distinct', 'case', 'when', 'then', 'else', 'end', 'count', 'sum', 'avg', 'min', 'max', 'coalesce', 'round',
-      'cast', 'like', 'ilike', 'between', 'exists', 'union', 'all', 'insert', 'into', 'values', 'update', 'set',
-      'delete', 'create', 'table', 'if', 'returning', 'conflict', 'do', 'nothing', 'now', 'current_date',
-      'current_timestamp', 'to_char', 'timestamp', 'numeric', 'decimal', 'text', 'varchar', 'integer', 'int', 'bigint', 'real', 'float', 'boolean', 'double', 'precision',
-      'date', 'substr', 'substring', 'upper', 'lower', 'trim', 'length', 'abs', 'replace', 'nullif', 'with',
-    ]);
-
-    // Track mixed-case SQL aliases declared with `AS Alias` so later ORDER BY / GROUP BY references preserve case in PostgreSQL.
-    const mixedAliases = new Map();
-    const aliasScan = out.replace(/'(?:''|[^'])*'/g, "''");
-    for (const m of aliasScan.matchAll(/\bAS\s+"?([A-Za-z_][A-Za-z0-9_]*)"?/gi)) {
-      const a = m[1];
-      const al = a.toLowerCase();
-      if (/[A-Z]/.test(a) && !KEYWORDS.has(al)) mixedAliases.set(al, a);
-    }
-
-    // Tokenize skipping single-quoted strings and double-quoted identifiers
-    const tableCtx = new Set(['from', 'join', 'into', 'update']);
-    let res = '';
-    let i = 0;
-    let prevWord = '';
-    let afterDot = false;
-    while (i < out.length) {
-      const ch = out[i];
-      if (ch === "'" || ch === '"') {
-        const q = ch;
-        let j = i + 1;
-        while (j < out.length) {
-          if (out[j] === q) {
-            if (out[j + 1] === q) { j += 2; continue; }
-            j++;
-            break;
-          }
-          j++;
-        }
-        res += out.slice(i, j);
-        afterDot = false;
-        i = j;
-        continue;
-      }
-      if (ch === '[') {
-        const end = out.indexOf(']', i + 1);
-        if (end > i + 1) {
-          const inner = out.slice(i + 1, end).trim();
-          const low = inner.toLowerCase();
-          const resolved = meta.exactColumns.has(inner) ? inner : (meta.columns.get(low) || meta.tables.get(low) || inner);
-          res += `"${resolved}"`;
-          prevWord = low;
-          afterDot = false;
-          i = end + 1;
-          continue;
-        }
-      }
-      if (/[A-Za-z_]/.test(ch)) {
-        let j = i + 1;
-        while (j < out.length && /[A-Za-z0-9_]/.test(out[j])) j++;
-        const tok = out.slice(i, j);
-        const low = tok.toLowerCase();
-        const nextCh = out[j];
-        if (!afterDot && tableCtx.has(prevWord) && meta.tables.has(low)) {
-          res += `"hydraulic"."${meta.tables.get(low)}"`;
-        } else if (!afterDot && prevWord === 'as' && /[A-Z]/.test(tok) && !KEYWORDS.has(low)) {
-          res += `"${tok}"`;
-        } else if (!afterDot && nextCh === '.' && meta.tables.has(low)) {
-          res += `"${meta.tables.get(low)}"`;
-        } else if (afterDot && meta.columns.has(low)) {
-          res += `"${meta.exactColumns.has(tok) ? tok : meta.columns.get(low)}"`;
-        } else if (!afterDot && !KEYWORDS.has(low) && nextCh !== '(' && nextCh !== '.' && meta.columns.has(low) && !meta.tables.has(low)) {
-          res += `"${meta.exactColumns.has(tok) ? tok : meta.columns.get(low)}"`;
-        } else if (!afterDot && !KEYWORDS.has(low) && nextCh !== '(' && nextCh !== '.' && mixedAliases.has(low) && !meta.tables.has(low)) {
-          res += `"${mixedAliases.get(low)}"`;
-        } else {
-          res += tok;
-        }
-        prevWord = low;
-        afterDot = false;
-        i = j;
-        continue;
-      }
-      if (ch === '.') afterDot = true;
-      else if (!/\s/.test(ch)) {
-        afterDot = false;
-        if (ch !== '(') prevWord = '';
-      }
-      res += ch;
-      i++;
-    }
-    return res;
-  }
-
   const pgConn = {
     client: 'postgres',
     dbPath: 'postgres://hydraulic',
+    translateHydraulicSql,
     async query(sql, params = []) {
       const meta = await loadHydraulicMeta();
       const translated = translateHydraulicSql(sql, meta);
       const rows = await runtimeDb().withSchema('hydraulic').all(translated, params);
-      if (!Array.isArray(rows) || !rows.length) return rows;
-      const NUMERIC_ALIAS_RE = /(?:id|qty|quantity|rate|price|cost|amount|total|paid|balance|debit|credit|count|cnt|hours|length|margin|profit|gap|discount|tax|subtotal|vat|sscl|warranty|internal|labour|active|enabled|level|days|jobs|no_count|roundoff)$/i;
-      for (const row of rows) {
-        if (!row || typeof row !== 'object') continue;
-        for (const [k, v] of Object.entries(row)) {
-          if (typeof v !== 'string' || v === '') continue;
-          const kl = k.toLowerCase();
-          if (meta.numericColumns.has(kl) || (NUMERIC_ALIAS_RE.test(k) && /^-?\d+(?:\.\d+)?$/.test(v))) {
-            const n = Number(v);
-            if (Number.isFinite(n)) row[k] = n;
-          }
-        }
-      }
-      return rows;
+      return coerceNumericRows(rows, meta);
     },
     async execute(sql, params = []) {
       const meta = await loadHydraulicMeta();
-      let translated = translateHydraulicSql(sql, meta);
-      if (/^\s*INSERT\s+INTO\s+"hydraulic"\."([^"]+)"/i.test(translated) && !/\bRETURNING\b/i.test(translated)) {
-        const m = /^\s*INSERT\s+INTO\s+"hydraulic"\."([^"]+)"/i.exec(translated);
-        const pk = m && meta.pks.get(m[1].toLowerCase());
-        if (pk) {
-          translated = `${translated.replace(/;\s*$/, '')} RETURNING "${pk}" AS id`;
-        }
-      }
-      return runtimeDb().withSchema('hydraulic').run(translated, params);
+      const translated = prepareHydraulicExecuteSql(sql, meta);
+      return normalizeExecResult(await runtimeDb().withSchema('hydraulic').run(translated, params));
+    },
+    async withTransaction(fn) {
+      const meta = await loadHydraulicMeta();
+      return runtimeDb().withSchema('hydraulic').withTransaction(async (tx) => {
+        const txConn = {
+          client: 'postgres',
+          async query(sql, params = []) {
+            const translated = translateHydraulicSql(sql, meta);
+            const rows = await tx.all(translated, params);
+            return coerceNumericRows(rows, meta);
+          },
+          async execute(sql, params = []) {
+            const translated = prepareHydraulicExecuteSql(sql, meta);
+            return normalizeExecResult(await tx.run(translated, params));
+          },
+        };
+        return fn(txConn);
+      });
     },
     close: () => {},
     _db: null,
@@ -220,19 +259,21 @@ if (clientName === 'postgres') {
       `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
   });
 
-  function runSql(sql) {
+  function runSql(sql, params = []) {
     const stmt = db.prepare(sql);
-    return stmt.reader ? stmt.all() : stmt.run();
+    const args = Array.isArray(params) ? params : [];
+    return stmt.reader ? stmt.all(...args) : stmt.run(...args);
   }
 
   const connection = {
     client: 'sqlite',
     dbPath: DB_PATH,
-    query: (sql) => new Promise((resolve, reject) => {
-      try { resolve(runSql(sql)); } catch (e) { reject(e); }
+    translateHydraulicSql,
+    query: (sql, params = []) => new Promise((resolve, reject) => {
+      try { resolve(runSql(sql, params)); } catch (e) { reject(e); }
     }),
-    execute: (sql) => new Promise((resolve, reject) => {
-      try { resolve(runSql(sql)); } catch (e) { reject(e); }
+    execute: (sql, params = []) => new Promise((resolve, reject) => {
+      try { resolve(runSql(sql, params)); } catch (e) { reject(e); }
     }),
     close: () => {
       try { db.pragma('wal_checkpoint(TRUNCATE)'); } catch (_) {}
