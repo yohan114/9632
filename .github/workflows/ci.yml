@@ -63,3 +63,68 @@ jobs:
 
       - name: Build frontend
         run: npm run build
+
+  postgres-16:
+    name: PostgreSQL 16 Schema & Integration Suite
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16.4-alpine
+        env:
+          POSTGRES_DB: workshopone
+          POSTGRES_USER: workshopone
+          POSTGRES_PASSWORD: workshopone_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U workshopone -d workshopone"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=5
+
+    env:
+      DB_CLIENT: postgres
+      DATABASE_URL: postgresql://workshopone:workshopone_ci@127.0.0.1:5432/workshopone
+      BACKUP_INTERVAL_MINUTES: '0'
+      CEYPETCO_SYNC_ENABLED: '0'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: TypeScript typecheck
+        run: npm run typecheck
+
+      - name: Verify idempotent PostgreSQL 16 schema migration
+        run: node --test --test-concurrency=1 test/postgres_migrate.test.js
+
+      - name: Run PostgreSQL 16 adapter, repo, and integration suites
+        run: |
+          node --test --test-concurrency=1 \
+            test/db_adapter_postgres.test.js \
+            test/sqlite_to_pg_reconcile.test.js \
+            test/auth_rbac_postgres.test.js \
+            test/assets_batteries_postgres.test.js \
+            test/oil_fuel_postgres.test.js \
+            test/stores_postgres.test.js \
+            test/stores_pg_routes.test.js \
+            test/grn_postgres_regressions.test.js \
+            test/storekeeper_e2e_permissions.test.js \
+            test/job_cards_postgres.test.js \
+            test/jobflow_requests_postgres.test.js \
+            test/dailywork_postgres.test.js \
+            test/attendance_day_pg.test.js \
+            test/hydraulic/asset_bridge_pg.test.js \
+            test/hydraulic_labour_bills_pg.test.js \
+            test/full_server_postgres.test.js \
+            test/postgres_all_routes_smoke.test.js
