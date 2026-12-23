@@ -1830,7 +1830,11 @@ const canEditMonthlyInputs = (req, res, next) => {
 const canEditServiceOutside = (req, res, next) => {
   if (req.user && req.user.roles && req.user.roles.includes('admin')) return next();
   const perm = require('../lib/permissions');
-  if (perm.meets(perm.effectiveLevel(req.user, 'services'), 'edit') || perm.meets(perm.effectiveLevel(req.user, 'reports'), 'edit')) return next();
+  if (
+    perm.meets(perm.effectiveLevel(req.user, 'filters'), 'edit') ||
+    perm.meets(perm.effectiveLevel(req.user, 'services'), 'edit') ||
+    perm.meets(perm.effectiveLevel(req.user, 'reports'), 'edit')
+  ) return next();
   return res.status(403).json({ error: 'Your account does not have edit access to services' });
 };
 
