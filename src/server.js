@@ -226,16 +226,53 @@ const RELEASE_ID = process.env.RELEASE_ID || process.env.GIT_REV || '873c230e212
 
 // Health check. Public: "is it up", nothing more - which build is running is a fingerprint for
 // anyone probing the server (test/security_stage0.test.js). Whoever holds system.status also sees
-// the release id and whether the backups are actually happening - the question nobody asks until
-// the day they are needed.
-app.get('/api/health', (req, res) => {
-  const out = { ok: true, name: 'WorkshopOne' };
-  if (hasCap(req.user, 'system.status')) {
-    out.releaseId = RELEASE_ID;
-    out.backup = backupStatus.summary();
+// the release id, live database/pool health, scheduler telemetry, and whether backups are verified.
+app.get('/api/health', asyncHandler(async (req, res) => {
+  const isAdminStatus = hasCap(req.user, 'system.status');
+  let dbConnected = true;
+  let dbLatencyMs = null;
+  let dbError = null;
+  let poolStats = null;
+
+  if (isPostgresRuntime) {
+    const t0 = Date.now();
+    try {
+      const db = coreDb();
+      await db.get('SELECT 1 AS ok');
+      dbLatencyMs = Date.now() - t0;
+      if (db.pool) {
+        poolStats = {
+          total: Number(db.pool.totalCount || 0),
+          idle: Number(db.pool.idleCount || 0),
+          waiting: Number(db.pool.waitingCount || 0),
+        };
+      }
+    } catch (err) {
+      dbConnected = false;
+      dbLatencyMs = Date.now() - t0;
+      dbError = err && err.message ? err.message : String(err);
+    }
   }
-  res.json(out);
-});
+
+  const out = { ok: dbConnected, name: 'WorkshopOne' };
+  if (isAdminStatus) {
+    out.releaseId = RELEASE_ID;
+    out.backup = isPostgresRuntime
+      ? require('./lib/security_audit_pg').buildPgBackupSummary()
+      : backupStatus.summary();
+    if (isPostgresRuntime) {
+      out.database = {
+        client: 'postgres',
+        connected: dbConnected,
+        latencyMs: dbLatencyMs,
+        pool: poolStats,
+        ...(dbError ? { error: dbError } : {}),
+      };
+      out.schedulers = require('./lib/pg_schedulers').getSchedulerStatus();
+    }
+  }
+  res.status(dbConnected ? 200 : 503).json(out);
+}));
 
 let activeMaintenance = null;
 
@@ -730,9 +767,11 @@ function lanUrls(port) {
 }
 
 if (require.main === module) {
+  let pgSchedulerHandle = null;
   const lifecycle = require('./lib/lifecycle').install({
     file: config.crashLog,
     onStop: () => {
+      try { if (pgSchedulerHandle) pgSchedulerHandle.stop(); } catch (_) {}
       try { ceypetcoSync.stopScheduler(); } catch (_) {}
       try { if (hydraulic) hydraulic.shutdown(); } catch (_) {}
       if (isPostgresRuntime) {
@@ -760,7 +799,9 @@ if (require.main === module) {
   });
 
   bootReady.then(() => {
-    if (!isPostgresRuntime) {
+    if (isPostgresRuntime) {
+      pgSchedulerHandle = require('./lib/pg_schedulers').startPgSchedulers();
+    } else {
       startScheduler();
       dailyReports.startScheduler();
       vehicleDocuments.startScheduler();

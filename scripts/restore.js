@@ -14,13 +14,51 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const Database = require('better-sqlite3');
 const config = require('../src/config');
 const backupStatus = require('../src/lib/backup_status');
 
 const args = process.argv.slice(2);
 const has = (f) => args.includes(f);
 const valueOf = (f) => { const i = args.indexOf(f); return i >= 0 ? args[i + 1] : null; };
+const isPg = config.dbClient === 'postgres' || Boolean(config.databaseUrl);
+
+if (isPg) {
+  const pgBackup = require('../src/lib/pg_backup');
+  const positional = args.find((a) => !a.startsWith('--') && args[args.indexOf(a) - 1] !== '--into' && args[args.indexOf(a) - 1] !== '--scratch-url');
+  const dumpPath = (positional && fs.existsSync(positional)) ? positional : null;
+  const scratchDatabaseUrl = valueOf('--scratch-url') || process.env.PG_VERIFY_DATABASE_URL || null;
+
+  (async () => {
+    if (has('--replace')) {
+      const targetDump = dumpPath || (pgBackup.listPgDumps(config.backupDir)[0] && pgBackup.listPgDumps(config.backupDir)[0].full);
+      if (!targetDump) { console.error('No PostgreSQL dump snapshot found in', config.backupDir); process.exit(1); }
+      const res = await pgBackup.restorePgBackup({
+        dumpPath: targetDump,
+        confirmYes: has('--yes'),
+      });
+      console.log(`PostgreSQL database restored from ${res.restored} (pre-verified TOC=${res.preCheck.tocEntries} entries). Restart the server.`);
+      process.exit(0);
+    }
+
+    // Default: --verify (non-destructive SHA-256 + PGDMP + pg_restore --list + optional scratch DB rehearsal)
+    const verdict = await pgBackup.verifyPgBackup({
+      dumpPath,
+      backupDir: config.backupDir,
+      scratchDatabaseUrl,
+    });
+    console.log(`PostgreSQL Restore VERIFIED: ${verdict.snapshot} (${verdict.tocEntries} TOC entries, checksum=${verdict.checksumVerified ? 'verified' : 'no-sidecar'}, method=${verdict.method})`);
+    if (verdict.scratchRehearsal) {
+      console.log(`  Scratch rehearsal OK: ${verdict.scratchRehearsal.tablesCount} tables, ${verdict.scratchRehearsal.usersCount} users`);
+    }
+    process.exit(0);
+  })().catch((err) => {
+    console.error('\n  POSTGRESQL RESTORE CHECK FAILED:', err && err.message ? err.message : err, '\n');
+    process.exit(1);
+  });
+  return;
+}
+
+const Database = require('better-sqlite3');
 const PREFIX = 'workshopone-';
 
 function latestSnapshot() {

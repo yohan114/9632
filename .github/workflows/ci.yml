@@ -117,6 +117,7 @@ jobs:
             test/pr4_core_parity_b.test.js \
             test/pr5_hydraulic_postgres.test.js \
             test/pr6_data_migration_reconcile.test.js \
+            test/pr7_postgres_operations.test.js \
             test/sqlite_to_pg_reconcile.test.js \
             test/auth_rbac_postgres.test.js \
             test/assets_batteries_postgres.test.js \

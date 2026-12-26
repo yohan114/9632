@@ -158,7 +158,9 @@ let _initialized = false;
 async function init(opts = {}) {
   if (_initialized) return;
   if (hydraulicRepo.isPg()) {
-    // PostgreSQL hydraulic schema is managed by src/db/postgres_migrate.js
+    // PostgreSQL hydraulic schema is managed by src/db/postgres_migrate.js;
+    // reset metadata cache so newly applied PG migrations (001..004) are visible immediately.
+    if (typeof connection.resetMetaCache === 'function') connection.resetMetaCache();
     _initialized = true;
     return;
   }

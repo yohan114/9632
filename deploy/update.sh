@@ -38,12 +38,18 @@ USER="${USER:-workshopone}"
 PORT="${PORT:-$DEFAULT_PORT}"
 DATA="${DATA:-$DEFAULT_DATA}"
 
-# Respect explicit DB_PATH and PORT from $APP/.env when present so update checks match runtime config.
+# Respect explicit DATABASE_URL, DB_CLIENT, DB_PATH, and PORT from $APP/.env when present.
+IS_POSTGRES=0
 if [ -f "$APP/.env" ]; then
   ENV_DB_PATH=$(grep -E '^DB_PATH=' "$APP/.env" | tail -1 | cut -d= -f2- | tr -d "\"'\r " || true)
   ENV_PORT=$(grep -E '^PORT=' "$APP/.env" | tail -1 | cut -d= -f2- | tr -d "\"'\r " || true)
+  ENV_DB_CLIENT=$(grep -E '^DB_CLIENT=' "$APP/.env" | tail -1 | cut -d= -f2- | tr -d "\"'\r " || true)
+  ENV_DATABASE_URL=$(grep -E '^DATABASE_URL=' "$APP/.env" | tail -1 | cut -d= -f2- | tr -d "\"'\r " || true)
   [ -n "$ENV_DB_PATH" ] && DATA="$ENV_DB_PATH"
   [ -n "$ENV_PORT" ] && PORT="$ENV_PORT"
+  if [ "$ENV_DB_CLIENT" = "postgres" ] || [ -n "$ENV_DATABASE_URL" ]; then
+    IS_POSTGRES=1
+  fi
 fi
 
 NODE_BIN="node"
@@ -146,22 +152,46 @@ if [ "$HEALTHY" -ne 1 ]; then
 fi
 ok "answering on 127.0.0.1:$PORT"
 
-DB_CHECK=$(sudo -u "$USER" bash -c "cd $APP && $NODE_BIN -e '
-  const c = require(\"./src/config\");
-  const { db, get } = require(\"./src/db\");
-  if (require(\"path\").resolve(c.dbPath) !== require(\"path\").resolve(\"$DATA\")) { console.log(\"WRONGDB\"); process.exit(0); }
-  const ic = db.pragma(\"integrity_check\", { simple: true });
-  if (ic !== \"ok\") { console.log(\"BADIC:\" + ic); process.exit(0); }
-  console.log(get(\"SELECT COUNT(*) c FROM users\").c);
-' 2>/dev/null" | tail -1)
+if [ "$IS_POSTGRES" -eq 1 ]; then
+  DB_CHECK=$(sudo -u "$USER" bash -c "cd $APP && $NODE_BIN -e '
+    (async () => {
+      const { coreDb, closeRuntimeDb } = require(\"./src/db/runtime\");
+      const db = coreDb();
+      try {
+        await db.get(\"SELECT 1 AS ok\");
+        const mig = await db.get(\"SELECT COUNT(*)::int AS c FROM public.schema_migrations\");
+        if (!mig || Number(mig.c) < 1) { console.log(\"NOMIG\"); return; }
+        const u = await db.get(\"SELECT COUNT(*)::int AS c FROM core.users\");
+        console.log(Number(u.c));
+      } finally { await closeRuntimeDb(); }
+    })().catch((e) => { console.log(\"PGERR:\" + e.message); });
+  ' 2>/dev/null" | tail -1)
 
-[ "$DB_CHECK" != "WRONGDB" ] || rollback "The app resolved a different database than $DATA — check .env"
-case "$DB_CHECK" in
-  BADIC:*) rollback "Database integrity check failed ($DB_CHECK) after migration.";;
-  ''|*[!0-9]*) rollback "Could not read the accounts table ($DB_CHECK).";;
-esac
-[ "$DB_CHECK" -gt 0 ] || rollback "The database has NO user accounts — nobody would be able to sign in."
-ok "$DB_CHECK accounts, PRAGMA integrity_check=ok in $DATA"
+  [ "$DB_CHECK" != "NOMIG" ] || rollback "PostgreSQL schema_migrations is empty after restart."
+  case "$DB_CHECK" in
+    PGERR:*) rollback "PostgreSQL verification failed ($DB_CHECK).";;
+    ''|*[!0-9]*) rollback "Could not read PostgreSQL core.users ($DB_CHECK).";;
+  esac
+  [ "$DB_CHECK" -gt 0 ] || rollback "PostgreSQL core.users has NO user accounts — nobody would be able to sign in."
+  ok "$DB_CHECK accounts, PostgreSQL health & schema_migrations verified"
+else
+  DB_CHECK=$(sudo -u "$USER" bash -c "cd $APP && $NODE_BIN -e '
+    const c = require(\"./src/config\");
+    const { db, get } = require(\"./src/db\");
+    if (require(\"path\").resolve(c.dbPath) !== require(\"path\").resolve(\"$DATA\")) { console.log(\"WRONGDB\"); process.exit(0); }
+    const ic = db.pragma(\"integrity_check\", { simple: true });
+    if (ic !== \"ok\") { console.log(\"BADIC:\" + ic); process.exit(0); }
+    console.log(get(\"SELECT COUNT(*) c FROM users\").c);
+  ' 2>/dev/null" | tail -1)
+
+  [ "$DB_CHECK" != "WRONGDB" ] || rollback "The app resolved a different database than $DATA — check .env"
+  case "$DB_CHECK" in
+    BADIC:*) rollback "Database integrity check failed ($DB_CHECK) after migration.";;
+    ''|*[!0-9]*) rollback "Could not read the accounts table ($DB_CHECK).";;
+  esac
+  [ "$DB_CHECK" -gt 0 ] || rollback "The database has NO user accounts — nobody would be able to sign in."
+  ok "$DB_CHECK accounts, PRAGMA integrity_check=ok in $DATA"
+fi
 
 systemctl is-active --quiet nginx || die "The app is fine but nginx is not running: systemctl status nginx"
 ok "nginx is up"
