@@ -1,56 +1,44 @@
 'use strict';
 
 const express = require('express');
-const connection = require('../db');
 const reconciliation = require('../services/reconciliation');
-const hydPg = require('../../db/repos/hydraulicExtraPostgres');
 const router = express.Router();
 
-router.get('/api/reconciliation/status', async (req, res) => {
+router.get('/api/reconciliation/status', async (_req, res) => {
   try {
-    if (hydPg.isPg()) return res.json(await reconciliation.runFullReconciliationAsync());
-    const report = reconciliation.runFullReconciliation(connection._db);
-    res.json(report);
+    res.json(await reconciliation.runFullReconciliationAsync());
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });
 
-router.get('/api/reconciliation/completeness', async (req, res) => {
+router.get('/api/reconciliation/completeness', async (_req, res) => {
   try {
-    if (hydPg.isPg()) return res.json(await reconciliation.checkCompletenessAsync());
-    const completeness = reconciliation.checkCompleteness(connection._db);
-    res.json(completeness);
+    res.json(await reconciliation.checkCompletenessAsync());
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });
 
-router.get('/api/reconciliation/inventory', async (req, res) => {
+router.get('/api/reconciliation/inventory', async (_req, res) => {
   try {
-    if (hydPg.isPg()) return res.json(await reconciliation.reconcileInventoryAsync());
-    const inv = reconciliation.reconcileInventory(connection._db);
-    res.json(inv);
+    res.json(await reconciliation.reconcileInventoryAsync());
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });
 
-router.get('/api/reconciliation/ar', async (req, res) => {
+router.get('/api/reconciliation/ar', async (_req, res) => {
   try {
-    if (hydPg.isPg()) return res.json(await reconciliation.reconcileAccountsReceivableAsync());
-    const ar = reconciliation.reconcileAccountsReceivable(connection._db);
-    res.json(ar);
+    res.json(await reconciliation.reconcileAccountsReceivableAsync());
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });
 
-router.get('/api/reconciliation/ap', async (req, res) => {
+router.get('/api/reconciliation/ap', async (_req, res) => {
   try {
-    if (hydPg.isPg()) return res.json(await reconciliation.reconcileAccountsPayableAsync());
-    const ap = reconciliation.reconcileAccountsPayable(connection._db);
-    res.json(ap);
+    res.json(await reconciliation.reconcileAccountsPayableAsync());
   } catch (err) {
     res.status(500).json({ error: err.message });
   }

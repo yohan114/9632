@@ -2,6 +2,7 @@
 
 const router = require('express').Router();
 const storesRepo = require('../db/repos/storesRepo');
+const { rethrowIfPgSqlError } = require('../db/repos/pgErrorGuard');
 const { asyncHandler, require_, toInt } = require('../lib/http');
 const { requireAuth, requireCap, hasCap } = require('../lib/auth');
 const { isAdmin } = require('../lib/access_rules');
@@ -1224,8 +1225,29 @@ router.get('/stock/:section', read(async (repo, req) => {
   };
 }));
 
+const PART_NUMBER_CATEGORY_PREFIXES = [
+  { prefix: 'FLT', label: 'Filters' },
+  { prefix: 'LUB', label: 'Lubricants & Fluids' },
+  { prefix: 'HYD', label: 'Hydraulics' },
+  { prefix: 'ENG', label: 'Engine Parts' },
+  { prefix: 'ELC', label: 'Electrical' },
+  { prefix: 'CON', label: 'Consumables' },
+  { prefix: 'BRK', label: 'Brakes & Clutch' },
+  { prefix: 'TRN', label: 'Transmission & Drivetrain' },
+  { prefix: 'SUS', label: 'Suspension & Steering' },
+  { prefix: 'BRG', label: 'Bearings & Seals' },
+  { prefix: 'BLT', label: 'Belts & Hoses' },
+  { prefix: 'BDY', label: 'Body & Cabin' },
+  { prefix: 'TYR', label: 'Tyres & Wheels' },
+  { prefix: 'BAT', label: 'Battery' },
+  { prefix: 'HDW', label: 'Hardware & Fasteners' },
+  { prefix: 'TOL', label: 'Tools' },
+  { prefix: 'WLD', label: 'Welding & Gas' },
+  { prefix: 'GEN', label: 'General Items' },
+  { prefix: 'OTH', label: 'Other' },
+];
+
 async function livePrefixPreviews(repo) {
-  const { CATEGORY_PREFIXES } = require('../lib/part_number_ledger');
   const rows = await repo.all("SELECT part_number FROM core.stock_items WHERE part_number IS NOT NULL AND TRIM(part_number) <> ''");
   const maxByPrefix = new Map();
   for (const r of rows) {
@@ -1236,7 +1258,7 @@ async function livePrefixPreviews(repo) {
       if (n > prev) maxByPrefix.set(m[1], n);
     }
   }
-  return CATEGORY_PREFIXES.map((p) => {
+  return PART_NUMBER_CATEGORY_PREFIXES.map((p) => {
     const nextNum = (maxByPrefix.get(String(p.prefix).toUpperCase()) || 0) + 1;
     return {
       ...p,
@@ -3303,7 +3325,8 @@ router.get('/stock-items/search', read(async (repo, req, access) => {
         LIMIT ?`,
       ...args, limitOf(req)
     );
-  } catch (_) {
+  } catch (err) {
+    rethrowIfPgSqlError(err);
     masterRows = [];
   }
 

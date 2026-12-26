@@ -8,9 +8,8 @@
  * critical section (generate number -> insert header -> insert items -> deduct
  * stock) through this mutex removes that race at the application level.
  *
- * (With the synchronous better-sqlite3 driver each statement now runs
- *  atomically in-process, but the mutex still guards the multi-statement
- *  invoice/stock critical section as a single unit.)
+ * The mutex guards the multi-statement invoice/stock critical section as a
+ * single serialized unit inside the Node.js process.
  */
 class Mutex {
   constructor() {

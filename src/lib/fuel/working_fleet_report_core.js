@@ -3,7 +3,7 @@
 /**
  * Fuel-Confirmed Working Vehicles & Machinery Report — Shared Calculation Core
  *
- * Pure JS (zero DB dependency) so SQLite (`src/lib/fuel/working_fleet_report.js`)
+ * Pure JS (zero DB dependency) shared by PostgreSQL (`src/db/repos/workingFleetFuelReportPostgres.js`)
  * and PostgreSQL 16 (`src/db/repos/workingFleetFuelReportPostgres.js`) produce
  * identical, reconciled results.
  *
@@ -94,7 +94,7 @@ function numOrNull(v) {
 }
 
 /**
- * Normalize an ISO date, SQLite UTC datetime string, or Date object into
+ * Normalize an ISO date, UTC datetime string, or Date object into
  * a Sri Lanka Standard Time (UTC+05:30, no DST) YYYY-MM-DD calendar date.
  */
 function slstDate10(raw) {
@@ -882,7 +882,7 @@ function generateRunId(now = new Date()) {
 
 /**
  * Core deterministic builder returning the full reconciled Working Fleet report dataset
- * from preloaded DB rows (identical contract for SQLite and PostgreSQL).
+ * from preloaded PostgreSQL DB rows.
  */
 function buildWorkingFleetReportDataset({
   fromDate,

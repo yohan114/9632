@@ -1,27 +1,8 @@
 'use strict';
 
 // ===========================================================================
-// Approval limits (Stage 1) — the most money a role may sign off on its own.
-//
-// An admin sets an amount per ROLE and per KIND of approval, on Access Control → Approval limits.
-// No amount set = no limit, so nothing changes until one is typed in. Admin never has a limit.
-//
-// A person with several roles gets the highest limit among the roles that give them that
-// approval; if any of those roles has no limit, neither do they. Roles that do not give the
-// approval do not count — a "viewer" role with no limit set must not lift a manager's limit.
-//
-// Only approvals where the money is known at the moment of signing carry a limit:
-//   mrn_approve  approving an MRN — its estimated value: each line's quantity × the last price
-//                paid for that item. Lines with no known price are counted as nothing and shown.
-//   job_close    closing a job card fully — the job's total cost.
-// A job card's approval and a job request's approval carry no amount (the cost is not known until
-// the work is done), so the limit on a job sits where its cost becomes final: the full close.
-// A partial close is not a full close and is not checked; closing it fully later is.
+// Approval limits (PostgreSQL 16+) — max monetary authority per role & kind.
 // ===========================================================================
-
-const get = (...args) => require('../db').get(...args);
-const all = (...args) => require('../db').all(...args);
-const run = (...args) => require('../db').run(...args);
 
 const KINDS = {
   mrn_approve: {
@@ -43,260 +24,58 @@ const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
 const rs = (n) => 'Rs ' + Math.round(Number(n) || 0).toLocaleString('en-US');
 const isAdminRoles = (roles) => (roles || []).includes('admin');
 
-/** Of these roles, the ones that give an approval of this kind (active roles only). */
-function rolesGiving(roles, kind) {
-  const { caps } = kindDef(kind);
-  if (!roles || !roles.length) return [];
-  const r = roles.map(() => '?').join(',');
-  const c = caps.map(() => '?').join(',');
-  return all(`SELECT DISTINCT rc.role FROM role_capabilities rc
-                JOIN roles ro ON ro.name = rc.role AND COALESCE(ro.active, 1) = 1
-               WHERE rc.granted = 1 AND rc.role IN (${r}) AND rc.capability IN (${c})`, ...roles, ...caps)
-    .map((x) => x.role);
-}
-
-const limitRow = (role, kind) => get('SELECT max_amount FROM approval_limits WHERE role = ? AND kind = ?', role, kind);
-
-/** This person's limit for a kind of approval: an amount, or null for no limit. */
-function limitFor(user, kind) {
-  kindDef(kind);
-  const roles = (user && user.roles) || [];
-  if (isAdminRoles(roles)) return null;
-
-  // Step 3b (Decision D9): Stand-in approvals inherit the granter's limit.
-  let delegatedBest = 0;
-  let hasDelegationForKind = false;
-  let granterUnlimited = false;
-
-  if (user && user.id && !user.skipDelegations) {
-    try {
-      const standIn = require('./stand_in');
-      const delegations = standIn.getActiveDelegationsFor(user.id);
-      for (const d of delegations) {
-        const granter = get('SELECT id, active, access_until FROM users WHERE id = ?', d.granter_id);
-        if (!granter || !granter.active) continue;
-        granter.roles = all('SELECT r.name FROM roles r JOIN user_roles ur ON ur.role_id = r.id WHERE ur.user_id = ?', granter.id).map((r) => r.name);
-        const granterGiving = rolesGiving(granter.roles, kind);
-        if (granterGiving.length > 0) {
-          hasDelegationForKind = true;
-          const gLimit = limitFor({ ...granter, skipDelegations: true }, kind);
-          if (gLimit === null) {
-            granterUnlimited = true;
-          } else {
-            delegatedBest = Math.max(delegatedBest, gLimit);
-          }
-        }
-      }
-    } catch {
-      // safe fallback before stand_in table is initialized
-    }
-  }
-
-  if (granterUnlimited) return null;
-
-  const giving = rolesGiving(roles, kind);
-  if (!giving.length) {
-    if (hasDelegationForKind) return delegatedBest;
-    return null;   // the route's own capability check refuses them first
-  }
-  let best = 0;
-  for (const role of giving) {
-    const row = limitRow(role, kind);
-    if (!row) return null;
-    best = Math.max(best, row.max_amount);
-  }
-  if (hasDelegationForKind) {
-    best = Math.max(best, delegatedBest);
-  }
-  return best;
-}
-
-/**
- * The roles (by label) that may sign off this amount — for the refusal, and the screens. Only
- * roles somebody active holds: "needs: Senior Approver" is no help when nobody is one.
- */
-function whoCan(kind, value) {
-  const { caps } = kindDef(kind);
-  const c = caps.map(() => '?').join(',');
-  const rows = all(`SELECT DISTINCT ro.name, COALESCE(NULLIF(ro.label, ''), ro.name) AS label
-                      FROM roles ro JOIN role_capabilities rc ON rc.role = ro.name
-                     WHERE COALESCE(ro.active, 1) = 1 AND rc.granted = 1 AND rc.capability IN (${c})
-                       AND ro.name <> 'admin'
-                       AND EXISTS (SELECT 1 FROM user_roles ur JOIN users u ON u.id = ur.user_id AND u.active = 1
-                                    WHERE ur.role_id = ro.id)
-                     ORDER BY label`, ...caps);
-  const ok = rows.filter((r) => { const row = limitRow(r.name, kind); return !row || row.max_amount + 0.005 >= value; });
-  return ok.map((r) => r.label).concat('Admin');
-}
-
-/**
- * Does this person's limit cover this amount? Returns { ok, kind, value, limit, who_can }.
- * who_can is filled only when the answer is no.
- */
-function check(user, kind, value) {
-  const limit = limitFor(user, kind);
-  const v = round2(value);
-  const ok = limit == null || v <= limit + 0.005;
-  return { ok, kind, value: v, limit, who_can: ok ? [] : whoCan(kind, v) };
-}
-
-/** The words for a refusal. `what` is e.g. "This MRN is worth about" / "This job costs". */
 function refusalText(result, what) {
   const verb = result.kind === 'job_close' ? 'close it' : 'approve it';
   return `${what} ${rs(result.value)}. Your limit is ${rs(result.limit)}. `
     + `Someone with a higher limit must ${verb}: ${result.who_can.join(', ')}.`;
 }
 
-/** A 403 body for a refused approval: the words plus the numbers, for the screens. */
 function refusal(result, what) {
-  return { error: refusalText(result, what), over_limit: true, kind: result.kind,
-    value: result.value, limit: result.limit, who_can: result.who_can };
-}
-
-// ---- what an approval is worth -------------------------------------------------------------
-
-/**
- * An MRN's estimated value. For each line, the first price found of:
- *   1. what was paid for this very line (a receipt already priced),
- *   2. the newest priced receipt of the same store item,
- *   3. the newest priced receipt whose description is the store item's name (imported receipts
- *      carry no store_item_id — the same fallback the item search uses),
- *   4. the store item's maintained cost,
- *   5. the oil book price, when the line names a lubricant,
- *   6. the newest priced receipt with the same description as the line.
- * A line with none of these has no known price: it adds nothing and is counted in `unpriced`.
- */
-function mrnValue(mrnId) {
-  const lines = all(
-    `SELECT ml.id, ml.description, ml.qty,
-            COALESCE(
-              (SELECT g.unit_price FROM grn g WHERE g.mrn_line_id = ml.id AND g.unit_price > 0 ORDER BY g.id DESC LIMIT 1),
-              (SELECT g.unit_price FROM grn g WHERE ml.store_item_id IS NOT NULL AND g.store_item_id = ml.store_item_id
-                  AND g.unit_price > 0 ORDER BY g.id DESC LIMIT 1),
-              (SELECT g.unit_price FROM grn g JOIN store_items s ON s.id = ml.store_item_id
-                WHERE g.unit_price > 0 AND LOWER(TRIM(g.description)) = LOWER(TRIM(s.name)) ORDER BY g.id DESC LIMIT 1),
-              (SELECT NULLIF(s.unit_cost, 0) FROM store_items s WHERE s.id = ml.store_item_id),
-              (SELECT p.unit_price FROM products p WHERE p.unit_price > 0
-                  AND LOWER(TRIM(p.name)) = LOWER(TRIM(ml.description)) LIMIT 1),
-              (SELECT g.unit_price FROM grn g WHERE g.unit_price > 0
-                  AND LOWER(TRIM(g.description)) = LOWER(TRIM(ml.description)) ORDER BY g.id DESC LIMIT 1)
-            ) AS unit_price
-       FROM mrn_lines ml WHERE ml.mrn_id = ? ORDER BY ml.id`, mrnId);
-  let value = 0;
-  let unpriced = 0;
-  for (const l of lines) {
-    if (l.unit_price == null) { unpriced++; l.amount = null; continue; }
-    l.amount = round2((Number(l.qty) || 0) * l.unit_price);
-    value += l.amount;
-  }
-  return { value: round2(value), unpriced, lines };
-}
-
-/** A job's total cost — the same figure the job card and the cost report show. */
-function jobValue(jobId) {
-  return require('./costing').reconciledCost(jobId).total_cost;
-}
-
-// ---- the settings screen -------------------------------------------------------------------
-
-/** Everything the Approval limits screen needs. */
-function listForScreen() {
-  const roles = all(`SELECT name, COALESCE(NULLIF(label, ''), name) AS label, COALESCE(active, 1) AS active
-                       FROM roles WHERE name <> 'admin' ORDER BY COALESCE(active, 1) DESC, label`);
-  const limits = {};
-  for (const r of all('SELECT role, kind, max_amount, updated_at FROM approval_limits')) {
-    (limits[r.role] = limits[r.role] || {})[r.kind] = r.max_amount;
-  }
-  const out = [];
-  for (const r of roles) {
-    const gives = {};
-    for (const k of KIND_KEYS) gives[k] = rolesGiving([r.name], k).length > 0;
-    // A role that gives none of these approvals has nothing to limit — unless an old limit is
-    // still stored for it, which must stay visible so it can be cleared.
-    if (KIND_KEYS.some((k) => gives[k] || (limits[r.name] && limits[r.name][k] != null))) {
-      out.push({ name: r.name, label: r.label, active: !!r.active, gives, limits: limits[r.name] || {} });
-    }
-  }
   return {
-    kinds: KIND_KEYS.map((k) => ({ key: k, label: KINDS[k].label, measure: KINDS[k].measure })),
-    roles: out,
+    error: refusalText(result, what),
+    over_limit: true,
+    kind: result.kind,
+    value: result.value,
+    limit: result.limit,
+    who_can: result.who_can,
   };
-}
-
-/**
- * Set or clear one limit. `amount` null or '' clears it (no limit).
- * Rules for someone who is not an admin, in the spirit of "only give what you hold":
- *   - they set limits only for approvals they give themselves;
- *   - they cannot change the limit of a role they hold themselves (no raising your own limit);
- *   - they cannot set a limit above their own for that kind, nor remove one while they have one.
- */
-function setLimit(actor, role, kind, amount) {
-  kindDef(kind);
-  const r = get('SELECT id, name FROM roles WHERE name = ?', String(role || ''));
-  if (!r) fail(404, `No role called "${role}"`);
-  if (r.name === 'admin') fail(400, 'Admin never has a limit.');
-  const clear = amount === null || amount === undefined || String(amount).trim() === '';
-  let value = null;
-  if (!clear) {
-    value = Number(String(amount).replace(/,/g, ''));
-    if (!Number.isFinite(value) || value < 0) fail(400, 'The limit must be an amount of 0 or more — or empty for no limit.');
-    value = round2(value);
-  }
-  if (!isAdminRoles(actor && actor.roles)) {
-    if (!rolesGiving(actor.roles || [], kind).length) fail(403, 'You can only set limits for approvals you give yourself. Ask an admin.');
-    if ((actor.roles || []).includes(r.name)) fail(403, 'You cannot change the limit of your own role. Ask an admin.');
-    const mine = limitFor(actor, kind);
-    if (mine != null && (clear || value > mine)) {
-      fail(403, `You can only set limits up to your own (${rs(mine)}). Ask an admin.`);
-    }
-  }
-  const before = limitRow(r.name, kind);
-  if (clear) run('DELETE FROM approval_limits WHERE role = ? AND kind = ?', r.name, kind);
-  else {
-    run(`INSERT INTO approval_limits (role, kind, max_amount, updated_by, updated_at) VALUES (?, ?, ?, ?, datetime('now'))
-         ON CONFLICT(role, kind) DO UPDATE SET max_amount = excluded.max_amount, updated_by = excluded.updated_by,
-                                               updated_at = excluded.updated_at`,
-      r.name, kind, value, actor ? actor.id : null);
-  }
-  require('./audit').record({
-    userId: actor ? actor.id : null, entity: 'approval_limit', entityId: r.id, action: clear ? 'clear' : 'set',
-    before: { role: r.name, kind, max_amount: before ? before.max_amount : null },
-    after: { role: r.name, kind, max_amount: value },
-  });
-  return { role: r.name, kind, max_amount: value };
 }
 
 async function checkAsync(repo, user, kind, value) {
   const { caps } = kindDef(kind);
-  const enabled = repo.client === 'postgres' ? 'TRUE' : '1';
   const capSlots = caps.map(() => '?').join(',');
-  const qualifyingRoles = `FROM roles ro JOIN role_capabilities rc ON rc.role = ro.name
-    LEFT JOIN approval_limits al ON al.role = ro.name AND al.kind = ?
-    WHERE COALESCE(ro.active, ${enabled}) = ${enabled} AND rc.granted = ${enabled}
+  const qualifyingRoles = `FROM core.roles ro JOIN core.role_capabilities rc ON rc.role = ro.name
+    LEFT JOIN core.approval_limits al ON al.role = ro.name AND al.kind = ?
+    WHERE COALESCE(ro.active, TRUE) = TRUE AND rc.granted = TRUE
       AND rc.capability IN (${capSlots})`;
   const v = round2(value);
   const roles = user?.roles || [];
   if (isAdminRoles(roles)) return { ok: true, kind, value: v, limit: null, who_can: [] };
-  const applicable = roles.length ? await repo.all(`SELECT DISTINCT ro.name, al.max_amount ${qualifyingRoles}
-    AND ro.name IN (${roles.map(() => '?').join(',')})`, kind, ...caps, ...roles) : [];
+  const applicable = roles.length
+    ? await repo.all(`SELECT DISTINCT ro.name, al.max_amount ${qualifyingRoles}
+        AND ro.name IN (${roles.map(() => '?').join(',')})`, kind, ...caps, ...roles)
+    : [];
   if (user?.id && !user.skipDelegations) {
     const day = new Date().toISOString().slice(0, 10);
     const delegated = await repo.all(`SELECT DISTINCT ro.name, al.max_amount ${qualifyingRoles}
-      AND EXISTS (SELECT 1 FROM stand_in_delegations d
-        JOIN users gu ON gu.id = d.granter_id AND gu.active = ${enabled}
-        JOIN users su ON su.id = d.stand_in_id AND su.active = ${enabled}
-        JOIN user_roles ur ON ur.user_id = gu.id
-        WHERE ur.role_id = ro.id AND d.stand_in_id = ? AND d.active = ${enabled}
+      AND EXISTS (SELECT 1 FROM core.stand_in_delegations d
+        JOIN core.users gu ON gu.id = d.granter_id AND gu.active = TRUE
+        JOIN core.users su ON su.id = d.stand_in_id AND su.active = TRUE
+        JOIN core.user_roles ur ON ur.user_id = gu.id
+        WHERE ur.role_id = ro.id AND d.stand_in_id = ? AND d.active = TRUE
         AND d.revoked_at IS NULL AND d.start_date <= ? AND d.end_date >= ?)`, kind, ...caps, user.id, day, day);
     applicable.push(...delegated);
   }
   const limit = !applicable.length || applicable.some((r) => r.name === 'admin' || r.max_amount == null)
-    ? null : Math.max(...applicable.map((r) => r.max_amount));
+    ? null
+    : Math.max(...applicable.map((r) => r.max_amount));
   const ok = limit == null || v <= limit + 0.005;
-  const approvers = ok ? [] : await repo.all(`SELECT DISTINCT ro.name, COALESCE(NULLIF(ro.label, ''), ro.name) AS label ${qualifyingRoles}
-    AND ro.name <> 'admin' AND (al.max_amount IS NULL OR al.max_amount + 0.005 >= ?)
-    AND EXISTS (SELECT 1 FROM user_roles ur JOIN users u ON u.id = ur.user_id AND u.active = ${enabled}
-      WHERE ur.role_id = ro.id) ORDER BY label`, kind, ...caps, v);
+  const approvers = ok
+    ? []
+    : await repo.all(`SELECT DISTINCT ro.name, COALESCE(NULLIF(ro.label, ''), ro.name) AS label ${qualifyingRoles}
+        AND ro.name <> 'admin' AND (al.max_amount IS NULL OR al.max_amount + 0.005 >= ?)
+        AND EXISTS (SELECT 1 FROM core.user_roles ur JOIN core.users u ON u.id = ur.user_id AND u.active = TRUE
+          WHERE ur.role_id = ro.id) ORDER BY label`, kind, ...caps, v);
   return { ok, kind, value: v, limit, who_can: ok ? [] : approvers.map((r) => r.label).concat('Admin') };
 }
 
@@ -305,7 +84,11 @@ async function jobValueAsync(repo, jobId) {
 }
 
 module.exports = {
-  checkAsync, jobValueAsync,
-  KINDS, KIND_KEYS, limitFor, whoCan, check, refusal, refusalText, mrnValue, jobValue,
-  listForScreen, setLimit, rs,
+  KINDS,
+  KIND_KEYS,
+  checkAsync,
+  jobValueAsync,
+  refusal,
+  refusalText,
+  rs,
 };

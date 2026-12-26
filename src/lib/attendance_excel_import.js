@@ -450,88 +450,9 @@ async function importAttendanceWorkbookPg(user, buffer, { dryRun = false } = {})
   };
 }
 
-/**
- * SQLite fallback importer for local dev/test mode.
- */
-function importAttendanceWorkbookSqlite(user, buffer, { dryRun = false } = {}) {
-  const { get, all, run, tx } = require('../db');
-  const parsed = parseAttendanceWorkbook(buffer);
-  const existingMechs = all('SELECT id, name, name_norm, active, status, worker_type, designation FROM mechanics');
-  const mechByNorm = new Map();
-  for (const m of existingMechs) {
-    mechByNorm.set(normKey(m.name), m);
-    if (m.name_norm) mechByNorm.set(normKey(m.name_norm), m);
-  }
-
-  const matchedWorkers = [];
-  const newWorkers = [];
-  const keyToMechId = new Map();
-  for (const w of parsed.workers) {
-    let found = mechByNorm.get(w.key) || null;
-    if (!found) {
-      for (const rn of w.rawNames) {
-        if (mechByNorm.has(normKey(rn))) { found = mechByNorm.get(normKey(rn)); break; }
-      }
-    }
-    if (found) {
-      keyToMechId.set(w.key, Number(found.id));
-      matchedWorkers.push({ id: Number(found.id), existing_name: found.name, canonical: w.canonical, rawNames: w.rawNames, worker_type: w.worker_type, designation: w.designation, presentDays: w.presentDays });
-    } else {
-      newWorkers.push({ canonical: w.canonical, rawNames: w.rawNames, worker_type: w.worker_type, designation: w.designation, active: w.isActiveInLatest, lastYm: w.lastYm, presentDays: w.presentDays });
-    }
-  }
-
-  if (dryRun) {
-    return { dry_run: true, latest_month: parsed.latestYm, months: parsed.months, skipped_sheets: parsed.skippedSheets, stats: parsed.stats, matched_workers: matchedWorkers, new_workers: newWorkers };
-  }
-
-  let createdWorkers = 0;
-  let upsertedRecords = 0;
-  const userId = user ? user.id : null;
-
-  tx(() => {
-    for (const mw of matchedWorkers) {
-      run("UPDATE mechanics SET worker_type = ?, designation = COALESCE(NULLIF(?, ''), designation) WHERE id = ?", mw.worker_type, mw.designation || '', mw.id);
-    }
-    for (const nw of newWorkers) {
-      const nameNorm = mechanicsLib.normalizeMechanic(nw.canonical);
-      const info = run(
-        "INSERT INTO mechanics (name, name_norm, active, status, worker_type, designation, salary_basis) VALUES (?, ?, ?, ?, ?, ?, 'daily')",
-        nw.canonical, nameNorm, nw.active ? 1 : 0, nw.active ? 'active' : 'resigned', nw.worker_type, nw.designation || null
-      );
-      keyToMechId.set(normKey(nw.canonical), Number(info.lastInsertRowid));
-      createdWorkers++;
-    }
-    for (const rec of parsed.records) {
-      const mid = keyToMechId.get(rec.workerKey);
-      if (!mid) continue;
-      const existing = get('SELECT id FROM mechanic_attendance WHERE mechanic_id = ? AND work_date = ?', mid, rec.work_date);
-      if (existing) {
-        run("UPDATE mechanic_attendance SET status = ?, updated_at = datetime('now') WHERE id = ?", rec.status, existing.id);
-      } else {
-        run('INSERT INTO mechanic_attendance (mechanic_id, work_date, status, recorded_by) VALUES (?, ?, ?, ?)', mid, rec.work_date, rec.status, userId);
-      }
-      upsertedRecords++;
-    }
-  });
-
-  return {
-    dry_run: false,
-    ok: true,
-    latest_month: parsed.latestYm,
-    months: parsed.months,
-    skipped_sheets: parsed.skippedSheets,
-    stats: parsed.stats,
-    created_workers: createdWorkers,
-    matched_workers_count: matchedWorkers.length,
-    upserted_records: upsertedRecords,
-  };
-}
-
 module.exports = {
   parseSheetMonth,
   canonicalizeName,
   parseAttendanceWorkbook,
   importAttendanceWorkbookPg,
-  importAttendanceWorkbookSqlite,
 };

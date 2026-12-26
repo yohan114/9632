@@ -20,18 +20,21 @@ const priceAnalysis = require('../services/priceAnalysis');
 const pricingEngine = require('../services/pricingEngine');
 const { sanitizeFormula } = require('../lib/sanitize');
 const auditLog = require('../lib/auditLog');
-const { checkIdempotency, recordIdempotency, checkIdempotencyAsync, recordIdempotencyAsync } = require('../lib/idempotency');
+const { checkIdempotencyAsync, recordIdempotencyAsync } = require('../lib/idempotency');
 const warrantyLib = require('../lib/warranty');
 const router = express.Router();
 
-function getScopedSiteFilter(req) {
+async function getScopedSiteFilter(req) {
     if (!req.user || req.user.role === 'admin' || req.user._w1Bridged) return null;
-    if (!connection._db) return null;
     try {
         const uName = req.user.sub || req.user.username;
-        const userId = req.user.userId || (uName ? connection._db.prepare('SELECT UserID FROM Users WHERE Username = ?').get(uName)?.UserID : null);
+        let userId = req.user.userId;
+        if (!userId && uName) {
+            const uRows = await connection.query('SELECT UserID FROM Users WHERE Username = ?', [uName]);
+            userId = uRows[0] ? uRows[0].UserID : null;
+        }
         if (!userId) return null;
-        const scopes = connection._db.prepare('SELECT SiteID FROM UserScopes WHERE UserID = ?').all(userId);
+        const scopes = await connection.query('SELECT SiteID FROM UserScopes WHERE UserID = ?', [userId]);
         if (scopes && scopes.length > 0) return scopes.map((s) => s.SiteID);
     } catch (_) {}
     return null;
@@ -106,7 +109,7 @@ router.get('/api/invoices', async (req, res) => {
                 conds.push(`Status = ${sql.q(status)}`);
             }
         }
-        const allowedSites = getScopedSiteFilter(req);
+        const allowedSites = await getScopedSiteFilter(req);
         if (allowedSites && allowedSites.length > 0) {
             const siteList = allowedSites.map((s) => sql.q(s)).join(', ');
             conds.push(`SiteID IN (${siteList})`);
@@ -274,7 +277,7 @@ router.get('/api/invoices/:id', async (req, res) => {
         const invoice = await connection.query(`SELECT * FROM Invoices WHERE InvoiceID = ${id}`);
         if (invoice.length === 0) return res.status(404).json({ error: 'Invoice not found', code: 'NOT_FOUND' });
 
-        const allowedSites = getScopedSiteFilter(req);
+        const allowedSites = await getScopedSiteFilter(req);
         if (allowedSites && allowedSites.length > 0 && !allowedSites.includes(invoice[0].SiteID || 'main')) {
             return res.status(404).json({ error: 'Invoice not found', code: 'NOT_FOUND' });
         }
@@ -502,7 +505,6 @@ function parseW1JobCardId(body) {
 
 let _pgInvoiceColsCache = null;
 async function hasPgInvoiceColumn(colName) {
-    if (connection.client !== 'postgres') return false;
     try {
         if (!_pgInvoiceColsCache) {
             const { runtimeDb } = require('../../db/runtime');
@@ -520,15 +522,8 @@ async function hasPgInvoiceColumn(colName) {
 async function setInvoiceW1JobCard(invoiceId, w1JobCardId, { allowNull = false } = {}) {
     if (w1JobCardId == null && !allowNull) return;
     try {
-        if (connection.client === 'postgres') {
-            if (await hasPgInvoiceColumn('W1JobCardID')) {
-                await connection.execute('UPDATE Invoices SET W1JobCardID = ? WHERE InvoiceID = ?', [w1JobCardId ?? null, invoiceId]);
-            }
-            return;
-        }
-        const cols = connection._db.prepare('PRAGMA table_info(Invoices)').all();
-        if (cols.some((c) => c.name === 'W1JobCardID')) {
-            connection._db.prepare('UPDATE Invoices SET W1JobCardID = ? WHERE InvoiceID = ?').run(w1JobCardId ?? null, invoiceId);
+        if (await hasPgInvoiceColumn('W1JobCardID')) {
+            await connection.execute('UPDATE Invoices SET W1JobCardID = ? WHERE InvoiceID = ?', [w1JobCardId ?? null, invoiceId]);
         }
     } catch (_) {}
 }
@@ -547,83 +542,61 @@ async function stampInvoiceW1Project(invoiceId, { explicitProjectId = null, w1Jo
             ? invoiceDate.toISOString().slice(0, 10)
             : (invoiceDate ? String(invoiceDate).slice(0, 10) : new Date().toISOString().slice(0, 10));
 
-        if (connection.client === 'postgres') {
-            if (!(await hasPgInvoiceColumn('W1ProjectID'))) return;
-            let assetId = null;
-            if (machineId != null) {
-                const mRows = await connection.query('SELECT W1AssetID FROM Machines WHERE MachineID = ?', [Number(machineId)]);
-                if (mRows[0] && mRows[0].W1AssetID) assetId = Number(mRows[0].W1AssetID);
-            }
-            if (!isInternal && !assetId && !w1JobCardId && !explicitProjectId) {
-                await connection.execute(
-                    "UPDATE Invoices SET W1ProjectID = NULL, W1ProjectSource = 'unassigned' WHERE InvoiceID = ?",
-                    [invoiceId]
-                );
-                return;
-            }
-            let projectId = null;
-            let source = 'unassigned';
-            if (explicitProjectId != null && Number(explicitProjectId) > 0) {
-                projectId = Number(explicitProjectId);
-                source = 'explicit';
-            } else {
-                if (w1JobCardId) {
-                    const { workshopDb } = require('../../db/runtime');
-                    const wdb = await workshopDb(user);
-                    const job = await wdb.get(`SELECT project_id FROM ${wdb.schema}.job_cards WHERE id = ?`, [Number(w1JobCardId)]);
-                    if (job && job.project_id) {
-                        projectId = Number(job.project_id);
-                        source = 'parent_jc';
-                    }
-                }
-                if (projectId == null && assetId) {
-                    const { coreDb } = require('../../db/runtime');
-                    const cdb = coreDb();
-                    const asgn = await cdb.get(
-                        `SELECT project_id FROM core.fleet_asset_assignments
-                          WHERE asset_id = ? AND project_id IS NOT NULL
-                            AND start_date <= ? AND (end_date IS NULL OR end_date >= ?)
-                          ORDER BY start_date DESC, id DESC LIMIT 1`,
-                        [assetId, d, d]
-                    );
-                    if (asgn && asgn.project_id) {
-                        projectId = Number(asgn.project_id);
-                        source = 'assignment_history';
-                    } else {
-                        const aRow = await cdb.get('SELECT current_project_id, project_id FROM core.assets WHERE id = ?', [assetId]);
-                        const fallbackProj = (aRow && (aRow.current_project_id || aRow.project_id)) || null;
-                        if (fallbackProj) {
-                            projectId = Number(fallbackProj);
-                            source = 'fallback_asset_current';
-                        }
-                    }
-                }
-            }
+        if (!(await hasPgInvoiceColumn('W1ProjectID'))) return;
+        let assetId = null;
+        if (machineId != null) {
+            const mRows = await connection.query('SELECT W1AssetID FROM Machines WHERE MachineID = ?', [Number(machineId)]);
+            if (mRows[0] && mRows[0].W1AssetID) assetId = Number(mRows[0].W1AssetID);
+        }
+        if (!isInternal && !assetId && !w1JobCardId && !explicitProjectId) {
             await connection.execute(
-                'UPDATE Invoices SET W1ProjectID = ?, W1ProjectSource = ? WHERE InvoiceID = ?',
-                [projectId, source, invoiceId]
+                "UPDATE Invoices SET W1ProjectID = NULL, W1ProjectSource = 'unassigned' WHERE InvoiceID = ?",
+                [invoiceId]
             );
             return;
         }
-
-        const cols = connection._db.prepare('PRAGMA table_info(Invoices)').all();
-        if (!cols.some((c) => c.name === 'W1ProjectID')) return;
-        let assetId = null;
-        if (machineId != null) {
-            const m = connection._db.prepare('SELECT W1AssetID FROM Machines WHERE MachineID = ?').get(Number(machineId));
-            if (m && m.W1AssetID) assetId = Number(m.W1AssetID);
+        let projectId = null;
+        let source = 'unassigned';
+        if (explicitProjectId != null && Number(explicitProjectId) > 0) {
+            projectId = Number(explicitProjectId);
+            source = 'explicit';
+        } else {
+            if (w1JobCardId) {
+                const { workshopDb } = require('../../db/runtime');
+                const wdb = await workshopDb(user);
+                const job = await wdb.get(`SELECT project_id FROM ${wdb.schema}.job_cards WHERE id = ?`, [Number(w1JobCardId)]);
+                if (job && job.project_id) {
+                    projectId = Number(job.project_id);
+                    source = 'parent_jc';
+                }
+            }
+            if (projectId == null && assetId) {
+                const { coreDb } = require('../../db/runtime');
+                const cdb = coreDb();
+                const asgn = await cdb.get(
+                    `SELECT project_id FROM core.fleet_asset_assignments
+                      WHERE asset_id = ? AND project_id IS NOT NULL
+                        AND start_date <= ? AND (end_date IS NULL OR end_date >= ?)
+                      ORDER BY start_date DESC, id DESC LIMIT 1`,
+                    [assetId, d, d]
+                );
+                if (asgn && asgn.project_id) {
+                    projectId = Number(asgn.project_id);
+                    source = 'assignment_history';
+                } else {
+                    const aRow = await cdb.get('SELECT current_project_id, project_id FROM core.assets WHERE id = ?', [assetId]);
+                    const fallbackProj = (aRow && (aRow.current_project_id || aRow.project_id)) || null;
+                    if (fallbackProj) {
+                        projectId = Number(fallbackProj);
+                        source = 'fallback_asset_current';
+                    }
+                }
+            }
         }
-        if (!isInternal && !assetId && !w1JobCardId && !explicitProjectId) {
-            connection._db.prepare("UPDATE Invoices SET W1ProjectID = NULL, W1ProjectSource = 'unassigned' WHERE InvoiceID = ?").run(invoiceId);
-            return;
-        }
-        const siteAttribution = require('../../lib/site_attribution');
-        const attr = siteAttribution.resolveSiteAtDate(assetId, d, {
-            explicitProjectId: explicitProjectId != null ? Number(explicitProjectId) : null,
-            jobCardId: w1JobCardId || null,
-        });
-        connection._db.prepare('UPDATE Invoices SET W1ProjectID = ?, W1ProjectSource = ? WHERE InvoiceID = ?')
-            .run(attr.project_id, attr.project_id_source, invoiceId);
+        await connection.execute(
+            'UPDATE Invoices SET W1ProjectID = ?, W1ProjectSource = ? WHERE InvoiceID = ?',
+            [projectId, source, invoiceId]
+        );
     } catch (_) {}
 }
 
@@ -652,26 +625,14 @@ async function markWarrantyOverheadStatus(invoiceId, warranty) {
     if (!warranty || !warranty.isWarranty) return;
     try {
         const note = `Warranty repair (${warrantyLib.faultLabel(warranty.faultType)}) absorbed by Hydraulic Workshop — not re-charged to vehicle`;
-        if (connection.client === 'postgres') {
-            if (await hasPgInvoiceColumn('W1CostStatus')) {
-                await connection.execute(
-                    `UPDATE Invoices
-                        SET W1CostStatus = 'SHOP_OVERHEAD',
-                            W1CostReviewNote = ?
-                      WHERE InvoiceID = ?`,
-                    [note, invoiceId]
-                );
-            }
-            return;
-        }
-        const cols = connection._db.prepare('PRAGMA table_info(Invoices)').all();
-        if (cols.some((c) => c.name === 'W1CostStatus')) {
-            connection._db.prepare(`
-                UPDATE Invoices
-                   SET W1CostStatus = 'SHOP_OVERHEAD',
-                       W1CostReviewNote = ?
-                 WHERE InvoiceID = ?
-            `).run(note, invoiceId);
+        if (await hasPgInvoiceColumn('W1CostStatus')) {
+            await connection.execute(
+                `UPDATE Invoices
+                    SET W1CostStatus = 'SHOP_OVERHEAD',
+                        W1CostReviewNote = ?
+                  WHERE InvoiceID = ?`,
+                [note, invoiceId]
+            );
         }
     } catch (_) {}
 }
@@ -772,9 +733,7 @@ router.post('/api/invoices/finalize', async (req, res) => {
     const key = req.headers['idempotency-key'] || body.idempotencyKey;
     const actor = (req.user && (req.user.sub || req.user.username)) || 'anonymous';
     if (key) {
-        const idemp = connection.client === 'postgres'
-            ? await checkIdempotencyAsync(key, actor, body)
-            : (connection._db ? checkIdempotency(connection._db, key, actor, body) : { match: false });
+        const idemp = await checkIdempotencyAsync(key, actor, body);
         if (idemp.match) {
             if (idemp.mismatch) {
                 return res.status(409).json({ error: 'Payload does not match idempotency key.', code: 'IDEMPOTENCY_PAYLOAD_MISMATCH' });
@@ -893,25 +852,9 @@ router.post('/api/invoices/finalize', async (req, res) => {
                 await markWarrantyOverheadStatus(invoiceId, warranty);
 
                 // Post the sale / warranty expense to the ledger & record transactional business audit
-                if (connection.client === 'postgres') {
-                    posting = await connection.withTransaction(async (tx) => {
-                        const p = await glPosting.postInvoiceAsync(invoiceId, { postedBy: req.user && req.user.username }, tx);
-                        await auditLog.recordBusinessAuditAsync(tx, {
-                            actorId: actor,
-                            actorRole: req.user && req.user.role,
-                            action: warranty.isWarranty ? 'finalize_warranty_repair' : 'finalize_invoice',
-                            entityType: 'Invoices',
-                            entityId: String(invoiceId),
-                            payloadAfter: { invoiceId, invoiceNo, totals, isInternal: ownership.isInternal, warranty },
-                            reason: warranty.isWarranty ? `Warranty repair finalization (${warranty.faultType})` : 'Invoice finalization',
-                        });
-                        return p;
-                    });
-                } else if (connection._db) {
-                    posting = glPosting.postInvoice(invoiceId, { postedBy: req.user && req.user.username });
-
-                    // Transactional Business Audit (AUD-01, T26)
-                    auditLog.recordBusinessAudit(connection._db, {
+                posting = await connection.withTransaction(async (tx) => {
+                    const p = await glPosting.postInvoiceAsync(invoiceId, { postedBy: req.user && req.user.username }, tx);
+                    await auditLog.recordBusinessAuditAsync(tx, {
                         actorId: actor,
                         actorRole: req.user && req.user.role,
                         action: warranty.isWarranty ? 'finalize_warranty_repair' : 'finalize_invoice',
@@ -920,7 +863,8 @@ router.post('/api/invoices/finalize', async (req, res) => {
                         payloadAfter: { invoiceId, invoiceNo, totals, isInternal: ownership.isInternal, warranty },
                         reason: warranty.isWarranty ? `Warranty repair finalization (${warranty.faultType})` : 'Invoice finalization',
                     });
-                }
+                    return p;
+                });
             } catch (workErr) {
                 try {
                     for (const d of applied) {
@@ -942,27 +886,16 @@ router.post('/api/invoices/finalize', async (req, res) => {
 
         const resp = { success: true, invoiceId: result.invoiceId, invoiceNo: result.invoiceNo, totals, posting: result.posting };
         if (key) {
-            if (connection.client === 'postgres') {
-                await recordIdempotencyAsync(key, actor, 'finalize_invoice', body, 200, resp);
-            } else if (connection._db) {
-                recordIdempotency(connection._db, key, actor, 'finalize_invoice', body, 200, resp);
-            }
+            await recordIdempotencyAsync(key, actor, 'finalize_invoice', body, 200, resp);
         }
 
         // Asynchronous check for workshop labour bill generation triggers
-        if (connection.client === 'postgres') {
-            try {
-                const hydPg = require('../../db/repos/hydraulicExtraPostgres');
-                if (typeof hydPg.evaluateLabourBillTriggersPg === 'function') {
-                    hydPg.evaluateLabourBillTriggersPg({ actor: 'system' }).catch((e) => console.warn('Auto labour bill check:', e.message));
-                }
-            } catch (_) {}
-        } else if (connection._db) {
-            try {
-                const labourBills = require('../services/labourBills');
-                labourBills.evaluateTriggers({ actor: 'system' }).catch((e) => console.warn('Auto labour bill check:', e.message));
-            } catch (_) {}
-        }
+        try {
+            const hydPg = require('../../db/repos/hydraulicExtraPostgres');
+            if (typeof hydPg.evaluateLabourBillTriggersPg === 'function') {
+                hydPg.evaluateLabourBillTriggersPg({ actor: 'system' }).catch((e) => console.warn('Auto labour bill check:', e.message));
+            }
+        } catch (_) {}
 
         res.json(resp);
     } catch (err) {
@@ -1026,40 +959,15 @@ router.post('/api/invoices/:id/reclassify', async (req, res) => {
         if (currentIsInternal && !targetIsInternal && inv.Status !== 'Pending Approval') {
             const payloadHash = crypto.createHash('sha256').update(JSON.stringify({ invoiceId: id, reason, actor, targetIsInternal: false })).digest('hex');
 
-            if (connection.client === 'postgres') {
-                const expiresAt = new Date(Date.now() + 7 * 24 * 3600 * 1000).toISOString();
-                await connection.withTransaction(async (tx) => {
-                    await tx.execute("UPDATE Invoices SET Status = 'Pending Approval' WHERE InvoiceID = ?", [id]);
-                    await tx.execute(
-                        `INSERT INTO Approvals (ApprovalType, TargetEntity, TargetID, PayloadHash, RequestedBy, Status, DecisionReason, ExpiresAt)
-                         VALUES ('reclassify_internal_to_external', 'Invoices', ?, ?, ?, 'pending', ?, ?)`,
-                        [String(id), payloadHash, actor, reason, expiresAt]
-                    );
-                    await auditLog.recordBusinessAuditAsync(tx, {
-                        actorId: actor,
-                        actorRole: role,
-                        action: 'reclassify_request_pending_approval',
-                        entityType: 'Invoices',
-                        entityId: String(id),
-                        payloadBefore: { status: inv.Status, isInternal: 1 },
-                        payloadAfter: { status: 'Pending Approval', isInternal: 1, targetIsInternal: 0, reason },
-                        reason,
-                    });
-                });
-            } else {
-                const db = connection._db;
-                await connection.execute(`UPDATE Invoices SET Status = 'Pending Approval' WHERE InvoiceID = ${id}`);
-
-                // Insert into Approvals tracking table
-                try {
-                    db.prepare(`
-                        INSERT INTO Approvals (ApprovalType, TargetEntity, TargetID, PayloadHash, RequestedBy, Status, DecisionReason, ExpiresAt)
-                        VALUES ('reclassify_internal_to_external', 'Invoices', ?, ?, ?, 'pending', ?, datetime('now', '+7 days'))
-                    `).run(String(id), payloadHash, actor, reason);
-                } catch (_) {}
-
-                // Business audit log
-                auditLog.recordBusinessAudit(db, {
+            const expiresAt = new Date(Date.now() + 7 * 24 * 3600 * 1000).toISOString();
+            await connection.withTransaction(async (tx) => {
+                await tx.execute("UPDATE Invoices SET Status = 'Pending Approval' WHERE InvoiceID = ?", [id]);
+                await tx.execute(
+                    `INSERT INTO Approvals (ApprovalType, TargetEntity, TargetID, PayloadHash, RequestedBy, Status, DecisionReason, ExpiresAt)
+                     VALUES ('reclassify_internal_to_external', 'Invoices', ?, ?, ?, 'pending', ?, ?)`,
+                    [String(id), payloadHash, actor, reason, expiresAt]
+                );
+                await auditLog.recordBusinessAuditAsync(tx, {
                     actorId: actor,
                     actorRole: role,
                     action: 'reclassify_request_pending_approval',
@@ -1069,7 +977,7 @@ router.post('/api/invoices/:id/reclassify', async (req, res) => {
                     payloadAfter: { status: 'Pending Approval', isInternal: 1, targetIsInternal: 0, reason },
                     reason,
                 });
-            }
+            });
 
             return res.json({
                 success: true,
@@ -1084,14 +992,7 @@ router.post('/api/invoices/:id/reclassify', async (req, res) => {
 
         // Direct execution (for external to internal, or pre-approved flow)
         const result = await invoiceMutex.runExclusive(async () => {
-            if (connection.client === 'postgres') {
-                return glPosting.reclassifyInvoiceAsync(id, targetIsInternal, {
-                    postedBy: actor,
-                    actorRole: role,
-                    reason,
-                });
-            }
-            return glPosting.reclassifyInvoice(id, targetIsInternal, {
+            return glPosting.reclassifyInvoiceAsync(id, targetIsInternal, {
                 postedBy: actor,
                 actorRole: role,
                 reason,
@@ -1132,46 +1033,21 @@ router.post('/api/invoices/:id/authorize-reclassification', async (req, res) => 
         const reason = String(body.reason || 'Manager authorization approved').trim();
 
         const result = await invoiceMutex.runExclusive(async () => {
-            if (connection.client === 'postgres') {
-                return connection.withTransaction(async (tx) => {
-                    await tx.execute("UPDATE Invoices SET Status = 'Finalized' WHERE InvoiceID = ?", [id]);
-                    const reclassResult = await glPosting.reclassifyInvoiceAsync(id, false, {
-                        postedBy: actor,
-                        actorRole: role,
-                        reason: `Manager Authorization by ${actor}: ${reason}`,
-                    }, tx);
-                    await tx.execute(
-                        `UPDATE Approvals
-                         SET Status = 'approved', ApprovedBy = ?, ApprovedAt = NOW(), DecisionReason = ?
-                         WHERE TargetEntity = 'Invoices' AND TargetID = ? AND Status = 'pending'`,
-                        [actor, reason, String(id)]
-                    );
-                    return reclassResult;
-                });
-            }
-
-            const db = connection._db;
-
-            // Temporarily set status back to Finalized so glPosting.reclassifyInvoice passes its status validation
-            db.prepare("UPDATE Invoices SET Status = 'Finalized' WHERE InvoiceID = ?").run(id);
-
-            // Execute core accounting logic: reverse internal journal, update to IsInternal = 0, repost to external GL accounts
-            const reclassResult = glPosting.reclassifyInvoice(id, false, {
-                postedBy: actor,
-                actorRole: role,
-                reason: `Manager Authorization by ${actor}: ${reason}`,
+            return connection.withTransaction(async (tx) => {
+                await tx.execute("UPDATE Invoices SET Status = 'Finalized' WHERE InvoiceID = ?", [id]);
+                const reclassResult = await glPosting.reclassifyInvoiceAsync(id, false, {
+                    postedBy: actor,
+                    actorRole: role,
+                    reason: `Manager Authorization by ${actor}: ${reason}`,
+                }, tx);
+                await tx.execute(
+                    `UPDATE Approvals
+                     SET Status = 'approved', ApprovedBy = ?, ApprovedAt = NOW(), DecisionReason = ?
+                     WHERE TargetEntity = 'Invoices' AND TargetID = ? AND Status = 'pending'`,
+                    [actor, reason, String(id)]
+                );
+                return reclassResult;
             });
-
-            // Update Approvals table
-            try {
-                db.prepare(`
-                    UPDATE Approvals
-                    SET Status = 'approved', ApprovedBy = ?, ApprovedAt = datetime('now', 'localtime'), DecisionReason = ?
-                    WHERE TargetEntity = 'Invoices' AND TargetID = ? AND Status = 'pending'
-                `).run(actor, reason, String(id));
-            } catch (_) {}
-
-            return reclassResult;
         });
 
         res.json({
@@ -1215,40 +1091,15 @@ router.post('/api/invoices/:id/reclassify/reject', async (req, res) => {
             return res.status(400).json({ error: `Invoice is currently in '${inv.Status}' status, not 'Pending Approval'.` });
         }
 
-        if (connection.client === 'postgres') {
-            await connection.withTransaction(async (tx) => {
-                await tx.execute("UPDATE Invoices SET Status = 'Finalized', IsInternal = 1 WHERE InvoiceID = ?", [id]);
-                await tx.execute(
-                    `UPDATE Approvals
-                     SET Status = 'rejected', ApprovedBy = ?, ApprovedAt = NOW(), DecisionReason = ?
-                     WHERE TargetEntity = 'Invoices' AND TargetID = ? AND Status = 'pending'`,
-                    [actor, reason, String(id)]
-                );
-                await auditLog.recordBusinessAuditAsync(tx, {
-                    actorId: actor,
-                    actorRole: role,
-                    action: 'reclassify_rejected',
-                    entityType: 'Invoices',
-                    entityId: String(id),
-                    payloadBefore: { status: 'Pending Approval', isInternal: 1 },
-                    payloadAfter: { status: 'Finalized', isInternal: 1, reason },
-                    reason,
-                });
-            });
-        } else {
-            const db = connection._db;
-            // Revert status to Finalized keeping IsInternal = 1. Internal journal is untouched.
-            db.prepare("UPDATE Invoices SET Status = 'Finalized', IsInternal = 1 WHERE InvoiceID = ?").run(id);
-
-            try {
-                db.prepare(`
-                    UPDATE Approvals
-                    SET Status = 'rejected', ApprovedBy = ?, ApprovedAt = datetime('now', 'localtime'), DecisionReason = ?
-                    WHERE TargetEntity = 'Invoices' AND TargetID = ? AND Status = 'pending'
-                `).run(actor, reason, String(id));
-            } catch (_) {}
-
-            auditLog.recordBusinessAudit(db, {
+        await connection.withTransaction(async (tx) => {
+            await tx.execute("UPDATE Invoices SET Status = 'Finalized', IsInternal = 1 WHERE InvoiceID = ?", [id]);
+            await tx.execute(
+                `UPDATE Approvals
+                 SET Status = 'rejected', ApprovedBy = ?, ApprovedAt = NOW(), DecisionReason = ?
+                 WHERE TargetEntity = 'Invoices' AND TargetID = ? AND Status = 'pending'`,
+                [actor, reason, String(id)]
+            );
+            await auditLog.recordBusinessAuditAsync(tx, {
                 actorId: actor,
                 actorRole: role,
                 action: 'reclassify_rejected',
@@ -1258,7 +1109,7 @@ router.post('/api/invoices/:id/reclassify/reject', async (req, res) => {
                 payloadAfter: { status: 'Finalized', isInternal: 1, reason },
                 reason,
             });
-        }
+        });
 
         res.json({
             success: true,
@@ -1339,11 +1190,7 @@ router.post('/api/invoices/:id/revise', async (req, res) => {
             // Nothing has moved yet. Every posting a revision makes lands on
             // this date, or falls back to it, so this one check is the whole
             // guarantee that the correction reaches the books.
-            if (connection.client === 'postgres') {
-                await revision.assertPostableAsync(invoiceDate);
-            } else {
-                revision.assertPostable(invoiceDate);
-            }
+            await revision.assertPostableAsync(invoiceDate);
 
             // Every movement applied, so a failure can unwind exactly what landed.
             const applied = [];
@@ -1455,9 +1302,7 @@ router.post('/api/invoices/:id/revise', async (req, res) => {
                         // that period is still open; postPayment posts on this
                         // date, so a closed one would silently fail to reach the
                         // books after the cash had already been moved.
-                        const paidOn = connection.client === 'postgres'
-                            ? await revision.correctionDateAsync(p.PaymentDate, invoiceDate)
-                            : revision.correctionDate(p.PaymentDate, invoiceDate);
+                        const paidOn = await revision.correctionDateAsync(p.PaymentDate, invoiceDate);
                         await connection.execute(
                             `INSERT INTO Payments (InvoiceID, Amount, PaymentDate, Method, Notes, CreatedAt, CarriedFromPaymentID)
                              VALUES (${newId}, ${amount}, ${sql.dbDate(paidOn)}, ${sql.q(p.Method || 'Cash')},
@@ -1467,18 +1312,11 @@ router.post('/api/invoices/:id/revise', async (req, res) => {
                         if (last.length) {
                             carriedIds.push(last[0].PaymentID);
                             try {
-                                if (connection.client === 'postgres') {
-                                    await connection.execute(
-                                        `INSERT INTO ReceiptAllocations (PaymentID, InvoiceID, Amount, AllocatedAt, AllocatedBy)
-                                         VALUES (?, ?, ?, ?, ?)`,
-                                        [last[0].PaymentID, newId, Math.min(amount, totals.grandTotal), paidOn, actor || 'system']
-                                    );
-                                } else if (connection._db) {
-                                    connection._db.prepare(`
-                                        INSERT INTO ReceiptAllocations (PaymentID, InvoiceID, Amount, AllocatedAt, AllocatedBy)
-                                        VALUES (?, ?, ?, ?, ?)
-                                    `).run(last[0].PaymentID, newId, Math.min(amount, totals.grandTotal), paidOn, actor || 'system');
-                                }
+                                await connection.execute(
+                                    `INSERT INTO ReceiptAllocations (PaymentID, InvoiceID, Amount, AllocatedAt, AllocatedBy)
+                                     VALUES (?, ?, ?, ?, ?)`,
+                                    [last[0].PaymentID, newId, Math.min(amount, totals.grandTotal), paidOn, actor || 'system']
+                                );
                             } catch (_) {}
                         }
                         carriedTotal = money.round2(carriedTotal + amount);
@@ -1495,34 +1333,19 @@ router.post('/api/invoices/:id/revise', async (req, res) => {
                     : money.round2(paidBefore);
                 if (excessCash > 0 && original.CustomerID) {
                     try {
-                        if (connection.client === 'postgres') {
-                            const creditIns = await connection.execute(
-                                `INSERT INTO CustomerCredits (CustomerID, SourceType, SourceID, OriginalAmount, RemainingAmount, Status, Notes, CreatedAt, CreatedBy)
-                                 VALUES (?, 'revision', ?, ?, ?, 'open', ?, NOW(), ?)`,
-                                [
-                                    original.CustomerID,
-                                    newId,
-                                    excessCash,
-                                    excessCash,
-                                    `Excess cash from downward revision of ${original.InvoiceNo} to ${newNo}`,
-                                    actor,
-                                ]
-                            );
-                            creditId = Number(creditIns.lastInsertRowid);
-                        } else if (connection._db) {
-                            const creditInfo = connection._db.prepare(`
-                                INSERT INTO CustomerCredits (CustomerID, SourceType, SourceID, OriginalAmount, RemainingAmount, Status, Notes, CreatedAt, CreatedBy)
-                                VALUES (?, 'revision', ?, ?, ?, 'open', ?, datetime('now', 'localtime'), ?)
-                            `).run(
+                        const creditIns = await connection.execute(
+                            `INSERT INTO CustomerCredits (CustomerID, SourceType, SourceID, OriginalAmount, RemainingAmount, Status, Notes, CreatedAt, CreatedBy)
+                             VALUES (?, 'revision', ?, ?, ?, 'open', ?, NOW(), ?)`,
+                            [
                                 original.CustomerID,
                                 newId,
                                 excessCash,
                                 excessCash,
                                 `Excess cash from downward revision of ${original.InvoiceNo} to ${newNo}`,
-                                actor
-                            );
-                            creditId = creditInfo.lastInsertRowid;
-                        }
+                                actor,
+                            ]
+                        );
+                        creditId = Number(creditIns.lastInsertRowid);
                     } catch (_) {}
                 }
 
@@ -1539,18 +1362,11 @@ router.post('/api/invoices/:id/revise', async (req, res) => {
                         // Date-corrected like the invoice reversal: a payment
                         // taken in a month since closed still reverses, into the
                         // open period the revision is dated in.
-                        if (connection.client === 'postgres') {
-                            const revDate = await revision.correctionDateAsync(p.PaymentDate, invoiceDate);
-                            paymentReversals.push(await revision.reversePaymentJournalAsync(p.PaymentID, {
-                                postedBy: actor,
-                                date: revDate,
-                            }));
-                        } else {
-                            paymentReversals.push(revision.reversePaymentJournal(p.PaymentID, {
-                                postedBy: actor,
-                                date: revision.correctionDate(p.PaymentDate, invoiceDate),
-                            }));
-                        }
+                        const revDate = await revision.correctionDateAsync(p.PaymentDate, invoiceDate);
+                        paymentReversals.push(await revision.reversePaymentJournalAsync(p.PaymentID, {
+                            postedBy: actor,
+                            date: revDate,
+                        }));
                     } catch (e) {
                         console.error('Payment reversal failed for', p.PaymentID, '-', e.message);
                         paymentReversals.push({ paymentId: p.PaymentID, error: e.message });
@@ -1558,18 +1374,11 @@ router.post('/api/invoices/:id/revise', async (req, res) => {
                 }
                 let originalReversal = null;
                 try {
-                    if (connection.client === 'postgres') {
-                        const revDate = await revision.correctionDateAsync(original.InvoiceDate, invoiceDate);
-                        originalReversal = await revision.reverseInvoiceJournalAsync(id, {
-                            postedBy: actor,
-                            date: revDate,
-                        });
-                    } else {
-                        originalReversal = revision.reverseInvoiceJournal(id, {
-                            postedBy: actor,
-                            date: revision.correctionDate(original.InvoiceDate, invoiceDate),
-                        });
-                    }
+                    const revDate = await revision.correctionDateAsync(original.InvoiceDate, invoiceDate);
+                    originalReversal = await revision.reverseInvoiceJournalAsync(id, {
+                        postedBy: actor,
+                        date: revDate,
+                    });
                 } catch (e) {
                     console.error('Ledger reversal failed for invoice', id, '-', e.message);
                     originalReversal = { error: e.message };
@@ -1583,20 +1392,12 @@ router.post('/api/invoices/:id/revise', async (req, res) => {
             } catch (workErr) {
                 if (creditId != null) {
                     try {
-                        if (connection.client === 'postgres') {
-                            await connection.execute('DELETE FROM CustomerCredits WHERE CreditID = ?', [creditId]);
-                        } else if (connection._db) {
-                            connection._db.prepare('DELETE FROM CustomerCredits WHERE CreditID = ?').run(creditId);
-                        }
+                        await connection.execute('DELETE FROM CustomerCredits WHERE CreditID = ?', [creditId]);
                     } catch (_) {}
                 }
                 if (newId != null) {
                     try {
-                        if (connection.client === 'postgres') {
-                            await connection.execute('DELETE FROM ReceiptAllocations WHERE InvoiceID = ?', [newId]);
-                        } else if (connection._db) {
-                            connection._db.prepare('DELETE FROM ReceiptAllocations WHERE InvoiceID = ?').run(newId);
-                        }
+                        await connection.execute('DELETE FROM ReceiptAllocations WHERE InvoiceID = ?', [newId]);
                     } catch (_) {}
                 }
                 // Undo the steps in reverse. Nothing has reached the ledger yet —
@@ -1670,9 +1471,7 @@ router.post('/api/invoices/:id/revise', async (req, res) => {
         // is the same convention the finalize path uses.
         let posting = null;
         try {
-            posting = connection.client === 'postgres'
-                ? await glPosting.postInvoiceAsync(result.newId, { postedBy: actor })
-                : glPosting.postInvoice(result.newId, { postedBy: actor });
+            posting = await glPosting.postInvoiceAsync(result.newId, { postedBy: actor });
         } catch (postErr) {
             console.error('Ledger posting failed for', result.newNo, '-', postErr.message);
             posting = { error: postErr.message };
@@ -1680,11 +1479,7 @@ router.post('/api/invoices/:id/revise', async (req, res) => {
         const paymentPostings = [];
         for (const paymentId of result.carriedIds) {
             try {
-                paymentPostings.push(
-                    connection.client === 'postgres'
-                        ? await glPosting.postPaymentAsync(paymentId, { postedBy: actor })
-                        : glPosting.postPayment(paymentId, { postedBy: actor })
-                );
+                paymentPostings.push(await glPosting.postPaymentAsync(paymentId, { postedBy: actor }));
             } catch (payErr) {
                 console.error('Ledger posting failed for carried payment', paymentId, '-', payErr.message);
                 paymentPostings.push({ paymentId, error: payErr.message });
@@ -1797,20 +1592,11 @@ router.post('/api/invoices/:id/cancel', async (req, res) => {
 
         // A void is corrected by reversing its journal, never by deleting one.
         let reversal = null;
-        if (connection.client === 'postgres') {
-            try {
-                reversal = await glPosting.reverseInvoiceAsync(id, { postedBy: req.user && req.user.username });
-            } catch (revErr) {
-                console.error('Ledger reversal failed for invoice', id, '-', revErr.message);
-                reversal = { error: revErr.message };
-            }
-        } else if (connection._db) {
-            try {
-                reversal = glPosting.reverseInvoice(id, { postedBy: req.user && req.user.username });
-            } catch (revErr) {
-                console.error('Ledger reversal failed for invoice', id, '-', revErr.message);
-                reversal = { error: revErr.message };
-            }
+        try {
+            reversal = await glPosting.reverseInvoiceAsync(id, { postedBy: req.user && req.user.username });
+        } catch (revErr) {
+            console.error('Ledger reversal failed for invoice', id, '-', revErr.message);
+            reversal = { error: revErr.message };
         }
 
         res.json({ success: true, reversal });

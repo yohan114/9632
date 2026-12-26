@@ -13,9 +13,10 @@ test('PostgreSQL adapter supports schemas, dialect helpers, returned IDs and tra
     assert.equal(adapter.table('core', 'users'), '"core"."users"');
     assert.equal(adapter.withSchema('cw').table('job_cards'), '"cw"."job_cards"');
     assert.equal(adapter.now(), 'NOW()');
+    assert.equal(typeof require('../src/db/adapter').translateDialect, 'undefined', 'SQLite translateDialect shim must be removed');
     assert.match(adapter.insertIgnore('INSERT INTO public.idempotency_keys (key) VALUES (?)'), /ON CONFLICT DO NOTHING$/);
 
-    const result = await adapter.query("SELECT ?::int AS value, '?' AS literal, datetime('now') AS created_at", [7]);
+    const result = await adapter.query("SELECT ?::int AS value, '?' AS literal, NOW() AS created_at", [7]);
     assert.equal(result.rows[0].value, 7);
     assert.equal(result.rows[0].literal, '?');
     assert.ok(result.rows[0].created_at);

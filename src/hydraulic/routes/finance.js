@@ -40,14 +40,9 @@ async function postLatest(table, idCol, post, req) {
  */
 async function reverseFor(sourceType, sourceId, req) {
     try {
-        if (connection.client === 'postgres') {
-            const journalId = await ledgerSvc.isPostedAsync(sourceType, sourceId);
-            if (!journalId) return null;
-            return await ledgerSvc.reverseEntryAsync(journalId, { postedBy: req.user && req.user.username });
-        }
-        const journalId = ledgerSvc.isPosted(sourceType, sourceId);
+        const journalId = await ledgerSvc.isPostedAsync(sourceType, sourceId);
         if (!journalId) return null;
-        return ledgerSvc.reverseEntry(journalId, { postedBy: req.user && req.user.username });
+        return await ledgerSvc.reverseEntryAsync(journalId, { postedBy: req.user && req.user.username });
     } catch (err) {
         console.error(`Ledger reversal failed for ${sourceType} ${sourceId}:`, err.message);
         return { error: err.message };

@@ -13,7 +13,7 @@ const express = require('express');
 const connection = require('../db');
 const money = require('../lib/money');
 const sql = require('../lib/sql');
-const { requireRole } = require('./auth');
+const { requireRole } = require('../lib/requireRole');
 const router = express.Router();
 
 // Managing suppliers (procurement) is an admin task; everyone may read the list.

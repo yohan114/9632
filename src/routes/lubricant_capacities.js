@@ -258,7 +258,7 @@ router.put('/:id', requireCap('lubricants.edit', 'fleet.capacities.edit'),
       engine_oil_records = ?,
       notes = ?,
       updated_by = ?,
-      updated_at = datetime('now')
+      updated_at = CURRENT_TIMESTAMP
     WHERE id = ?`,
     asset_id || null,
     ec_no,

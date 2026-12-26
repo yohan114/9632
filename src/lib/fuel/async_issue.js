@@ -79,7 +79,7 @@ function computeCrossCheck({
 
 function issueOperations(repo, { deductStock, restoreStock }, { resolveVehicle }, { getCurrentPrice, isMeterEnforcementEnabled }) {
   const { get, all, run, tx } = repo;
-  const flag = (value) => repo.client === 'postgres' ? Boolean(value) : Number(Boolean(value));
+  const flag = (value) => Boolean(value);
   async function validateRequestForIssue({
     fuelRequestId,
     resolvedAssetId = null,
@@ -346,7 +346,7 @@ function issueOperations(repo, { deductStock, restoreStock }, { resolveVehicle }
                  actual_issued_litres = ?,
                  fuel_issue_id = ?,
                  fulfilled_by = ?,
-                 fulfilled_at = datetime('now')
+                 fulfilled_at = CURRENT_TIMESTAMP
            WHERE id = ?
         `, vol, issueId, actorId, fr.id));
       }
@@ -603,9 +603,9 @@ function issueOperations(repo, { deductStock, restoreStock }, { resolveVehicle }
            SET is_voided = TRUE,
                voided = TRUE,
                void_reason = ?,
-               voided_at = datetime('now'),
+               voided_at = CURRENT_TIMESTAMP,
                voided_by = ?,
-               updated_at = datetime('now')
+               updated_at = CURRENT_TIMESTAMP
          WHERE id = ?
       `, reason, actorId, String(issueId)));
   

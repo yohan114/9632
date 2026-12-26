@@ -2,7 +2,6 @@
 
 const { createHash } = require('node:crypto');
 const { workshopDb } = require('../runtime');
-const { clientName } = require('../adapter');
 const { readAll, readOne } = require('./assetsRepo');
 const { chainKey } = require('../../lib/idempotency');
 
@@ -24,14 +23,13 @@ function replay(previous, action, legacyAction, userId) {
 }
 
 function repository(db, schema) {
-  const pg = db.client === 'postgres';
   const table = (name) => db.withSchema(name === 'idempotency_keys' ? 'public' : shared.has(name) ? 'core' : schema).table(name);
   // Only SQL authored by Stores and its costing helpers reaches this boundary.
-  const qualify = (sql) => pg ? sql.replace(
+  const qualify = (sql) => sql.replace(
     /'(?:''|[^'])*'|\b(FROM|JOIN|INTO|UPDATE)\s+([a-z_][a-z_\d]*)(?![.\w])/gi,
     (match, clause, name) => !name || ['set', 'of', 'excluded', 'select', 'lateral'].includes(name.toLowerCase())
       ? match : `${clause} ${table(name)}`,
-  ) : sql;
+  );
   const repo = {
     schema, client: db.client, table, now: () => db.now(),
     coreDb: () => db.withSchema('core'),
@@ -48,12 +46,11 @@ function repository(db, schema) {
     async mutation(req, action, work) {
       return db.withTransaction(async (connection) => {
         const tx = repository(connection, schema);
-        if (pg) await tx.get("SELECT pg_advisory_xact_lock(hashtext('workshopone:stores'))");
+        await tx.get("SELECT pg_advisory_xact_lock(hashtext('workshopone:stores'))");
         const key = chainKey(req);
         if (!key) return work(tx);
         const operation = requestAction(req, schema, action);
-        const expired = pg ? "NOW() - INTERVAL '7 days'" : "datetime('now', '-7 days')";
-        await tx.run(`DELETE FROM idempotency_keys WHERE key = ? AND created_at < ${expired}`, key);
+        await tx.run("DELETE FROM idempotency_keys WHERE key = ? AND created_at < NOW() - INTERVAL '7 days'", key);
         const claim = await tx.run(`INSERT INTO idempotency_keys (key, user_id, action, status)
           VALUES (?, ?, ?, 'pending') ON CONFLICT (key) DO NOTHING`, key, req.user.id, operation);
         if (!claim.changes) return replay(await tx.get('SELECT * FROM idempotency_keys WHERE key = ?', key), operation, action, req.user.id);
@@ -71,29 +68,8 @@ function repository(db, schema) {
 }
 
 async function forUser(user) {
-  if (clientName === 'sqlite') require('..');
   const db = await workshopDb(user);
   return repository(db, db.schema);
-}
-
-// The legacy SQLite stock helpers must run on the same synchronous connection as their
-// callers. An adapter transaction on another connection cannot include those writes.
-function sqliteMutation(req, action, work) {
-  const { db, get, run } = require('..');
-  const key = chainKey(req);
-  if (!key) return work();
-  const operation = requestAction(req, db.name, action);
-  return db.transaction(() => {
-    run("DELETE FROM idempotency_keys WHERE key = ? AND created_at < datetime('now', '-7 days')", key);
-    const previous = get('SELECT * FROM idempotency_keys WHERE key = ?', key);
-    if (previous) return replay(previous, operation, action, req.user.id);
-    const result = work();
-    if (result.status < 400) {
-      run(`INSERT INTO idempotency_keys (key, user_id, action, status, response_code, response_body)
-        VALUES (?, ?, ?, 'completed', ?, ?)`, key, req.user.id, operation, result.status, JSON.stringify(result.body));
-    }
-    return result;
-  }).immediate();
 }
 
 function sendResult(res, result) {
@@ -101,4 +77,4 @@ function sendResult(res, result) {
   return res.status(result.status || 200).json(result.body);
 }
 
-module.exports = { clientName, forUser, sqliteMutation, sendResult };
+module.exports = { clientName: 'postgres', forUser, sendResult };

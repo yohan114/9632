@@ -25,8 +25,7 @@ async function postgresFuelAccess(db, user) {
   };
 }
 
-async function hydraulicInvoices(id, pg) {
-  if (!pg) return require('../hydraulic/assetBridge').getInternalCostsForAsset(id).invoices;
+async function hydraulicInvoices(id) {
   const db = runtimeDb().withSchema('hydraulic');
   return readAll(db, `SELECT i."InvoiceID", i."InvoiceNo", SUBSTR(i."InvoiceDate", 1, 10) AS "InvoiceDate",
       i."W1CostBasisAmount", i."W1CostStatus", i."W1JobCardID", i."GrandTotal",
@@ -40,10 +39,9 @@ async function hydraulicInvoices(id, pg) {
 async function assetTimeline(id, user) {
   const db = await workshopDb(user);
   const core = coreDb();
-  const pg = db.client === 'postgres';
   const table = db.table;
   const all = (sql, ...params) => readAll(db, sql, params);
-  const notVoided = (name) => pg ? `NOT COALESCE(${name}, FALSE)` : `COALESCE(${name}, 0) = 0`;
+  const notVoided = (name) => `NOT COALESCE(${name}, FALSE)`;
   const storeFilter = (column) => require('../db/repos/batteriesRepo').storeFilter(user, column);
   const entries = [];
   const totals = { job: 0, issue: 0, oil: 0, fuel: 0, hydraulic: 0 };
@@ -82,23 +80,21 @@ async function assetTimeline(id, user) {
     }
   }
   if (reaches(user, 'fuel') && hasCap(user, 'fuel.view', 'fuel.console.view', 'fuel.issue')) {
-    const fuelScope = pg ? null : require('./fuel/scope');
-    const canReadIssue = pg ? await postgresFuelAccess(db, user) : null;
+    const canReadIssue = await postgresFuelAccess(db, user);
     for (const r of await all(`SELECT * FROM ${table('fuel_issues')} WHERE asset_id = ? AND ${notVoided('is_voided')} AND ${notVoided('voided')}`, id)) {
       if (canReadIssue && !canReadIssue(r)) continue;
-      if (fuelScope) try { fuelScope.assertIssueInScope(user, r); } catch (error) { if (error.status === 403) continue; throw error; }
       const cents = r.total_cost_cents ?? r.cost_cents;
       add('fuel', { id: r.id, ref: r.issue_no, date: r.issue_date },
         `${r.litres} L ${r.fuel_type || r.fuel_kind}${r.meter_reading == null ? '' : ` · ${r.meter_reading} ${r.meter_type}`}`,
         cents == null ? r.total_price ?? null : cents / 100);
     }
-    if (!canReadIssue && !fuelScope?.getFuelScope(user).scoped) for (const r of await all(`SELECT id, reading_date AS date, meter_reading, meter_type
+    if (!canReadIssue) for (const r of await all(`SELECT id, reading_date AS date, meter_reading, meter_type
       FROM ${table('fuel_meter_readings')} WHERE asset_id = ? AND COALESCE(source, '') <> 'FUEL_ISSUE'`, id)) {
       add('meter', { ...r, ref: 'Meter reading' }, `${r.meter_reading} ${r.meter_type}`);
     }
   }
   if (require('../config').hydraulicEnabled && hasCap(user, 'hydraulic.invoice.read', 'hydraulic.view')) {
-    for (const r of await hydraulicInvoices(id, pg)) {
+    for (const r of await hydraulicInvoices(id)) {
       const cost = r.W1CostBasisAmount ?? (r.W1CostStatus === 'INCLUDE_OUR_COST' ? r.OurCostTotal || r.GrandTotal : r.GrandTotal);
       add('hydraulic', { id: r.InvoiceID, ref: r.InvoiceNo, date: r.InvoiceDate }, 'Hydraulic hose repair', cost,
         !r.W1JobCardID && ['INCLUDE_OUR_COST', 'INCLUDE_BILLED'].includes(r.W1CostStatus));

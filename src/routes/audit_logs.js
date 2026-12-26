@@ -32,14 +32,8 @@ function criticalActions(column, like) {
   return `(${['delete', 'void', 'scrap', 'revoke', 'kill', 'deactivate'].map((action) => `${column} ${like} '%${action}%'`).join(' OR ')})`;
 }
 
-function addDateBound(clauses, params, operator, value, isPostgres) {
-  if (!isPostgres) {
-    clauses.push(`datetime(a.created_at) ${operator} datetime(?)`);
-    params.push(value);
-    return;
-  }
-
-  // SQLite interprets a date or timestamp without an offset as UTC and ignores invalid dates.
+function addDateBound(clauses, params, operator, value) {
+  // Interpret a date or timestamp without an offset as UTC and ignore invalid dates.
   const utcValue = /^\d{4}-\d{2}-\d{2}$/.test(value) ? `${value} 00:00:00+00`
     : /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/.test(value) ? `${value}+00`
     : value;
@@ -48,18 +42,17 @@ function addDateBound(clauses, params, operator, value, isPostgres) {
   params.push(utcValue, utcValue);
 }
 
-// Preserve the numeric IDs and UTC timestamp text exposed by the SQLite route.
+// Preserve numeric IDs and UTC timestamp text format.
 const auditId = (id) => typeof id === 'string' && /^-?\d+$/.test(id) ? Number(id) : id;
 const auditTimestamp = (timestamp) => timestamp instanceof Date
   ? timestamp.toISOString().slice(0, 19).replace('T', ' ')
   : timestamp;
 
-function buildAuditWhere(q, user, db, forExport = false) {
+function buildAuditWhere(q, user, forExport = false) {
   const clauses = [];
   const params = [];
   const fullAllowed = forExport ? hasFullExport(user) : hasFullAudit(user);
-  const isPostgres = db.client === 'postgres';
-  const like = isPostgres ? 'ILIKE' : 'LIKE';
+  const like = 'ILIKE';
 
   // Access managers without full audit capability stay scoped to governance & access events
   if (!fullAllowed) {
@@ -99,17 +92,17 @@ function buildAuditWhere(q, user, db, forExport = false) {
   }
 
   if (q.dateFrom) {
-    addDateBound(clauses, params, '>=', String(q.dateFrom).trim(), isPostgres);
+    addDateBound(clauses, params, '>=', String(q.dateFrom).trim());
   }
   if (q.dateTo) {
     const dateTo = String(q.dateTo).trim();
-    addDateBound(clauses, params, '<=', dateTo + (q.dateTo.length === 10 ? ' 23:59:59' : ''), isPostgres);
+    addDateBound(clauses, params, '<=', dateTo + (q.dateTo.length === 10 ? ' 23:59:59' : ''));
   }
 
   const search = q.search && String(q.search).trim();
   if (search) {
     const term = '%' + search + '%';
-    const match = db.client === 'postgres' ? "ILIKE ? ESCAPE ''" : 'LIKE ?';
+    const match = "ILIKE ? ESCAPE ''";
     clauses.push(`(a.reason ${match} OR a.entity ${match} OR a.action ${match} OR u.username ${match} OR u.full_name ${match})`);
     params.push(term, term, term, term, term);
   }
@@ -166,7 +159,7 @@ router.get('/', ...guardAuditView, asyncHandler(async (req, res) => {
   const auditLog = db.table('audit_log');
   const users = db.table('users');
   const workshops = db.table('workshops');
-  const { whereSql, params } = buildAuditWhere(req.query || {}, req.user, db);
+  const { whereSql, params } = buildAuditWhere(req.query || {}, req.user);
 
   // Count total matching records for pagination
   const countRow = await db.get(`
@@ -266,11 +259,8 @@ router.get('/stats', ...guardAuditView, asyncHandler(async (req, res) => {
   const db = runtimeDb().withSchema('core');
   const auditLog = db.table('audit_log');
   const users = db.table('users');
-  const isPostgres = db.client === 'postgres';
-  const like = isPostgres ? 'ILIKE' : 'LIKE';
-  const isToday = isPostgres
-    ? "CAST(a.created_at AT TIME ZONE 'UTC' AS DATE) = CAST(CURRENT_TIMESTAMP AT TIME ZONE 'UTC' AS DATE)"
-    : "date(a.created_at) = date('now')";
+  const like = 'ILIKE';
+  const isToday = "CAST(a.created_at AT TIME ZONE 'UTC' AS DATE) = CAST(CURRENT_TIMESTAMP AT TIME ZONE 'UTC' AS DATE)";
   const fullAllowed = hasFullAudit(req.user);
   const scopeClause = fullAllowed ? '' : `a.entity IN (${ACCESS_ENTITIES.map(() => '?').join(', ')})`;
   const scopeParams = fullAllowed ? [] : [...ACCESS_ENTITIES];
@@ -337,7 +327,7 @@ router.get('/stats', ...guardAuditView, asyncHandler(async (req, res) => {
  */
 router.get('/export.xlsx', ...guardAuditExport, asyncHandler(async (req, res) => {
   const db = runtimeDb().withSchema('core');
-  const { whereSql, params } = buildAuditWhere(req.query || {}, req.user, db, true);
+  const { whereSql, params } = buildAuditWhere(req.query || {}, req.user, true);
 
   const rows = await db.all(`
     SELECT a.id, a.created_at,

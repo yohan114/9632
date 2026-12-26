@@ -89,7 +89,7 @@ async function createPgHarness() {
     query: (s, p = []) => Promise.resolve(rawDb.prepare(s).all(...p)),
     execute: (s, p = []) => Promise.resolve(rawDb.prepare(s).run(...p)),
   };
-  const { migrateToLatest } = require('../src/hydraulic/migrate');
+  const { migrateToLatest } = require('./hydraulic/helpers/legacy_migrate/migrate');
   await migrateToLatest(bootstrapConn, { backup: false, log: () => {} });
 
   // Apply PR 5 migration 003 structures (audit_reversal_log + unique index on IdempotencyKeys)

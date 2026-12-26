@@ -22,7 +22,6 @@ const route = handlers('fuel', (repo) => {
 });
 
 async function sectionLevel(repo, user, section) {
-  if (repo.client === 'sqlite') return require('../../lib/fuel/scope').effectiveFuelSectionLevel(user, section);
   const levels = user.permissions || {};
   if (permissions.isAccessExpired(user) || section === 'fuel') return levels[section] || 'none';
   const override = await repo.get('SELECT level FROM user_permissions WHERE user_id = ? AND section = ?', user.id, section);

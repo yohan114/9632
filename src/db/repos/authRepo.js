@@ -2,6 +2,7 @@
 
 const crypto = require('node:crypto');
 const { coreDb } = require('../runtime');
+const { rethrowIfPgSqlError } = require('./pgErrorGuard');
 const config = require('../../config');
 const emitter = require('../../lib/emitter');
 const capabilities = require('../../lib/capabilities');
@@ -181,7 +182,7 @@ async function listUserStores(user, db = coreDb()) {
             AND active = TRUE
             AND UPPER(COALESCE(store_type, '')) IN ('MAIN_STORE', 'MAIN_WORKSHOP_STORE')`,
         missingCentral
-      ).catch(() => []);
+      ).catch((err) => { rethrowIfPgSqlError(err); return []; });
       for (const extra of extras) {
         const n = normalizeRow(extra);
         activeStores.push({
@@ -303,10 +304,8 @@ async function getUserAccess(user, { includeContext = true, db = coreDb() } = {}
   };
 }
 
-const time = (db, column) => db.client === 'postgres'
-  ? `(CASE WHEN CAST(${column} AS TEXT) ~ '(Z|[+-][0-9]{2}(:?[0-9]{2})?)$' THEN CAST(${column} AS TIMESTAMPTZ) ELSE CAST(${column} AS TIMESTAMP) AT TIME ZONE 'UTC' END)`
-  : `julianday(${column})`;
-const currentTime = (db) => db.client === 'postgres' ? 'CURRENT_TIMESTAMP' : "julianday('now')";
+const time = (_db, column) => `(CASE WHEN CAST(${column} AS TEXT) ~ '(Z|[+-][0-9]{2}(:?[0-9]{2})?)$' THEN CAST(${column} AS TIMESTAMPTZ) ELSE CAST(${column} AS TIMESTAMP) AT TIME ZONE 'UTC' END)`;
+const currentTime = () => 'CURRENT_TIMESTAMP';
 async function createSession(userId, req, { mfaVerified = false } = {}) {
   const token = crypto.randomBytes(32).toString('hex');
   const expires = new Date(Date.now() + config.sessionTtlHours * 3600000).toISOString();
@@ -317,14 +316,13 @@ async function createSession(userId, req, { mfaVerified = false } = {}) {
 }
 async function sessionByToken(token) {
   const db = coreDb();
-  const storeCol = db.client === 'postgres' ? ', u.store_location_id' : '';
   const row = normalizeRow(await db.get(`
     SELECT s.*, u.username, u.full_name, u.active, u.must_change_password, u.mfa_enabled,
            u.access_until, u.approval_limit, u.workshop_id, u.project_id, u.bulk_tank_id,
-           u.hide_stock, u.fuel_role${storeCol}
+           u.hide_stock, u.fuel_role, u.store_location_id
       FROM core.sessions s
       JOIN core.users u ON u.id = s.user_id
-     WHERE s.token = ? AND ${time(db, 's.expires_at')} > ${currentTime(db)}
+     WHERE s.token = ? AND ${time(db, 's.expires_at')} > ${currentTime()}
   `, [token]));
   return row || null;
 }

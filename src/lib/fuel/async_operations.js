@@ -108,8 +108,8 @@ function stockOperations(repo, prices) {
     const num = Number(litres);
     (await run(`
       UPDATE fuel_tanks
-         SET current_litres = ${repo.client === 'postgres' ? 'GREATEST' : 'MAX'}(0, current_litres - ?),
-             updated_at = datetime('now')
+         SET current_litres = GREATEST(0, current_litres - ?),
+             updated_at = CURRENT_TIMESTAMP
        WHERE id = ?
     `, num, String(tankId)));
   }
@@ -120,19 +120,13 @@ function stockOperations(repo, prices) {
     (await run(`
       UPDATE fuel_tanks
          SET current_litres = current_litres + ?,
-             updated_at = datetime('now')
+             updated_at = CURRENT_TIMESTAMP
        WHERE id = ?
     `, num, String(tankId)));
   }
   
   async function hasDipReconcileCols() {
-    try {
-      if (repo.client === 'postgres') return true;
-      const cols = (await all('PRAGMA table_info("fuel_tank_dips")')).map((c) => c.name);
-      return cols.includes('dip_type') && cols.includes('reconciled') && cols.includes('reconciled_note');
-    } catch (_) {
-      return false;
-    }
+    return true;
   }
   
   async function getDipVarianceThreshold() {
@@ -167,8 +161,8 @@ function stockOperations(repo, prices) {
             id, tank_id, dip_litres, computed_balance, variance_litres, dip_date, note, recorded_by,
             dip_type, reconciled, reconciled_at, reconciled_by, reconciled_note
           ) VALUES (
-            ?, ?, ?, ?, ?, COALESCE(?, ${repo.client === 'postgres' ? 'CURRENT_DATE' : "datetime('now')"}), ?, ?, ?, ?,
-            CASE WHEN ? = 1 THEN datetime('now') ELSE NULL END,
+            ?, ?, ?, ?, ?, COALESCE(?, CURRENT_DATE), ?, ?, ?, ?,
+            CASE WHEN ? = 1 THEN CURRENT_TIMESTAMP::text ELSE NULL END,
             ?, ?
           )
         `,
@@ -181,7 +175,7 @@ function stockOperations(repo, prices) {
         (await run(`
           INSERT INTO fuel_tank_dips (
             id, tank_id, dip_litres, computed_balance, variance_litres, dip_date, note, recorded_by
-          ) VALUES (?, ?, ?, ?, ?, COALESCE(?, ${repo.client === 'postgres' ? 'CURRENT_DATE' : "datetime('now')"}), ?, ?)
+          ) VALUES (?, ?, ?, ?, ?, COALESCE(?, CURRENT_DATE), ?, ?)
         `, dipId, String(tankId), physical, computed, variance, effDate, note || null, recordedBy || 1));
       }
   
@@ -189,7 +183,7 @@ function stockOperations(repo, prices) {
       (await run(`
         UPDATE fuel_tanks
            SET current_litres = ?,
-               updated_at = datetime('now')
+               updated_at = CURRENT_TIMESTAMP
          WHERE id = ?
       `, physical, String(tankId)));
   
@@ -289,7 +283,7 @@ function stockOperations(repo, prices) {
     (await run(`
       UPDATE fuel_tank_dips
          SET reconciled = 1,
-             reconciled_at = datetime('now'),
+             reconciled_at = CURRENT_TIMESTAMP::text,
              reconciled_by = ?,
              reconciled_note = ?
        WHERE id = ?
@@ -347,9 +341,8 @@ function stockOperations(repo, prices) {
     if (!resolvedCostCents) {
       let unitCents = 0;
       try {
-        const issueMod = require('./issue');
-        if (typeof issueMod.getCurrentPrice === 'function') {
-          unitCents = Number(issueMod.getCurrentPrice(effFuelType, effDate)) || 0;
+        if (prices && typeof prices.getCurrentPrice === 'function') {
+          unitCents = Number(await prices.getCurrentPrice(effFuelType, effDate)) || 0;
         }
       } catch (_) {}
       if (!unitCents) {
@@ -1088,9 +1081,9 @@ function transferOperations(repo, fuelScope, fuelStock, v2Engine) {
       ) VALUES (
         ?, ?, ?, ?, ?, ?, ?,
         ?, ?, ?, ?, ?, ?,
-        ?, ?, ?, ?, ?, COALESCE(?, datetime('now')),
+        ?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP),
         ?, ?, ?,
-        ?, CASE WHEN ? = 'APPROVED' THEN CURRENT_TIMESTAMP ELSE NULL END, datetime('now')
+        ?, CASE WHEN ? = 'APPROVED' THEN CURRENT_TIMESTAMP ELSE NULL END, CURRENT_TIMESTAMP
       )
     `,
       id, transferNo, mrnNo, srcTank.id, dstTank.id, srcTank.project_id || null, dstTank.project_id || null,
@@ -1152,10 +1145,10 @@ function transferOperations(repo, fuelScope, fuelStock, v2Engine) {
         UPDATE fuel_tank_transfers
            SET status = 'REJECTED',
                approved_by = ?,
-               approved_at = datetime('now'),
+               approved_at = CURRENT_TIMESTAMP,
                rejection_reason = ?,
                review_note = ?,
-               updated_at = datetime('now')
+               updated_at = CURRENT_TIMESTAMP
          WHERE id = ?
       `, actorId, reason, reason, tr.id));
       try {
@@ -1211,8 +1204,8 @@ function transferOperations(repo, fuelScope, fuelStock, v2Engine) {
              driver_name = ?,
              review_note = ?,
              approved_by = ?,
-             approved_at = datetime('now'),
-             updated_at = datetime('now')
+             approved_at = CURRENT_TIMESTAMP,
+             updated_at = CURRENT_TIMESTAMP
        WHERE id = ?
     `, sourceTankId, sourceProjectId, approvedLitres, bowser.assetId, bowser.code, driverName, reviewNote, actorId, tr.id));
   
@@ -1282,8 +1275,8 @@ function transferOperations(repo, fuelScope, fuelStock, v2Engine) {
                seal_no = ?,
                dispatch_note = ?,
                dispatched_by = ?,
-               dispatched_at = COALESCE(?, datetime('now')),
-               updated_at = datetime('now')
+               dispatched_at = COALESCE(?, CURRENT_TIMESTAMP),
+               updated_at = CURRENT_TIMESTAMP
          WHERE id = ?
       `,
         qty, bowser.assetId, bowser.code, driverName, sealNo, dispatchNote,
@@ -1380,8 +1373,8 @@ function transferOperations(repo, fuelScope, fuelStock, v2Engine) {
                receive_note = ?,
                delivery_id = ?,
                received_by = ?,
-               received_at = COALESCE(?, datetime('now')),
-               updated_at = datetime('now')
+               received_at = COALESCE(?, CURRENT_TIMESTAMP),
+               updated_at = CURRENT_TIMESTAMP
          WHERE id = ?
       `,
         qty, varianceLitres, receiveSealNo, receiveNote, deliveryId, actorId,
@@ -1458,7 +1451,7 @@ function transferOperations(repo, fuelScope, fuelStock, v2Engine) {
         UPDATE fuel_tank_transfers
            SET status = 'CANCELLED',
                rejection_reason = ?,
-               updated_at = datetime('now')
+               updated_at = CURRENT_TIMESTAMP
          WHERE id = ?
       `, reason, tr.id));
     }));

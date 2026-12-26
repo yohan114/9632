@@ -671,7 +671,7 @@ function transportOperations(repo, fuelScope, v2Engine) {
         ?, ?,
         ?, ?, ?, ?, ?,
         ?, ?, ?, ?, ?, ?, ?,
-        ?, ?, ?, ?, datetime('now'), ?, CASE WHEN ? = 'APPROVED' THEN datetime('now') ELSE NULL END
+        ?, ?, ?, ?, CURRENT_TIMESTAMP, ?, CASE WHEN ? = 'APPROVED' THEN CURRENT_TIMESTAMP ELSE NULL END
       )
     `,
       reqId, reqNo, requestDate, resolvedAsset ? resolvedAsset.id : null, resolvedCode, projectId,
@@ -679,7 +679,7 @@ function transportOperations(repo, fuelScope, v2Engine) {
       fuelType, requestedLitres, initialApprovedLitres, meterFaulty ? null : meterVal, calc.prevMeter, calc.meterType,
       meterFaulty ? 1 : 0, meterFaulty ? meterFaultReason : null,
       calc.approxKm || 0, calc.normRate, calc.basis, recLitres, tripFuelNum != null ? round1(tripFuelNum) : null,
-      repo.client === 'postgres' ? isFullTank : Number(isFullTank), needsApproval, exceedsBand ? 1 : 0, requestedChannel, runningChartNo,
+      isFullTank, needsApproval, exceedsBand ? 1 : 0, requestedChannel, runningChartNo,
       payload.driverName ? String(payload.driverName).trim() : null,
       payload.tripPurpose ? String(payload.tripPurpose).trim() : null,
       payload.reason || payload.tripPurpose || (runningChartNo ? `Running Chart ${runningChartNo}` : 'Site Machine Fuel Request'),
@@ -740,7 +740,7 @@ function transportOperations(repo, fuelScope, v2Engine) {
         UPDATE fuel_requests
            SET status = 'REJECTED',
                approved_by = ?,
-               approved_at = datetime('now'),
+               approved_at = CURRENT_TIMESTAMP,
                rejection_reason = ?,
                review_note = ?
          WHERE id = ?
@@ -818,7 +818,7 @@ function transportOperations(repo, fuelScope, v2Engine) {
       UPDATE fuel_requests
          SET status = 'APPROVED',
              approved_by = ?,
-             approved_at = datetime('now'),
+             approved_at = CURRENT_TIMESTAMP,
              approved_litres = ?,
              source_mode = ?,
              target_tank_id = ?,
@@ -1297,7 +1297,266 @@ function transportOperations(repo, fuelScope, v2Engine) {
       },
     };
   }
-  return { getApprovalPolicy, calculateRecommendedFuel, getRequestById, createTransportRequest, reviewTransportRequest, listTransportRequests, getCrossCheckReport };
+  async function buildCrossCheckWorkbook(report) {
+    const ExcelJS = require('exceljs');
+    const wb = new ExcelJS.Workbook();
+    wb.creator = 'WorkshopOne Transport Fuel';
+    wb.created = new Date();
+
+    const ws = wb.addWorksheet('Transport Fuel Cross-Check');
+    ws.columns = [
+      { header: 'Request No', key: 'request_no', width: 16 },
+      { header: 'Request Date', key: 'request_date', width: 14 },
+      { header: 'Status', key: 'request_status', width: 13 },
+      { header: 'Site / Project', key: 'project_name', width: 22 },
+      { header: 'Pump / Station', key: 'pump_or_station', width: 22 },
+      { header: 'E&C No', key: 'asset_ec_code', width: 14 },
+      { header: 'Vehicle Reg No', key: 'asset_registration', width: 16 },
+      { header: 'Vehicle Display', key: 'asset_display', width: 22 },
+      { header: 'Running Chart No', key: 'running_chart_no', width: 18 },
+      { header: 'Driver', key: 'driver_name', width: 18 },
+      { header: 'Prev Meter', key: 'prev_meter_reading', width: 12 },
+      { header: 'Req Meter', key: 'request_meter_reading', width: 12 },
+      { header: 'Meter Faulty?', key: 'meter_faulty_label', width: 13 },
+      { header: 'Fault Reason', key: 'meter_fault_reason', width: 24 },
+      { header: 'Total Running (km/hr)', key: 'total_running', width: 18 },
+      { header: 'Recommended (L)', key: 'recommended_litres', width: 15 },
+      { header: 'Trip Requested (L)', key: 'requested_litres', width: 16 },
+      { header: 'Approved (L)', key: 'approved_litres', width: 14 },
+      { header: 'Full Tank?', key: 'full_tank_label', width: 11 },
+      { header: 'Issue No', key: 'issue_no', width: 16 },
+      { header: 'Actual Issued / Full Tank (L)', key: 'actual_litres', width: 22 },
+      { header: 'Actual Consumption', key: 'actual_consumption_display', width: 18 },
+      { header: 'Standard Consumption', key: 'standard_consumption_display', width: 20 },
+      { header: 'Consumption Audit', key: 'consumption_status', width: 17 },
+      { header: 'Variance vs Rec (L)', key: 'variance_litres', width: 17 },
+      { header: 'Variance %', key: 'variance_pct', width: 12 },
+      { header: 'Cross-Check Flag', key: 'cross_check_status', width: 18 },
+      { header: 'Requested By', key: 'requester_name', width: 18 },
+      { header: 'Pump Operator', key: 'operator_name', width: 18 },
+      { header: 'Date', key: 'issue_or_req_date', width: 19 },
+    ];
+
+    const headerRow = ws.getRow(1);
+    headerRow.font = { bold: true, color: { argb: 'FFFFFFFF' } };
+    headerRow.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0F172A' } };
+
+    for (const r of report.rows || []) {
+      const labeled = attachVehicleLabels(r);
+      const cons = r.actual_consumption_display ? r : { ...r, ...computeActualConsumption(r) };
+      const row = ws.addRow({
+        ...labeled,
+        request_date: r.request_date || String(r.requested_at || '').slice(0, 10),
+        meter_faulty_label: r.meter_faulty ? 'FAULTY' : 'OK',
+        full_tank_label: r.is_full_tank ? 'FULL TANK' : 'FIXED',
+        total_running: cons.total_running != null ? cons.total_running : (r.approx_km != null ? r.approx_km : null),
+        actual_consumption_display: cons.actual_consumption_display || '—',
+        standard_consumption_display: cons.standard_consumption_display || '—',
+        consumption_status: cons.consumption_status || 'NA',
+        issue_or_req_date: r.issue_date || r.request_date || r.requested_at || '',
+      });
+      if (['OVER_RECOMMENDED', 'OVER_REQUESTED', 'METER_MISMATCH'].includes(r.cross_check_status)) {
+        row.getCell('cross_check_status').fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFEE2E2' } };
+        row.getCell('cross_check_status').font = { bold: true, color: { argb: 'FFB91C1C' } };
+      } else if (r.cross_check_status === 'OK') {
+        row.getCell('cross_check_status').fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFDCFCE7' } };
+        row.getCell('cross_check_status').font = { bold: true, color: { argb: 'FF15803D' } };
+      }
+      if (cons.consumption_status === 'HIGH') {
+        row.getCell('actual_consumption_display').fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFEE2E2' } };
+        row.getCell('actual_consumption_display').font = { bold: true, color: { argb: 'FFB91C1C' } };
+      } else if (cons.consumption_status === 'NORMAL') {
+        row.getCell('actual_consumption_display').fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFDCFCE7' } };
+        row.getCell('actual_consumption_display').font = { bold: true, color: { argb: 'FF15803D' } };
+      }
+    }
+
+    const s = report.summary || {};
+    const ac = s.actualConsumption || {};
+    const wsSum = wb.addWorksheet('Variance Audit Summary');
+    wsSum.columns = [
+      { header: 'Audit Metric', key: 'metric', width: 34 },
+      { header: 'Value', key: 'value', width: 22 },
+      { header: 'Standard / Expected', key: 'standard', width: 22 },
+      { header: 'Inputs & Breakdown', key: 'breakdown', width: 46 },
+      { header: 'Status', key: 'status', width: 16 },
+    ];
+    const sHdr = wsSum.getRow(1);
+    sHdr.font = { bold: true, color: { argb: 'FFFFFFFF' } };
+    sHdr.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0F172A' } };
+    wsSum.addRow({ metric: 'Total Requests Audited', value: s.totalRequests || 0, standard: '—', breakdown: `${s.fulfilledCount || 0} fulfilled · ${s.fullTankCount || 0} full tank`, status: '' });
+    wsSum.addRow({ metric: 'Recommended Fuel Total (L)', value: `${Number(s.totalRecommendedLitres || 0).toFixed(1)} L`, standard: '—', breakdown: 'Sum of norm-calculated recommended fuel', status: '' });
+    wsSum.addRow({ metric: 'Actual Issued / Full Tank Total (L)', value: `${Number(s.totalActualLitres || 0).toFixed(1)} L`, standard: `${Number(s.totalRecommendedLitres || 0).toFixed(1)} L`, breakdown: `Net variance: ${(s.netVarianceLitres || 0) > 0 ? '+' : ''}${Number(s.netVarianceLitres || 0).toFixed(1)} L`, status: (s.netVarianceLitres || 0) > 0 ? 'OVER' : 'OK' });
+    if (ac.km) {
+      const kmRow = wsSum.addRow({
+        metric: 'Actual Consumption — Vehicles (km/L)',
+        value: ac.km.actualConsumptionDisplay,
+        standard: ac.km.standardConsumptionDisplay,
+        breakdown: ac.km.validCount > 0
+          ? `Total Running ${ac.km.totalRunning} km ÷ Fuel Qty ${ac.km.totalFuelLitres} L (${ac.km.validCount} issue${ac.km.validCount === 1 ? '' : 's'}${ac.km.fullTankCount ? `; Full Tank: ${ac.km.fullTankActualConsumptionDisplay} from ${ac.km.fullTankRunning} km ÷ ${ac.km.fullTankFuelLitres} L` : ''})`
+          : 'No fulfilled km-based issues with valid running & fuel inputs',
+        status: ac.km.status,
+      });
+      kmRow.font = { bold: true };
+    }
+    if (ac.hr) {
+      const hrRow = wsSum.addRow({
+        metric: 'Actual Consumption — Machinery (L/hr)',
+        value: ac.hr.actualConsumptionDisplay,
+        standard: ac.hr.standardConsumptionDisplay,
+        breakdown: ac.hr.validCount > 0
+          ? `Fuel Qty ${ac.hr.totalFuelLitres} L ÷ Total Running ${ac.hr.totalRunning} hr (${ac.hr.validCount} issue${ac.hr.validCount === 1 ? '' : 's'}${ac.hr.fullTankCount ? `; Full Tank: ${ac.hr.fullTankActualConsumptionDisplay} from ${ac.hr.fullTankFuelLitres} L ÷ ${ac.hr.fullTankRunning} hr` : ''})`
+          : 'No fulfilled hr-based issues with valid running & fuel inputs',
+        status: ac.hr.status,
+      });
+      hrRow.font = { bold: true };
+    }
+
+    ws.views = [{ state: 'frozen', ySplit: 1 }];
+    return wb.xlsx.writeBuffer();
+  }
+
+  function buildCrossCheckPrintHtml(report, filters = {}) {
+    const esc = (v) => String(v == null ? '' : v)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+    const fmt = (n, d = 1) => (n == null || Number.isNaN(Number(n))
+      ? '—'
+      : Number(n).toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d }));
+    const s = report.summary || {};
+    const ac = s.actualConsumption || {};
+    const rows = report.rows || [];
+
+    const statusPill = (st) => {
+      if (st === 'HIGH') return '<span class="pill red">HIGH CONSUMPTION</span>';
+      if (st === 'WATCH') return '<span class="pill amber">ABOVE NORM</span>';
+      if (st === 'NORMAL') return '<span class="pill green">NORMAL</span>';
+      return '<span class="pill">—</span>';
+    };
+
+    const renderActualLine = (label, bucket) => {
+      if (!bucket) return '';
+      const inputsTxt = bucket.validCount > 0
+        ? (bucket.basis === 'km'
+          ? `Total Running ${fmt(bucket.totalRunning, 1)} km ÷ Fuel Qty ${fmt(bucket.totalFuelLitres, 1)} L`
+          : `Fuel Qty ${fmt(bucket.totalFuelLitres, 1)} L ÷ Total Running ${fmt(bucket.totalRunning, 1)} hr`)
+        : 'No fulfilled records with valid running & fuel quantity';
+      const ftTxt = bucket.fullTankCount > 0
+        ? ` · Full Tank (${bucket.fullTankCount}): <b>${esc(bucket.fullTankActualConsumptionDisplay)}</b> (${bucket.basis === 'km' ? `${fmt(bucket.fullTankRunning, 1)} km ÷ ${fmt(bucket.fullTankFuelLitres, 1)} L` : `${fmt(bucket.fullTankFuelLitres, 1)} L ÷ ${fmt(bucket.fullTankRunning, 1)} hr`})`
+        : '';
+      const cls = bucket.status === 'HIGH' ? 'row-high' : (bucket.status === 'NORMAL' ? 'row-ok' : '');
+      return `<tr class="${cls}">
+      <td><b>${esc(label)}</b><div class="sub-note">${esc(inputsTxt)}${ftTxt}</div></td>
+      <td class="num"><b>${esc(bucket.actualConsumptionDisplay)}</b></td>
+      <td class="num">${esc(bucket.standardConsumptionDisplay)}</td>
+      <td>${statusPill(bucket.status)}</td>
+    </tr>`;
+    };
+
+    const filterBits = [
+      filters.fromDate ? `From: ${filters.fromDate}` : '',
+      filters.toDate ? `To: ${filters.toDate}` : '',
+      filters.flag && filters.flag !== 'ALL' ? `Flag: ${filters.flag}` : '',
+      filters.search ? `Search: ${filters.search}` : '',
+    ].filter(Boolean);
+
+    return `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Transport Fuel Cross-Check &amp; Variance Audit</title>
+  <style>
+    @page { size: A4 landscape; margin: 10mm; }
+    body { font-family: Arial, sans-serif; color: #0f172a; font-size: 11px; margin: 0; }
+    h1 { font-size: 17px; margin: 0 0 2px; }
+    h2 { font-size: 12.5px; margin: 12px 0 6px; border-bottom: 2px solid #0f172a; padding-bottom: 3px; }
+    .sub { color: #475569; margin-bottom: 10px; font-size: 11px; }
+    .sub-note { font-size: 10px; color: #475569; margin-top: 2px; }
+    table { width: 100%; border-collapse: collapse; margin-bottom: 10px; }
+    th, td { border: 1px solid #cbd5e1; padding: 4px 6px; text-align: left; vertical-align: top; }
+    th { background: #f1f5f9; font-weight: 700; }
+    td.num, th.num { text-align: right; white-space: nowrap; }
+    .row-high td { background: #fef2f2; }
+    .row-ok td { background: #f0fdf4; }
+    .pill { display: inline-block; padding: 1px 6px; border-radius: 10px; font-size: 9.5px; font-weight: 700; background: #e2e8f0; color: #334155; }
+    .pill.green { background: #dcfce7; color: #166534; }
+    .pill.red { background: #fee2e2; color: #991b1b; }
+    .pill.amber { background: #fef3c7; color: #92400e; }
+    button { padding: 7px 14px; font-size: 13px; margin: 8px 0; cursor: pointer; }
+    @media print { .noprint { display: none; } }
+  </style>
+</head>
+<body>
+  <button class="noprint" data-print>🖨 Print / Save as PDF</button>
+  <script src="/js/dom-actions.js"></script>
+  <h1>Edward &amp; Christie (Pvt) Ltd — Transport Fuel Cross-Check &amp; Variance Audit</h1>
+  <div class="sub">Generated ${esc(todayLocalStr())} (SLST)${filterBits.length ? ' · ' + esc(filterBits.join(' · ')) : ''} · ${rows.length} record(s)</div>
+
+  <h2>Cross-Check &amp; Variance Audit Summary</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>Audit Line</th>
+        <th class="num">Actual / Audited</th>
+        <th class="num">Standard / Expected</th>
+        <th>Audit Status</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><b>Recommended vs Actual Fuel Dispensed</b><div class="sub-note">${s.fulfilledCount || 0} fulfilled issue(s) · ${s.fullTankCount || 0} Full Tank · ${s.flaggedCount || 0} flagged</div></td>
+        <td class="num"><b>${fmt(s.totalActualLitres, 1)} L</b></td>
+        <td class="num">${fmt(s.totalRecommendedLitres, 1)} L</td>
+        <td>Net Variance: <b>${(s.netVarianceLitres || 0) > 0 ? '+' : ''}${fmt(s.netVarianceLitres, 1)} L</b></td>
+      </tr>
+      ${renderActualLine('Actual Consumption — Distance Vehicles (km/L)', ac.km)}
+      ${renderActualLine('Actual Consumption — Hour Machinery (L/hr)', ac.hr)}
+    </tbody>
+  </table>
+
+  <h2>Detailed Cross-Check Register</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>Req / Issue</th>
+        <th>Site &amp; Pump</th>
+        <th>Vehicle &amp; RC #</th>
+        <th>Meter Movement</th>
+        <th class="num">Total Running</th>
+        <th class="num">Recommended</th>
+        <th class="num">Requested / Full Tank</th>
+        <th class="num">Actual Issued</th>
+        <th class="num">Actual Consumption</th>
+        <th class="num">Variance</th>
+        <th>Status</th>
+      </tr>
+    </thead>
+    <tbody>
+      ${rows.length ? rows.map((r) => `<tr class="${r.consumption_status === 'HIGH' ? 'row-high' : ''}">
+        <td><b>${esc(r.request_no)}</b><div class="sub-note">${esc(r.issue_no || 'Awaiting')} · ${esc(String(r.issue_date || r.request_date || '').slice(0, 10))}</div></td>
+        <td><b>${esc(r.project_name)}</b><div class="sub-note">${esc(r.pump_or_station)}</div></td>
+        <td><b>${esc(r.asset_display || r.asset_code)}</b><div class="sub-note">RC: ${esc(r.running_chart_no || 'Site Log')}</div></td>
+        <td>${r.meter_faulty ? '<span class="pill amber">FAULTY</span>' : `${r.prev_meter_reading != null ? fmt(r.prev_meter_reading, 1) + ' → ' : ''}${fmt(r.issue_meter_reading || r.request_meter_reading, 1)}`}</td>
+        <td class="num">${r.total_running != null ? `${fmt(r.total_running, 1)} ${esc(r.running_unit)}` : '—'}</td>
+        <td class="num">${r.recommended_litres != null ? `${fmt(r.recommended_litres, 1)} L` : '—'}</td>
+        <td class="num">${r.is_full_tank ? 'FULL TANK' : `${fmt(r.requested_litres, 1)} L`}</td>
+        <td class="num"><b>${r.actual_litres != null ? `${fmt(r.actual_litres, 1)} L` : '—'}</b></td>
+        <td class="num">
+          <b>${esc(r.actual_consumption_display || '—')}</b>
+          ${r.standard_consumption_display && r.standard_consumption_display !== '—' ? `<div class="sub-note">Std: ${esc(r.standard_consumption_display)}</div>` : ''}
+        </td>
+        <td class="num">${r.variance_litres != null ? `${r.variance_litres > 0 ? '+' : ''}${fmt(r.variance_litres, 1)} L` : '—'}</td>
+        <td>${esc(r.cross_check_status || r.request_status || '—')}</td>
+      </tr>`).join('') : '<tr><td colspan="11" style="text-align:center;color:#64748b">No records match the selected filters.</td></tr>'}
+    </tbody>
+  </table>
+</body>
+</html>`;
+  }
+
+  return { getApprovalPolicy, calculateRecommendedFuel, getRequestById, createTransportRequest, reviewTransportRequest, listTransportRequests, getCrossCheckReport, buildCrossCheckWorkbook, buildCrossCheckPrintHtml };
 }
 
 module.exports = { transportOperations };

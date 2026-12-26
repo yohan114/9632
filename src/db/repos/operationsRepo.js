@@ -1,6 +1,5 @@
 'use strict';
 
-const { clientName } = require('../adapter');
 const { coreDb, workshopDb } = require('../runtime');
 const { rethrowIfPgSqlError } = require('./pgErrorGuard');
 const { resolveAsset } = require('./assetsRepo');
@@ -18,7 +17,7 @@ const {
   syncJobLabourForMonthPg,
 } = require('./dailyWorkLabourPostgres');
 
-const isPg = () => clientName === 'postgres';
+const isPg = () => true;
 const r2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
 const todayIso = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Colombo' }).format(new Date());
 
@@ -1220,7 +1219,7 @@ async function listWorkshops(user) {
   const stores = await coreDb().all(
     'SELECT * FROM core.store_locations WHERE COALESCE(active, TRUE) = TRUE ORDER BY id'
   );
-  const sepVal = await getSetting('workshops.separate', '0');
+  const sepVal = await getSetting('workshops_separate', '0');
   const separate = String(sepVal) === '1';
   const defaultWs = workshops.find((w) => w.is_default) || workshops[0] || null;
   const mine = (user && (user.activeWorkshopId || user.workshop_id)) || (defaultWs ? Number(defaultWs.id) : null);
@@ -1315,7 +1314,7 @@ async function setWorkshopStore(_user, id, body = {}) {
 async function setWorkshopsSeparate(_user, on) {
   const flag = Boolean(on);
   await coreDb().run(
-    `INSERT INTO core.settings (key, value) VALUES ('workshops.separate', ?)
+    `INSERT INTO core.settings (key, value) VALUES ('workshops_separate', ?)
      ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
     [flag ? '1' : '0']
   );

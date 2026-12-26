@@ -180,7 +180,7 @@ router.post(
         bowser_asset_id = excluded.bowser_asset_id,
         meter_type = excluded.meter_type,
         calibration_chart_json = excluded.calibration_chart_json,
-        updated_at = datetime('now')
+        updated_at = CURRENT_TIMESTAMP
     `, tankId, tankCode, String(name).trim(),
        tankType || 'FIXED', ft, cap, curr, location || null,
        projectId || null, bowserAssetId || null, meterType || 'HOURS',

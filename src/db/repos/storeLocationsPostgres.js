@@ -1,13 +1,12 @@
 'use strict';
 
-const { clientName } = require('../adapter');
 const { coreDb: rawCoreDb, workshopDb: rawWorkshopDb } = require('../runtime');
 const { rethrowIfPgSqlError } = require('./pgErrorGuard');
 
 function wrapDb(raw, inTx = false) {
   const sp = raw.schema === 'core' ? 'core, public' : `${raw.schema}, core, public`;
   const runScoped = (method, sql, params) => {
-    if (inTx || clientName !== 'postgres') return raw[method](sql, params);
+    if (inTx) return raw[method](sql, params);
     return raw.withTransaction(async (txRaw) => {
       await txRaw.query(`SET LOCAL search_path TO ${sp}`);
       return txRaw[method](sql, params);
@@ -18,7 +17,7 @@ function wrapDb(raw, inTx = false) {
     all: (sql, ...params) => runScoped('all', sql, params),
     run: (sql, ...params) => runScoped('run', sql, params),
     tx: (fn) => raw.withTransaction(async (txRaw) => {
-      if (clientName === 'postgres') await txRaw.query(`SET LOCAL search_path TO ${sp}`);
+      await txRaw.query(`SET LOCAL search_path TO ${sp}`);
       return fn(wrapDb(txRaw, true));
     }),
   };
@@ -27,7 +26,7 @@ const coreDb = () => wrapDb(rawCoreDb());
 const workshopDb = async (user) => wrapDb(await rawWorkshopDb(user));
 
 function isPg() {
-  return clientName === 'postgres';
+  return true;
 }
 
 const SECTIONS = ['spare', 'oil', 'filter', 'general', 'tools', 'tyre_battery'];

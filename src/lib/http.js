@@ -30,27 +30,15 @@ function toNum(v, def = null) {
   return Number.isFinite(n) ? n : def;
 }
 
-// A database rule that refused a write is the user's to fix, not a server fault. It used to come
-// back as a 500 carrying SQLite's own wording; it keeps its meaning, in words a storekeeper can act
-// on, with a 4xx so the screen shows it as "not saved" rather than "the server broke".
+// A PostgreSQL constraint error is the user's to fix, not a server fault; map it to a 4xx
+// with a storekeeper-friendly message rather than leaking raw database wording.
 function constraintError(err) {
   const code = typeof err.code === 'string' ? err.code : '';
   if (code === '23505') return { status: 409, error: 'Not saved: another record already has this value.' };
   if (code === '23503') return { status: 409, error: 'Not saved: it refers to a record that does not exist, or the record is still in use elsewhere.' };
   if (code === '23502') return { status: 400, error: `Not saved: a required value is missing${err.column ? ` (${err.column})` : ''}.` };
   if (code === '23514') return { status: 400, error: 'Not saved: a value is not allowed here.' };
-  if (!code.startsWith('SQLITE_CONSTRAINT')) return null;
-  const what = (String(err.message).split(':')[1] || '').trim();
-  if (code === 'SQLITE_CONSTRAINT_UNIQUE' || code === 'SQLITE_CONSTRAINT_PRIMARYKEY') {
-    return { status: 409, error: `Not saved: another record already has this value${what ? ` (${what})` : ''}.` };
-  }
-  if (code === 'SQLITE_CONSTRAINT_FOREIGNKEY') {
-    return { status: 409, error: 'Not saved: it refers to a record that does not exist, or the record is still in use elsewhere.' };
-  }
-  if (code === 'SQLITE_CONSTRAINT_NOTNULL') {
-    return { status: 400, error: `Not saved: a required value is missing${what ? ` (${what})` : ''}.` };
-  }
-  return { status: 400, error: 'Not saved: a value is not allowed here.' };
+  return null;
 }
 
 /**

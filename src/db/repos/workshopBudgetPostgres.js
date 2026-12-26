@@ -31,26 +31,6 @@ const { rethrowIfPgSqlError } = require('./pgErrorGuard');
 const num = (v) => (v == null ? 0 : Number(v) || 0);
 const r2 = (v) => Math.round((Number(v) || 0) * 100) / 100;
 
-async function ensureBudgetTable(ws, s) {
-  await ws.run(`
-    CREATE TABLE IF NOT EXISTS ${s}.workshop_annual_budgets (
-      id SERIAL PRIMARY KEY,
-      budget_year INTEGER NOT NULL,
-      workshop_id INTEGER NOT NULL DEFAULT 0,
-      base_year INTEGER NOT NULL,
-      assumptions_json TEXT NOT NULL DEFAULT '{}',
-      categories_json TEXT NOT NULL DEFAULT '[]',
-      monthly_json TEXT NOT NULL DEFAULT '[]',
-      total_workshop_budget DOUBLE PRECISION NOT NULL DEFAULT 0,
-      total_fuel_budget DOUBLE PRECISION NOT NULL DEFAULT 0,
-      notes TEXT,
-      updated_by INTEGER,
-      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-      UNIQUE (budget_year, workshop_id)
-    )
-  `);
-}
-
 function parseAssumptions(q = {}) {
   const toPct = (v, def) => {
     if (v === undefined || v === null || v === '') return def;
@@ -93,7 +73,6 @@ async function buildWorkshopBudgetPlanPg(req, baseYear, targetYear, { computeOve
   // Check if a saved budget exists for targetYear
   let savedBudget = null;
   try {
-    await ensureBudgetTable(ws, s);
     savedBudget = await ws.get(
       `SELECT id, budget_year, workshop_id, base_year, assumptions_json, categories_json,
               monthly_json, total_workshop_budget, total_fuel_budget, notes, updated_by,
@@ -437,7 +416,6 @@ async function saveWorkshopBudgetPlanPg(req, body, deps) {
   const plan = await buildWorkshopBudgetPlanPg({ ...req, query: body }, bYr, tYr, deps);
   const ws = await workshopDb(req.user);
   const s = ws.schema;
-  await ensureBudgetTable(ws, s);
   const wsKey = plan.meta.workshop_id ? Number(plan.meta.workshop_id) : 0;
 
   await ws.run(

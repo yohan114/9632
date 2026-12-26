@@ -48,8 +48,8 @@ test('live PostgreSQL migration is idempotent when DATABASE_URL is supplied', { 
       WHERE c.relkind = 'r' AND n.nspname IN ('core', 'cw', 'mtr', 'hydraulic', 'public')
       GROUP BY n.nspname ORDER BY n.nspname`);
     assert.deepEqual(counts, [
-      { schema: 'core', tables: 130 }, { schema: 'cw', tables: 151 },
-      { schema: 'hydraulic', tables: 57 }, { schema: 'mtr', tables: 151 }, { schema: 'public', tables: 2 },
+      { schema: 'core', tables: 130 }, { schema: 'cw', tables: 152 },
+      { schema: 'hydraulic', tables: 57 }, { schema: 'mtr', tables: 152 }, { schema: 'public', tables: 2 },
     ]);
     assert.deepEqual(await adapter.all(`SELECT table_schema FROM information_schema.tables
       WHERE table_name = 'store_items' AND table_schema IN ('core', 'cw', 'mtr') ORDER BY table_schema`),
@@ -58,15 +58,17 @@ test('live PostgreSQL migration is idempotent when DATABASE_URL is supplied', { 
       FROM information_schema.tables
       WHERE (table_schema = 'core' AND table_name IN ('sap_sync_queue', 'site_repair_imports', 'fabrication_costing_sheets'))
          OR (table_schema = 'hydraulic' AND table_name = 'audit_reversal_log')
-         OR (table_schema IN ('cw', 'mtr') AND table_name = 'job_other_costs')
+         OR (table_schema IN ('cw', 'mtr') AND table_name IN ('job_other_costs', 'workshop_annual_budgets'))
       ORDER BY fq`);
     assert.deepEqual(parityTables.map((r) => r.fq), [
       'core.fabrication_costing_sheets',
       'core.sap_sync_queue',
       'core.site_repair_imports',
       'cw.job_other_costs',
+      'cw.workshop_annual_budgets',
       'hydraulic.audit_reversal_log',
       'mtr.job_other_costs',
+      'mtr.workshop_annual_budgets',
     ]);
     const triggers = await adapter.all(`SELECT DISTINCT trigger_name
       FROM information_schema.triggers

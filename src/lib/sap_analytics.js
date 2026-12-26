@@ -1,16 +1,9 @@
 'use strict';
 
 /**
- * SAP Analytics, CDS Models & Datasphere Integration (sap-sqlscript, sap-datasphere, sap-abap-cds, sap-bw-query, sap-hana-ml).
- * Provides semantic CDS definitions and generates HANA Cloud / Datasphere export packages.
+ * SAP Analytics, CDS Models & Datasphere Integration (PostgreSQL 16+).
  */
 
-const { all } = require('../db');
-const { clientName } = require('../db/adapter');
-
-/**
- * Return semantic Core Data Services (CDS) model definitions
- */
 function getCdsAnalyticalModels() {
   return `
 namespace workshopone.analytics;
@@ -50,9 +43,6 @@ entity C_MaterialInventoryDimension {
 `;
 }
 
-/**
- * Return SAP HANA Cloud / SQLScript DDL for deployment into HDI Containers
- */
 function getHanaSqlScriptDdl() {
   return `
 -- SAP HANA Cloud SQLScript Schema for WorkshopOne Analytics
@@ -82,47 +72,7 @@ FROM "WORKSHOPONE_EQUIPMENT_ANALYTICS";
 `;
 }
 
-/**
- * Extract Datasphere-ready aggregated dataset for Space ingestion
- */
-function extractDataspherePackage() {
-  const equipmentAnalytics = all(`
-    SELECT a.id AS EquipmentId,
-           a.code AS EquipmentNumber,
-           COALESCE(a.type, 'Unknown') AS Category,
-           COALESCE(a.brand, 'Unknown') AS Brand,
-           COALESCE(a.status, 'active') AS OperatingStatus,
-           COALESCE(p.name, 'Central Workshop') AS CurrentWorkshop,
-           COUNT(j.id) AS TotalJobOrders,
-           COALESCE(SUM(j.labour_cost), 0) AS TotalLabourCost,
-           COALESCE(SUM(j.material_cost), 0) AS TotalMaterialCost,
-           COALESCE(SUM(j.total_cost), 0) AS TotalMaintenanceCost
-      FROM assets a
-      LEFT JOIN projects p ON p.id = a.current_project_id
-      LEFT JOIN job_cards j ON j.asset_id = a.id
-     GROUP BY a.id
-     ORDER BY TotalMaintenanceCost DESC
-     LIMIT 500
-  `);
-
-  return {
-    metadata: {
-      datasphereSpace: 'WORKSHOP_ANALYTICS',
-      generatedAt: new Date().toISOString(),
-      recordCount: equipmentAnalytics.length,
-      modelType: 'FACT_TABLE'
-    },
-    data: equipmentAnalytics
-  };
-}
-
-/**
- * Extract Datasphere-ready aggregated dataset for Space ingestion (async PG + SQLite)
- */
 async function extractDataspherePackageAsync(user = null) {
-  if (clientName !== 'postgres') {
-    return extractDataspherePackage();
-  }
   const { workshopDb } = require('../db/runtime');
   const ws = await workshopDb(user);
   const s = ws.schema;
@@ -160,6 +110,5 @@ async function extractDataspherePackageAsync(user = null) {
 module.exports = {
   getCdsAnalyticalModels,
   getHanaSqlScriptDdl,
-  extractDataspherePackage,
-  extractDataspherePackageAsync
+  extractDataspherePackageAsync,
 };

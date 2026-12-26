@@ -184,12 +184,17 @@ function makeFakePgRepo() {
     return { changes: info.changes, lastInsertRowid: Number(info.lastInsertRowid || 0) };
   };
   const coreAdapter = {
-    client: 'sqlite',
+    client: 'postgres',
     table: (name) => name,
     now: () => "datetime('now')",
     all: async (sql, args = []) => execAll(sql, args),
     get: async (sql, args = []) => execGet(sql, args),
     run: async (sql, args = []) => execRun(sql, args),
+    query: async (sql, args = []) => {
+      const rows = execAll(sql, args);
+      const fields = rows[0] ? Object.keys(rows[0]).map((name) => ({ name, dataTypeID: 0 })) : [];
+      return { rows, fields, rowCount: rows.length };
+    },
   };
   const repo = {
     schema: 'cw',

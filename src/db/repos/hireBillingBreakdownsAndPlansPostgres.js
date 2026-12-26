@@ -11,8 +11,8 @@
 const { coreDb: rawCoreDb } = require('../runtime');
 const { rethrowIfPgSqlError } = require('./pgErrorGuard');
 const calc = require('../../lib/billing/calc');
-const siteSummaryLib = require('../../lib/billing/site_summary');
-const v2Engine = require('../../lib/fuel/v2_engine');
+const siteSummaryLib = require('../../lib/billing/date_intervals');
+const v2Engine = require('../../lib/fuel/v2_helpers');
 const ssPg = require('./siteSummaryPostgres');
 
 const {

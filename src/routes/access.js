@@ -180,7 +180,7 @@ router.post('/roles', requireCap('access.manage'), asyncHandler(async (req, res)
   if (!label) bad(400, 'A role needs a name.');
   const db = coreDb();
   const name = await db.withTransaction(async (tx) => {
-    if (tx.client === 'postgres') await tx.run('LOCK TABLE core.roles IN SHARE ROW EXCLUSIVE MODE');
+    await tx.run('LOCK TABLE core.roles IN SHARE ROW EXCLUSIVE MODE');
     if (await tx.get('SELECT 1 x FROM core.roles WHERE LOWER(label) = LOWER(?)', [label])) bad(409, `A role called "${label}" already exists.`);
 
     // Copying a role: its permissions and clearance, all subject to "only what you hold".
@@ -1226,7 +1226,7 @@ router.post('/people/:id/save', requireCap('access.manage'), asyncHandler(async 
     if (newRoleRows) {
       // Prevent removing the last admin
       if (currentRoles.includes('admin') && !newRoleRows.some((r) => r.name === 'admin')) {
-        if (tx.client === 'postgres') await tx.get("SELECT id FROM core.roles WHERE name = 'admin' FOR UPDATE");
+        await tx.get("SELECT id FROM core.roles WHERE name = 'admin' FOR UPDATE");
         const activeAdmins = await access.activeAdminIds(tx);
         if (activeAdmins.length <= 1 && activeAdmins.includes(userId)) {
           bad(400, 'Cannot remove the admin role from the last active administrator.');
@@ -1821,9 +1821,6 @@ router.put('/approval-limits', requireCap('access.manage'), asyncHandler(async (
 }));
 
 // ---- stand-in approvals delegation (Step 3b, Decision D9) -------------------
-if (coreDb().client === 'sqlite') {
-  try { require('../lib/stand_in').initTable(); } catch (_) {}
-}
 
 // List delegations (admin sees all, user sees delegations they give or hold)
 router.get('/stand-ins', requireAuth, asyncHandler(async (req, res) => {
@@ -1863,10 +1860,7 @@ router.post('/stand-ins/:id/revoke', requireAuth, asyncHandler(async (req, res) 
 const securityAuditPg = require('../lib/security_audit_pg');
 
 router.get('/security-posture', requireCap('access.manage', 'users.manage'), asyncHandler(async (req, res) => {
-  if (coreDb().client === 'postgres') {
-    return res.json(await securityAuditPg.getSecurityPosturePg(req.user));
-  }
-  res.json(sqliteSecurityAudit().getSecurityPosture(req.user));
+  res.json(await securityAuditPg.getSecurityPosturePg(req.user));
 }));
 
 router.post('/security-posture/mfa-policy', requireCap('access.manage'), asyncHandler(async (req, res) => {
@@ -1874,9 +1868,7 @@ router.post('/security-posture/mfa-policy', requireCap('access.manage'), asyncHa
   const requireMfa = !!(req.body && req.body.require_mfa);
   const confirmSelfUnenrolled = !!(req.body && req.body.confirm_self_unenrolled);
   try {
-    const out = coreDb().client === 'postgres'
-      ? await securityAuditPg.setRolesMfaPolicyPg(req.user, rolesList, requireMfa, { confirmSelfUnenrolled })
-      : sqliteSecurityAudit().setRolesMfaPolicy(req.user, rolesList, requireMfa, { confirmSelfUnenrolled });
+    const out = await securityAuditPg.setRolesMfaPolicyPg(req.user, rolesList, requireMfa, { confirmSelfUnenrolled });
     res.json(out);
   } catch (err) {
     if (err && err.status && err.extra) {
@@ -1889,17 +1881,11 @@ router.post('/security-posture/mfa-policy', requireCap('access.manage'), asyncHa
 router.post('/security-posture/deactivate-users', requireCap('users.manage'), asyncHandler(async (req, res) => {
   const userIds = Array.isArray(req.body && req.body.user_ids) ? req.body.user_ids : [];
   const reason = req.body && req.body.reason;
-  if (coreDb().client === 'postgres') {
-    return res.json(await securityAuditPg.bulkDeactivateUsersPg(req.user, userIds, reason));
-  }
-  res.json(sqliteSecurityAudit().bulkDeactivateUsers(req.user, userIds, reason));
+  res.json(await securityAuditPg.bulkDeactivateUsersPg(req.user, userIds, reason));
 }));
 
 router.post('/security-posture/backup-verify', requireCap('access.manage'), asyncHandler(async (req, res) => {
-  if (coreDb().client === 'postgres') {
-    return res.json(await securityAuditPg.runVerifiedPgBackup(req.user));
-  }
-  res.json(await sqliteSecurityAudit().runVerifiedColdBackup(req.user));
+  res.json(await securityAuditPg.runVerifiedPgBackup(req.user));
 }));
 
 module.exports = router;

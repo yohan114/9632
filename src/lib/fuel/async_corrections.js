@@ -225,7 +225,7 @@ function correctionOperations({ get, all, run, tx }, fuelIssue, { deductStock, r
           ?, ?, ?, ?, ?,
           ?, ?, ?, ?,
           ?, ?,
-          ?, ?, 'PENDING', ?, datetime('now'), ?,
+          ?, ?, 'PENDING', ?, CURRENT_TIMESTAMP, ?,
           ?, ?, ?, ?, ?,
           ?, ?, ?, ?
         )
@@ -265,7 +265,7 @@ function correctionOperations({ get, all, run, tx }, fuelIssue, { deductStock, r
           UPDATE fuel_corrections
              SET status = 'REJECTED',
                  approved_by = ?,
-                 approved_at = datetime('now'),
+                 approved_at = CURRENT_TIMESTAMP,
                  review_note = ?
            WHERE id = ?
         `, actorId, reviewNote || null, corr.id));
@@ -357,7 +357,7 @@ function correctionOperations({ get, all, run, tx }, fuelIssue, { deductStock, r
                    variance_pct = ?,
                    trip_variance_litres = ?,
                    cross_check_status = ?,
-                   updated_at = datetime('now')
+                   updated_at = CURRENT_TIMESTAMP
              WHERE id = ?
           `, newLitres, newMeter, newFuel, newFuel, newDate,
              unitPrice, unitPrice, unitPrice / 100,
@@ -430,7 +430,7 @@ function correctionOperations({ get, all, run, tx }, fuelIssue, { deductStock, r
         UPDATE fuel_corrections
            SET status = 'APPROVED',
                approved_by = ?,
-               approved_at = datetime('now'),
+               approved_at = CURRENT_TIMESTAMP,
                review_note = ?
          WHERE id = ?
       `, actorId, reviewNote || 'Approved & applied', corr.id));

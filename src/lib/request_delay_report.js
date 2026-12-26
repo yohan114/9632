@@ -1,7 +1,6 @@
 'use strict';
 
 const ExcelJS = require('exceljs');
-const { get, all } = require('../db');
 
 const d10 = (v) => (v ? String(v).trim().slice(0, 10) : '');
 
@@ -59,26 +58,11 @@ function medianOf(nums) {
  * @param {object} query
  * @param {object} opts - { ws: number|null }
  */
-function buildRequestDelayReport(query = {}, opts = {}, pgSnap = null) {
-  const ws = opts.ws || null;
+function buildRequestDelayReport(query = {}, opts = {}, pgSnap = {}) {
   const today = new Date().toISOString().slice(0, 10);
 
   // 1. Pre-index all positive GRN receipts by mrn_line_id and fallback (mrn_id + description)
-  const grnRows = pgSnap ? (pgSnap.grnRows || []) : all(`
-    SELECT g.id,
-           g.grn_no,
-           g.mrn_id,
-           g.mrn_line_id,
-           LOWER(TRIM(COALESCE(g.description, ''))) AS desc_key,
-           COALESCE(g.qty, 0) AS qty,
-           g.unit_price,
-           TRIM(COALESCE(g.supplier, '')) AS supplier,
-           TRIM(COALESCE(g.invoice_no, '')) AS invoice_no,
-           date(COALESCE(NULLIF(TRIM(g.delivery_date), ''), NULLIF(TRIM(g.grn_date), ''))) AS recv_date
-      FROM grn g
-     WHERE COALESCE(g.qty, 0) > 0
-       AND (g.mrn_line_id IS NOT NULL OR g.mrn_id IS NOT NULL)
-  `);
+  const grnRows = (pgSnap && pgSnap.grnRows) || [];
 
   const grnByLineId = new Map();
   const grnByMrnDesc = new Map();
@@ -96,58 +80,8 @@ function buildRequestDelayReport(query = {}, opts = {}, pgSnap = null) {
     }
   }
 
-  // 2. Fetch MRN lines
-  const where = [
-    'COALESCE(ml.is_cancelled, 0) = 0',
-    "COALESCE(m.status, '') <> 'cancelled'",
-    "COALESCE(m.approval_status, '') <> 'rejected'",
-  ];
-  const params = [];
-
-  if (ws) {
-    where.push('COALESCE(m.workshop_id, 1) = ?');
-    params.push(Number(ws));
-  }
-
-  const rawLines = pgSnap ? (pgSnap.rawLines || []) : all(`
-    SELECT ml.id AS line_id,
-           ml.mrn_id,
-           m.mrn_no,
-           m.chain_no,
-           m.req_date,
-           m.required_date,
-           m.certified_at,
-           m.approved_at,
-           m.approval_status,
-           m.status AS mrn_status,
-           m.requested_by,
-           m.workshop_id,
-           w.code AS workshop_code,
-           w.name AS workshop_name,
-           ml.description,
-           ml.category,
-           ml.unit,
-           COALESCE(ml.qty, 0) AS qty_requested,
-           COALESCE(ml.qty_received, 0) AS qty_received_col,
-           COALESCE(ml.qty_short, 0) AS qty_short,
-           COALESCE(ml.purchase_source, m.purchase_source) AS raw_source,
-           ml.buying_priority,
-           ml.priority_note,
-           ml.purchased_at,
-           ml.supplier AS line_supplier,
-           a.id AS asset_id,
-           a.code AS asset_code,
-           a.registration AS asset_reg,
-           j.id AS job_id,
-           j.job_no
-      FROM mrn_lines ml
-      JOIN mrn m ON m.id = ml.mrn_id
-      LEFT JOIN assets a ON a.id = m.asset_id
-      LEFT JOIN job_cards j ON j.id = m.job_id
-      LEFT JOIN workshops w ON w.id = m.workshop_id
-     WHERE ${where.join(' AND ')}
-     ORDER BY m.req_date DESC, m.id DESC, ml.id ASC
-  `, ...params);
+  // 2. MRN lines preloaded from PostgreSQL
+  const rawLines = (pgSnap && pgSnap.rawLines) || [];
 
   // Filter parameters
   const dateField = query.date_field === 'received_date' ? 'received_date' : 'req_date';

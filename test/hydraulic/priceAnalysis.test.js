@@ -1,11 +1,6 @@
 'use strict';
 
-// Point ../db (required transitively by the service) at a throwaway file so no
-// real database is touched; only the pure computeLineMetrics is exercised here.
-const path = require('path');
-const os = require('os');
-process.env.HYDRAULIC_DB = path.join(os.tmpdir(), 'hydraulic-priceanalysis-test.db');
-
+// Pure computeLineMetrics / lineSnapshot unit tests (no database access required).
 const test = require('node:test');
 const assert = require('node:assert');
 const { computeLineMetrics, lineSnapshot } = require('../../src/hydraulic/services/priceAnalysis');

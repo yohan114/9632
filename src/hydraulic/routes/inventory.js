@@ -9,7 +9,7 @@ const money = require('../lib/money');
 const sql = require('../lib/sql');
 const ledger = require('../services/stockLedger');
 const { invoiceMutex } = require('../lib/mutex');
-const { requireRole, roleOf } = require('./auth');
+const { requireRole, roleOf } = require('../lib/requireRole');
 const { loadRateCard, getCostComparison, rateCardSet } = require('../services/ratecard');
 const pricingEngine = require('../services/pricingEngine');
 

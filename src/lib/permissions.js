@@ -21,9 +21,7 @@
 //   PUT/PATCH/DELETE -> 'edit'
 // ===========================================================================
 
-const get = (...args) => require('../db').get(...args);
-const all = (...args) => require('../db').all(...args);
-const run = (...args) => require('../db').run(...args);
+// Pure permission matrix catalog & evaluators (PostgreSQL 16+ persistence lives in src/lib/access_async.js).
 
 const LEVELS = ['none', 'view', 'add', 'edit', 'full'];
 const rank = (lvl) => Math.max(0, LEVELS.indexOf(lvl));
@@ -332,37 +330,15 @@ const DEFAULT_MATRIX = {
   }
 };
 
-// Backfill any missing (role, module) cell from seed policy
-function seedDefaults() {
-  try {
-    run("INSERT OR IGNORE INTO roles (name, label, description, is_system, active) VALUES ('fuel_officer', 'Fuel Officer / Bowser Clerk', 'Manages site fuel dispensing, tank deliveries, dips, and pump readings', 0, 1)");
-    run("INSERT OR IGNORE INTO roles (name, label, description, is_system, active) VALUES ('pump_operator', 'Site Pump Operator', 'Site-locked pump operator: issue fuel against approved requests, add received fuel to assigned tank, view own issue & tank add history, request issue changes from Admin', 1, 1)");
-    run("INSERT OR IGNORE INTO roles (name, label, description, is_system, active) VALUES ('fuel_requester', 'Site Fuel Requester', 'Site-scoped requester: raise transport fuel & running chart requests and track request status', 1, 1)");
-    run("INSERT OR IGNORE INTO roles (name, label, description, is_system, active) VALUES ('accountant', 'Cost Accountant / Finance', 'Financial costing, hire billing, fuel prices, and profitability reports', 0, 1)");
-    run("INSERT OR IGNORE INTO roles (name, label, description, is_system, active) VALUES ('hydraulic_cashier', 'Hydraulic Shop Cashier', 'Hydraulic hose invoicing, receipts, inventory adjustments, and bench jobs (wholesale costs masked)', 0, 1)");
-    run("INSERT OR IGNORE INTO roles (name, label, description, is_system, active) VALUES ('hydraulic_ho_accounts', 'Hydraulic HO Accounts', 'Head Office Accounts approval for hydraulic labour bills, general ledger, and financial reconciliation', 0, 1)");
-    run("INSERT OR IGNORE INTO roles (name, label, description, is_system, active) VALUES ('hydraulic_ws_accounts', 'Hydraulic Workshop Accounts', 'Workshop Accounts settlement/payment of approved hydraulic labour bills and receipts', 0, 1)");
-    run("INSERT OR IGNORE INTO roles (name, label, description, is_system, active) VALUES ('hydraulic_executive', 'Hydraulic Executive (DGM / Chairman)', 'Read-only executive oversight across Hydraulic billing, job profit, labour bills, and ledger', 0, 1)");
-  } catch (_) {}
-  let seeded = 0;
-  for (const role of Object.keys(DEFAULT_MATRIX)) {
-    for (const mod of MODULE_KEYS) {
-      const lvl = DEFAULT_MATRIX[role][mod] || 'none';
-      const info = run('INSERT OR IGNORE INTO role_permissions (role, module, level) VALUES (?, ?, ?)', role, mod, lvl);
-      if (info.changes) seeded++;
-    }
-  }
-  return { seeded };
-}
-
-// Highest level a set of roles has for a module/section. Admin -> full.
+// Highest default level a set of roles has for a module/section. Admin -> full.
 function levelForRoles(roles, moduleKey) {
   if (!roles || !roles.length) return 'none';
   if (roles.includes('admin')) return 'full';
   let best = 'none';
   for (const r of roles) {
-    const row = get('SELECT level FROM role_permissions WHERE role = ? AND module = ?', r, moduleKey);
-    if (row && rank(row.level) > rank(best)) best = row.level;
+    const m = DEFAULT_MATRIX[r] || {};
+    const lvl = m[moduleKey] || 'none';
+    if (rank(lvl) > rank(best)) best = lvl;
   }
   return best;
 }
@@ -373,76 +349,18 @@ function isAccessExpired(user) {
   return !isNaN(until.getTime()) && until < new Date();
 }
 
-// Effective level for a specific USER (resolves user_permissions override on top of role template)
+// Effective level for a hydrated PostgreSQL user (user.permissions resolved by authRepo)
 function effectiveLevel(user, sectionKey) {
   if (!user) return 'none';
   const roles = user.roles || [];
   if (roles.includes('admin')) return 'full';
-  if (process.env.DB_CLIENT === 'postgres' || process.env.DATABASE_URL) {
-    if (user.permissions && Object.hasOwn(user.permissions, sectionKey)) {
-      return user.permissions[sectionKey];
-    }
-    let best = 'none';
-    for (const r of roles) {
-      const m = DEFAULT_MATRIX[r] || {};
-      const lvl = m[sectionKey] || 'none';
-      if (rank(lvl) > rank(best)) best = lvl;
-    }
-    return best;
+  if (user.permissions && Object.hasOwn(user.permissions, sectionKey)) {
+    return user.permissions[sectionKey];
   }
-
-  if (isAccessExpired(user)) {
-    let hasPositiveElevation = false;
-    const baseLevel = levelForRoles(roles, sectionKey);
-    if (user.id) {
-      try {
-        const posCap = get('SELECT 1 FROM user_capabilities WHERE user_id = ? AND granted = 1 LIMIT 1', user.id);
-        const permRows = all('SELECT section, level FROM user_permissions WHERE user_id = ?', user.id);
-        hasPositiveElevation = !!posCap || permRows.some((r) => rank(r.level) > rank(levelForRoles(roles, r.section)));
-        if (!hasPositiveElevation) return 'none';
-        const row = permRows.find((r) => r.section === sectionKey);
-        if (row && LEVELS.includes(row.level) && rank(row.level) < rank(baseLevel)) {
-          return row.level;
-        }
-        return baseLevel;
-      } catch (_) {}
-    }
-    return 'none';
-  }
-
-  // 1. Check user-specific override in user_permissions (only if elevation not expired)
-  if (user.id) {
-    const row = get('SELECT level FROM user_permissions WHERE user_id = ? AND section = ?', user.id, sectionKey);
-    if (row && LEVELS.includes(row.level)) {
-      return row.level;
-    }
-  }
-
-  // 2. Fall back to role template (highest level among user's roles)
-  let level = levelForRoles(roles, sectionKey);
-
-  // 3. Step 3b: Stand-in delegated approval clearance (only if not expired)
-  // If the user holds delegated capabilities in this section, ensure at least 'add' clearance
-  // so the module guard allows approval/certification POST requests.
-  if (user.id && !user.skipDelegations) {
-    try {
-      const standIn = require('./stand_in');
-      const dCaps = standIn.delegatedCapsFor(user.id);
-      const capabilities = require('./capabilities');
-      const hasCapInSection = dCaps.some(cap => {
-        const c = capabilities.get(cap);
-        return c && (c.section === sectionKey || c.module === sectionKey || c.needs === sectionKey);
-      });
-      if (hasCapInSection && LEVELS.indexOf(level) < LEVELS.indexOf('add')) {
-        level = 'add';
-      }
-    } catch {}
-  }
-
-  return level;
+  if (isAccessExpired(user)) return 'none';
+  return levelForRoles(roles, sectionKey);
 }
 
-// Full effective {section: level} map for a specific user
 function effectiveUserPermissions(user) {
   const out = {};
   for (const m of MODULE_KEYS) {
@@ -451,14 +369,12 @@ function effectiveUserPermissions(user) {
   return out;
 }
 
-// Backwards-compatible roles-only permission map
 function userPermissions(roles) {
   const out = {};
   for (const m of MODULE_KEYS) out[m] = levelForRoles(roles, m);
   return out;
 }
 
-// Router guard: checks effective user level against neededLevel (defaults by HTTP method)
 function requireModule(moduleKey, neededLevel) {
   return (req, res, next) => {
     if (!req.user) return res.status(401).json({ error: 'Authentication required' });
@@ -478,74 +394,16 @@ function requireModule(moduleKey, neededLevel) {
   };
 }
 
-// Full matrix for the Access Control Roles tab
-function getMatrix() {
-  const roles = all('SELECT name, label, COALESCE(active, 1) AS active FROM roles ORDER BY COALESCE(active, 1) DESC, id');
-  const grid = {};
-  for (const r of roles) {
-    grid[r.name] = {};
-    for (const m of MODULE_KEYS) {
-      grid[r.name][m] = r.name === 'admin' ? 'full' : levelForRoles([r.name], m);
-    }
-  }
-  return { sections: SECTIONS, modules: MODULES, levels: LEVELS, roles, grid };
-}
-
-function setPermission(role, moduleKey, level) {
-  if (role === 'admin') { const e = new Error('Admin always has full access and cannot be changed'); e.status = 400; throw e; }
-  if (!MODULE_KEYS.includes(moduleKey)) { const e = new Error('Unknown module ' + moduleKey); e.status = 400; throw e; }
-  if (!LEVELS.includes(level)) { const e = new Error('Level must be none/view/add/edit/full'); e.status = 400; throw e; }
-  if (!get('SELECT id FROM roles WHERE name = ?', role)) { const e = new Error('Unknown role'); e.status = 400; throw e; }
-  run(`INSERT INTO role_permissions (role, module, level) VALUES (?, ?, ?)
-       ON CONFLICT(role, module) DO UPDATE SET level = excluded.level`, role, moduleKey, level);
-  return getMatrix();
-}
-
-function setUserPermission(userId, section, level) {
-  if (!MODULE_KEYS.includes(section)) { const e = new Error('Unknown section ' + section); e.status = 400; throw e; }
-  if (!LEVELS.includes(level)) { const e = new Error('Level must be none/view/add/edit/full'); e.status = 400; throw e; }
-  run(`INSERT INTO user_permissions (user_id, section, level, updated_at) VALUES (?, ?, ?, datetime('now'))
-       ON CONFLICT(user_id, section) DO UPDATE SET level = excluded.level, updated_at = excluded.updated_at`,
-    userId, section, level);
-}
-
-function removeUserPermission(userId, section) {
-  run('DELETE FROM user_permissions WHERE user_id = ? AND section = ?', userId, section);
-}
-
-function clearUserPermissions(userId) {
-  run('DELETE FROM user_permissions WHERE user_id = ?', userId);
-}
-
-// ---------------------------------------------------------------------------
-// The access helpers main's Part 1/2 built, over this branch's primitives.
-//
-// Both lineages implemented the same design -- five levels, a role template with a per-person
-// override -- and this branch's version is the base here. What main had that this did not is a
-// finer-grained guard vocabulary: requireView and reaches take SEVERAL switches and pass if any
-// one of them opens, which requireModule cannot say. Nine files main wrote use it. Rewriting
-// those call sites into requireModule would quietly coarsen them (a route opened by "field OR
-// jobs" would become one or the other), so the helpers are provided here instead and the routes
-// keep their meaning.
-// ---------------------------------------------------------------------------
-
-/** The level a request implies: reading needs view, creating needs add, anything else edit. */
 const needFor = (method) => (method === 'GET' || method === 'HEAD' ? 'view' : (method === 'POST' ? 'add' : 'edit'));
-
-/** One person's level on one switch. */
 const levelFor = (user, sectionKey) => effectiveLevel(user, sectionKey);
-
-/** Every switch's level for one person. */
 const userLevels = (user) => effectiveUserPermissions(user);
 
-/** Does this person reach ANY of these switches at this level? An admin always does. */
 function reaches(user, keys, need = 'view') {
   if (!user) return false;
   if (user.roles && user.roles.includes('admin')) return true;
   return (Array.isArray(keys) ? keys : [keys]).some((k) => meets(effectiveLevel(user, k), need));
 }
 
-/** Router guard for a section that any one of several switches opens. */
 function requireView(...keys) {
   return (req, res, next) => {
     if (!req.user) return res.status(401).json({ error: 'Authentication required' });
@@ -554,29 +412,11 @@ function requireView(...keys) {
   };
 }
 
-/** A person's own level on a switch; null or '' drops them back to what their roles give. */
-function setPersonal(userId, sectionKey, level) {
-  if (level === null || level === undefined || level === '') return removeUserPermission(userId, sectionKey);
-  return setUserPermission(userId, sectionKey, level);
-}
-
-// A section split off an older shared switch starts at that switch's level. The sections here were
-// written as their own from the start and carry no `from`, so SPLIT is empty and this does
-// nothing -- it stays because src/db/index.js calls it on every migrate.
 const SPLIT = MODULES.filter((m) => m.from).map((m) => [m.key, m.from]);
-function splitSections() {
-  let copied = 0;
-  for (const [key, from] of SPLIT) {
-    copied += run(`INSERT OR IGNORE INTO role_permissions (role, module, level)
-                   SELECT role, ?, level FROM role_permissions WHERE module = ?`, key, from).changes;
-  }
-  return { copied };
-}
 
 module.exports = {
   LEVELS, SECTIONS, SECTION_KEYS, MODULES, MODULE_KEYS, DEFAULT_MATRIX, rank, meets,
-  seedDefaults, levelForRoles, effectiveLevel, effectiveUserPermissions, userPermissions,
-  isAccessExpired, requireModule, getMatrix, setPermission, setUserPermission, removeUserPermission, clearUserPermissions,
-  // main's helpers, implemented above over the same primitives
-  needFor, levelFor, userLevels, reaches, requireView, setPersonal, SPLIT, splitSections,
+  levelForRoles, effectiveLevel, effectiveUserPermissions, userPermissions,
+  isAccessExpired, requireModule,
+  needFor, levelFor, userLevels, reaches, requireView, SPLIT,
 };

@@ -66,19 +66,6 @@ function scopedAdapter(adapter, schema) {
   };
 }
 
-function translateDialect(sql) {
-  let statement = sql.replace(/\bdatetime\(\s*'now'\s*\)/gi, 'NOW()');
-  if (/^\s*INSERT\s+OR\s+IGNORE\s+INTO\b/i.test(statement)) {
-    statement = statement.replace(/^\s*INSERT\s+OR\s+IGNORE\s+INTO\b/i, (prefix) => prefix.replace(/OR\s+IGNORE\s+/i, ''));
-    if (!/\bON\s+CONFLICT\b/i.test(statement)) {
-      const semicolon = /;\s*$/.test(statement);
-      statement = statement.replace(/;\s*$/, '');
-      statement += ' ON CONFLICT DO NOTHING' + (semicolon ? ';' : '');
-    }
-  }
-  return statement;
-}
-
 function addHelpers(adapter) {
   adapter.table = (schema, name) => {
     const validSchema = validateSchema(schema);
@@ -228,7 +215,7 @@ function createPgTxAdapter(client) {
   const tx = {
     client: 'postgres',
     async query(sql, params = []) {
-      return client.query(translatePlaceholders(translateDialect(sql)), params);
+      return client.query(translatePlaceholders(sql), params);
     },
     async get(sql, params = []) { return (await tx.query(sql, params)).rows[0]; },
     async all(sql, params = []) { return (await tx.query(sql, params)).rows; },
@@ -281,7 +268,7 @@ function createPostgres(databaseUrl) {
   });
 
   /** @param {string} sql @param {unknown[]} [params] */
-  const query = async (sql, params = []) => pool.query(translatePlaceholders(translateDialect(sql)), params);
+  const query = async (sql, params = []) => pool.query(translatePlaceholders(sql), params);
   /** @type {DbAdapter} */
   const adapter = {
     client: 'postgres',

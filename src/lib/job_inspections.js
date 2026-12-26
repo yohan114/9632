@@ -15,11 +15,6 @@ const crypto = require('crypto');
 const config = require('../config');
 const jobstate = require('./jobstate');
 
-const get = (...args) => require('../db').get(...args);
-const all = (...args) => require('../db').all(...args);
-const run = (...args) => require('../db').run(...args);
-const tx = (...args) => require('../db').tx(...args);
-
 const INSPECTION_STAGES = Object.freeze([
   { key: 'BEFORE_WORK', label: 'Before Work Inspection', shortLabel: 'Before Work' },
   { key: 'AFTER_WORK', label: 'After Work Inspection', shortLabel: 'After Work' },
@@ -306,13 +301,6 @@ const JOB_NOTES = `${SELECT_NOTES} WHERE i.job_card_id = ? ORDER BY i.stage, i.s
 const JOB_PHOTOS = `${SELECT_PHOTOS} WHERE p.job_card_id = ? ORDER BY p.created_at ASC, p.id ASC`;
 const SECTION_NOTES = `${SELECT_NOTES} WHERE i.job_card_id = ? AND i.stage = ? AND i.section = ?`;
 
-function getJobInspectionData(jobId, opts = {}) {
-  const id = Number(jobId);
-  const job = opts.job || get(SELECT_JOB, id);
-  if (!job) return null;
-  return buildInspectionData(id, job, opts, all(JOB_NOTES, id), all(JOB_PHOTOS, id));
-}
-
 async function getJobInspectionDataAsync(repo, jobId, opts = {}) {
   const id = Number(jobId);
   const job = opts.job || await repo.get(SELECT_JOB, id);
@@ -416,15 +404,6 @@ function buildInspectionData(id, job, opts, sectionNotes, photoRows) {
   };
 }
 
-function ensureInspectionRow(jobCardId, stage, section, userId) {
-  let row = get(SELECT_SECTION, jobCardId, stage, section);
-  if (!row) {
-    const info = run(INSERT_SECTION, jobCardId, stage, section, null, userId || null);
-    row = { id: info.lastInsertRowid };
-  }
-  return row.id;
-}
-
 function assertStageWritable(job, stage) {
   const elig = stageEligibility(job);
   const st = elig[stage];
@@ -458,95 +437,6 @@ function assertPhotoLimit(countRow) {
   }
 }
 
-function saveInspectionPhoto({
-  jobCardId,
-  stage,
-  section,
-  buffer = null,
-  dataUrl = null,
-  filename = '',
-  mimeType = '',
-  caption = '',
-  userId = null,
-}) {
-  const jId = Number(jobCardId);
-  const job = get(SELECT_JOB, jId);
-  if (!job) throw httpError(404, 'Job card not found');
-
-  const normStage = normalizeStage(stage);
-  const normSection = normalizeSection(section);
-  assertStageWritable(job, normStage);
-
-  assertPhotoLimit(get(COUNT_PHOTOS, jId, normStage, normSection));
-
-  const validated = resolveValidatedImage({ buffer, dataUrl, mimeType, filename });
-  const { absPath, relPath, imageUrl, cleanFileName } = photoFile(jId, normStage, normSection, validated.ext, filename);
-  fs.mkdirSync(path.dirname(absPath), { recursive: true });
-  fs.writeFileSync(absPath, validated.buffer);
-  const cleanCaption = textOrNull(caption, 400);
-
-  let photoId;
-  try {
-    photoId = tx(() => {
-      const inspId = ensureInspectionRow(jId, normStage, normSection, userId);
-      const info = run(
-        INSERT_PHOTO,
-        inspId,
-        jId,
-        normStage,
-        normSection,
-        relPath,
-        imageUrl,
-        cleanFileName,
-        validated.mimeType,
-        validated.buffer.length,
-        cleanCaption,
-        userId || null
-      );
-      run(
-        touchInspection("datetime('now')"),
-        userId || null,
-        inspId
-      );
-      return info.lastInsertRowid;
-    });
-  } catch (err) {
-    safeUnlinkRelative(relPath);
-    throw err;
-  }
-
-  return getInspectionPhotoById(photoId);
-}
-
-function getInspectionPhotoById(photoId) {
-  return formatPhotoRow(get(SELECT_PHOTO, Number(photoId)));
-}
-
-function saveSectionNotes({ jobCardId, stage, section, notes = '', userId = null }) {
-  const jId = Number(jobCardId);
-  const job = get(SELECT_JOB, jId);
-  if (!job) throw httpError(404, 'Job card not found');
-
-  const normStage = normalizeStage(stage);
-  const normSection = normalizeSection(section);
-  assertStageWritable(job, normStage);
-
-  const cleanNotes = String(notes || '').trim().slice(0, 1000) || null;
-  run(
-    `INSERT INTO job_card_inspections (job_card_id, stage, section, notes, updated_by)
-     VALUES (?, ?, ?, ?, ?)
-     ON CONFLICT(job_card_id, stage, section)
-     DO UPDATE SET notes = excluded.notes, updated_by = excluded.updated_by, updated_at = datetime('now')`,
-    jId,
-    normStage,
-    normSection,
-    cleanNotes,
-    userId || null
-  );
-
-  return formatNotesRow(get(SECTION_NOTES, jId, normStage, normSection));
-}
-
 function formatNotesRow(row) {
   return {
     id: inspectionNumber(row.id),
@@ -560,100 +450,8 @@ function formatNotesRow(row) {
   };
 }
 
-function updatePhotoCaption({ jobCardId, photoId, caption = '' }) {
-  const jId = Number(jobCardId);
-  const pId = Number(photoId);
-  const job = get(SELECT_JOB, jId);
-  if (!job) throw httpError(404, 'Job card not found');
-
-  const photo = get(SELECT_JOB_PHOTO, pId, jId);
-  if (!photo) throw httpError(404, 'Inspection photo not found');
-
-  assertStageWritable(job, photo.stage);
-
-  const cleanCaption = String(caption || '').trim().slice(0, 400) || null;
-  run('UPDATE job_card_inspection_photos SET caption = ? WHERE id = ?', cleanCaption, pId);
-  return getInspectionPhotoById(pId);
-}
-
-function deleteInspectionPhoto({ jobCardId, photoId }) {
-  const jId = Number(jobCardId);
-  const pId = Number(photoId);
-  const job = get(SELECT_JOB, jId);
-  if (!job) throw httpError(404, 'Job card not found');
-
-  const photo = get(SELECT_JOB_PHOTO, pId, jId);
-  if (!photo) throw httpError(404, 'Inspection photo not found');
-
-  assertStageWritable(job, photo.stage);
-
-  tx(() => {
-    run('DELETE FROM job_card_inspection_photos WHERE id = ?', pId);
-  });
-  safeUnlinkRelative(photo.file_path);
-
-  return { ok: true, deleted_id: pId, stage: photo.stage, section: photo.section };
-}
-
-function retakeInspectionPhoto({
-  jobCardId,
-  photoId,
-  buffer = null,
-  dataUrl = null,
-  filename = '',
-  mimeType = '',
-  caption = undefined,
-  userId = null,
-}) {
-  const jId = Number(jobCardId);
-  const pId = Number(photoId);
-  const job = get(SELECT_JOB, jId);
-  if (!job) throw httpError(404, 'Job card not found');
-
-  const existing = get(SELECT_JOB_PHOTO, pId, jId);
-  if (!existing) throw httpError(404, 'Inspection photo not found');
-
-  assertStageWritable(job, existing.stage);
-
-  const validated = resolveValidatedImage({ buffer, dataUrl, mimeType, filename });
-  const { absPath, relPath, imageUrl, cleanFileName } = photoFile(jId, existing.stage, existing.section, validated.ext, filename);
-  fs.mkdirSync(path.dirname(absPath), { recursive: true });
-  fs.writeFileSync(absPath, validated.buffer);
-  const nextCaption = caption !== undefined ? textOrNull(caption || '', 400) : existing.caption;
-
-  try {
-    tx(() => {
-      run(
-        replacePhoto("datetime('now')"),
-        relPath,
-        imageUrl,
-        cleanFileName,
-        validated.mimeType,
-        validated.buffer.length,
-        nextCaption,
-        userId || null,
-        pId
-      );
-      if (existing.inspection_id) {
-        run(
-          touchInspection("datetime('now')"),
-          userId || null,
-          existing.inspection_id
-        );
-      }
-    });
-  } catch (err) {
-    safeUnlinkRelative(relPath);
-    throw err;
-  }
-
-  safeUnlinkRelative(existing.file_path);
-  return getInspectionPhotoById(pId);
-}
-
 async function lockJob(repo, jobId) {
-  // Serialize status checks and photo edits for the same card, including the section limit.
-  const job = await repo.get(repo.client === 'postgres' ? `${SELECT_JOB} FOR UPDATE` : SELECT_JOB, jobId);
+  const job = await repo.get(`${SELECT_JOB} FOR UPDATE`, jobId);
   if (!job) throw httpError(404, 'Job card not found');
   return job;
 }
@@ -787,13 +585,6 @@ module.exports = {
   MAX_PHOTO_BYTES,
   MAX_PHOTOS_PER_SECTION,
   stageEligibility,
-  getJobInspectionData,
-  saveInspectionPhoto,
-  getInspectionPhotoById,
-  saveSectionNotes,
-  updatePhotoCaption,
-  deleteInspectionPhoto,
-  retakeInspectionPhoto,
   getJobInspectionDataAsync,
   saveInspectionPhotoAsync,
   getInspectionPhotoByIdAsync,

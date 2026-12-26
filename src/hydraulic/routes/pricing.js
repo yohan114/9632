@@ -18,7 +18,7 @@ const path = require('path');
 const connection = require('../db');
 const money = require('../lib/money');
 const sql = require('../lib/sql');
-const { requireRole } = require('./auth');
+const { requireRole } = require('../lib/requireRole');
 const engine = require('../services/pricingEngine');
 const importer = require('../services/pricingImport');
 

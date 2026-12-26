@@ -34,25 +34,7 @@ jobs:
         run: npm run typecheck
 
       - name: Run syntax, PG unit, and lock-in suites
-        run: |
-          node --test \
-            test/public_js_syntax.test.js \
-            test/postgres_migrate.test.js \
-            test/pr2_postgres_foundation.test.js \
-            test/pr3_core_parity.test.js \
-            test/pr4_core_parity_b.test.js \
-            test/pr5_hydraulic_postgres.test.js \
-            test/pr6_data_migration_reconcile.test.js \
-            test/pr7_postgres_operations.test.js \
-            test/pr8_postgres_only_lockin.test.js \
-            test/sqlite_to_pg_reconcile.test.js \
-            test/hydraulic/money.test.js \
-            test/hydraulic/billing.test.js \
-            test/hydraulic/costing.test.js \
-            test/hydraulic/finance.test.js \
-            test/hydraulic/invoiceNo.test.js \
-            test/hydraulic/priceAnalysis.test.js \
-            test/hydraulic/assets.test.js
+        run: npm run test:unit
 
   hydraulic-frontend:
     name: Hydraulic Frontend Typecheck & Build
@@ -127,29 +109,4 @@ jobs:
         run: node --test --test-concurrency=1 test/postgres_migrate.test.js
 
       - name: Run PostgreSQL 16 adapter, repo, operational, and lock-in suites
-        run: |
-          node --test --test-concurrency=1 \
-            test/db_adapter_postgres.test.js \
-            test/pr2_postgres_foundation.test.js \
-            test/pr3_core_parity.test.js \
-            test/pr4_core_parity_b.test.js \
-            test/pr5_hydraulic_postgres.test.js \
-            test/pr6_data_migration_reconcile.test.js \
-            test/pr7_postgres_operations.test.js \
-            test/pr8_postgres_only_lockin.test.js \
-            test/sqlite_to_pg_reconcile.test.js \
-            test/auth_rbac_postgres.test.js \
-            test/assets_batteries_postgres.test.js \
-            test/oil_fuel_postgres.test.js \
-            test/stores_postgres.test.js \
-            test/stores_pg_routes.test.js \
-            test/grn_postgres_regressions.test.js \
-            test/storekeeper_e2e_permissions.test.js \
-            test/job_cards_postgres.test.js \
-            test/jobflow_requests_postgres.test.js \
-            test/dailywork_postgres.test.js \
-            test/attendance_day_pg.test.js \
-            test/hydraulic/asset_bridge_pg.test.js \
-            test/hydraulic_labour_bills_pg.test.js \
-            test/full_server_postgres.test.js \
-            test/postgres_all_routes_smoke.test.js
+        run: npm run test:pg

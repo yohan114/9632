@@ -541,8 +541,180 @@ async function executeMergeAsync({
   };
 }
 
+function triageBad(msg, status = 400) {
+  const err = new Error(msg);
+  err.status = status;
+  return err;
+}
+
+const triageSummarySql = (assets) => `
+    SELECT COUNT(*)::int AS total_assets,
+           SUM(CASE WHEN in_register = 1 THEN 1 ELSE 0 END)::int AS registered_count,
+           SUM(CASE WHEN in_register = 0 THEN 1 ELSE 0 END)::int AS unregistered_count,
+           SUM(CASE WHEN UPPER(COALESCE(ownership, 'OWNED')) = 'HIRED' THEN 1 ELSE 0 END)::int AS hired_count,
+           SUM(CASE WHEN in_register = 1 AND status = 'active' AND (meter_type IS NULL OR TRIM(meter_type) = '' OR COALESCE(current_hours, 0) <= 0) THEN 1 ELSE 0 END)::int AS missing_meter_count
+      FROM ${assets}
+  `;
+
+async function getTriageSummaryAsync(db = require('../db/runtime').coreDb()) {
+  const row = await readOne(db, triageSummarySql(db.table('assets')));
+  return row || {
+    total_assets: 0,
+    registered_count: 0,
+    unregistered_count: 0,
+    hired_count: 0,
+    missing_meter_count: 0,
+  };
+}
+
+const duplicateSql = (assets, fuel, jobs, bills) => `
+    SELECT a.id, a.code, a.code_norm, a.registration, a.ec_code, a.brand, a.type, a.category,
+           a.in_register, a.ownership, a.status, a.meter_type, a.current_hours,
+           COALESCE(fc.cnt, 0)::int AS fuel_count,
+           COALESCE(jc.cnt, 0)::int AS job_count,
+           COALESCE(bc.cnt, 0)::int AS bill_count
+      FROM ${assets} a
+      LEFT JOIN (SELECT asset_id, COUNT(*) AS cnt FROM ${fuel} WHERE is_voided = FALSE GROUP BY asset_id) fc ON fc.asset_id = a.id
+      LEFT JOIN (SELECT asset_id, COUNT(*) AS cnt FROM ${jobs} GROUP BY asset_id) jc ON jc.asset_id = a.id
+      LEFT JOIN (SELECT asset_id, COUNT(*) AS cnt FROM ${bills} GROUP BY asset_id) bc ON bc.asset_id = a.id
+     ORDER BY a.in_register DESC, a.id ASC
+  `;
+
+function duplicatePairs(assets, limit) {
+  const groups = new Map();
+  const addKey = (key, a, matchType) => {
+    if (!key) return;
+    if (!groups.has(key)) groups.set(key, { key, matchType, items: [] });
+    const g = groups.get(key);
+    if (!g.items.some((x) => x.id === a.id)) g.items.push(a);
+  };
+
+  for (const a of assets) {
+    const regNorm = aliases.normalize(a.registration);
+    if (regNorm && regNorm.length >= 4) {
+      addKey(`REG:${regNorm}`, a, 'registration_match');
+    }
+    const cn = String(a.code_norm || '');
+    if (cn.length >= 5 && /\d{4}$/.test(cn)) {
+      addKey(`NUM:${cn.slice(-4)}`, a, '4_digit_suffix');
+    }
+  }
+
+  const pairs = [];
+  const seenPairs = new Set();
+
+  for (const grp of groups.values()) {
+    if (grp.items.length < 2) continue;
+    const sorted = [...grp.items].sort((a, b) =>
+      (b.in_register - a.in_register)
+      || (b.bill_count - a.bill_count)
+      || (b.fuel_count - a.fuel_count)
+      || (a.id - b.id)
+    );
+    const target = sorted[0];
+    for (let i = 1; i < sorted.length; i++) {
+      const source = sorted[i];
+      const pairKey = `${Math.min(source.id, target.id)}:${Math.max(source.id, target.id)}`;
+      if (seenPairs.has(pairKey)) continue;
+      seenPairs.add(pairKey);
+
+      const hasMixedRegister = target.in_register === 1 && source.in_register === 0;
+      const confidence = grp.matchType === 'registration_match'
+        ? (hasMixedRegister ? 'HIGH' : 'MEDIUM')
+        : (hasMixedRegister ? 'MEDIUM' : 'LOW');
+
+      pairs.push({
+        source,
+        target,
+        match_type: grp.matchType,
+        match_key: grp.key,
+        confidence,
+        score: (confidence === 'HIGH' ? 90 : confidence === 'MEDIUM' ? 70 : 40) + (hasMixedRegister ? 10 : 0),
+      });
+    }
+  }
+
+  pairs.sort((a, b) => b.score - a.score || (b.source.fuel_count + b.source.job_count) - (a.source.fuel_count + a.source.job_count));
+  return pairs.slice(0, Math.min(Math.max(Number(limit) || 50, 1), 200));
+}
+
+async function findDuplicateCandidatesAsync({ limit = 50 } = {}, user) {
+  const { coreDb, workshopDb } = require('../db/runtime');
+  const { readAll } = require('../db/repos/assetsRepo');
+  const core = coreDb();
+  const db = await workshopDb(user);
+  const assets = await readAll(db, duplicateSql(core.table('assets'), core.table('fuel_issues'), db.table('job_cards'), core.table('fleet_bills')));
+  return duplicatePairs(assets, limit);
+}
+
+function triageChanges(patch) {
+  const sets = [];
+  const params = [];
+
+  if (patch.ownership !== undefined) {
+    const own = String(patch.ownership || '').trim().toUpperCase();
+    if (!['OWNED', 'HIRED'].includes(own)) throw triageBad('ownership must be OWNED or HIRED', 400);
+    sets.push('ownership = ?');
+    params.push(own);
+  }
+  if (patch.in_register !== undefined) {
+    sets.push('in_register = ?');
+    params.push(Number(patch.in_register) ? 1 : 0);
+  }
+  if (patch.meter_type !== undefined) {
+    const mt = patch.meter_type == null || String(patch.meter_type).trim() === ''
+      ? null
+      : String(patch.meter_type).trim().toUpperCase();
+    if (mt && !['KM', 'HOURS', 'NONE'].includes(mt)) {
+      throw triageBad('meter_type must be KM, HOURS, NONE, or blank', 400);
+    }
+    sets.push('meter_type = ?');
+    params.push(mt);
+  }
+  if (patch.current_hours !== undefined && patch.current_hours !== '' && patch.current_hours !== null) {
+    const hrs = Number(patch.current_hours);
+    if (!Number.isFinite(hrs) || hrs < 0) throw triageBad('current_hours must be a non-negative number', 400);
+    sets.push('current_hours = ?');
+    params.push(hrs);
+  }
+  if (patch.status !== undefined) {
+    const st = String(patch.status || '').trim().toLowerCase();
+    if (!['active', 'idle', 'under_repair', 'decommissioned'].includes(st)) {
+      throw triageBad('status must be active, idle, under_repair, or decommissioned', 400);
+    }
+    sets.push('status = ?');
+    params.push(st);
+  }
+  return { sets, params };
+}
+
+async function triageAssetAsync(id, patch = {}, user = null) {
+  const db = require('../db/runtime').coreDb();
+  const table = db.table('assets');
+  const before = await readOne(db, `SELECT * FROM ${table} WHERE id = ?`, [id]);
+  if (!before) throw triageBad('Asset not found', 404);
+  const { sets, params } = triageChanges(patch);
+  if (!sets.length) return before;
+  sets.push(`updated_at = ${db.now()}`);
+  await db.run(`UPDATE ${table} SET ${sets.join(', ')} WHERE id = ?`, [...params, id]);
+  const after = await readOne(db, `SELECT * FROM ${table} WHERE id = ?`, [id]);
+  await authRepo.auditAsync({
+    userId: user?.id,
+    entity: 'asset',
+    entityId: id,
+    action: 'triage',
+    before,
+    after,
+    reason: patch.reason ? String(patch.reason).trim() : null,
+  });
+  return after;
+}
+
 module.exports = {
   previewMergeAsync,
   executeMergeAsync,
   schemaIntrospectPg,
+  getTriageSummaryAsync,
+  findDuplicateCandidatesAsync,
+  triageAssetAsync,
 };

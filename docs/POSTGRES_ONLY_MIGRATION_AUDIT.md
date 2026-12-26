@@ -234,3 +234,24 @@ All nine Phase 1 critical blockers have been resolved on branch `postgres-only-m
 ### Archive Policy for One-Time Importer
 - `scripts/migrate-sqlite-to-pg.js` remains isolated as a dev/cutover CLI tool (`better-sqlite3` in `devDependencies` only). Production deployments installed with `npm ci --omit=dev` contain **zero** SQLite runtime packages.
 - Legacy SQLite files in `data/` are kept untouched as read-only historical archive until final post-cutover retention sign-off.
+
+---
+
+## 8. PR 9 — Full PostgreSQL 16+ System Conversion & Hardening Audit
+
+Following PRs 1–8, a comprehensive end-to-end audit was executed across all schemas, migrations, repositories, routes, libraries, Hydraulic subsystem modules, scripts, and tests to eliminate every remaining silent PostgreSQL bug and legacy SQLite artifact:
+
+1. **Schema & Constraint Repair (`postgres_schema.sql` + `006_pr9_schema_constraints_and_parity.sql`):**
+   - Fixed all 724 `DO $$` `pg_constraint` guards in `src/db/postgres_schema.sql` to scope checks by `AND conrelid = '"<schema>"."<table>"'::regclass`, restoring all 318 previously skipped `UNIQUE` and `FOREIGN KEY` constraints across `cw`, `mtr`, and dynamic workshop schemas.
+   - Added `006_pr9_schema_constraints_and_parity.sql` to normalize `workshops.separate` → `workshops_separate`, provision `workshop_annual_budgets`, deduplicate `daily_report_snapshots`, and expose `wo_ensure_workshop_pr9_parity(p_schema)` invoked by `ensureWorkshopSchema()`.
+2. **Live PostgreSQL Runtime Bug Fixes:**
+   - Fixed canonical `core.*` table qualifications (`core.vehicle_hiring_revenue`, `core.assets`, `core.settings`), `vehicleDocumentsPostgres.getAssetComplianceMap` + Fuel Alert 7, `async_operations.js` dead `require('./issue')` auto-pricing, `batchB2Postgres.js` workshop-scoped `fabrication_categories`, `jobcards.js` `current_project_id`, `hire_billing.js` missing `emitter`, and `reports.js` duplicate `GET /cost/by-project`.
+   - Ported `src/lib/admin_interchange.js`, `src/lib/mechanics.js` (`syncJobLabourForMonthAsync`), and `src/lib/running_charts.js` / `running_charts_resolver.js` / `running_charts_sync.js` to native async PostgreSQL 16+.
+3. **Complete SQLite Runtime Purge:**
+   - Removed all dead SQLite branches across all 51 routes in `src/routes/`, all `src/hydraulic/` routes/services/bridges, and all kept `src/lib/` modules; deleted 55 unreachable SQLite-only library files, 5 unused standalone Hydraulic SQLite files, 4 legacy SQLite schema files, `src/migrate/` (84 files), `src/db/migrations/unique_part_numbers.js`, `scripts/generate-pg-schema.js`, 63 obsolete SQLite scripts, and `deploy/vps-cutover.sh`.
+   - Removed `translateDialect()` from `src/db/adapter.js` (zero SQLite dialect translation required at runtime).
+   - Preserved `scripts/migrate-sqlite-to-pg.js` (with `pgType` inlined), `scripts/verify-pg-cutover.js`, `scripts/split_database.js`, `deploy/pg-cutover.sh`, fail-fast shims (`src/db/index.js`, `src/db/multidb.js`), and `better-sqlite3` strictly in `devDependencies`.
+4. **Test Suite & CI Overhaul:**
+   - Removed 237 obsolete SQLite-only `.test.js` files and the retired `test/hydraulic/helpers/appHarness.js`, leaving 48 clean PostgreSQL and pure-unit test suites (plus `test/helpers/open_job.js` and `test/hydraulic/helpers/legacy_migrate/`).
+   - Added `test/pr9_full_pg_conversion_audit.test.js` (offline static zero-SQLite invariants + live PostgreSQL 16+ migration 006 / constraint / runtime regression checks), updated `test/postgres_migrate.test.js`, `test/db_adapter_postgres.test.js`, `test/pr8_postgres_only_lockin.test.js`, `test/storekeeper_e2e_permissions.test.js`, and `test/site_costing_stage3_ui.test.js`.
+   - Standardized `package.json` (`test`, `test:unit`, `test:pg`) and `.github/workflows/ci.yml` around the consolidated PostgreSQL 16+ and unit suites.

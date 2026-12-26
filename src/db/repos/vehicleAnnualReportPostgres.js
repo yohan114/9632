@@ -806,7 +806,7 @@ async function buildFleetVehiclesAnnualPg(req, year, options = {}) {
     safeAll(ws, `
       SELECT id, asset_id, CAST(date AS TEXT) AS date, month, hire_type, quantity, hire_rate,
              COALESCE(total_revenue, 0)::double precision AS revenue, invoice_no
-        FROM ${s}.vehicle_hiring_revenue
+        FROM core.vehicle_hiring_revenue
        WHERE asset_id IS NOT NULL AND LEFT(COALESCE(CAST(date AS TEXT), month, ''), 4) = ?
     `, [yrStr]),
     safeAll(ws, `
@@ -1536,7 +1536,7 @@ async function buildSingleVehicleAnnualPg(req, assetId, year, options = {}) {
     safeAll(ws, `
       SELECT id, CAST(date AS TEXT) AS date, month, hire_type, quantity, hire_rate,
              COALESCE(total_revenue, 0)::double precision AS revenue, invoice_no, notes
-        FROM ${s}.vehicle_hiring_revenue
+        FROM core.vehicle_hiring_revenue
        WHERE asset_id = ? AND LEFT(COALESCE(CAST(date AS TEXT), month, ''), 4) = ?
        ORDER BY date, id
     `, [id, yrStr]),

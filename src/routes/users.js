@@ -23,8 +23,7 @@ async function hydratedActor(actor) {
     permissions: actor.permissions || resolved.permissions,
   };
 }
-// PG uses BOOLEANS for these flags. SQLite binds and returns integers.
-const flag = (db, value) => db.client === 'postgres' ? Boolean(value) : Number(Boolean(value));
+const flag = (value) => Boolean(value);
 const asNumber = (value) => value == null ? value : Number(value);
 const storeFlags = ['can_view', 'can_receive', 'can_issue', 'can_dispatch', 'can_count', 'can_request'];
 const storeOrder = `CASE sl.store_type
@@ -71,7 +70,7 @@ async function setStoreAccess(db, userId, storeId, perms, actor) {
   if (!await db.get('SELECT id FROM core.store_locations WHERE id = ?', [storeId])) {
     throw new Error(`Store location ID ${storeId} not found.`);
   }
-  const values = storeFlags.map((key) => flag(db, key === 'can_view' && perms[key] === undefined ? true : perms[key]));
+  const values = storeFlags.map((key) => flag(key === 'can_view' && perms[key] === undefined ? true : perms[key]));
   await db.run(`INSERT INTO core.store_location_access (user_id, store_location_id, ${storeFlags.join(', ')})
     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(user_id, store_location_id) DO UPDATE SET ${storeFlags.map((key) => `${key} = excluded.${key}`).join(', ')}`,
@@ -185,8 +184,8 @@ async function assertCanManageUser(db, rawActor, id, roles) {
 }
 
 async function assertKeepsAnAdmin(db, userId) {
-  // Serialize checks that can remove an active admin. SQLite's write transaction already does so.
-  if (db.client === 'postgres') await db.get("SELECT id FROM core.roles WHERE name = 'admin' FOR UPDATE");
+  // Serialize checks that can remove an active admin.
+  await db.get("SELECT id FROM core.roles WHERE name = 'admin' FOR UPDATE");
   const admins = await db.all(`SELECT u.id FROM core.users u
     JOIN core.user_roles ur ON ur.user_id = u.id JOIN core.roles r ON r.id = ur.role_id
     WHERE r.name = 'admin' AND u.active = TRUE`);
@@ -217,7 +216,7 @@ async function userOverrides(db, userId, sections, caps) {
     if (!capabilities.isCapability(capability)) fail(400, `Unknown permission: ${capability}`);
     await db.run(`INSERT INTO core.user_capabilities (user_id, capability, granted) VALUES (?, ?, ?)
       ON CONFLICT (user_id, capability) DO UPDATE SET granted = excluded.granted, updated_at = ${db.now()}`,
-    [userId, capability, flag(db, granted)]);
+    [userId, capability, flag(granted)]);
   }
 }
 
@@ -409,7 +408,7 @@ router.patch('/:id', requireCap('users.manage'), asyncHandler(async (req, res) =
   const params = [];
   const self = id === Number(req.user.id);
   if (b.full_name !== undefined) { sets.push('full_name = ?'); params.push(b.full_name); }
-  if (b.active !== undefined) { sets.push('active = ?'); params.push(flag(db, b.active)); }
+  if (b.active !== undefined) { sets.push('active = ?'); params.push(flag(b.active)); }
   if (b.workshop_id !== undefined) { sets.push('workshop_id = ?'); params.push(await activeWorkshop(db, b.workshop_id)); }
   if (b.access_until !== undefined) {
     sets.push('access_until = ?');
