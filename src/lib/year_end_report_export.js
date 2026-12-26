@@ -210,7 +210,7 @@ async function buildYearEndWorkbook(data) {
     r = styleSubHeader(ws, r, 7, 'B. SEPARATE FLEET ANNEXURES (EXCLUDED FROM WORKSHOP MAINTENANCE TOTAL)');
     r = addHeaders(ws, r, ['#', 'Annexure', 'Volume', 'Annual Cost (Rs.)', 'Monthly Avg (Rs.)', 'Scope', 'Notes']);
     putText(ws, r, 1, 'A1', { align: 'center' });
-    putText(ws, r, 2, 'Fleet Fuel Consumption (cw.fuel_issues)', { bold: true });
+    putText(ws, r, 2, 'Fleet Fuel Consumption (core.fuel_issues)', { bold: true });
     putText(ws, r, 3, `${data.fuel_annex.total_litres.toLocaleString()} L (${data.fuel_annex.total_slips} slips)`, { align: 'right' });
     putMoney(ws, r, 4, data.fuel_annex.total_cost);
     putMoney(ws, r, 5, data.fuel_annex.total_cost / (T.active_months || 1));
@@ -684,7 +684,7 @@ async function buildYearEndWorkbook(data) {
     [22, 12, 16, 18].forEach((w, i) => { ws.getColumn(i + 1).width = w; });
     titleBand(ws, 4, 'SEPARATE ANNEX: FLEET FUEL & HYDRAULIC JOBS', pl, ct);
     let r = 4;
-    r = styleSubHeader(ws, r, 4, 'A. FLEET FUEL BY MONTH (cw.fuel_issues)');
+    r = styleSubHeader(ws, r, 4, 'A. FLEET FUEL BY MONTH (core.fuel_issues)');
     r = addHeaders(ws, r, ['Month', 'Fuel Slips', 'Litres', 'Total Cost (Rs.)']);
     for (const f of data.fuel_annex.monthly) {
       putText(ws, r, 1, f.month_short, { bold: true });

@@ -265,7 +265,11 @@ async function migratePostgres(adapter = createAdapter()) {
     if (!await tx.get('SELECT version FROM public.schema_migrations WHERE version = ?', ['phase3b4a-fuel-void-actor'])) {
       // The baseline inferred a boolean from the column name. New voids must retain the actor ID.
       for (const schema of ['core', 'cw', 'mtr']) {
-        await tx.query(`ALTER TABLE ${schema}.fuel_issues ALTER COLUMN voided_by TYPE BIGINT USING NULL::BIGINT`);
+        await tx.query(`DO $$ BEGIN
+          IF EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = '${schema}' AND table_name = 'fuel_issues') THEN
+            ALTER TABLE ${schema}.fuel_issues ALTER COLUMN voided_by TYPE BIGINT USING NULL::BIGINT;
+          END IF;
+        END $$`);
       }
       await tx.query('INSERT INTO public.schema_migrations (version) VALUES (?)', ['phase3b4a-fuel-void-actor']);
     }

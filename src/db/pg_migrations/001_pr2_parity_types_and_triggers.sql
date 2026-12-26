@@ -23,10 +23,20 @@ BEGIN
   END LOOP;
 END $$;
 
--- 2. Restore cw <-> mtr table parity (3 tables previously missing from mtr)
-CREATE TABLE IF NOT EXISTS mtr.dual_auth_requests (LIKE cw.dual_auth_requests INCLUDING ALL);
-CREATE TABLE IF NOT EXISTS mtr.user_approval_limits (LIKE cw.user_approval_limits INCLUDING ALL);
-CREATE TABLE IF NOT EXISTS mtr.user_workshops (LIKE cw.user_workshops INCLUDING ALL);
+-- 2. Restore cw <-> mtr table parity (legacy guard: only copy if legacy core-duplicated tables exist in cw)
+DO $$
+DECLARE
+  t TEXT;
+BEGIN
+  FOREACH t IN ARRAY ARRAY['dual_auth_requests', 'user_approval_limits', 'user_workshops'] LOOP
+    IF EXISTS (
+      SELECT 1 FROM information_schema.tables
+       WHERE table_schema = 'cw' AND table_name = t
+    ) THEN
+      EXECUTE format('CREATE TABLE IF NOT EXISTS mtr.%I (LIKE cw.%I INCLUDING ALL)', t, t);
+    END IF;
+  END LOOP;
+END $$;
 
 -- 3. Append-only stock_transactions immutability trigger functions
 CREATE OR REPLACE FUNCTION public.wo_block_stock_transactions_update()
