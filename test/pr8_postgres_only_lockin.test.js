@@ -246,7 +246,7 @@ test('ops scripts (offsite-pull.ps1, stage-rehearse.sh, pg-cutover.sh) and runbo
 });
 
 test('Live PostgreSQL 16 PR 8 lock-in: pool telemetry, idempotent seed, and live /api/health', {
-  skip: process.env.DATABASE_URL ? false : 'Set DATABASE_URL to disposable PostgreSQL 16',
+  skip: /^postgres(ql)?:\/\//i.test(process.env.DATABASE_URL || '') ? false : 'Set DATABASE_URL to disposable PostgreSQL 16',
 }, async (t) => {
   const { runtimeDb, coreDb, closeRuntimeDb } = require('../src/db/runtime');
   const { migratePostgres } = require('../src/db/postgres_migrate');
