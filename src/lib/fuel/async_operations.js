@@ -2,6 +2,7 @@
 
 const { hasCap } = require('../auth');
 const { resolveVehicleIdentity } = require('../vehicle_label');
+const { generateUniqueDocNo } = require('./v2_helpers');
 
 function httpError(status, message, data) {
   return Object.assign(new Error(message), { status, data });
@@ -1061,7 +1062,10 @@ function transferOperations(repo, fuelScope, fuelStock, v2Engine) {
     const bowser = (await resolveBowserInput(payload.bowserAssetId || payload.bowser_asset_id, payload.bowserCode || payload.bowser_code));
   
     const id = `ftr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-    const transferNo = `FTR-${new Date().getFullYear()}-${Math.floor(10000 + Math.random() * 90000)}`;
+    const transferNo = await generateUniqueDocNo(
+      async (candidate) => Boolean(await get('SELECT 1 FROM fuel_tank_transfers WHERE transfer_no = ? LIMIT 1', candidate)),
+      { prefix: 'FTR', year: new Date().getFullYear(), digits: 6 },
+    );
     const todaySl = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Colombo' }).format(new Date());
     const requestedDate = /^\d{4}-\d{2}-\d{2}$/.test(String(payload.requestedDate || payload.requested_date || ''))
       ? String(payload.requestedDate || payload.requested_date).slice(0, 10)
