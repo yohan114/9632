@@ -189,6 +189,49 @@ test('deployment templates, .env.example, and update.sh are PostgreSQL-only', ()
   assert.ok(stmts.some((s) => /fuel_tank_transfers.*mrn_no/.test(s)));
 });
 
+test('ops scripts (offsite-pull.ps1, stage-rehearse.sh, pg-cutover.sh) and runbooks are PostgreSQL 16+ ready', () => {
+  const offsitePs1 = fs.readFileSync(path.join(ROOT, 'deploy/offsite-pull.ps1'), 'utf8');
+  assert.match(offsitePs1, /workshopone-pg-\*\.dump/);
+  assert.match(offsitePs1, /PGDMP/);
+  assert.match(offsitePs1, /\.sha256/);
+  assert.match(offsitePs1, /\.manifest\.json/);
+  assert.doesNotMatch(offsitePs1, /workshopone-\*\.db/);
+
+  const stageSh = fs.readFileSync(path.join(ROOT, 'deploy/stage-rehearse.sh'), 'utf8');
+  assert.match(stageSh, /pg_dump --format=custom/);
+  assert.match(stageSh, /pg_restore/);
+  assert.match(stageSh, /assert_distinct_pg_urls/);
+  assert.match(stageSh, /DB_CLIENT=postgres/);
+  assert.doesNotMatch(stageSh, /sqlite3/);
+  assert.doesNotMatch(stageSh, /MULTIDB=0/);
+
+  const cutoverSh = fs.readFileSync(path.join(ROOT, 'deploy/pg-cutover.sh'), 'utf8');
+  assert.match(cutoverSh, /server_version_num/);
+  assert.match(cutoverSh, /160000/);
+  assert.match(cutoverSh, /migrate-sqlite-to-pg\.js/);
+  assert.match(cutoverSh, /verify-pg-cutover\.js/);
+  assert.match(cutoverSh, /reconcile_hydraulic_payments_pg\.js/);
+  assert.match(cutoverSh, /npm ci --omit=dev|\$NPM_CMD ci --omit=dev/);
+  assert.match(cutoverSh, /pre-postgres-only-migration-20261223/);
+  assert.match(cutoverSh, /workshopone-verify\.timer/);
+
+  const runbook = fs.readFileSync(path.join(ROOT, 'deploy/RUNBOOK.md'), 'utf8');
+  assert.match(runbook, /PostgreSQL 16\+/);
+  assert.match(runbook, /workshopone-pg-\*\.dump/);
+  assert.match(runbook, /PG_VERIFY_DATABASE_URL/);
+  assert.doesNotMatch(runbook, /data\/workshopone\.db/);
+
+  const deployDoc = fs.readFileSync(path.join(ROOT, 'deploy/DEPLOY.md'), 'utf8');
+  assert.match(deployDoc, /DATABASE_URL=postgresql:\/\//);
+  assert.match(deployDoc, /PG_VERIFY_DATABASE_URL/);
+  assert.match(deployDoc, /npm ci --omit=dev/);
+  assert.doesNotMatch(deployDoc, /^DB_PATH=/m);
+
+  const eco = fs.readFileSync(path.join(ROOT, 'ecosystem.config.js'), 'utf8');
+  assert.match(eco, /DB_CLIENT:\s*'postgres'/);
+  assert.doesNotMatch(eco, /SQLite/i);
+});
+
 test('Live PostgreSQL 16 PR 8 lock-in: pool telemetry, idempotent seed, and live /api/health', {
   skip: process.env.DATABASE_URL ? false : 'Set DATABASE_URL to disposable PostgreSQL 16',
 }, async (t) => {
