@@ -433,6 +433,15 @@ test('remediateKnownOrphans logs every nullified audit_log user_id and removed d
   assert.ok(executed.some((s) => s.includes('DELETE FROM core.store_location_access')));
 });
 
+test('exactDecimalProduct eliminates IEEE-754 float drift (7.5 * 202.67 = 1520.03 exact)', () => {
+  // In IEEE-754 binary64, 7.5 * 202.67 === 1520.0249999999999 (rounds down to 152002),
+  // while exact NUMERIC arithmetic gives 1520.025 (rounds half-away-from-zero to 152003).
+  assert.equal(migrator.exactDecimalProduct(7.5, 6, 202.67, 2, 2), 152003n);
+  assert.equal(migrator.exactDecimalProduct(-7.5, 6, 202.67, 2, 2), -152003n);
+  assert.equal(migrator.exactDecimalProduct(0, 6, 202.67, 2, 2), 0n);
+  assert.equal(migrator.exactDecimalProduct('2.500000', 6, '10.01', 2, 2), 2503n);
+});
+
 // ===========================================================================
 // 8. Live PostgreSQL 16 Verification (Runs on GitHub Actions postgres-16 CI)
 // ===========================================================================

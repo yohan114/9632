@@ -860,6 +860,15 @@ const METRICS = [
 
 // Full Phase 5 financial, stock, fuel, fleet, MRN/GRN/MTN, labour, and Hydraulic GL metrics.
 // Applied automatically whenever the table and required columns exist in the source SQLite DB.
+function exactDecimalProduct(a, scaleA, b, scaleB, outScale) {
+  const scaled = decimalUnits(a, scaleA) * decimalUnits(b, scaleB);
+  const drop = scaleA + scaleB - outScale;
+  if (drop <= 0) return scaled * (10n ** BigInt(-drop));
+  const divisor = 10n ** BigInt(drop);
+  const half = divisor / 2n;
+  return scaled < 0n ? -((-scaled + half) / divisor) : (scaled + half) / divisor;
+}
+
 const EXTENDED_METRICS = [
   // Core Fuel & Fleet
   { table: 'fuel_issues', column: 'litres', name: 'fuel_issues_total_litres', scale: 6, schemas: ['core'], optional: true },
@@ -876,6 +885,7 @@ const EXTENDED_METRICS = [
   {
     table: 'job_parts', column: 'unit_price', name: 'job_parts_total_value_cents',
     requiredColumns: ['qty', 'unit_price'],
+    productColumns: [{ col: 'qty', scale: 6 }, { col: 'unit_price', scale: 2 }],
     expression: `COALESCE("qty", 0) * COALESCE("unit_price", 0)`,
     scale: 2, schemas: ['cw', 'mtr'], optional: true,
   },
@@ -885,6 +895,7 @@ const EXTENDED_METRICS = [
   {
     table: 'grn', column: 'unit_price', name: 'grn_total_value_cents',
     requiredColumns: ['qty', 'unit_price'],
+    productColumns: [{ col: 'qty', scale: 6 }, { col: 'unit_price', scale: 2 }],
     expression: `COALESCE("qty", 0) * COALESCE("unit_price", 0)`,
     scale: 2, schemas: ['cw', 'mtr'], optional: true,
   },
@@ -892,6 +903,7 @@ const EXTENDED_METRICS = [
   {
     table: 'issues', column: 'unit_price', name: 'issues_total_value_cents',
     requiredColumns: ['qty', 'unit_price'],
+    productColumns: [{ col: 'qty', scale: 6 }, { col: 'unit_price', scale: 2 }],
     expression: `COALESCE("qty", 0) * COALESCE("unit_price", 0)`,
     scale: 2, schemas: ['cw', 'mtr'], optional: true,
   },
@@ -911,6 +923,7 @@ const EXTENDED_METRICS = [
   {
     table: 'Inventory', column: 'Cost', name: 'hydraulic_inventory_valuation_cents',
     requiredColumns: ['Qty', 'Cost'],
+    productColumns: [{ col: 'Qty', scale: 6 }, { col: 'Cost', scale: 2 }],
     expression: `COALESCE("Qty", 0) * COALESCE("Cost", 0)`,
     scale: 2, schemas: ['hydraulic'], optional: true,
   },
@@ -921,7 +934,7 @@ const EXTENDED_METRICS = [
   { table: 'JournalLines', column: 'Credit', name: 'hydraulic_gl_total_credit_cents', scale: 2, schemas: ['hydraulic'], optional: true },
 ];
 
-async function reconcileMetric(client, sqlite, schema, { table, column, name, keys = [], latest, expression = quoteIdent(column), scale = 6 }) {
+async function reconcileMetric(client, sqlite, schema, { table, column, name, keys = [], latest, expression = quoteIdent(column), productColumns = null, scale = 6 }) {
   const columns = keys.map(quoteIdent);
   const prefix = columns.length ? `${columns.join(', ')}, ` : '';
   const from = (relation, postgres) => latest
@@ -930,9 +943,21 @@ async function reconcileMetric(client, sqlite, schema, { table, column, name, ke
     : `(SELECT ${prefix}${expression} AS value FROM ${relation}) AS balances`;
   const key = (row) => JSON.stringify(keys.map((part) => row[part] == null ? null : String(row[part])));
   const source = new Map();
-  for (const row of sqlite.prepare(`SELECT ${prefix}value FROM ${from(quoteIdent(table), false)}`).iterate()) {
-    const group = key(row);
-    source.set(group, (source.get(group) ?? 0n) + decimalUnits(row.value, scale));
+  if (Array.isArray(productColumns) && productColumns.length === 2 && !latest) {
+    // Compute exact fixed-point product via BigInt so IEEE-754 float noise in SQLite
+    // (e.g. 7.5 * 202.67 = 1520.0249999999999) matches PostgreSQL NUMERIC exact rounding (1520.03).
+    const [pA, pB] = productColumns;
+    const sql = `SELECT ${prefix}${quoteIdent(pA.col)} AS _a, ${quoteIdent(pB.col)} AS _b FROM ${quoteIdent(table)}`;
+    for (const row of sqlite.prepare(sql).iterate()) {
+      const group = key(row);
+      const val = exactDecimalProduct(row._a ?? 0, pA.scale, row._b ?? 0, pB.scale, scale);
+      source.set(group, (source.get(group) ?? 0n) + val);
+    }
+  } else {
+    for (const row of sqlite.prepare(`SELECT ${prefix}value FROM ${from(quoteIdent(table), false)}`).iterate()) {
+      const group = key(row);
+      source.set(group, (source.get(group) ?? 0n) + decimalUnits(row.value, scale));
+    }
   }
   if (!keys.length && !source.size) source.set('[]', 0n);
   const groupBy = columns.length ? ` GROUP BY ${columns.join(', ')}` : '';
@@ -1351,6 +1376,7 @@ module.exports = {
   remediateKnownOrphans,
   decimalCents,
   decimalUnits,
+  exactDecimalProduct,
   qualified,
   METRICS,
   EXTENDED_METRICS,

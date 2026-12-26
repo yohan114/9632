@@ -84,6 +84,7 @@ DATABASE_URL="postgresql://workshopone:STRONG_PASSWORD@127.0.0.1:5432/workshopon
   node scripts/verify-pg-cutover.js \
   --source=/var/backups/workshopone-cutover-YYYYMMDD \
   --uploads=./uploads \
+  --migration-report=/var/backups/workshopone-cutover-YYYYMMDD/migration_report.json \
   --report=/var/backups/workshopone-cutover-YYYYMMDD/cutover_signoff.json
 ```
 Confirm `"ok": true` and archive `cutover_signoff.json` for owner sign-off.
