@@ -181,6 +181,7 @@ async function ensureWorkshopSchema(adapter, rawCode) {
     await tx.query('SELECT public.wo_ensure_workshop_pr6_parity($1)', [schema]);
     await tx.query('SELECT public.wo_ensure_workshop_pr8_parity($1)', [schema]);
     await tx.query('SELECT public.wo_ensure_workshop_pr9_parity($1)', [schema]);
+    await tx.query('SELECT public.wo_ensure_workshop_pr10_indexes($1)', [schema]);
     await tx.query('SELECT public.wo_attach_workshop_triggers($1)', [schema]);
   });
   try {

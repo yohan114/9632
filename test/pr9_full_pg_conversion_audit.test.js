@@ -141,6 +141,16 @@ test('PR 9 static audit: postgres_schema.sql scopes every pg_constraint guard wi
     migFiles.some((m) => m.name === '006_pr9_schema_constraints_and_parity.sql'),
     '006 migration must be registered'
   );
+  assert.ok(
+    migFiles.some((m) => m.name === '007_pr10_performance_indexes.sql'),
+    '007 performance indexes migration must be registered'
+  );
+  const mig007 = fs.readFileSync(
+    path.join(ROOT, 'src/db/pg_migrations/007_pr10_performance_indexes.sql'),
+    'utf8'
+  ).replace(/\r\n/g, '\n');
+  assert.ok(splitSql(mig007).length >= 7, '007 migration must split into >= 7 SQL statements');
+  assert.match(mig007, /wo_ensure_workshop_pr10_indexes/);
 
   const mig006 = fs.readFileSync(
     path.join(ROOT, 'src/db/pg_migrations/006_pr9_schema_constraints_and_parity.sql'),
@@ -310,6 +320,37 @@ test('PR 9 live PostgreSQL 16: migration 006 restores workshop UNIQUE/FK constra
       WHERE n.nspname = 'pr9_test_ws' AND r.relname = 'daily_report_snapshots' AND c.contype = 'u'`
   );
   assert.ok(dynSnapUq, 'ensureWorkshopSchema must attach daily_report_snapshots UNIQUE constraint');
+
+  // Verify PR 10 performance indexes exist across core, cw, mtr, and dynamically provisioned workshop schemas
+  const coreIdxRows = await db.all(
+    `SELECT indexname FROM pg_indexes
+      WHERE schemaname = 'core'
+        AND indexname IN (
+          'idx_asset_aliases_pending_queue',
+          'idx_fleet_rental_rates_asset_updated',
+          'idx_fleet_rental_rates_category',
+          'idx_meter_readings_asset_date_id',
+          'idx_vdocs_missing_required'
+        )`
+  );
+  assert.equal(coreIdxRows.length, 5, 'all 5 core PR 10 performance indexes must exist');
+
+  for (const wsSchema of ['cw', 'mtr', 'pr9_test_ws']) {
+    const wsIdxRows = await db.all(
+      `SELECT indexname FROM pg_indexes
+        WHERE schemaname = ?
+          AND indexname IN (
+            'idx_tbi_mrn_line_id',
+            'idx_tbi_issue_date',
+            'idx_tbi_project_id',
+            'idx_tbi_job_id',
+            'idx_tbi_source_request',
+            'idx_meter_readings_asset_date_id'
+          )`,
+      [wsSchema]
+    );
+    assert.equal(wsIdxRows.length, 6, `${wsSchema} must have all 6 PR 10 workshop performance indexes`);
+  }
 
   // Verify core.settings workshops.separate typo normalization (re-applying migration 006 idempotently)
   await coreDb().run("INSERT INTO core.settings (key, value) VALUES ('workshops.separate', '1') ON CONFLICT (key) DO UPDATE SET value = '1'");
