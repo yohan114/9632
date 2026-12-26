@@ -441,11 +441,7 @@ async function runDailyReportSnapshotsPg({ asOf = getColomboToday(), core = core
       if (!updated || !updated.changes) {
         await wdb.run(
           `INSERT INTO ${s}.daily_report_snapshots (kind, report_date, workshop_id, generated_at, generated_by, row_count, payload)
-           VALUES (?, ?, ?, ?, NULL, ?, ?)
-           ON CONFLICT (kind, report_date, workshop_id) DO UPDATE SET
-             generated_at = EXCLUDED.generated_at,
-             row_count = EXCLUDED.row_count,
-             payload = EXCLUDED.payload`,
+           VALUES (?, ?, ?, ?, NULL, ?, ?)`,
           [p.kind, asOf, Number(ws.id), generatedAt, rowCount, json]
         );
       }
