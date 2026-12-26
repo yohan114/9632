@@ -31,6 +31,15 @@ If a legacy deployment still uses a single `workshopone.db` (plus optional `hydr
 
 ## 3. Step-by-Step Cutover Procedure
 
+> **Turnkey VPS Helper:** On Linux VPS deployments you can automate Steps 1–6 (including `preflight`, zero-downtime `rehearse`, guarded `cutover`, and emergency `rollback`) with [`deploy/pg-cutover.sh`](../deploy/pg-cutover.sh):
+> ```bash
+> sudo bash deploy/pg-cutover.sh preflight --database-url "postgresql://..."
+> sudo bash deploy/pg-cutover.sh rehearse  --stage-url "postgresql://.../workshopone_staging"
+> sudo bash deploy/pg-cutover.sh cutover   --database-url "postgresql://.../workshopone_prod" \
+>   --verify-url "postgresql://.../workshopone_verify"
+> ```
+> Manual commands for each step are documented below.
+
 ### Step 1 — Freeze Writes & Snapshot Production Files
 1. Stop the WorkshopOne Node service so SQLite WAL frames flush cleanly (`PRAGMA wal_checkpoint(TRUNCATE)`).
 2. Copy `data/core.db`, `data/workshops/*.db`, `data/hydraulic.db`, `data/mfa.key`, `data/hydraulic_labour_bill.key`, and `uploads/` to a timestamped read-only directory (e.g. `/var/backups/workshopone-cutover-YYYYMMDD/`).
