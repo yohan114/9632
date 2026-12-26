@@ -610,6 +610,11 @@ app.get('/legacy', (_req, res) => sendIndex(res));
 app.get('/legacy/', (_req, res) => sendIndex(res));
 app.get('/legacy/*', (_req, res) => sendIndex(res));
 app.get('/', (_req, res) => sendIndex(res));
+app.use('/assets', express.static(path.join(publicDir, 'assets'), {
+  index: false,
+  maxAge: '7d',
+  etag: true,
+}));
 app.use(express.static(publicDir, { index: false }));
 app.get('*', (req, res, next) => {
   if (req.path.startsWith('/api/')) return next();

@@ -26,7 +26,7 @@
 // one; quietly serving a remembered balance because the connection dropped would be worse than
 // showing an error. Offline reads are not worth a wrong number.
 
-const CACHE = 'workshopone-v26';
+const CACHE = 'workshopone-v27';
 
 // Only what is genuinely useful with no network. NOT index.html, and NOT any versioned asset.
 const OFFLINE_FALLBACK = '/index.html';
@@ -66,6 +66,10 @@ self.addEventListener('fetch', (event) => {
 
   // 3. The API is never answered from a cache.
   if (url.pathname.startsWith('/api/') || url.pathname.startsWith('/socket.io/')) return;
+
+  // 3b. Never intercept byte-range requests or video streams so <video> streams smoothly
+  // via HTTP 206 Partial Content without bloating Service Worker Cache Storage.
+  if (req.headers.has('range') || /\.(?:webm|mp4|mov|m4v|ogg)$/i.test(url.pathname)) return;
 
   // 1. Navigations and HTML: the network decides, so the ?v= tokens are always current.
   if (req.mode === 'navigate' || (req.headers.get('accept') || '').includes('text/html')) {

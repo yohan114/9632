@@ -28675,13 +28675,67 @@ routes.matreq = async (c) => {
 // The second step of signing in, enrolling a phone, and the settings box in the top bar. The
 // server holds every rule (src/lib/mfa.js); these screens only walk a person through it.
 
+const LOGIN_LOGO_URL = '/assets/logo.png?v=1';
+const LOGIN_VIDEO_URL = '/assets/login-bg.webm?v=1';
+
+function loginBrandHeaderHtml(subHtml) {
+  return `<div class="login-logo-wrap"><img class="login-logo" src="${LOGIN_LOGO_URL}" alt="Edward &amp; Christie" width="220" height="48"></div>
+      <div class="brand">Workshop<span class="brand-accent">One</span></div>
+      <div class="sub">${subHtml}</div>`;
+}
+
+function ensureLoginVideoPlaying() {
+  const v = qs('#login-bg-video');
+  if (!v) return;
+  v.muted = true;
+  v.defaultMuted = true;
+  const reduceMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  if (reduceMotion) {
+    v.pause();
+    return;
+  }
+  if (v.paused) {
+    const p = v.play();
+    if (p && typeof p.catch === 'function') p.catch(() => {});
+  }
+}
+
+function bindLoginLogoFallback(scope) {
+  const img = scope && qs('.login-logo', scope);
+  if (!img) return;
+  img.addEventListener('error', () => {
+    const wrap = img.closest('.login-logo-wrap');
+    if (wrap) wrap.style.display = 'none';
+  }, { once: true });
+}
+
+function renderLoginShell(cardInnerHtml) {
+  const appEl = qs('#app');
+  const existingWrap = appEl && qs(':scope > .login-wrap.login-branded', appEl);
+  const existingCard = existingWrap && qs('.login-card', existingWrap);
+  if (existingWrap && existingCard && qs('#login-bg-video', existingWrap)) {
+    existingCard.innerHTML = cardInnerHtml;
+    ensureLoginVideoPlaying();
+    bindLoginLogoFallback(existingCard);
+    return;
+  }
+  appEl.innerHTML = `<div class="login-wrap login-branded">
+    <video id="login-bg-video" class="login-bg-video" autoplay muted loop playsinline preload="auto" aria-hidden="true">
+      <source src="${LOGIN_VIDEO_URL}" type="video/webm">
+    </video>
+    <div class="login-bg-scrim" aria-hidden="true"></div>
+    <div class="card login-card">${cardInnerHtml}</div>
+  </div>`;
+  ensureLoginVideoPlaying();
+  bindLoginLogoFallback(qs('.login-card', appEl));
+}
+
 // After a right password on an account with two-factor sign-in: ask for the code.
 function renderMfaStep(challenge, username, err) {
   let recovery = false;
   const draw = (msg) => {
-    qs('#app').innerHTML = `<div class="login-wrap"><div class="card login-card">
-      <div class="brand">Workshop<span style="color:var(--primary)">One</span></div>
-      <div class="sub">Two-factor sign-in · ${esc(username)}</div>
+    renderLoginShell(`
+      ${loginBrandHeaderHtml(`Two-factor sign-in · ${esc(username)}`)}
       ${msg ? `<p class="err">${esc(msg)}</p>` : ''}
       ${recovery
         ? `<label>Recovery code</label><input id="mc" autocomplete="off" autocapitalize="characters" placeholder="ABCDE-FGHJK">
@@ -28691,7 +28745,7 @@ function renderMfaStep(challenge, username, err) {
       <button class="primary" id="mgo" style="width:100%;margin-top:14px">Verify</button>
       <button class="btn" id="mswap" style="width:100%;margin-top:8px;font-size:12px">${recovery ? 'Use the code from my app' : 'I don\'t have my phone — use a recovery code'}</button>
       <button class="btn" id="mback" style="width:100%;margin-top:8px;font-size:12px">← Back to sign in</button>
-    </div></div>`;
+    `);
     const go = async () => {
       try {
         ME = await api('/auth/mfa/verify', { method: 'POST', body: { challenge, code: qs('#mc').value } });
@@ -28908,9 +28962,8 @@ function renderLogin(err) {
   if (window.WONav && typeof window.WONav.resetShell === 'function') window.WONav.resetShell();
   if (typeof window.refreshMobileNav === 'function') window.refreshMobileNav();
   const currentServer = window.WORKSHOPONE_API_BASE || window.location.origin;
-  qs('#app').innerHTML = `<div class="login-wrap"><div class="card login-card">
-    <div class="brand">Workshop<span style="color:var(--primary)">One</span></div>
-    <div class="sub">Central Workshop Master System<br>Edward &amp; Christie · Badalgama</div>
+  renderLoginShell(`
+    ${loginBrandHeaderHtml('Central Workshop Master System<br>Edward &amp; Christie · Badalgama')}
     ${err ? `<p class="err">${esc(err)}</p>` : ''}
     <label>Username</label><input id="u" autocomplete="username" autofocus>
     <label>Password</label><input id="p" type="password" autocomplete="current-password">
@@ -28926,7 +28979,7 @@ function renderLogin(err) {
          They were seed passwords, all since rotated, so the hint was wrong as well as unwise:
          people read it, typed admin/admin, were refused, and concluded the system was broken.
          On a login page facing the internet it was also a list of which names are worth guessing. -->
-  </div></div>`;
+  `);
   const go = async () => {
     try {
       const r = await api('/auth/login', { method: 'POST', body: { username: qs('#u').value, password: qs('#p').value } });
@@ -28939,6 +28992,8 @@ function renderLogin(err) {
   qs('#p').addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
   const cfgBtn = qs('#cfg-server-ip');
   if (cfgBtn) cfgBtn.onclick = () => window.configureServerIp();
+  const uEl = qs('#u');
+  if (uEl) uEl.focus();
 }
 
 

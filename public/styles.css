@@ -797,6 +797,166 @@ label { display: block; font-size: 11.5px; color: var(--muted); margin: 8px 0 3p
 .login-card .brand { font-family: var(--disp); font-size: 30px; font-weight: 700; text-align: center; margin-bottom: 4px; text-transform: uppercase; letter-spacing: .05em; }
 .login-card .sub { text-align: center; color: var(--muted); margin-bottom: 18px; font-size: 13px; }
 
+.login-wrap.login-branded {
+  position: relative;
+  min-height: 100vh;
+  min-height: 100dvh;
+  width: 100%;
+  overflow: hidden;
+  background: #0b1424;
+  justify-content: flex-end;
+  align-items: center;
+  padding: 28px clamp(24px, 4.5vw, 84px);
+}
+.login-bg-video {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: left center;
+  z-index: 0;
+  pointer-events: none;
+}
+.login-bg-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 1;
+  pointer-events: none;
+  background: linear-gradient(
+    90deg,
+    rgba(8, 13, 24, 0.10) 0%,
+    rgba(8, 13, 24, 0.16) 54%,
+    rgba(8, 13, 24, 0.58) 76%,
+    rgba(8, 13, 24, 0.78) 100%
+  );
+}
+.login-branded .login-card {
+  position: relative;
+  z-index: 2;
+  width: 100%;
+  max-width: 390px;
+  padding: 28px 28px 26px;
+  background: rgba(255, 255, 255, 0.94);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  color: #0f172a;
+  border: 1px solid rgba(255, 255, 255, 0.72);
+  border-top: 4px solid #f59e0b;
+  border-radius: 16px;
+  box-shadow: 0 24px 60px rgba(2, 6, 23, 0.48), 0 4px 16px rgba(2, 6, 23, 0.22);
+}
+.login-branded .login-card:hover {
+  box-shadow: 0 24px 60px rgba(2, 6, 23, 0.52), 0 6px 20px rgba(2, 6, 23, 0.24);
+}
+.login-branded .login-logo-wrap {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px 4px 14px;
+  margin-bottom: 14px;
+  border-bottom: 1px solid #e2e8f0;
+}
+.login-branded .login-logo {
+  display: block;
+  width: auto;
+  max-width: 220px;
+  height: auto;
+  max-height: 48px;
+  object-fit: contain;
+}
+.login-branded .login-card .brand {
+  color: #0f172a;
+  font-size: 27px;
+  margin-bottom: 4px;
+}
+.login-branded .login-card .brand-accent {
+  color: #0066ff;
+}
+.login-branded .login-card .sub {
+  color: #64748b;
+  margin-bottom: 20px;
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.login-branded .login-card label {
+  color: #475569;
+  margin: 12px 0 5px;
+}
+.login-branded .login-card input {
+  background: #f8fafc;
+  color: #0f172a;
+  border: 1px solid #cbd5e1;
+  padding: 10px 12px;
+  border-radius: 8px;
+  transition: border-color .15s, box-shadow .15s, background .15s;
+}
+.login-branded .login-card input::placeholder {
+  color: #94a3b8;
+}
+.login-branded .login-card input:focus {
+  background: #ffffff;
+  border-color: #0066ff;
+  box-shadow: 0 0 0 3px rgba(0, 102, 255, 0.16);
+  outline: none;
+}
+.login-branded .login-card .primary {
+  background: #0066ff;
+  color: #ffffff;
+  border: 1px solid #0052cc;
+  padding: 10px 16px;
+  border-radius: 8px;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background .15s, box-shadow .15s;
+}
+.login-branded .login-card .primary:hover {
+  background: #0052cc;
+  box-shadow: 0 6px 16px rgba(0, 102, 255, 0.28);
+}
+.login-branded .login-card .btn {
+  background: #f1f5f9;
+  color: #0f172a;
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+}
+.login-branded .login-card .btn:hover {
+  background: #e2e8f0;
+}
+.login-branded .login-card .err {
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  color: #b91c1c;
+  border-radius: 8px;
+  padding: 8px 10px;
+  font-size: 12.5px;
+  margin: 0 0 12px;
+}
+.login-branded .login-card .muted {
+  color: #64748b;
+}
+@media (max-width: 900px) {
+  .login-wrap.login-branded {
+    justify-content: center;
+    padding: 20px 16px;
+  }
+  .login-bg-video {
+    object-position: center center;
+  }
+  .login-bg-scrim {
+    background: rgba(8, 13, 24, 0.56);
+  }
+  .login-branded .login-card {
+    max-width: 380px;
+    padding: 24px 22px 22px;
+  }
+  .login-branded .login-logo {
+    max-width: 196px;
+    max-height: 42px;
+  }
+}
+
 /* ---- misc ---- */
 .pill-row { display: flex; gap: 6px; flex-wrap: wrap; }
 .timeline { list-style: none; padding: 0; margin: 0; }
