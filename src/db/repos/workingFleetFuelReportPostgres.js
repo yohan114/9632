@@ -261,7 +261,7 @@ async function buildWorkingFleetReportPg(repo, user, query = {}, opts = {}) {
       repo,
       `SELECT asset_id, job_start_date, job_close_date, started_at, closed_at,
               corrected_started_at, corrected_closed_at, corrected_status, status, repair_description
-         FROM site_repair_entries
+         FROM core.site_repair_entries
         WHERE asset_id IS NOT NULL
           AND COALESCE(corrected_started_at::text, job_start_date::text, started_at::text) <= ?`,
       sqlEnd

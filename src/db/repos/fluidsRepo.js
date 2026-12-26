@@ -14,6 +14,8 @@ const shared = new Set(`assets asset_aliases asset_moves users workshops project
   fuel_bulk_deliveries fuel_corrections fuel_issue_corrections fuel_daily_conditions
   fuel_meter_readings fuel_pm_tasks meter_readings site_fuel_budgets
   fleet_asset_assignments fleet_financial_events fleet_rental_rates fleet_bills
+  fleet_identity_mappings fleet_vehicle_allocations fleet_breakdowns
+  site_repair_imports site_repair_entries
   running_chart_entries running_chart_imports running_chart_monthly_summaries`.split(/\s+/));
 
 function repository(db, module, inTransaction = false) {

@@ -1030,7 +1030,8 @@ test('PR 4 live PostgreSQL 16 integration: SAP sync queue, outsourcing lifecycle
     await wsAdmin.updateStoreGrantStatePg({ id: Number(users[1].id) }, grant.id, 'revoked', 'Cleanup');
   }
 
-  // 5. Verify cw schema accessible for handover check
-  const cw = await workshopDb({ activeWorkshopId: 1 });
+  // 5. Verify workshop schema resolution works cleanly on live PG 16
+  const cwTarget = wsRows.length ? { activeWorkshopId: Number(wsRows[0].id) } : null;
+  const cw = await workshopDb(cwTarget);
   assert.ok(cw && cw.schema);
 });

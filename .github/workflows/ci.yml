@@ -105,6 +105,7 @@ jobs:
       DATABASE_URL: postgresql://workshopone:workshopone_ci@127.0.0.1:5432/workshopone
       BACKUP_INTERVAL_MINUTES: '0'
       CEYPETCO_SYNC_ENABLED: '0'
+      LABOUR_BILL_SECRET: 'workshopone-ci-labour-bill-seal-key-2026'
 
     steps:
       - name: Checkout repository

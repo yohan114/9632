@@ -29,16 +29,20 @@ async function storeScope(repo, user) {
     if (home) locations.set(Number(home.id), { ...home, can_view: 1, can_request: 1, can_receive: 1, can_issue: 1, can_dispatch: 1 });
   } else {
     // Co-located Central Workshop stores (1 = MAIN-STORES, 2 = MAIN-WORKSHOP):
-    // Central staff assigned to either central store (and not locked to a remote site store > 2)
-    // can access both co-located stores, without overriding any explicit row in store_location_access.
-    const activeIds = [...locations.values()].filter((s) => Boolean(s.can_view)).map((s) => Number(s.id));
-    const hasCentral = activeIds.includes(1) || activeIds.includes(2);
-    const hasSiteStore = activeIds.some((sid) => sid > 2);
+    // Central staff assigned to either central store (and not locked to a remote site store)
+    // can access both co-located central stores, without overriding any explicit row or leaking
+    // across SITE_WORKSHOP_STORE / SITE_STORE boundaries.
+    const CENTRAL_TYPES = new Set(['MAIN_STORE', 'MAIN_WORKSHOP_STORE']);
+    const activeLocs = [...locations.values()].filter((s) => Boolean(s.can_view));
+    const hasCentral = activeLocs.some((s) => (Number(s.id) === 1 || Number(s.id) === 2) && CENTRAL_TYPES.has(String(s.store_type || '').toUpperCase()));
+    const hasSiteStore = activeLocs.some((s) => !CENTRAL_TYPES.has(String(s.store_type || '').toUpperCase()) || Number(s.id) > 2);
     if (hasCentral && !hasSiteStore) {
       for (const sid of [1, 2]) {
         if (!explicitIds.has(sid)) {
           const extra = await location(repo, sid);
-          if (extra) locations.set(Number(extra.id), { ...extra, can_view: 1, can_request: 1, can_receive: 1, can_issue: 1, can_dispatch: 1 });
+          if (extra && CENTRAL_TYPES.has(String(extra.store_type || '').toUpperCase())) {
+            locations.set(Number(extra.id), { ...extra, can_view: 1, can_request: 1, can_receive: 1, can_issue: 1, can_dispatch: 1 });
+          }
         }
       }
     }

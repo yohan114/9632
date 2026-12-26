@@ -75,6 +75,7 @@ async function createPgHarness() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pr5-hyd-pg-'));
   const dbPath = path.join(dir, 'hyd.db');
   const keyPath = path.join(dir, 'labour-bill.key');
+  const prevKeyPath = process.env.HYDRAULIC_LABOUR_BILL_KEY_PATH;
   process.env.HYDRAULIC_LABOUR_BILL_KEY_PATH = keyPath;
 
   const rawDb = new Database(dbPath);
@@ -184,6 +185,8 @@ async function createPgHarness() {
     for (const [k, v] of savedCache.entries()) {
       require.cache[k] = v;
     }
+    if (prevKeyPath === undefined) delete process.env.HYDRAULIC_LABOUR_BILL_KEY_PATH;
+    else process.env.HYDRAULIC_LABOUR_BILL_KEY_PATH = prevKeyPath;
     try { rawDb.close(); } catch (_) {}
     try { fs.rmSync(dir, { recursive: true, force: true }); } catch (_) {}
   };
