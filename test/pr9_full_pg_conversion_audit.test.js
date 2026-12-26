@@ -379,10 +379,12 @@ test('PR 9 live PostgreSQL 16: daily snapshots, annual budgets, vehicle complian
   const buf = xlsx.write(wb, { type: 'buffer', bookType: 'xlsx' });
   const preview = await runningCharts.previewWorkbook({
     buffer: buf,
-    originalFilename: 'pr9_probe.xlsx',
+    filename: 'pr9_probe.xlsx',
     projectId: null,
-    yearMonth: '2026-12',
+    yearMonthOverride: '2026-12',
   });
   assert.ok(preview && typeof preview === 'object');
-  assert.equal(preview.original_filename, 'pr9_probe.xlsx');
+  assert.equal(preview.filename, 'pr9_probe.xlsx');
+  assert.equal(preview.year_month, '2026-12');
+  assert.ok(typeof preview.file_sha256 === 'string' && preview.file_sha256.length === 64);
 });
