@@ -1,19 +1,14 @@
 'use strict';
 
 /**
- * Hydraulic Subsystem Data Layer — SQLite via better-sqlite3.
+ * Hydraulic Subsystem Data Layer — PostgreSQL 16+ (`hydraulic` schema).
  *
- * Keeps the Hydraulic Hose Repair & Smart Billing database in its own dedicated
- * SQLite file (default: ./data/hydraulic.db) inside the unified WorkshopOne :1949
- * server so its 57 tables, 7 DB-level immutability triggers, double-entry General
- * Ledger, and custom Now() local-time UDF stay cleanly isolated with zero schema
- * collisions against workshopone_merged.db.
+ * Translates Hydraulic PascalCase identifiers and helper expressions to PostgreSQL
+ * while executing all queries and multi-statement ACID transactions on the shared
+ * PostgreSQL pool (`src/db/runtime.js`).
  */
 
-const fs = require('fs');
-const path = require('path');
-const config = require('../config');
-const { clientName } = require('../db/adapter');
+const { runtimeDb } = require('../db/runtime');
 
 function translateHydraulicSql(sql, meta) {
   let out = String(sql || '')
@@ -89,8 +84,6 @@ function translateHydraulicSql(sql, meta) {
       if (!afterDot && tableCtx.has(prevWord) && meta.tables.has(low)) {
         res += `"hydraulic"."${meta.tables.get(low)}"`;
       } else if (!afterDot && prevWord === 'as' && !KEYWORDS.has(low)) {
-        // Preserve declared alias casing so lowercase aliases (e.g. `AS total`) are never
-        // hijacked by PascalCase column names from other tables (e.g. PurchaseBills."Total").
         res += /[A-Z]/.test(tok) ? `"${tok}"` : tok;
       } else if (!afterDot && nextCh === '.' && meta.tables.has(low)) {
         res += `"${meta.tables.get(low)}"`;
@@ -157,132 +150,83 @@ function normalizeExecResult(res) {
   return res;
 }
 
-if (clientName === 'postgres') {
-  const { runtimeDb } = require('../db/runtime');
-
-  let metaPromise = null;
-  async function loadHydraulicMeta() {
-    if (!metaPromise) {
-      metaPromise = (async () => {
-        const db = runtimeDb();
-        const [rows, pkRows] = await Promise.all([
-          db.all(`SELECT table_name, column_name, data_type FROM information_schema.columns WHERE table_schema = 'hydraulic'`),
-          db.all(`
-            SELECT kcu.table_name, kcu.column_name
-              FROM information_schema.table_constraints tc
-              JOIN information_schema.key_column_usage kcu
-                ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema
-             WHERE tc.table_schema = 'hydraulic' AND tc.constraint_type = 'PRIMARY KEY' AND kcu.ordinal_position = 1
-          `),
-        ]);
-        const tables = new Map();
-        const columns = new Map();
-        const exactColumns = new Set();
-        const numericColumns = new Set();
-        const pks = new Map();
-        const NUM_TYPES = new Set(['bigint', 'integer', 'smallint', 'numeric', 'real', 'double precision']);
-        for (const r of rows) {
-          tables.set(String(r.table_name).toLowerCase(), String(r.table_name));
-          columns.set(String(r.column_name).toLowerCase(), String(r.column_name));
-          exactColumns.add(String(r.column_name));
-          if (NUM_TYPES.has(String(r.data_type || '').toLowerCase())) {
-            numericColumns.add(String(r.column_name).toLowerCase());
-          }
+let metaPromise = null;
+async function loadHydraulicMeta() {
+  if (!metaPromise) {
+    metaPromise = (async () => {
+      const db = runtimeDb();
+      const [rows, pkRows] = await Promise.all([
+        db.all(`SELECT table_name, column_name, data_type FROM information_schema.columns WHERE table_schema = 'hydraulic'`),
+        db.all(`
+          SELECT kcu.table_name, kcu.column_name
+            FROM information_schema.table_constraints tc
+            JOIN information_schema.key_column_usage kcu
+              ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema
+           WHERE tc.table_schema = 'hydraulic' AND tc.constraint_type = 'PRIMARY KEY' AND kcu.ordinal_position = 1
+        `),
+      ]);
+      const tables = new Map();
+      const columns = new Map();
+      const exactColumns = new Set();
+      const numericColumns = new Set();
+      const pks = new Map();
+      const NUM_TYPES = new Set(['bigint', 'integer', 'smallint', 'numeric', 'real', 'double precision']);
+      for (const r of rows) {
+        tables.set(String(r.table_name).toLowerCase(), String(r.table_name));
+        columns.set(String(r.column_name).toLowerCase(), String(r.column_name));
+        exactColumns.add(String(r.column_name));
+        if (NUM_TYPES.has(String(r.data_type || '').toLowerCase())) {
+          numericColumns.add(String(r.column_name).toLowerCase());
         }
-        for (const p of pkRows) {
-          pks.set(String(p.table_name).toLowerCase(), String(p.column_name));
-        }
-        return { tables, columns, exactColumns, numericColumns, pks };
-      })().catch((err) => {
-        metaPromise = null;
-        throw err;
-      });
-    }
-    return metaPromise;
+      }
+      for (const p of pkRows) {
+        pks.set(String(p.table_name).toLowerCase(), String(p.column_name));
+      }
+      return { tables, columns, exactColumns, numericColumns, pks };
+    })().catch((err) => {
+      metaPromise = null;
+      throw err;
+    });
   }
-
-  const pgConn = {
-    client: 'postgres',
-    dbPath: 'postgres://hydraulic',
-    translateHydraulicSql,
-    resetMetaCache() { metaPromise = null; },
-    async query(sql, params = []) {
-      const meta = await loadHydraulicMeta();
-      const translated = translateHydraulicSql(sql, meta);
-      const rows = await runtimeDb().withSchema('hydraulic').all(translated, params);
-      return coerceNumericRows(rows, meta);
-    },
-    async execute(sql, params = []) {
-      const meta = await loadHydraulicMeta();
-      const translated = prepareHydraulicExecuteSql(sql, meta);
-      return normalizeExecResult(await runtimeDb().withSchema('hydraulic').run(translated, params));
-    },
-    async withTransaction(fn) {
-      const meta = await loadHydraulicMeta();
-      return runtimeDb().withSchema('hydraulic').withTransaction(async (tx) => {
-        const txConn = {
-          client: 'postgres',
-          async query(sql, params = []) {
-            const translated = translateHydraulicSql(sql, meta);
-            const rows = await tx.all(translated, params);
-            return coerceNumericRows(rows, meta);
-          },
-          async execute(sql, params = []) {
-            const translated = prepareHydraulicExecuteSql(sql, meta);
-            return normalizeExecResult(await tx.run(translated, params));
-          },
-        };
-        return fn(txConn);
-      });
-    },
-    close: () => {},
-    _db: null,
-  };
-  module.exports = pgConn;
-} else {
-  const Database = require('better-sqlite3');
-
-  const DB_PATH = process.env.HYDRAULIC_DB
-    ? path.resolve(process.env.HYDRAULIC_DB)
-    : config.hydraulicDbPath;
-
-  fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
-
-  const db = new Database(DB_PATH);
-  db.pragma('journal_mode = WAL');
-  db.pragma('busy_timeout = 5000');
-  db.pragma('foreign_keys = ON');
-
-  function pad2(n) { return String(n).padStart(2, '0'); }
-  db.function('Now', () => {
-    const d = new Date();
-    return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ` +
-      `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
-  });
-
-  function runSql(sql, params = []) {
-    const stmt = db.prepare(sql);
-    const args = Array.isArray(params) ? params : [];
-    return stmt.reader ? stmt.all(...args) : stmt.run(...args);
-  }
-
-  const connection = {
-    client: 'sqlite',
-    dbPath: DB_PATH,
-    translateHydraulicSql,
-    query: (sql, params = []) => new Promise((resolve, reject) => {
-      try { resolve(runSql(sql, params)); } catch (e) { reject(e); }
-    }),
-    execute: (sql, params = []) => new Promise((resolve, reject) => {
-      try { resolve(runSql(sql, params)); } catch (e) { reject(e); }
-    }),
-    close: () => {
-      try { db.pragma('wal_checkpoint(TRUNCATE)'); } catch (_) {}
-      try { if (db.open) db.close(); } catch (_) {}
-    },
-    /** Underlying better-sqlite3 handle (for transactions / pragmas / online backup). */
-    _db: db,
-  };
-
-  module.exports = connection;
+  return metaPromise;
 }
+
+const pgConn = {
+  client: 'postgres',
+  dbPath: 'postgres://hydraulic',
+  translateHydraulicSql,
+  resetMetaCache() { metaPromise = null; },
+  async query(sql, params = []) {
+    const meta = await loadHydraulicMeta();
+    const translated = translateHydraulicSql(sql, meta);
+    const rows = await runtimeDb().withSchema('hydraulic').all(translated, params);
+    return coerceNumericRows(rows, meta);
+  },
+  async execute(sql, params = []) {
+    const meta = await loadHydraulicMeta();
+    const translated = prepareHydraulicExecuteSql(sql, meta);
+    return normalizeExecResult(await runtimeDb().withSchema('hydraulic').run(translated, params));
+  },
+  async withTransaction(fn) {
+    const meta = await loadHydraulicMeta();
+    return runtimeDb().withSchema('hydraulic').withTransaction(async (tx) => {
+      const txConn = {
+        client: 'postgres',
+        async query(sql, params = []) {
+          const translated = translateHydraulicSql(sql, meta);
+          const rows = await tx.all(translated, params);
+          return coerceNumericRows(rows, meta);
+        },
+        async execute(sql, params = []) {
+          const translated = prepareHydraulicExecuteSql(sql, meta);
+          return normalizeExecResult(await tx.run(translated, params));
+        },
+      };
+      return fn(txConn);
+    });
+  },
+  close: () => {},
+  _db: null,
+};
+
+module.exports = pgConn;

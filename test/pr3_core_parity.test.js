@@ -488,8 +488,8 @@ test('6. storesPostgres registers 100% of stores.js routes (zero missing) and ex
   app.use((req, _res, next) => {
     const asSk = req.headers['x-as'] === 'sk';
     req.user = asSk
-      ? { id: 2, username: 'sk1', roles: ['storekeeper'], capabilities: ['stores.stock.count', 'stores.count.approve', 'stores.disposal.edit'], workshop_id: 1, activeStoreId: 2 }
-      : { id: 1, username: 'admin', roles: ['admin'], capabilities: [], workshop_id: 1, isAllSitesMode: true };
+      ? { id: 2, username: 'sk1', roles: ['storekeeper'], caps: ['stores.stock.count', 'stores.count.approve', 'stores.disposal.edit'], workshop_id: 1, activeStoreId: 2 }
+      : { id: 1, username: 'admin', roles: ['admin'], caps: require('../src/lib/capabilities').ALL_KEYS, workshop_id: 1, isAllSitesMode: true };
     next();
   });
   app.use('/api/stores', require(storesPgPath));

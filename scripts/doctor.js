@@ -1,10 +1,9 @@
 'use strict';
 
-// One command that answers "why can't anyone sign in".
-//
+// PostgreSQL 16+ operational & sign-in diagnostic CLI:
 //   node scripts/doctor.js
 //
-// Reports only. It changes nothing, and never prints a password hash or database credentials.
+// Read-only. Changes nothing and never prints password hashes or database credentials.
 
 const fs = require('fs');
 const path = require('path');
@@ -15,8 +14,6 @@ const bad = (s) => `  ****  ${s}`;
 const info = (s) => `        ${s}`;
 let problems = 0;
 const fail = (s) => { problems++; console.log(bad(s)); };
-
-const isPg = config.dbClient === 'postgres' || Boolean(config.databaseUrl);
 
 function redactDbUrl(raw) {
   if (!raw) return '(unset)';
@@ -37,6 +34,15 @@ async function runPostgresDoctor() {
   console.log(info(`DB_CLIENT          : ${config.dbClient}`));
   console.log(info(`DATABASE_URL       : ${redactDbUrl(config.databaseUrl)}`));
   console.log(info(`.env read from     : ${envFile}${fs.existsSync(envFile) ? '' : '  (MISSING — environment vars only)'}`));
+
+  try {
+    config.assertPostgresConfig();
+  } catch (err) {
+    fail(err.message);
+    console.log('\n' + '='.repeat(64));
+    console.log(`${problems} problem(s) found — configure DATABASE_URL in .env first.\n`);
+    process.exit(1);
+  }
 
   const { coreDb, closeRuntimeDb } = require('../src/db/runtime');
   const authRepo = require('../src/db/repos/authRepo');
@@ -131,73 +137,7 @@ async function runPostgresDoctor() {
   process.exit(problems ? 1 : 0);
 }
 
-function runSqliteDoctor() {
-  console.log('\nWorkshopOne — sign-in diagnosis\n' + '='.repeat(60));
-
-  console.log('\n1. Database');
-  console.log(info(`DB_PATH resolves to: ${config.dbPath}`));
-  const envFile = path.join(config.root, '.env');
-  console.log(info(`.env read from     : ${envFile}${fs.existsSync(envFile) ? '' : '  (MISSING — defaults in use)'}`));
-
-  let stat = null;
-  try { stat = fs.statSync(config.dbPath); } catch {}
-  if (!stat) {
-    fail('That file does not exist. It will be created empty on next start, and nobody will be able to sign in.');
-  } else {
-    const mb = stat.size / 1024 / 1024;
-    console.log(info(`size               : ${mb.toFixed(1)} MB`));
-    if (mb < 1) fail('Under 1 MB — that is a freshly created database, not the workshop\'s. Check DB_PATH in .env.');
-    else console.log(ok('Size looks like a real database.'));
-  }
-
-  console.log('\n2. Accounts');
-  let users = [];
-  try {
-    const { all } = require('../src/db');
-    users = all('SELECT id, username, active, must_change_password FROM users ORDER BY username');
-  } catch (e) {
-    fail(`Could not read the users table: ${e.message}`);
-  }
-  if (!users.length) {
-    fail('NO ACCOUNTS AT ALL. Every password will be refused as incorrect.');
-  } else {
-    console.log(ok(`${users.length} account(s):`));
-    const auth = require('../src/lib/auth');
-    for (const u of users) {
-      const roles = auth.rolesForUser(u.id).join(',') || 'no roles';
-      console.log(info(`  ${u.active ? ' ' : 'INACTIVE '}${u.username.padEnd(14)}${u.must_change_password ? 'must change pw  ' : '                '}${roles}`));
-    }
-  }
-
-  console.log('\n3. Serving');
-  console.log(info(`HOST / PORT        : ${config.host}:${config.port}`));
-  if (config.isProduction && config.host === '0.0.0.0') {
-    fail('Bound to 0.0.0.0 in production — set HOST=127.0.0.1 in .env.');
-  } else {
-    console.log(ok(config.isProduction ? 'Bound to the loopback interface, as production should be.' : 'Development bind.'));
-  }
-
-  console.log('\n4. Recent sign-ins');
-  try {
-    const { all, get } = require('../src/db');
-    const live = get("SELECT COUNT(*) c FROM sessions WHERE expires_at > datetime('now')").c;
-    console.log(info(`${live} session(s) currently valid`));
-    const recent = all(`SELECT s.ip, s.created_at, u.username FROM sessions s JOIN users u ON u.id = s.user_id ORDER BY s.id DESC LIMIT 5`);
-    for (const r of recent) console.log(info(`  ${r.created_at}  ${String(r.username).padEnd(14)} from ${r.ip || '(no address recorded)'}`));
-  } catch (e) {
-    fail(`Could not read sessions: ${e.message}`);
-  }
-
-  console.log('\n' + '='.repeat(60));
-  console.log(problems ? `${problems} problem(s) found — see the **** lines above.\n` : 'Nothing obviously wrong.\n');
-  process.exit(0);
-}
-
-if (isPg) {
-  runPostgresDoctor().catch((err) => {
-    console.error(err);
-    process.exit(1);
-  });
-} else {
-  runSqliteDoctor();
-}
+runPostgresDoctor().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

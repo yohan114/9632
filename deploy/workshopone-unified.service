@@ -1,4 +1,4 @@
-# systemd unit for WorkshopOne Unified (Workshop, Stores, Fuel & Fleet Master System)
+# systemd unit for WorkshopOne Unified (PostgreSQL 16+ — Workshop, Stores, Fuel, Fleet & Hydraulic)
 # Install:
 #   sudo cp /opt/workshopone-unified/app/deploy/workshopone-unified.service /etc/systemd/system/workshopone-unified.service
 #   sudo systemctl daemon-reload
@@ -8,8 +8,8 @@
 #   sudo journalctl -u workshopone-unified -f
 
 [Unit]
-Description=WorkshopOne Unified — Workshop, Stores, Fuel & Fleet Master System
-After=network.target
+Description=WorkshopOne Unified — Workshop, Stores, Fuel, Fleet & Hydraulic Master System (PostgreSQL 16+)
+After=network.target postgresql.service
 
 [Service]
 Type=simple
@@ -20,16 +20,16 @@ ExecStart=/usr/bin/node src/server.js
 Restart=always
 RestartSec=3
 Environment=NODE_ENV=production
+Environment=DB_CLIENT=postgres
 Environment=TZ=Asia/Colombo
 
 # IMPORTANT:
-# 1. Do NOT define HOST, PORT, or DB_PATH in this systemd unit.
-#    /opt/workshopone-unified/app/.env owns HOST=127.0.0.1, PORT=3400, MULTIDB=0,
-#    DB_PATH=/opt/workshopone-unified/data/workshopone_merged.db, UPLOAD_DIR,
-#    BACKUP_DIR, and PUBLIC_ORIGIN=https://erp.edchristerp.com.
-#    Process environment variables override .env in src/config.js.
-# 2. ExecStart must use the same Node.js binary used during `npm ci --omit=dev`
-#    so the compiled better-sqlite3 native module ABI matches.
+# Do NOT define HOST, PORT, or DATABASE_URL in this systemd unit.
+# /opt/workshopone-unified/app/.env owns HOST=127.0.0.1, PORT=3400,
+# DATABASE_URL=postgresql://workshopone:<password>@127.0.0.1:5432/workshopone,
+# PG_VERIFY_DATABASE_URL, UPLOAD_DIR, BACKUP_DIR, MFA_SECRET_KEY,
+# HYDRAULIC_LABOUR_BILL_KEY_PATH, and PUBLIC_ORIGIN=https://erp.edchristerp.com.
+# Process environment variables override .env in src/config.js.
 
 [Install]
 WantedBy=multi-user.target

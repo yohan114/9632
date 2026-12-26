@@ -213,3 +213,24 @@ Of 132 files in `src/lib/`: **42** are pure/DB-free, **8** are dual sync+async (
 | **PR 6** | Historical Data Migration & Full Financial Reconciliation — Upgrade `scripts/migrate-sqlite-to-pg.js` for live topology, `Asia/Colombo` timestamps, full row/aggregate/GL/hash-chain reconciliation, scratch PG 16 rehearsal | Neon XHigh Design → Helium High → Neon XHigh Review |
 | **PR 7** | PostgreSQL Operations — `pg_dump`/`pg_restore` backup/verify/retention/offsite mirror, `/api/health` & Security Posture integration, restore all 7 skipped schedulers with `pg_try_advisory_lock`, update `deploy/update.sh`, systemd verify timer, `doctor.js`, `admin.js` | Helium High → Neon XHigh Review |
 | **PR 8** | PostgreSQL-Only Lock-In & SQLite Runtime Removal — Mandatory `DATABASE_URL` fail-fast boot, remove SQLite fallback & `better-sqlite3` from production deps, retire `multidb.js` and sync SQLite branches, isolate one-time importer, rewrite `.env.example` / `README.md` / runbooks | Helium High → Neon XHigh Final Review |
+
+---
+
+## 7. Migration Completion Status (PRs 1–8 Complete)
+
+All nine Phase 1 critical blockers have been resolved on branch `postgres-only-migration`:
+
+| PR | Status | Delivered Changes |
+|---|---|---|
+| **PR 1** | Complete | Phase 1 Audit (`docs/POSTGRES_ONLY_MIGRATION_AUDIT.md`), Baseline (`docs/POSTGRES_MIGRATION_BASELINE.md`), and PostgreSQL 16 CI service (`.github/workflows/ci.yml`). |
+| **PR 2** | Complete | Hardened `src/db/adapter.js` (timeouts, `pool.on('error')`, SQL-standard `?` → `$N`, nested `SAVEPOINT`s), dynamic workshop schema resolution (`src/db/runtime.js` + `ensureWorkshopSchema`), canonical `core` schema ownership, and `001_pr2_parity_types_and_triggers.sql` (`cancelled_by` `BIGINT`, `cw`↔`mtr` parity, append-only `stock_transactions`, all 7 Hydraulic Labour Bill triggers). |
+| **PR 3** | Complete | Core Module Parity Part A: all 43 missing `storesPostgres` endpoints, `meters.js` non-admin fix, Fuel async reprice, Asset Merge, real Security Posture + `secretbox.js` decoupling, Stock Cockpit reconciliation. |
+| **PR 4** | Complete | Core Module Parity Part B: Outsourcing PG workflow + PDF/email/cost-posting, Purchasing async workshop param isolation, Job Card handover, Workshops PG admin/grants/verify, Tools scrap PDF, Master Dashboard `data-hygiene.xlsx` + backups, 5 HTML print sheets, SAP OData v4 + `002_pr4_sap_sync_queue.sql`. |
+| **PR 5** | Complete | Hydraulic Subsystem full async PG conversion across all routes/services, `003_pr5_hydraulic_parity.sql`, real double-entry GL posting/reversals, real GL-vs-subledger reconciliation, SHA-256 hash-chain verification + AES-256-GCM sealing/unsealing, `BOOLEAN` 42804 fixes, Chrome/Edge PDF fallback. |
+| **PR 6** | Complete | `004_pr6_schema_gap_parity.sql`, upgraded `scripts/migrate-sqlite-to-pg.js` (multi-workshop + `--auto-split`, `--preflight`, UTC timestamp preservation, `--remediate-orphans`, 30+ reconciliation metrics, Hydraulic GL & hash-chain integrity, sequence verification), `scripts/verify-pg-cutover.js`, `docs/POSTGRES_CUTOVER_RUNBOOK.md`. |
+| **PR 7** | Complete | `src/lib/pg_backup.js` (`pg_dump --format=custom`, SHA-256, TOC + scratch rehearsal, tiered retention, mirror), `src/lib/pg_schedulers.js` (`pg_try_advisory_lock` restoring all 7 background jobs), live PG `/api/health`, PG `doctor.js`/`admin.js`/`backup.js`/`restore.js`/`update.sh`/`workshopone-verify.service`. |
+| **PR 8** | Complete | PostgreSQL-only lock-in: mandatory `DATABASE_URL` fail-fast config (`src/config.js`, `src/db/adapter.js`, `src/server.js`), SQLite runtime removed from `src/db/*`, `src/hydraulic/db.js`, `src/lib/backup.js`, `src/lib/security_audit.js`, `scripts/*`, `deploy/*`; `better-sqlite3` moved from `dependencies` to `devDependencies` (offline historical importer & test fixtures only); `.env.example`, `README.md`, `docs/BACKUP_RESTORE.md`, and CI updated. |
+
+### Archive Policy for One-Time Importer
+- `scripts/migrate-sqlite-to-pg.js` remains isolated as a dev/cutover CLI tool (`better-sqlite3` in `devDependencies` only). Production deployments installed with `npm ci --omit=dev` contain **zero** SQLite runtime packages.
+- Legacy SQLite files in `data/` are kept untouched as read-only historical archive until final post-cutover retention sign-off.

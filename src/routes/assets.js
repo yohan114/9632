@@ -590,29 +590,6 @@ router.get('/:id/erl-checklist', requireCap('vehicle_docs.view'), asyncHandler(a
   res.json(evaluation);
 }));
 
-// Legacy SQLite callers expect the gallery table to exist at route load.
-if (clientName === 'sqlite') {
-  try {
-    require('../db').multidb.getCoreDb().exec(`
-      CREATE TABLE IF NOT EXISTS asset_images (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        asset_id INTEGER NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
-        url TEXT NOT NULL,
-        category TEXT NOT NULL DEFAULT 'exterior',
-        title TEXT,
-        description TEXT,
-        file_size INTEGER,
-        uploaded_by INTEGER REFERENCES users(id),
-        created_at TEXT NOT NULL DEFAULT (datetime('now'))
-      );
-      CREATE INDEX IF NOT EXISTS idx_asset_images_asset ON asset_images(asset_id);
-      CREATE INDEX IF NOT EXISTS idx_asset_images_category ON asset_images(category);
-    `);
-  } catch (err) {
-    console.error('Failed to init asset_images table:', err);
-  }
-}
-
 // Multi-category image gallery endpoints (Images 2 & 4)
 router.get('/:id/images', requireCap('assets.view'), asyncHandler(async (req, res) => {
   const db = coreDb();

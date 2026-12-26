@@ -4,7 +4,6 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { createAdapter, normalizeSchemaCode } = require('./adapter');
-const config = require('../config');
 
 const PG_MIGRATIONS_DIR = path.join(__dirname, 'pg_migrations');
 
@@ -19,8 +18,7 @@ function mapType(type) {
   return 'TEXT';
 }
 
-// Retained as a legacy compatibility helper for offline callers/tests that inspect a
-// standalone SQLite file. Production PostgreSQL runtime never loads better-sqlite3.
+// Pure DDL mapping helper retained for schema-translation unit tests; never loads better-sqlite3.
 function ddlFromSqlite(db) {
   const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all();
   const statements = tables.map(({ name }) => {
@@ -40,13 +38,6 @@ function ddlFromSqlite(db) {
     }
   }
   return `${statements.join(';\n')};`;
-}
-
-function postgresDdl(sqlitePath = config.dbPath) {
-  if (!fs.existsSync(sqlitePath)) throw new Error(`SQLite schema source does not exist: ${sqlitePath}`);
-  const Database = require('better-sqlite3');
-  const db = new Database(sqlitePath, { readonly: true, fileMustExist: true });
-  try { return ddlFromSqlite(db); } finally { db.close(); }
 }
 
 /**
@@ -300,7 +291,6 @@ module.exports = {
   migratePostgres,
   ensureWorkshopSchema,
   listVersionedMigrationFiles,
-  postgresDdl,
   ddlFromSqlite,
   mapType,
   splitSql,

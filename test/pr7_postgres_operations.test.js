@@ -329,7 +329,7 @@ test('server.js, update.sh, workshopone-verify.service, pg-backup-restore.sh, do
   assert.match(serverSrc, /SELECT 1 AS ok/);
 
   const updateSh = fs.readFileSync(path.resolve(__dirname, '../deploy/update.sh'), 'utf8');
-  assert.match(updateSh, /IS_POSTGRES=1/);
+  assert.match(updateSh, /DATABASE_URL/);
   assert.match(updateSh, /public\.schema_migrations/);
   assert.match(updateSh, /core\.users/);
 

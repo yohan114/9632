@@ -1,21 +1,28 @@
 'use strict';
-const fs = require('node:fs');
-const config = require('../config');
 
-if (process.env.DB_CLIENT === 'postgres' || process.env.DATABASE_URL) {
-  const { createAdapter } = require('./adapter');
-  const { migratePostgres } = require('./postgres_migrate');
+// PostgreSQL 16+ schema migration CLI:
+//   npm run migrate
+//   node src/db/migrate.js
+
+const config = require('../config');
+const { createAdapter } = require('./adapter');
+const { migratePostgres } = require('./postgres_migrate');
+
+async function main() {
+  config.assertPostgresConfig();
   const adapter = createAdapter();
-  migratePostgres(adapter)
-    .then((result) => console.log(`PostgreSQL schema applied (${result.statements} statements; ${result.version}).`))
-    .catch((error) => { console.error(error); process.exitCode = 1; })
-    .finally(() => adapter.close().catch(() => {}));
-} else {
-  if (process.argv.includes('--reset')) {
-    for (const suffix of ['', '-shm', '-wal']) { try { fs.unlinkSync(config.dbPath + suffix); } catch {} }
-    console.log('Removed existing database file.');
+  try {
+    const result = await migratePostgres(adapter);
+    const applied = Array.isArray(result.appliedMigrations) && result.appliedMigrations.length
+      ? `; newly applied: ${result.appliedMigrations.join(', ')}`
+      : '';
+    console.log(`PostgreSQL schema applied (${result.statements} baseline statements; ${result.version}${applied}).`);
+  } finally {
+    await adapter.close().catch(() => {});
   }
-  const { migrate } = require('./index');
-  migrate();
-  console.log('Schema applied to', config.dbPath);
 }
+
+main().catch((error) => {
+  console.error('[migrate] Failed:', error && error.message ? error.message : error);
+  process.exit(1);
+});

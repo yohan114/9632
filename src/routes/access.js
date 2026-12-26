@@ -96,12 +96,6 @@ async function safeAllRoles(db) {
     .map((r) => ({ id: Number(r.id), name: r.name, label: r.label, active: Number(toBool(r.active ?? true)) }));
 }
 
-// Cold backups and release posture still inspect SQLite-specific state.
-function sqliteSecurityAudit() {
-  if (coreDb().client !== 'sqlite') bad(501, 'Security posture operations are not yet available on PostgreSQL.');
-  return require('../lib/security_audit');
-}
-
 const router = express.Router();
 
 const clean = (v, max) => (v == null ? '' : String(v).trim().slice(0, max));

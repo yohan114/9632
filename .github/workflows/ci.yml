@@ -5,8 +5,8 @@ on:
   pull_request:
 
 jobs:
-  test:
-    name: Node 20 Invariants & Full Regression Suite
+  invariants-and-unit:
+    name: Node 20 Typecheck, Production Packaging & Unit Suites
     runs-on: ubuntu-latest
 
     steps:
@@ -19,23 +19,41 @@ jobs:
           node-version: '20'
           cache: npm
 
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Run core architectural & security invariant checks
+      - name: Verify production install has zero better-sqlite3
         run: |
-          node --test \
-            test/capabilities.test.js \
-            test/csp_enforced.test.js \
-            test/public_js_syntax.test.js \
-            test/phase5c_frontend_modularization.test.js \
-            test/w0_groundwork.test.js
+          npm ci --omit=dev
+          if [ -d node_modules/better-sqlite3 ]; then
+            echo "ERROR: better-sqlite3 must not be installed in production (--omit=dev)" >&2
+            exit 1
+          fi
+
+      - name: Install full dev/test dependencies
+        run: npm ci
 
       - name: TypeScript typecheck
         run: npm run typecheck
 
-      - name: Run full test suite
-        run: npm test
+      - name: Run syntax, PG unit, and lock-in suites
+        run: |
+          node --test \
+            test/public_js_syntax.test.js \
+            test/postgres_migrate.test.js \
+            test/pr2_postgres_foundation.test.js \
+            test/pr3_core_parity.test.js \
+            test/pr4_core_parity_b.test.js \
+            test/pr5_hydraulic_postgres.test.js \
+            test/pr6_data_migration_reconcile.test.js \
+            test/pr7_postgres_operations.test.js \
+            test/pr8_postgres_only_lockin.test.js \
+            test/sqlite_to_pg_reconcile.test.js \
+            test/hydraulic/money.test.js \
+            test/hydraulic/billing.test.js \
+            test/hydraulic/costing.test.js \
+            test/hydraulic/finance.test.js \
+            test/hydraulic/invoiceNo.test.js \
+            test/hydraulic/priceAnalysis.test.js \
+            test/hydraulic/pricingEngine.test.js \
+            test/hydraulic/assets.test.js
 
   hydraulic-frontend:
     name: Hydraulic Frontend Typecheck & Build
@@ -65,7 +83,7 @@ jobs:
         run: npm run build
 
   postgres-16:
-    name: PostgreSQL 16 Schema & Integration Suite
+    name: PostgreSQL 16 Schema & Full Integration Suite
     runs-on: ubuntu-latest
 
     services:
@@ -108,7 +126,7 @@ jobs:
       - name: Verify idempotent PostgreSQL 16 schema migration
         run: node --test --test-concurrency=1 test/postgres_migrate.test.js
 
-      - name: Run PostgreSQL 16 adapter, repo, and integration suites
+      - name: Run PostgreSQL 16 adapter, repo, operational, and lock-in suites
         run: |
           node --test --test-concurrency=1 \
             test/db_adapter_postgres.test.js \
@@ -118,6 +136,7 @@ jobs:
             test/pr5_hydraulic_postgres.test.js \
             test/pr6_data_migration_reconcile.test.js \
             test/pr7_postgres_operations.test.js \
+            test/pr8_postgres_only_lockin.test.js \
             test/sqlite_to_pg_reconcile.test.js \
             test/auth_rbac_postgres.test.js \
             test/assets_batteries_postgres.test.js \

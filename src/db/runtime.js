@@ -1,31 +1,9 @@
 'use strict';
 
 const path = require('node:path');
-const { createAdapter, clientName, normalizeSchemaCode } = require('./adapter');
-
-let coreSqlite;
-let coreSqlitePath;
-
-// The split SQLite app stores identities and access rules in core.db. Keep an independent
-// adapter connection so async transactions cannot absorb work from a legacy sync caller.
-function coreDb() {
-  if (clientName === 'sqlite') {
-    const split = require('./multidb');
-    if (split.isMultiDb()) {
-      const file = split.getCoreDbPath();
-      if (file !== coreSqlitePath) {
-        if (coreSqlite) throw new Error('Close the runtime database before switching SQLite databases');
-        coreSqlite = createAdapter(file);
-        coreSqlitePath = file;
-      }
-      return coreSqlite.withSchema('core');
-    }
-  }
-  return runtimeDb().withSchema('core');
-}
+const { createAdapter, normalizeSchemaCode } = require('./adapter');
 
 let adapter;
-const workshopSqlite = new Map();
 let provisionedWorkshopSchemas = null;
 let provisionedSchemasCheckedAt = 0;
 const SCHEMA_CACHE_TTL_MS = 60_000;
@@ -63,8 +41,7 @@ function defaultProvisionedSchema(schemas) {
  * Resolve the PostgreSQL schema name for a user's active workshop.
  * - Routes directly to any provisioned workshop schema (e.g. cw, mtr, gws, cep3, or newly provisioned workshops).
  * - For active workshops without a dedicated schema yet (e.g. GWS / CEP3 sharing CW), checks
- *   core.workshop_databases mapping or falls back to the default provisioned workshop schema (cw),
- *   matching legacy MultiDB fallback without locking active users out with HTTP 403.
+ *   core.workshop_databases mapping or falls back to the default provisioned workshop schema (cw).
  * - Rejects unknown, inactive, or explicitly disabled workshops with HTTP 403.
  */
 async function resolveWorkshopSchema(user, db = runtimeDb()) {
@@ -72,7 +49,7 @@ async function resolveWorkshopSchema(user, db = runtimeDb()) {
   const id = user?.activeWorkshopId || user?.workshop_id;
 
   if (!id) {
-    let schemas = await listProvisionedWorkshopSchemas(db);
+    const schemas = await listProvisionedWorkshopSchemas(db);
     try {
       const defRow = await core.get(
         'SELECT code FROM core.workshops WHERE is_default = TRUE AND COALESCE(active, TRUE) = TRUE ORDER BY id LIMIT 1'
@@ -116,7 +93,7 @@ async function resolveWorkshopSchema(user, db = runtimeDb()) {
     if (err && err.status === 403) throw err;
   }
 
-  // Fallback to default provisioned workshop schema (mirrors MultiDB CW.db sharing for GWS/CEP3)
+  // Fallback to default provisioned workshop schema
   try {
     const defRow = await core.get(
       'SELECT code FROM core.workshops WHERE is_default = TRUE AND COALESCE(active, TRUE) = TRUE ORDER BY id LIMIT 1'
@@ -130,35 +107,26 @@ async function resolveWorkshopSchema(user, db = runtimeDb()) {
   throw Object.assign(new Error('Workshop database is not available'), { status: 403 });
 }
 
-async function workshopDb(user) {
-  if (clientName === 'postgres') {
-    const db = runtimeDb();
-    const schema = await resolveWorkshopSchema(user, db);
-    return db.withSchema(schema);
-  }
-  const split = require('./multidb');
-  if (!split.isMultiDb()) return runtimeDb().withSchema('core');
-  const file = split.activeDb().name;
-  const core = split.getCoreDbPath();
-  if (file === core) return coreDb();
-  const key = JSON.stringify([file, core]);
-  if (!workshopSqlite.has(key)) workshopSqlite.set(key, createAdapter(file, core));
-  return workshopSqlite.get(key).withSchema('cw');
-}
-
 function runtimeDb() {
   if (!adapter) adapter = createAdapter();
   return adapter;
 }
 
+function coreDb() {
+  return runtimeDb().withSchema('core');
+}
+
+async function workshopDb(user) {
+  const db = runtimeDb();
+  const schema = await resolveWorkshopSchema(user, db);
+  return db.withSchema(schema);
+}
+
 async function closeRuntimeDb() {
-  const current = [adapter, coreSqlite, ...workshopSqlite.values()].filter(Boolean);
-  workshopSqlite.clear();
+  const current = adapter;
   adapter = undefined;
-  coreSqlite = undefined;
-  coreSqlitePath = undefined;
   invalidateSchemaCache();
-  await Promise.all(current.map((connection) => connection.close()));
+  if (current) await current.close();
 }
 
 module.exports = {

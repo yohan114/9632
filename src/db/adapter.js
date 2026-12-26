@@ -1,14 +1,23 @@
 'use strict';
 // @ts-check
 
-const path = require('node:path');
 const config = require('../config');
 
 /** @typedef {{rows: object[], rowCount: number|null, command: string}} QueryResult */
-/** @typedef {{query: (sql:string, params?:unknown[])=>Promise<QueryResult>, get:(sql:string, params?:unknown[])=>Promise<object|undefined>, all:(sql:string, params?:unknown[])=>Promise<object[]>, run:(sql:string, params?:unknown[], options?:{returning?:string})=>Promise<{changes:number,lastInsertRowid:number|bigint|null}>, withTransaction:<T>(fn:(tx:DbAdapter)=>Promise<T>)=>Promise<T>, table:(schema:string,name:string)=>string, withSchema:(schema:string)=>DbAdapter, now:()=>string, insertIgnore:(sql:string)=>string, close:()=>Promise<void>, client:string, schema?:string}} DbAdapter */
+/** @typedef {{query: (sql:string, params?:unknown[])=>Promise<QueryResult>, get:(sql:string, params?:unknown[])=>Promise<object|undefined>, all:(sql:string, params?:unknown[])=>Promise<object[]>, run:(sql:string, params?:unknown[], options?:{returning?:string})=>Promise<{changes:number,lastInsertRowid:number|bigint|null}>, withTransaction:<T>(fn:(tx:DbAdapter)=>Promise<T>)=>Promise<T>, table:(schema:string,name:string)=>string, withSchema:(schema:string)=>DbAdapter, now:()=>string, insertIgnore:(sql:string)=>string, close:()=>Promise<void>, client:string, schema?:string, pool?:any}} DbAdapter */
 
 const RESERVED_SCHEMAS = new Set(['information_schema', 'pg_catalog', 'pg_toast', 'pg_temp']);
 const SCHEMA_IDENT_RE = /^[a-z][a-z0-9_]{0,62}$/;
+
+// WorkshopOne is PostgreSQL 16+ only. Reject an explicit non-postgres DB_CLIENT immediately.
+const rawEnvClient = process.env.DB_CLIENT != null ? String(process.env.DB_CLIENT).trim().toLowerCase() : '';
+if (rawEnvClient && rawEnvClient !== 'postgres') {
+  throw new Error(
+    `WorkshopOne is PostgreSQL 16+ only. Unsupported DB_CLIENT="${process.env.DB_CLIENT}"; ` +
+    'remove DB_CLIENT or set DB_CLIENT=postgres and configure DATABASE_URL.'
+  );
+}
+const clientName = 'postgres';
 
 /**
  * Normalize a workshop code or schema identifier into a safe lowercase PostgreSQL schema name.
@@ -41,16 +50,14 @@ function validateSchema(schema) {
 
 function scopedAdapter(adapter, schema) {
   const selected = validateSchema(schema);
-  const qualify = (sql) => adapter.client === 'postgres'
-    ? sql
-    : sql.replace(new RegExp(`\\b${selected}\\.`, 'gi'), '');
   return {
     ...adapter,
     schema: selected,
-    query: (sql, params) => adapter.query(qualify(sql), params),
-    get: (sql, params) => adapter.get(qualify(sql), params),
-    all: (sql, params) => adapter.all(qualify(sql), params),
-    run: (sql, params, options) => adapter.run(qualify(sql), params, options),
+    pool: adapter.pool,
+    query: (sql, params) => adapter.query(sql, params),
+    get: (sql, params) => adapter.get(sql, params),
+    all: (sql, params) => adapter.all(sql, params),
+    run: (sql, params, options) => adapter.run(sql, params, options),
     table(name) { return adapter.table(selected, name); },
     withSchema(schemaName) { return adapter.withSchema(schemaName); },
     now: () => adapter.now(),
@@ -59,11 +66,9 @@ function scopedAdapter(adapter, schema) {
   };
 }
 
-function translateDialect(sql, client) {
-  let statement = client === 'postgres'
-    ? sql.replace(/\bdatetime\(\s*'now'\s*\)/gi, 'NOW()')
-    : sql.replace(/\bNOW\(\)/gi, "datetime('now')");
-  if (client === 'postgres' && /^\s*INSERT\s+OR\s+IGNORE\s+INTO\b/i.test(statement)) {
+function translateDialect(sql) {
+  let statement = sql.replace(/\bdatetime\(\s*'now'\s*\)/gi, 'NOW()');
+  if (/^\s*INSERT\s+OR\s+IGNORE\s+INTO\b/i.test(statement)) {
     statement = statement.replace(/^\s*INSERT\s+OR\s+IGNORE\s+INTO\b/i, (prefix) => prefix.replace(/OR\s+IGNORE\s+/i, ''));
     if (!/\bON\s+CONFLICT\b/i.test(statement)) {
       const semicolon = /;\s*$/.test(statement);
@@ -78,21 +83,16 @@ function addHelpers(adapter) {
   adapter.table = (schema, name) => {
     const validSchema = validateSchema(schema);
     if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(String(name))) throw new Error(`Invalid table name: ${name}`);
-    return adapter.client === 'postgres' ? `"${validSchema}"."${name}"` : String(name);
+    return `"${validSchema}"."${name}"`;
   };
   adapter.withSchema = (schema) => scopedAdapter(adapter, schema);
-  adapter.now = () => adapter.client === 'postgres' ? 'NOW()' : "datetime('now')";
-  adapter.insertIgnore = (sql) => adapter.client === 'postgres'
-    ? `${sql.replace(/;\s*$/, '')} ON CONFLICT DO NOTHING`
-    : sql.replace(/^\s*INSERT\s+INTO\b/i, 'INSERT OR IGNORE INTO');
+  adapter.now = () => 'NOW()';
+  adapter.insertIgnore = (sql) => `${sql.replace(/;\s*$/, '')} ON CONFLICT DO NOTHING`;
   return adapter;
 }
 
-const clientName = String(process.env.DB_CLIENT || (process.env.DATABASE_URL ? 'postgres' : 'sqlite')).toLowerCase();
-if (!['sqlite', 'postgres'].includes(clientName)) throw new Error(`Unsupported DB_CLIENT: ${clientName}`);
-
 /**
- * Translate SQLite-style `?` positional placeholders into PostgreSQL `$1, $2, ...`
+ * Translate positional `?` placeholders into PostgreSQL `$1, $2, ...`
  * while preserving:
  *  - SQL-standard single-quoted strings with doubled quotes (`''`), including trailing backslashes
  *  - Double-quoted identifiers with doubled quotes (`""`) and backtick-quoted identifiers
@@ -137,7 +137,6 @@ function translatePlaceholders(sql) {
     // Single-quoted literal, double-quoted identifier, or backtick-quoted identifier
     if (ch === "'" || ch === '"' || ch === '`') {
       const quote = ch;
-      // Check for PostgreSQL E'...' escape string literal
       const isEscapeStr = quote === "'" && p > 0 && (sql[p - 1] === 'E' || sql[p - 1] === 'e')
         && (p === 1 || !/[A-Za-z0-9_$]/.test(sql[p - 2]));
       let q = p + 1;
@@ -148,7 +147,6 @@ function translatePlaceholders(sql) {
         }
         if (sql[q] === quote) {
           if (sql[q + 1] === quote) {
-            // SQL-standard doubled quote escape ('' or "")
             q += 2;
             continue;
           }
@@ -230,7 +228,7 @@ function createPgTxAdapter(client) {
   const tx = {
     client: 'postgres',
     async query(sql, params = []) {
-      return client.query(translatePlaceholders(translateDialect(sql, 'postgres')), params);
+      return client.query(translatePlaceholders(translateDialect(sql)), params);
     },
     async get(sql, params = []) { return (await tx.query(sql, params)).rows[0]; },
     async all(sql, params = []) { return (await tx.query(sql, params)).rows; },
@@ -268,7 +266,7 @@ function createPostgres(databaseUrl) {
   const statementTimeout = envPositiveInt('PG_STATEMENT_TIMEOUT_MS', 30000);
   const poolConfig = {
     connectionString: databaseUrl,
-    max: envPositiveInt('PG_POOL_MAX', 10) || 10,
+    max: envPositiveInt('PG_POOL_MAX', 20) || 20,
     connectionTimeoutMillis: envPositiveInt('PG_CONNECT_TIMEOUT_MS', 10000),
     idleTimeoutMillis: envPositiveInt('PG_IDLE_TIMEOUT_MS', 30000),
     application_name: process.env.PG_APPLICATION_NAME || 'workshopone',
@@ -283,10 +281,12 @@ function createPostgres(databaseUrl) {
   });
 
   /** @param {string} sql @param {unknown[]} [params] */
-  const query = async (sql, params = []) => pool.query(translatePlaceholders(translateDialect(sql, 'postgres')), params);
+  const query = async (sql, params = []) => pool.query(translatePlaceholders(translateDialect(sql)), params);
   /** @type {DbAdapter} */
   const adapter = {
-    client: 'postgres', query,
+    client: 'postgres',
+    pool,
+    query,
     async get(sql, params = []) { return (await query(sql, params)).rows[0]; },
     async all(sql, params = []) { return (await query(sql, params)).rows; },
     async run(sql, params = [], options = {}) {
@@ -319,73 +319,17 @@ function createPostgres(databaseUrl) {
   return addHelpers(adapter);
 }
 
-/** @param {string} dbPath @param {string} [corePath] */
-function createSqlite(dbPath, corePath) {
-  const Database = require('better-sqlite3');
-  const db = new Database(dbPath);
-  db.pragma('journal_mode = WAL');
-  db.pragma('busy_timeout = 5000');
-  db.pragma('foreign_keys = ON');
-  if (corePath) db.prepare('ATTACH DATABASE ? AS core').run(corePath);
-  /** @param {string} sql @param {unknown[]} [params] */
-  const query = async (sql, params = []) => {
-    sql = translateDialect(sql, 'sqlite');
-    const stmt = db.prepare(sql);
-    if (/^\s*(SELECT|PRAGMA|WITH)\b/i.test(sql)) return { rows: stmt.all(...params), rowCount: null, command: 'SELECT' };
-    const result = stmt.run(...params);
-    return { rows: [], rowCount: result.changes, command: result.changes ? 'UPDATE' : 'INSERT' };
-  };
-  /** @type {DbAdapter} */
-  const txAdapter = {
-    client: 'sqlite', query,
-    async get(sql, params = []) { return db.prepare(translateDialect(sql, 'sqlite')).get(...params); },
-    async all(sql, params = []) { return db.prepare(translateDialect(sql, 'sqlite')).all(...params); },
-    async run(sql, params = [], options = {}) {
-      let statement = translateDialect(sql, 'sqlite');
-      if (options.returning && !/\bRETURNING\b/i.test(sql)) statement = `${sql.replace(/;\s*$/, '')} RETURNING ${options.returning}`;
-      const stmt = db.prepare(statement);
-      if (options.returning) {
-        const row = stmt.get(...params);
-        return { changes: row ? 1 : 0, lastInsertRowid: extractReturnedId(row, options.returning) };
-      }
-      const result = stmt.run(...params);
-      return { changes: result.changes, lastInsertRowid: result.lastInsertRowid };
-    },
-    async withTransaction(fn) { return fn(txAdapter); },
-    async close() {},
-  };
-  addHelpers(txAdapter);
-
-  // Other requests must never run on this connection inside a suspended transaction.
-  let tail = Promise.resolve();
-  const enqueue = (fn) => {
-    const result = tail.then(fn);
-    tail = result.then(() => undefined, () => undefined);
-    return result;
-  };
-  return addHelpers({
-    ...txAdapter,
-    query: (...args) => enqueue(() => txAdapter.query(...args)),
-    get: (...args) => enqueue(() => txAdapter.get(...args)),
-    all: (...args) => enqueue(() => txAdapter.all(...args)),
-    run: (...args) => enqueue(() => txAdapter.run(...args)),
-    withTransaction: (fn) => enqueue(async () => {
-      db.exec('BEGIN IMMEDIATE');
-      try { const value = await fn(txAdapter); db.exec('COMMIT'); return value; }
-      catch (error) { db.exec('ROLLBACK'); throw error; }
-    }),
-    close: () => enqueue(() => db.close()),
-  });
-}
-
-/** @param {string} [sqlitePath] @param {string} [corePath] @returns {DbAdapter} */
-function createAdapter(sqlitePath = config.dbPath, corePath) {
-  if (clientName === 'postgres') {
-    const url = process.env.DATABASE_URL;
-    if (!url) throw new Error('DATABASE_URL is required when DB_CLIENT=postgres');
-    return createPostgres(url);
-  }
-  return createSqlite(path.resolve(config.root, sqlitePath), corePath);
+/**
+ * Create the PostgreSQL 16+ database adapter.
+ * Fails fast if DATABASE_URL is missing/invalid or DB_CLIENT is set to a non-postgres value.
+ * @param {string} [overrideUrl]
+ * @returns {DbAdapter}
+ */
+function createAdapter(overrideUrl) {
+  const url = overrideUrl
+    ? config.assertPostgresConfig({ ...process.env, DATABASE_URL: overrideUrl })
+    : config.assertPostgresConfig(process.env);
+  return createPostgres(url);
 }
 
 module.exports = {
