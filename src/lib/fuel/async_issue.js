@@ -2,6 +2,7 @@
 
 const { attachVehicleLabels } = require('../vehicle_label');
 const { syncAssetMeterSnapshotAsync, recomputeAssetMeterSnapshotAsync } = require('../asset_meters');
+const { generateUniqueDocNo } = require('./v2_helpers');
 const CROSS_CHECK_OVER_PCT = 0.15;
 const CROSS_CHECK_UNDER_PCT = 0.35;
 
@@ -232,8 +233,7 @@ function issueOperations(repo, { deductStock, restoreStock }, { resolveVehicle }
   
     const dateStr = issueDate ? String(issueDate).slice(0, 19).replace('T', ' ') : new Date().toISOString().slice(0, 19).replace('T', ' ');
     const issueId = `fi-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
-    const issueNo = `FI-${dateStr.slice(0, 4)}-${Math.floor(100000 + Math.random() * 900000)}`;
-  
+
     return (await tx(async () => {
       // 0. Enforce "No Request, No Issue" gate & compute cross-check against request + recommended norms
       
@@ -299,6 +299,10 @@ function issueOperations(repo, { deductStock, restoreStock }, { resolveVehicle }
       const totalCost = Math.round(vol * unitPrice);
   
       // 1. Insert fuel issue record (populate both WorkshopOne and Fuel-System-V2 alias columns)
+      const issueNo = await generateUniqueDocNo(
+        async (candidate) => Boolean(await get('SELECT 1 FROM fuel_issues WHERE issue_no = ? LIMIT 1', candidate)),
+        { prefix: 'FI', year: dateStr.slice(0, 4), digits: 6 },
+      );
       const projId = targetProjectId || gate.effectiveProjectId || sourceProjectId || null;
       (await run(`
         INSERT INTO fuel_issues (

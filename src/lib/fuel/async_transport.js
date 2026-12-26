@@ -2,6 +2,7 @@
 
 const { hasCap } = require('../auth');
 const { attachVehicleLabels, resolveVehicleIdentity } = require('../vehicle_label');
+const { generateUniqueDocNo } = require('./v2_helpers');
 
 function transportOperations(repo, fuelScope, v2Engine) {
   const { get, all, run } = repo;
@@ -651,7 +652,10 @@ function transportOperations(repo, fuelScope, v2Engine) {
     const initialApprovedLitres = initialStatus === 'APPROVED' && !isFullTank && requestedLitres > 0 ? requestedLitres : null;
   
     const reqId = `freq-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-    const reqNo = `FR-${requestDate.slice(0, 4)}-${Math.floor(10000 + Math.random() * 90000)}`;
+    const reqNo = await generateUniqueDocNo(
+      async (candidate) => Boolean(await get('SELECT 1 FROM fuel_requests WHERE request_no = ? LIMIT 1', candidate)),
+      { prefix: 'FR', year: requestDate.slice(0, 4), digits: 6 },
+    );
     const fuelType = String(payload.fuelType || (targetTank && targetTank.fuel_type) || 'AUTO_DIESEL').toUpperCase();
     const resolvedCode = resolvedAsset
       ? (resolvedAsset.code || resolvedAsset.ec_code || resolvedAsset.registration)

@@ -1,9 +1,40 @@
 'use strict';
 
 /**
- * Pure fuel-domain helpers (code normalization, meter type inference, consumption band math).
- * Zero database dependencies.
+ * Pure fuel-domain helpers (code normalization, meter type inference, consumption band math,
+ * and collision-safe document number generation). Zero database dependencies.
  */
+
+const crypto = require('node:crypto');
+
+async function generateUniqueDocNo(existsFn, {
+  prefix,
+  year = new Date().getFullYear(),
+  digits = 6,
+  maxAttempts = 25,
+  randomInt = crypto.randomInt,
+} = {}) {
+  const safePrefix = String(prefix || 'DOC').trim().toUpperCase();
+  const safeYear = String(year).slice(0, 4);
+  const safeDigits = Math.max(4, Math.min(9, Number(digits) || 6));
+  const min = 10 ** (safeDigits - 1);
+  const max = 10 ** safeDigits;
+
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    const num = randomInt(min, max);
+    const candidate = `${safePrefix}-${safeYear}-${num}`;
+    if (!(await existsFn(candidate))) return candidate;
+  }
+
+  // Fallback with 8 hex chars (4B space) if all numeric retries somehow collided
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    const suffix = crypto.randomBytes(4).toString('hex').toUpperCase();
+    const candidate = `${safePrefix}-${safeYear}-${suffix}`;
+    if (!(await existsFn(candidate))) return candidate;
+  }
+
+  throw new Error(`Unable to allocate unique ${safePrefix} document number after retries`);
+}
 
 function squashCode(s) {
   return String(s || '').trim().toUpperCase().replace(/[-\s/().]/g, '');
@@ -54,4 +85,5 @@ module.exports = {
   fromDisplayRate,
   classifyConsumption,
   classifyBand: classifyConsumption,
+  generateUniqueDocNo,
 };
