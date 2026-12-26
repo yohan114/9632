@@ -205,6 +205,7 @@ if (clientName === 'postgres') {
     client: 'postgres',
     dbPath: 'postgres://hydraulic',
     translateHydraulicSql,
+    resetMetaCache() { metaPromise = null; },
     async query(sql, params = []) {
       const meta = await loadHydraulicMeta();
       const translated = translateHydraulicSql(sql, meta);

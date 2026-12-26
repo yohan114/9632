@@ -16,14 +16,12 @@ function fail(res, err) {
   res.status(err && err.httpStatus ? err.httpStatus : 500).json({ error: err.message || String(err) });
 }
 const actor = (req) => (req.user && req.user.username) || null;
-const hydPg = require('../../db/repos/hydraulicExtraPostgres');
 
 // ------------------------------------------------------------ fixed assets
 
 router.get('/api/assets', async (req, res) => {
   try {
-    if (hydPg.isPg()) return res.json(await hydPg.listFixedAssets());
-    res.json(controls.listAssets());
+    res.json(await controls.listAssetsAsync());
   } catch (err) {
     res.status(500).json({ error: 'Could not load fixed assets. Run "npm run migrate" first. ' + err.message });
   }
@@ -31,7 +29,7 @@ router.get('/api/assets', async (req, res) => {
 
 router.post('/api/assets', async (req, res) => {
   try {
-    const result = controls.createAsset({ ...(req.body || {}), postedBy: actor(req) });
+    const result = await controls.createAssetAsync({ ...(req.body || {}), postedBy: actor(req) });
     res.locals.audit = { entity: 'asset', entityId: result.assetId, action: 'create' };
     res.json({ success: true, ...result });
   } catch (err) { fail(res, err); }
@@ -51,7 +49,7 @@ router.get('/api/assets/depreciation', async (req, res) => {
 router.post('/api/assets/depreciation/run', async (req, res) => {
   try {
     const period = String((req.body || {}).period || '');
-    const result = controls.runDepreciation(period, { postedBy: actor(req), allowFuture: !!(req.body || {}).allowFuture });
+    const result = await controls.runDepreciationAsync(period, { postedBy: actor(req), allowFuture: !!(req.body || {}).allowFuture });
     res.locals.audit = { entity: 'depreciation', entityId: period, action: 'run' };
     res.json({ success: true, ...result });
   } catch (err) { fail(res, err); }
@@ -61,8 +59,7 @@ router.post('/api/assets/depreciation/run', async (req, res) => {
 
 router.get('/api/stock/valuation', async (req, res) => {
   try {
-    if (hydPg.isPg()) return res.json(await hydPg.stockValuation());
-    res.json(controls.stockValuation());
+    res.json(await controls.stockValuationAsync());
   } catch (err) { fail(res, err); }
 });
 
@@ -79,7 +76,7 @@ router.get('/api/stock-takes', async (req, res) => {
 
 router.post('/api/stock-takes', async (req, res) => {
   try {
-    const result = controls.openStockTake({ ...(req.body || {}), countedBy: actor(req) });
+    const result = await controls.openStockTakeAsync({ ...(req.body || {}), countedBy: actor(req) });
     res.locals.audit = { entity: 'stock-take', entityId: result.takeId, action: 'open' };
     res.json({ success: true, ...result });
   } catch (err) { fail(res, err); }
@@ -87,12 +84,7 @@ router.post('/api/stock-takes', async (req, res) => {
 
 router.get('/api/stock-takes/:id', async (req, res) => {
   try {
-    if (hydPg.isPg()) {
-      const st = await hydPg.getStockTake(sql.n(req.params.id));
-      if (!st) return res.status(404).json({ error: 'Stock take not found' });
-      return res.json(st);
-    }
-    res.json(controls.stockTakeDetail(sql.n(req.params.id)));
+    res.json(await controls.stockTakeDetailAsync(sql.n(req.params.id)));
   } catch (err) { fail(res, err); }
 });
 
@@ -105,18 +97,7 @@ router.get('/api/stock-takes/:id', async (req, res) => {
  */
 router.get('/api/stock-takes/:id/export', async (req, res) => {
   try {
-    if (hydPg.isPg()) {
-      const st = await hydPg.getStockTake(sql.n(req.params.id));
-      if (!st) return res.status(404).json({ error: 'Stock take not found' });
-      const ws = xlsx.utils.json_to_sheet(st.items && st.items.length ? st.items : [{ Item: 'No stock' }]);
-      const wb = xlsx.utils.book_new();
-      xlsx.utils.book_append_sheet(wb, ws, 'Count Sheet');
-      const buffer = xlsx.write(wb, { type: 'buffer', bookType: 'xlsx' });
-      res.setHeader('Content-Disposition', `attachment; filename="Stock_Count_${st.StockTakeID}.xlsx"`);
-      res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
-      return res.send(buffer);
-    }
-    const detail = controls.stockTakeDetail(sql.n(req.params.id));
+    const detail = await controls.stockTakeDetailAsync(sql.n(req.params.id));
     const posted = detail.Status === 'posted';
 
     const rows = detail.lines.map((l, i) => ({
@@ -156,16 +137,16 @@ router.get('/api/stock-takes/:id/export', async (req, res) => {
 router.put('/api/stock-takes/:id', async (req, res) => {
   try {
     const id = sql.n(req.params.id);
-    controls.setStockTakeCounts(id, (req.body || {}).counts);
+    await controls.setStockTakeCountsAsync(id, (req.body || {}).counts);
     res.locals.audit = { entity: 'stock-take', entityId: id, action: 'count' };
-    res.json({ success: true, ...controls.stockTakeDetail(id) });
+    res.json({ success: true, ...(await controls.stockTakeDetailAsync(id)) });
   } catch (err) { fail(res, err); }
 });
 
 router.post('/api/stock-takes/:id/post', async (req, res) => {
   try {
     const id = sql.n(req.params.id);
-    const result = controls.postStockTake(id, { postedBy: actor(req) });
+    const result = await controls.postStockTakeAsync(id, { postedBy: actor(req) });
     res.locals.audit = { entity: 'stock-take', entityId: id, action: 'post' };
     res.json({ success: true, ...result });
   } catch (err) { fail(res, err); }
@@ -175,8 +156,7 @@ router.post('/api/stock-takes/:id/post', async (req, res) => {
 
 router.get('/api/receivables/ageing', async (req, res) => {
   try {
-    if (hydPg.isPg()) return res.json(await hydPg.receivablesAgeing());
-    res.json(controls.receivablesAgeing(req.query.asAt));
+    res.json(await controls.receivablesAgeingAsync(req.query.asAt));
   } catch (err) { fail(res, err); }
 });
 
@@ -186,7 +166,7 @@ router.get('/api/tax-codes', async (req, res) => {
 
 router.post('/api/ledger/close-year', async (req, res) => {
   try {
-    const result = controls.closeYear((req.body || {}).throughDate, { postedBy: actor(req) });
+    const result = await controls.closeYearAsync((req.body || {}).throughDate, { postedBy: actor(req) });
     res.locals.audit = { entity: 'year-end', entityId: result.throughDate, action: 'close' };
     res.json({ success: true, ...result });
   } catch (err) { fail(res, err); }

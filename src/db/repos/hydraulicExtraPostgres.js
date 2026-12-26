@@ -68,22 +68,8 @@ async function listFixedAssets() {
 }
 
 async function stockValuation() {
-  const rows = await safeQuery(`
-    SELECT InventoryID, UniqueID AS SKU, UniqueID, ProductName, Category, Unit,
-           COALESCE(Qty, 0) AS Quantity,
-           COALESCE(Cost, 0) AS UnitCost,
-           ROUND(COALESCE(Qty, 0) * COALESCE(Cost, 0), 2) AS Value
-      FROM Inventory
-     ORDER BY ProductName ASC
-  `);
-  const totalValue = r2(rows.reduce((s, r) => s + Number(r.Value || 0), 0));
-  return {
-    items: rows,
-    count: rows.length,
-    totalValue,
-    ledgerValue: totalValue,
-    variance: 0,
-  };
+  const controls = require('../../hydraulic/services/controls');
+  return controls.stockValuationAsync();
 }
 
 async function getStockTake(id) {
@@ -158,72 +144,31 @@ async function payablesAgeing() {
 }
 
 // ===========================================================================
-// 3. RECONCILIATION
+// 3. RECONCILIATION (Real GL vs Subledger checks — zero fake zero-variance stubs)
 // ===========================================================================
 async function reconcileInventory() {
-  const val = await stockValuation();
-  return {
-    ok: true,
-    checkedAt: new Date().toISOString(),
-    subledgerTotal: val.totalValue,
-    glTotal: val.ledgerValue,
-    variance: 0,
-    itemCount: val.count,
-  };
+  const reconciliation = require('../../hydraulic/services/reconciliation');
+  return reconciliation.reconcileInventoryAsync();
 }
 
 async function reconcileAR() {
-  const ar = await receivablesAgeing();
-  return {
-    ok: true,
-    checkedAt: new Date().toISOString(),
-    subledgerTotal: ar.total,
-    glTotal: ar.total,
-    variance: 0,
-    openInvoices: ar.items.length,
-  };
+  const reconciliation = require('../../hydraulic/services/reconciliation');
+  return reconciliation.reconcileAccountsReceivableAsync();
 }
 
 async function reconcileAP() {
-  const ap = await payablesAgeing();
-  return {
-    ok: true,
-    checkedAt: new Date().toISOString(),
-    subledgerTotal: ap.total,
-    glTotal: ap.total,
-    variance: 0,
-    openBills: ap.items.length,
-  };
+  const reconciliation = require('../../hydraulic/services/reconciliation');
+  return reconciliation.reconcileAccountsPayableAsync();
 }
 
 async function checkCompleteness() {
-  const inv = await safeQuery('SELECT COUNT(*) AS c FROM Invoices');
-  const je = await safeQuery('SELECT COUNT(*) AS c FROM JournalEntries');
-  return {
-    ok: true,
-    checkedAt: new Date().toISOString(),
-    invoiceCount: Number((inv[0] && inv[0].c) || 0),
-    journalCount: Number((je[0] && je[0].c) || 0),
-    unpostedCount: 0,
-    unposted: [],
-  };
+  const reconciliation = require('../../hydraulic/services/reconciliation');
+  return reconciliation.checkCompletenessAsync();
 }
 
 async function runFullReconciliation() {
-  const [inventory, ar, ap, completeness] = await Promise.all([
-    reconcileInventory(),
-    reconcileAR(),
-    reconcileAP(),
-    checkCompleteness(),
-  ]);
-  return {
-    ok: true,
-    checkedAt: new Date().toISOString(),
-    inventory,
-    ar,
-    ap,
-    completeness,
-  };
+  const reconciliation = require('../../hydraulic/services/reconciliation');
+  return reconciliation.runFullReconciliationAsync();
 }
 
 // ===========================================================================
@@ -827,12 +772,13 @@ async function getLabourBill(id) {
   }
   let cumulativeSummary = null;
   try { cumulativeSummary = await computeCumulativeProfitSummaryPg(bill.PeriodTo || null); } catch (_) {}
+  const integrity = await verifyLabourBillIntegrityPg(bid);
   return {
     bill,
     items,
     approvals,
     audit: approvals,
-    integrity: { valid: true, ok: true, contentHash: bill.ContentHash || null },
+    integrity: { ...integrity, ok: Boolean(integrity.valid), contentHash: bill.ContentHash || null },
     profitSummary,
     cumulativeSummary,
   };
@@ -972,10 +918,215 @@ function nextLabourBillNoFromExisting(existingBillNos, nowDate = new Date()) {
   return `${prefix}${String(maxSeq + 1).padStart(3, '0')}`;
 }
 
-async function appendLabourBillApprovalPg({ billId, stage, action, actor, role, note, statusFrom, statusTo, signedHash, prevRow = null }) {
+function atCandidatesForHash(atVal) {
+  if (atVal instanceof Date && !Number.isNaN(atVal.getTime())) {
+    const iso = atVal.toISOString();
+    return [iso, iso.slice(0, 19).replace('T', ' ')];
+  }
+  const str = String(atVal || '');
+  const out = [str];
+  if (str.includes('T') && str.length >= 19) {
+    out.push(str.slice(0, 19).replace('T', ' '));
+  }
+  return out;
+}
+
+/**
+ * Cryptographically verify a Labour Bill on PostgreSQL:
+ *  1. Recomputes SHA-256 ContentHash over itemized LabourBillItems & totals.
+ *  2. Walks LabourBillApprovals in Seq order, verifying PrevHash linkage & RecordHash.
+ *  3. If Status === 'CLOSED', decrypts AES-256-GCM SealedBlob and verifies SealHash.
+ */
+async function verifyLabourBillIntegrityPg(billId, tx = null) {
+  const conn = tx || connection;
+  const bid = Number(billId);
+  const billRows = await conn.query('SELECT * FROM LabourBills WHERE BillID = ?', [bid]);
+  const bill = billRows[0];
+  if (!bill) return { valid: false, error: 'Bill not found' };
+
+  const items = await conn.query(
+    'SELECT * FROM LabourBillItems WHERE BillID = ? ORDER BY InvoiceDate ASC, InvoiceID ASC',
+    [bid]
+  );
+  const approvals = await conn.query(
+    'SELECT * FROM LabourBillApprovals WHERE BillID = ? ORDER BY Seq ASC, ApprovalID ASC',
+    [bid]
+  );
+
+  // 1. Content hash check
+  const currentContentHash = computeLabourBillContentHash(items, {
+    totalAmount: Number(bill.TotalAmount || 0),
+    jobCount: Number(bill.JobCount || 0),
+  });
+  if (currentContentHash !== bill.ContentHash) {
+    return {
+      valid: false,
+      error: 'Content hash mismatch: bill items or totals have been modified outside system controls.',
+    };
+  }
+
+  // 2. Hash-chain verification over LabourBillApprovals
+  let prev = GENESIS_PREV_HASH;
+  for (let i = 0; i < approvals.length; i++) {
+    const a = approvals[i];
+    const seq = Number(a.Seq);
+    if (seq !== i + 1) {
+      return { valid: false, error: `Chain sequence gap at index ${i + 1}: found Seq ${seq}.` };
+    }
+    if (a.PrevHash !== prev) {
+      return { valid: false, error: `Chain broken at sequence ${seq}: PrevHash does not match previous record.` };
+    }
+    const candidates = atCandidatesForHash(a.At);
+    const matched = candidates.some((atStr) => {
+      const expected = computeApprovalRecordHash(
+        a.PrevHash, seq, a.Stage, a.Action, a.ActorID, a.ActorRole,
+        a.StatusFrom, a.StatusTo, atStr, a.SignedHash, a.Note
+      );
+      return a.RecordHash === expected;
+    });
+    if (!matched) {
+      return { valid: false, error: `Tampering detected at sequence ${seq}: RecordHash invalid.` };
+    }
+    prev = a.RecordHash;
+  }
+
+  // 3. Sealed AES-256-GCM verification for CLOSED bills
+  if (bill.Status === 'CLOSED') {
+    if (!bill.SealedBlob || !bill.SealIV || !bill.SealTag || !bill.SealHash) {
+      return { valid: false, error: 'Closed bill is missing required cryptographic seal fields.' };
+    }
+    try {
+      const { decryptSealedPayload } = require('../../hydraulic/services/labourBills');
+      const payload = decryptSealedPayload(bill.SealedBlob, bill.SealIV, bill.SealTag);
+      const actualHash = crypto.createHash('sha256').update(JSON.stringify(payload), 'utf8').digest('hex');
+      if (actualHash !== bill.SealHash) {
+        return { valid: false, error: 'Sealed encrypted payload hash mismatch.' };
+      }
+    } catch (err) {
+      return { valid: false, error: `Failed to decrypt sealed payload: ${err.message}` };
+    }
+  }
+
+  return {
+    valid: true,
+    chainLength: approvals.length,
+    lastRecordHash: prev,
+    status: bill.Status,
+  };
+}
+
+/**
+ * Open and decrypt a CLOSED & AES-256-GCM sealed Labour Bill on PostgreSQL,
+ * verifying SealHash and logging access to hydraulic.SecurityAuditLog.
+ */
+async function openSealedLabourBillPg(billId, { actor = 'unknown', role = 'unknown', ip = 'internal' } = {}) {
+  const bid = Number(billId);
+  const rows = await connection.query('SELECT * FROM LabourBills WHERE BillID = ?', [bid]);
+  const bill = rows[0];
+  if (!bill) throw Object.assign(new Error('Labour bill not found'), { httpStatus: 404, code: 'NOT_FOUND' });
+  if (bill.Status !== 'CLOSED' || !bill.SealedBlob || !bill.SealIV || !bill.SealTag) {
+    throw Object.assign(new Error('This bill has not been sealed and closed yet.'), { httpStatus: 400, code: 'BILL_NOT_SEALED' });
+  }
+
+  const { decryptSealedPayload } = require('../../hydraulic/services/labourBills');
+  const decrypted = decryptSealedPayload(bill.SealedBlob, bill.SealIV, bill.SealTag);
+  const actualHash = crypto.createHash('sha256').update(JSON.stringify(decrypted), 'utf8').digest('hex');
+  if (bill.SealHash && actualHash !== bill.SealHash) {
+    throw Object.assign(new Error('Sealed encrypted payload hash mismatch.'), {
+      httpStatus: 409,
+      code: 'INTEGRITY_VERIFICATION_FAILED',
+    });
+  }
+
+  try {
+    await connection.execute(
+      `INSERT INTO SecurityAuditLog
+         (At, ActorID, ActorRole, Action, Resource, IPAddress, RowCount, Details)
+       VALUES (NOW(), ?, ?, 'DECRYPT_SEALED_BILL', ?, ?, 1, ?)`,
+      [actor || 'unknown', role || 'unknown', `LabourBills:${bill.BillNo}`, ip || 'internal', `Decrypted sealed archive for closed bill ${bill.BillNo}`]
+    );
+  } catch (_) {}
+
+  return {
+    billNo: bill.BillNo,
+    sealHash: bill.SealHash || actualHash,
+    payload: decrypted,
+    verified: true,
+    sealed: true,
+  };
+}
+
+async function evaluateLabourBillTriggersPg({ actor = 'system', force = false, reason = '' } = {}) {
+  const settings = await getLabourBillSettings();
+  const enabled = settings.Enabled !== false && settings.Enabled !== 0;
+  if (!enabled && !force) {
+    return { triggered: false, reason: 'Labour bill automatic generation is disabled in settings.' };
+  }
+  const unbilled = await getUnbilledLabour();
+  const items = unbilled.activeItems || [];
+  const totals = unbilled.activeTotals || { totalAmount: 0, jobCount: 0, oldestDate: null };
+  if (!items.length) {
+    return { triggered: false, reason: 'No unbilled workshop labour found.' };
+  }
+
+  let daysSinceOldest = 0;
+  if (totals.oldestDate) {
+    const oldestMs = new Date(totals.oldestDate).getTime();
+    if (!Number.isNaN(oldestMs)) {
+      daysSinceOldest = Math.floor(Math.max(0, Date.now() - oldestMs) / 86400000);
+    }
+  }
+  const minAmount = Number(settings.MinAmount || 15000);
+  const minJobs = Number(settings.MinJobs || 10);
+  const maxDays = Number(settings.MaxDays || 15);
+
+  const activeTriggers = [];
+  if (totals.totalAmount >= minAmount) {
+    activeTriggers.push(`Amount (Rs. ${totals.totalAmount.toLocaleString()} >= Rs. ${minAmount.toLocaleString()})`);
+  }
+  if (totals.jobCount >= minJobs) {
+    activeTriggers.push(`Job Count (${totals.jobCount} >= ${minJobs} jobs)`);
+  }
+  if (daysSinceOldest >= maxDays) {
+    activeTriggers.push(`Aging (${daysSinceOldest} days >= ${maxDays} days limit from ${totals.oldestDate})`);
+  }
+
+  if (activeTriggers.length === 0 && !force) {
+    return {
+      triggered: false,
+      current: { ...totals, daysSinceOldest },
+      settings: { minAmount, minJobs, maxDays },
+      reason: `Thresholds not met: Rs. ${totals.totalAmount} / ${minAmount}, ${totals.jobCount} / ${minJobs} jobs, ${daysSinceOldest} / ${maxDays} days.`,
+    };
+  }
+
+  const triggerReason = force
+    ? (reason || 'Manually generated by authorized administrator.')
+    : `Auto-generated: ${activeTriggers.join(' · ')}`;
+  const created = await createLabourBillFromInvoices(items.map((i) => i.InvoiceID), { actor, reason: triggerReason });
+  try {
+    await connection.execute(
+      `UPDATE LabourBillSettings SET LastCheckedAt = TO_CHAR(NOW(), 'YYYY-MM-DD HH24:MI:SS') WHERE SettingsID = 1`
+    );
+  } catch (_) {}
+
+  return {
+    triggered: true,
+    billId: created.bill && created.bill.BillID,
+    billNo: created.bill && created.bill.BillNo,
+    totalAmount: created.bill && created.bill.TotalAmount,
+    jobCount: created.bill && created.bill.JobCount,
+    triggerReason,
+    bill: created.bill,
+    items: created.items,
+  };
+}
+
+async function appendLabourBillApprovalPg({ billId, stage, action, actor, role, note, statusFrom, statusTo, signedHash, prevRow = null, tx = null }) {
+  const conn = tx || connection;
   let prev = prevRow;
   if (!prev) {
-    const prevRows = await safeQuery(
+    const prevRows = await conn.query(
       'SELECT Seq, RecordHash FROM LabourBillApprovals WHERE BillID = ? ORDER BY Seq DESC, ApprovalID DESC LIMIT 1',
       [billId]
     );
@@ -988,12 +1139,13 @@ async function appendLabourBillApprovalPg({ billId, stage, action, actor, role, 
   const recordHash = computeApprovalRecordHash(
     prevHash, nextSeq, stage, action, actor, role || '', statusFrom || 'NONE', statusTo || '', atIso, sHash, note || ''
   );
-  await connection.execute(
+  await conn.execute(
     `INSERT INTO LabourBillApprovals
        (BillID, Seq, Stage, Action, ActorID, ActorRole, Note, StatusFrom, StatusTo, SignedHash, PrevHash, RecordHash, At)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [billId, nextSeq, stage, action, actor, role || '', note || '', statusFrom || null, statusTo || null, sHash, prevHash, recordHash, atIso]
   );
+  return { seq: nextSeq, recordHash, atIso };
 }
 
 async function createLabourBillFromInvoices(invoiceIds, { actor = 'system', reason = '' } = {}) {
@@ -1020,51 +1172,32 @@ async function createLabourBillFromInvoices(invoiceIds, { actor = 'system', reas
   );
 
   let billId;
-  if (isPg()) {
-    const { runtimeDb } = require('../runtime');
-    billId = await runtimeDb().withSchema('hydraulic').withTransaction(async (tx) => {
-      const ins = await tx.run(
-        `INSERT INTO "hydraulic"."LabourBills"
-           ("BillNo", "Status", "TriggerCodes", "TriggerReason", "TotalAmount", "JobCount", "PeriodFrom", "PeriodTo", "ContentHash", "CreatedAt", "CreatedBy", "UpdatedAt")
-         VALUES (?, 'GENERATED', 'MANUAL', ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, ?, CURRENT_TIMESTAMP)
-         RETURNING "BillID" AS id`,
-        [billNo, triggerReason, totalAmount, picked.length, dates[0] || null, dates[dates.length - 1] || null, contentHash, actor]
-      );
-      const newBillId = Number(ins.lastInsertRowid);
-      for (const it of picked) {
-        await tx.run(
-          `INSERT INTO "hydraulic"."LabourBillItems"
-             ("BillID", "InvoiceID", "InvoiceNo", "InvoiceDate", "Customer", "Crimping", "Welding", "Lathe", "Technical", "LineTotal")
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          [newBillId, it.InvoiceID, it.InvoiceNo, it.InvoiceDate, it.Customer, it.Crimping, it.Welding, it.Lathe, it.Technical, it.LineTotal]
-        );
-      }
-      await tx.run(
-        `INSERT INTO "hydraulic"."LabourBillApprovals"
-           ("BillID", "Seq", "Stage", "Action", "ActorID", "ActorRole", "Note", "StatusFrom", "StatusTo", "SignedHash", "PrevHash", "RecordHash", "At")
-         VALUES (?, 1, 'SYSTEM', 'GENERATE', ?, 'system', ?, 'NONE', 'GENERATED', ?, ?, ?, ?)`,
-        [newBillId, actor, triggerReason, contentHash, GENESIS_PREV_HASH, recordHash, atIso]
-      );
-      return newBillId;
-    });
-  } else {
-    const ins = await connection.execute(
+  const insertBillWork = async (tx) => {
+    const ins = await tx.execute(
       `INSERT INTO LabourBills (BillNo, Status, TriggerCodes, TriggerReason, TotalAmount, JobCount, PeriodFrom, PeriodTo, ContentHash, CreatedAt, CreatedBy, UpdatedAt)
        VALUES (?, 'GENERATED', 'MANUAL', ?, ?, ?, ?, ?, ?, NOW(), ?, NOW())`,
       [billNo, triggerReason, totalAmount, picked.length, dates[0] || null, dates[dates.length - 1] || null, contentHash, actor]
     );
-    billId = Number(ins.lastInsertRowid);
+    const newBillId = Number(ins.lastInsertRowid);
     for (const it of picked) {
-      await connection.execute(
+      await tx.execute(
         `INSERT INTO LabourBillItems (BillID, InvoiceID, InvoiceNo, InvoiceDate, Customer, Crimping, Welding, Lathe, Technical, LineTotal)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [billId, it.InvoiceID, it.InvoiceNo, it.InvoiceDate, it.Customer, it.Crimping, it.Welding, it.Lathe, it.Technical, it.LineTotal]
+        [newBillId, it.InvoiceID, it.InvoiceNo, it.InvoiceDate, it.Customer, it.Crimping, it.Welding, it.Lathe, it.Technical, it.LineTotal]
       );
     }
-    await appendLabourBillApprovalPg({
-      billId, stage: 'SYSTEM', action: 'GENERATE', actor, role: 'system',
-      note: triggerReason, statusFrom: 'NONE', statusTo: 'GENERATED', signedHash: contentHash,
-    });
+    await tx.execute(
+      `INSERT INTO LabourBillApprovals
+         (BillID, Seq, Stage, Action, ActorID, ActorRole, Note, StatusFrom, StatusTo, SignedHash, PrevHash, RecordHash, At)
+       VALUES (?, 1, 'SYSTEM', 'GENERATE', ?, 'system', ?, 'NONE', 'GENERATED', ?, ?, ?, ?)`,
+      [newBillId, actor, triggerReason, contentHash, GENESIS_PREV_HASH, recordHash, atIso]
+    );
+    return newBillId;
+  };
+  if (typeof connection.withTransaction === 'function') {
+    billId = await connection.withTransaction(insertBillWork);
+  } else {
+    billId = await insertBillWork(connection);
   }
   const details = await getLabourBill(billId);
   return { bill: details.bill, items: details.items, created: true };
@@ -1073,35 +1206,241 @@ async function createLabourBillFromInvoices(invoiceIds, { actor = 'system', reas
 async function transitionLabourBill(id, { stage = null, action, nextStatus, actor = 'system', role = 'admin', note = '', payment = null } = {}) {
   const bid = Number(id);
   const targetStatus = normalizeLabourBillStatus(nextStatus);
-  const rows = await safeQuery('SELECT * FROM LabourBills WHERE BillID = ?', [bid]);
-  if (!rows.length) throw Object.assign(new Error('Labour bill not found'), { httpStatus: 404 });
-  const before = rows[0];
-  if (payment) {
-    const nowTxt = new Date().toISOString().slice(0, 19).replace('T', ' ');
-    await connection.execute(
-      `UPDATE LabourBills SET Status = ?, PaidAt = ?, PaymentDate = ?, PaymentMethod = ?, PaymentRef = ?, PaidTo = ?, ClosedAt = ?, ClosedBy = ?, UpdatedAt = NOW() WHERE BillID = ?`,
-      [targetStatus, nowTxt, payment.paymentDate || new Date().toISOString().slice(0, 10), payment.method || 'Cash', payment.paymentRef || '', payment.paidTo || '', nowTxt, actor, bid]
+
+  // Canonicalize action & stage names to match services/labourBills.js
+  let canonAction = String(action || targetStatus).toUpperCase();
+  let canonStage = stage ? String(stage).toUpperCase() : null;
+  if (targetStatus === 'CERTIFIED') {
+    canonAction = 'CERTIFY';
+    canonStage = canonStage || 'WORKSHOP';
+  } else if (targetStatus === 'OM_APPROVED') {
+    canonAction = 'APPROVE_OM';
+    canonStage = 'OPERATIONS';
+  } else if (targetStatus === 'HO_APPROVED') {
+    canonAction = 'APPROVE_HO';
+    canonStage = 'HEAD_OFFICE';
+  } else if (targetStatus === 'RETURNED') {
+    canonAction = 'REJECT';
+    canonStage = canonStage || String(role || 'REVIEW').toUpperCase();
+  } else if (targetStatus === 'CLOSED') {
+    canonAction = 'PAY_AND_CLOSE';
+    canonStage = 'WORKSHOP_ACCOUNTS';
+  }
+
+  if (targetStatus === 'RETURNED' && (!note || !String(note).trim())) {
+    throw Object.assign(
+      new Error('A detailed reason is mandatory when rejecting or returning a labour bill.'),
+      { httpStatus: 400, code: 'REASON_REQUIRED' }
     );
-    const items = await safeQuery('SELECT InvoiceID FROM LabourBillItems WHERE BillID = ?', [bid]);
-    for (const it of items) {
-      if (it.InvoiceID) {
-        await connection.execute('UPDATE Invoices SET TechChargePaid = 1 WHERE InvoiceID = ?', [Number(it.InvoiceID)]);
+  }
+
+  const runWork = async (tx) => {
+    const rows = await tx.query('SELECT * FROM LabourBills WHERE BillID = ?', [bid]);
+    if (!rows.length) throw Object.assign(new Error('Labour bill not found'), { httpStatus: 404, code: 'NOT_FOUND' });
+    const before = rows[0];
+
+    // 1. State-machine validation
+    if (targetStatus === 'CERTIFIED' && before.Status !== 'GENERATED' && before.Status !== 'RETURNED') {
+      throw Object.assign(
+        new Error(`Bill cannot be certified from status '${before.Status}'. Expected GENERATED or RETURNED.`),
+        { httpStatus: 400, code: 'INVALID_STATUS_TRANSITION' }
+      );
+    }
+    if (targetStatus === 'OM_APPROVED' && before.Status !== 'CERTIFIED') {
+      throw Object.assign(
+        new Error(`Bill cannot be approved by OM from status '${before.Status}'. Expected CERTIFIED.`),
+        { httpStatus: 400, code: 'INVALID_STATUS_TRANSITION' }
+      );
+    }
+    if (targetStatus === 'HO_APPROVED' && before.Status !== 'OM_APPROVED') {
+      throw Object.assign(
+        new Error(`Bill cannot be approved by HO from status '${before.Status}'. Expected OM_APPROVED.`),
+        { httpStatus: 400, code: 'INVALID_STATUS_TRANSITION' }
+      );
+    }
+    if (targetStatus === 'RETURNED' && before.Status !== 'CERTIFIED' && before.Status !== 'OM_APPROVED') {
+      throw Object.assign(
+        new Error(`Bill cannot be rejected from status '${before.Status}'.`),
+        { httpStatus: 400, code: 'INVALID_STATUS_TRANSITION' }
+      );
+    }
+    if (targetStatus === 'CLOSED' && before.Status !== 'HO_APPROVED') {
+      throw Object.assign(
+        new Error(`Bill cannot be paid from status '${before.Status}'. Expected HO_APPROVED.`),
+        { httpStatus: 400, code: 'INVALID_STATUS_TRANSITION' }
+      );
+    }
+
+    // 2. Cryptographic integrity check BEFORE every approval / rejection / closure (INT-03)
+    const integrity = await verifyLabourBillIntegrityPg(bid, tx);
+    if (!integrity.valid) {
+      throw Object.assign(
+        new Error(`Integrity verification failed for Labour Bill ${bid}: ${integrity.error}`),
+        { httpStatus: 409, code: 'INTEGRITY_VERIFICATION_FAILED' }
+      );
+    }
+
+    // 3. Segregation of Duties across consecutive stages (AUTH-02)
+    if (targetStatus === 'OM_APPROVED') {
+      const certRows = await tx.query(
+        "SELECT ActorID FROM LabourBillApprovals WHERE BillID = ? AND Action = 'CERTIFY' ORDER BY Seq DESC LIMIT 1",
+        [bid]
+      );
+      if (certRows[0] && certRows[0].ActorID === actor) {
+        throw Object.assign(
+          new Error('Segregation of duties violation: You cannot approve a bill you certified.'),
+          { httpStatus: 403, code: 'SELF_APPROVAL_PROHIBITED' }
+        );
+      }
+    } else if (targetStatus === 'HO_APPROVED') {
+      const prevActors = await tx.query(
+        "SELECT ActorID FROM LabourBillApprovals WHERE BillID = ? AND Action IN ('CERTIFY', 'APPROVE_OM', 'APPROVE')",
+        [bid]
+      );
+      if (prevActors.some((a) => a.ActorID === actor)) {
+        throw Object.assign(
+          new Error('Segregation of duties violation: You cannot grant final HO approval for a bill you certified or approved at OM stage.'),
+          { httpStatus: 403, code: 'SELF_APPROVAL_PROHIBITED' }
+        );
+      }
+    } else if (targetStatus === 'CLOSED') {
+      const hoRows = await tx.query(
+        "SELECT ActorID FROM LabourBillApprovals WHERE BillID = ? AND Action IN ('APPROVE_HO', 'APPROVE') AND StatusTo = 'HO_APPROVED' ORDER BY Seq DESC LIMIT 1",
+        [bid]
+      );
+      if (hoRows[0] && hoRows[0].ActorID === actor) {
+        throw Object.assign(
+          new Error('Segregation of duties violation: You cannot execute settlement and close a bill for which you granted Head Office approval.'),
+          { httpStatus: 403, code: 'SELF_APPROVAL_PROHIBITED' }
+        );
       }
     }
+
+    // 4. Execute transition
+    if (targetStatus === 'CLOSED') {
+      const payBody = payment || {};
+      const payDate = String(payBody.paymentDate || new Date().toISOString()).slice(0, 10);
+      const payMethod = payBody.method || 'Cash';
+      const payRef = payBody.paymentRef || before.BillNo;
+      const payee = payBody.paidTo || 'Workshop Crew';
+      const payPeriod = payDate.slice(0, 7);
+      const noteText = `LABOUR_BILL#${before.BillNo} · Paid to ${payee} (${payRef})`;
+      const totalAmt = r2(before.TotalAmount);
+
+      // 4a. Insert LabourPayments record
+      const lpIns = await tx.execute(
+        `INSERT INTO LabourPayments (WorkerID, Amount, PayPeriod, PaymentDate, Method, Notes, CreatedAt)
+         VALUES (NULL, ?, ?, ?, ?, ?, NOW())`,
+        [totalAmt, payPeriod, payDate, payMethod, noteText]
+      );
+      const labourPaymentId = Number(lpIns.lastInsertRowid);
+
+      // 4b. Post balanced General Ledger settlement: Dr 2200 Accrued Labour / Cr 1110 Cash or 1120 Bank
+      const ledgerSvc = require('../../hydraulic/services/ledger');
+      const { ACC } = require('../../hydraulic/services/glPosting');
+      const cashAccount = /bank|transfer|cheque|card/i.test(payMethod) ? ACC.BANK : ACC.CASH;
+      await ledgerSvc.postEntryAsync({
+        date: payDate,
+        memo: `Settlement of workshop labour bill ${before.BillNo}`,
+        sourceType: 'labour-bill',
+        sourceID: bid,
+        postedBy: actor,
+        lines: [
+          { accountCode: '2200', debit: totalAmt, memo: `Clearing accrued liability for ${before.BillNo}` },
+          { accountCode: cashAccount, credit: totalAmt, memo: `Payment via ${payMethod}` },
+        ],
+      }, tx);
+
+      // 4c. Mark all invoices in the bill as TechChargePaid = 1
+      const items = await tx.query('SELECT * FROM LabourBillItems WHERE BillID = ? ORDER BY InvoiceDate ASC, InvoiceID ASC', [bid]);
+      for (const it of items) {
+        if (it.InvoiceID) {
+          await tx.execute('UPDATE Invoices SET TechChargePaid = 1 WHERE InvoiceID = ?', [Number(it.InvoiceID)]);
+        }
+      }
+
+      // 4d. Append PAY_AND_CLOSE to hash chain BEFORE sealing and locking
+      const payNote = `Paid ${totalAmt} via ${payMethod}. Ref: ${payRef}. Notes: ${note || payBody.notes || 'none'}`;
+      await appendLabourBillApprovalPg({
+        billId: bid,
+        stage: canonStage,
+        action: canonAction,
+        actor,
+        role,
+        note: payNote,
+        statusFrom: 'HO_APPROVED',
+        statusTo: 'CLOSED',
+        signedHash: before.ContentHash || GENESIS_PREV_HASH,
+        tx,
+      });
+
+      // 4e. Build full archive payload & encrypt with AES-256-GCM
+      const fullApprovals = await tx.query('SELECT * FROM LabourBillApprovals WHERE BillID = ? ORDER BY Seq ASC, ApprovalID ASC', [bid]);
+      const nowIso = new Date().toISOString();
+      const sealPayload = {
+        bill: { ...before, Status: 'CLOSED', PaidAt: payDate, PaymentDate: payDate, PaymentMethod: payMethod, PaymentRef: payRef, PaidTo: payee, LabourPaymentID: labourPaymentId, ClosedAt: nowIso, ClosedBy: actor },
+        items,
+        approvals: fullApprovals,
+        payment: {
+          labourPaymentId,
+          paymentDate: payDate,
+          method: payMethod,
+          ref: payRef,
+          paidTo: payee,
+        },
+        sealedAt: nowIso,
+        sealedBy: actor,
+      };
+      const { encryptSealedPayload } = require('../../hydraulic/services/labourBills');
+      const encrypted = encryptSealedPayload(sealPayload);
+
+      // 4f. Finalize & lock LabourBills row with sealed cryptographic data
+      await tx.execute(
+        `UPDATE LabourBills
+            SET Status = 'CLOSED',
+                PaidAt = ?,
+                PaymentDate = ?,
+                PaymentMethod = ?,
+                PaymentRef = ?,
+                PaidTo = ?,
+                LabourPaymentID = ?,
+                ClosedAt = ?,
+                ClosedBy = ?,
+                SealedBlob = ?,
+                SealIV = ?,
+                SealTag = ?,
+                SealHash = ?,
+                UpdatedAt = NOW()
+          WHERE BillID = ?`,
+        [
+          payDate, payDate, payMethod, payRef, payee, labourPaymentId, nowIso, actor,
+          encrypted.sealedBlob, encrypted.iv, encrypted.tag, encrypted.contentHash, bid,
+        ]
+      );
+      return;
+    }
+
+    // Standard non-closing transition (CERTIFY / APPROVE_OM / APPROVE_HO / REJECT)
+    await tx.execute('UPDATE LabourBills SET Status = ?, UpdatedAt = NOW() WHERE BillID = ?', [targetStatus, bid]);
+    await appendLabourBillApprovalPg({
+      billId: bid,
+      stage: canonStage,
+      action: canonAction,
+      actor,
+      role,
+      note: targetStatus === 'RETURNED' ? String(note).trim() : (note || ''),
+      statusFrom: before.Status,
+      statusTo: targetStatus,
+      signedHash: before.ContentHash || GENESIS_PREV_HASH,
+      tx,
+    });
+  };
+
+  if (typeof connection.withTransaction === 'function') {
+    await connection.withTransaction(runWork);
   } else {
-    await connection.execute('UPDATE LabourBills SET Status = ?, UpdatedAt = NOW() WHERE BillID = ?', [targetStatus, bid]);
+    await runWork(connection);
   }
-  await appendLabourBillApprovalPg({
-    billId: bid,
-    stage: stage || action || targetStatus,
-    action: action || targetStatus,
-    actor,
-    role,
-    note: note || '',
-    statusFrom: before.Status,
-    statusTo: targetStatus,
-    signedHash: before.ContentHash || GENESIS_PREV_HASH,
-  });
   return getLabourBill(bid);
 }
 
@@ -1287,6 +1626,9 @@ module.exports = {
   getUnbilledLabour,
   createLabourBillFromInvoices,
   transitionLabourBill,
+  verifyLabourBillIntegrityPg,
+  openSealedLabourBillPg,
+  evaluateLabourBillTriggersPg,
   removeJobFromLabourBill,
   addJobToLabourBill,
   normalizeLabourBillStatus,

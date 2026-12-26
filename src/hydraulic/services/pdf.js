@@ -25,16 +25,36 @@ function getPuppeteer() {
   return _pptr;
 }
 
-function isAvailable() { return !!getPuppeteer(); }
+function getSystemPdfGenerator() {
+  try {
+    const gen = require('../../lib/pdf_generator');
+    if (gen && typeof gen.findBrowserPath === 'function' && gen.findBrowserPath()) {
+      return gen;
+    }
+  } catch (_) {}
+  return null;
+}
+
+function isAvailable() {
+  return Boolean(getPuppeteer() || getSystemPdfGenerator());
+}
 
 /**
  * Render an HTML string to an A4 PDF buffer.
+ * Uses Puppeteer when installed, otherwise falls back to WorkshopOne's native
+ * headless Edge/Chrome print-to-pdf generator (src/lib/pdf_generator.js).
  * @param {string} html self-contained HTML (inline CSS, embedded assets)
  * @returns {Promise<Buffer>}
  */
 async function htmlToPdf(html) {
   const puppeteer = getPuppeteer();
-  if (!puppeteer) throw new Error('PDF engine not installed (run: npm install puppeteer)');
+  if (!puppeteer) {
+    const sysGen = getSystemPdfGenerator();
+    if (sysGen) {
+      return sysGen.generatePdfBuffer(html);
+    }
+    throw new Error('PDF engine not installed (no puppeteer or Chrome/Edge found on host)');
+  }
 
   const launchOpts = { args: ['--no-sandbox', '--disable-setuid-sandbox'] };
   if (process.env.PUPPETEER_EXECUTABLE_PATH) launchOpts.executablePath = process.env.PUPPETEER_EXECUTABLE_PATH;

@@ -197,15 +197,14 @@ router.post('/api/labour-bills/check-now', async (req, res) => {
   try {
     const hydPg = require('../../db/repos/hydraulicExtraPostgres');
     if (hydPg.isPg()) {
-      const unbilled = await hydPg.getUnbilledLabour();
-      const settings = await hydPg.getLabourBillSettings();
       const force = Boolean(req.body && req.body.force);
-      const meets = force || (unbilled.activeTotals.totalAmount >= Number(settings.MinAmount || 15000)) || (unbilled.activeTotals.jobCount >= Number(settings.MinJobs || 5));
-      if (meets && unbilled.activeItems.length) {
-        const created = await hydPg.createLabourBillFromInvoices(unbilled.activeItems.map((i) => i.InvoiceID), { actor: getActor(req), reason: (req.body && req.body.reason) || 'Trigger check' });
-        return res.json({ triggered: true, bill: created.bill, items: created.items });
-      }
-      return res.json({ triggered: false, unbilled: unbilled.activeTotals, settings });
+      const reason = req.body && req.body.reason;
+      const result = await hydPg.evaluateLabourBillTriggersPg({
+        actor: getActor(req),
+        force,
+        reason,
+      });
+      return res.json(result);
     }
     const force = Boolean(req.body && req.body.force);
     const reason = req.body && req.body.reason;
@@ -407,13 +406,16 @@ router.get('/api/labour-bills/:id/pdf', async (req, res) => {
 router.get('/api/labour-bills/:id/sealed', async (req, res) => {
   try {
     const id = parseInt(req.params.id, 10);
+    const ip = req.ip || (req.socket && req.socket.remoteAddress) || '127.0.0.1';
     const hydPg = require('../../db/repos/hydraulicExtraPostgres');
     if (hydPg.isPg()) {
-      const details = await hydPg.getLabourBill(id);
-      if (!details) return res.status(404).json({ error: 'Labour bill not found' });
-      return res.json({ ...details, sealed: Boolean(details.bill && details.bill.SealedArchive) });
+      const result = await hydPg.openSealedLabourBillPg(id, {
+        actor: getActor(req),
+        role: getRole(req),
+        ip,
+      });
+      return res.json(result);
     }
-    const ip = req.ip || (req.socket && req.socket.remoteAddress) || '127.0.0.1';
     const result = labourBills.openSealedBill(id, {
       actor: getActor(req),
       role: getRole(req),
@@ -421,7 +423,7 @@ router.get('/api/labour-bills/:id/sealed', async (req, res) => {
     });
     res.json(result);
   } catch (err) {
-    res.status(400).json({ error: err.message });
+    res.status(err.httpStatus || 400).json({ error: err.message, code: err.code });
   }
 });
 
@@ -512,7 +514,7 @@ router.post('/api/labour-bills/:id/approve-om', async (req, res) => {
     }
     const hydPg = require('../../db/repos/hydraulicExtraPostgres');
     if (hydPg.isPg()) {
-      const updated = await hydPg.transitionLabourBill(id, { stage: 'OM', action: 'APPROVE', nextStatus: 'OM_APPROVED', actor: getActor(req), role: stageActorRole(req, 'operations_manager'), note: req.body && req.body.note });
+      const updated = await hydPg.transitionLabourBill(id, { stage: 'OPERATIONS', action: 'APPROVE_OM', nextStatus: 'OM_APPROVED', actor: getActor(req), role: stageActorRole(req, 'operations_manager'), note: req.body && req.body.note });
       return res.json({ success: true, bill: updated.bill, integrity: updated.integrity });
     }
     const updated = await labourBills.approveOmBill(id, {
@@ -535,7 +537,7 @@ router.post('/api/labour-bills/:id/approve-ho', async (req, res) => {
     }
     const hydPg = require('../../db/repos/hydraulicExtraPostgres');
     if (hydPg.isPg()) {
-      const updated = await hydPg.transitionLabourBill(id, { stage: 'HO_ACCOUNTS', action: 'APPROVE', nextStatus: 'HO_APPROVED', actor: getActor(req), role: stageActorRole(req, 'ho_accounts'), note: req.body && req.body.note });
+      const updated = await hydPg.transitionLabourBill(id, { stage: 'HEAD_OFFICE', action: 'APPROVE_HO', nextStatus: 'HO_APPROVED', actor: getActor(req), role: stageActorRole(req, 'ho_accounts'), note: req.body && req.body.note });
       return res.json({ success: true, bill: updated.bill, integrity: updated.integrity });
     }
     const updated = await labourBills.approveHoBill(id, {
@@ -583,7 +585,7 @@ router.post('/api/labour-bills/:id/pay', async (req, res) => {
     const b = req.body || {};
     const hydPg = require('../../db/repos/hydraulicExtraPostgres');
     if (hydPg.isPg()) {
-      const updated = await hydPg.transitionLabourBill(id, { stage: 'ACCOUNTS', action: 'PAY_CLOSE', nextStatus: 'CLOSED', actor: getActor(req), role: stageActorRole(req, 'workshop_accounts'), note: b.notes, payment: b });
+      const updated = await hydPg.transitionLabourBill(id, { stage: 'WORKSHOP_ACCOUNTS', action: 'PAY_AND_CLOSE', nextStatus: 'CLOSED', actor: getActor(req), role: stageActorRole(req, 'workshop_accounts'), note: b.notes, payment: b });
       return res.json({ success: true, bill: updated.bill, integrity: updated.integrity });
     }
     const updated = await labourBills.payAndCloseBill(id, {

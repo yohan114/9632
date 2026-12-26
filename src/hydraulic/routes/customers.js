@@ -205,7 +205,7 @@ router.delete('/api/machines/:id', async (req, res) => {
     const id = sql.n(req.params.id);
     const used = await connection.query(`SELECT COUNT(*) AS c FROM Invoices WHERE MachineID = ${id}`);
     if (used[0].c > 0) {
-      await connection.execute(`UPDATE Machines SET Active = 0, UpdatedAt = Now() WHERE MachineID = ${id}`);
+      await connection.execute(`UPDATE Machines SET Active = FALSE, UpdatedAt = Now() WHERE MachineID = ${id}`);
       res.locals.audit = { entity: 'machine', entityId: id, action: 'deactivate' };
       return res.json({ success: true, deactivated: true, jobs: used[0].c });
     }

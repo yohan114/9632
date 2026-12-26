@@ -57,36 +57,14 @@ router.get('/api/purchase-orders/:id', async (req, res) => {
       items,
       Lines: items.length,
       Total: Math.round(total * 100) / 100,
-      match: proc.matchReport(id),
+      match: await proc.matchReportAsync(id),
     });
   } catch (err) { fail(res, err); }
 });
 
 router.post('/api/purchase-orders', async (req, res) => {
   try {
-    const hydPg = require('../../db/repos/hydraulicExtraPostgres');
-    if (hydPg.isPg()) {
-      const b = req.body || {};
-      const poNo = `PO-${new Date().getFullYear()}-${Date.now().toString().slice(-5)}`;
-      const orderDate = String(b.orderDate || new Date().toISOString().slice(0, 10));
-      const info = await connection.execute(
-        `INSERT INTO PurchaseOrders (PONo, SupplierID, OrderDate, ExpectedDate, Status, Currency, ExchangeRate, Notes, CreatedAt, UpdatedAt)
-         VALUES (${sql.q(poNo)}, ${b.supplierId ? sql.n(b.supplierId) : 'NULL'}, ${sql.q(orderDate)},
-                 ${b.expectedDate ? sql.q(b.expectedDate) : 'NULL'}, 'open', ${sql.q(b.currency || 'LKR')},
-                 ${sql.n(b.exchangeRate, 1)}, ${sql.q(b.notes || '')}, Now(), Now())`
-      );
-      const poId = Number(info.lastInsertRowid);
-      for (const it of Array.isArray(b.items) ? b.items : []) {
-        await connection.execute(
-          `INSERT INTO PurchaseOrderItems (POID, InventoryID, Description, Qty, UnitPrice, ReceivedQty, BilledQty)
-           VALUES (${poId}, ${it.itemId || it.inventoryId ? sql.n(it.itemId || it.inventoryId) : 'NULL'},
-                   ${sql.q(it.description || '')}, ${sql.n(it.qty, 1)}, ${sql.n(it.unitCost ?? it.unitPrice, 0)}, 0, 0)`
-        );
-      }
-      res.locals.audit = { entity: 'purchase-order', entityId: poId, action: 'create' };
-      return res.json({ success: true, poId, poNo });
-    }
-    const result = proc.createPurchaseOrder({ ...(req.body || {}), postedBy: actor(req) });
+    const result = await proc.createPurchaseOrderAsync({ ...(req.body || {}), postedBy: actor(req) });
     res.locals.audit = { entity: 'purchase-order', entityId: result.poId, action: 'create' };
     res.json({ success: true, ...result });
   } catch (err) { fail(res, err); }
@@ -140,7 +118,7 @@ router.get('/api/goods-receipts/:id', async (req, res) => {
 
 router.post('/api/goods-receipts', async (req, res) => {
   try {
-    const result = proc.receiveGoods({ ...(req.body || {}), postedBy: actor(req) });
+    const result = await proc.receiveGoodsAsync({ ...(req.body || {}), postedBy: actor(req) });
     res.locals.audit = { entity: 'goods-receipt', entityId: result.grnId, action: 'receive' };
     res.json({ success: true, ...result });
   } catch (err) { fail(res, err); }
@@ -165,26 +143,7 @@ router.get('/api/purchase-bills', async (req, res) => {
 
 router.post('/api/purchase-bills', async (req, res) => {
   try {
-    const hydPg = require('../../db/repos/hydraulicExtraPostgres');
-    if (hydPg.isPg()) {
-      const b = req.body || {};
-      const items = Array.isArray(b.items) ? b.items : [];
-      const subtotal = items.reduce((s, it) => s + (Number(it.qty || 0) * Number(it.unitCost ?? it.unitPrice ?? 0)), 0) || Number(b.subtotal || b.total || 0);
-      const taxAmount = Number(b.taxAmount || 0);
-      const total = subtotal + taxAmount;
-      const billNo = String(b.billNo || `PB-${Date.now()}`);
-      const billDate = String(b.billDate || new Date().toISOString().slice(0, 10));
-      const info = await connection.execute(
-        `INSERT INTO PurchaseBills (BillNo, SupplierBillNo, SupplierID, GRNID, BillDate, DueDate, Status, Subtotal, TaxAmount, Total, AmountPaid, Notes, CreatedAt)
-         VALUES (${sql.q(billNo)}, ${sql.q(b.supplierBillNo || billNo)}, ${b.supplierId ? sql.n(b.supplierId) : 'NULL'},
-                 ${b.grnId ? sql.n(b.grnId) : 'NULL'}, ${sql.q(billDate)}, ${b.dueDate ? sql.q(b.dueDate) : 'NULL'},
-                 'unpaid', ${sql.n(subtotal, 0)}, ${sql.n(taxAmount, 0)}, ${sql.n(total, 0)}, 0, ${sql.q(b.notes || '')}, Now())`
-      );
-      const billId = Number(info.lastInsertRowid);
-      res.locals.audit = { entity: 'purchase-bill', entityId: billId, action: 'create' };
-      return res.json({ success: true, billId, billNo, total });
-    }
-    const result = proc.recordBill({ ...(req.body || {}), postedBy: actor(req) });
+    const result = await proc.recordBillAsync({ ...(req.body || {}), postedBy: actor(req) });
     res.locals.audit = { entity: 'purchase-bill', entityId: result.billId, action: 'create' };
     res.json({ success: true, ...result });
   } catch (err) { fail(res, err); }
@@ -192,7 +151,7 @@ router.post('/api/purchase-bills', async (req, res) => {
 
 router.post('/api/supplier-payments', async (req, res) => {
   try {
-    const result = proc.paySupplier({ ...(req.body || {}), postedBy: actor(req) });
+    const result = await proc.paySupplierAsync({ ...(req.body || {}), postedBy: actor(req) });
     res.locals.audit = { entity: 'supplier-payment', entityId: result.paymentId, action: 'pay' };
     res.json({ success: true, ...result });
   } catch (err) { fail(res, err); }
@@ -202,25 +161,19 @@ router.post('/api/supplier-payments', async (req, res) => {
 
 router.get('/api/payables/ageing', async (req, res) => {
   try {
-    const hydPg = require('../../db/repos/hydraulicExtraPostgres');
-    if (hydPg.isPg()) return res.json(await hydPg.payablesAgeing());
-    res.json(proc.payablesAgeing(req.query.asAt));
+    res.json(await proc.payablesAgeingAsync(req.query.asAt));
   } catch (err) { fail(res, err); }
 });
 
 router.get('/api/goods-receipts/open/uninvoiced', async (req, res) => {
   try {
-    const hydPg = require('../../db/repos/hydraulicExtraPostgres');
-    if (hydPg.isPg()) return res.json(await hydPg.openUninvoicedGrns());
-    res.json(proc.openReceipts());
+    res.json(await proc.openReceiptsAsync());
   } catch (err) { fail(res, err); }
 });
 
 router.get('/api/procurement/match', async (req, res) => {
   try {
-    const hydPg = require('../../db/repos/hydraulicExtraPostgres');
-    if (hydPg.isPg()) return res.json(await hydPg.procurementMatch(req.query || {}));
-    res.json(proc.matchReport(req.query.poId ? sql.n(req.query.poId) : null));
+    res.json(await proc.matchReportAsync(req.query.poId ? sql.n(req.query.poId) : null));
   } catch (err) { fail(res, err); }
 });
 

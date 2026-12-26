@@ -8,7 +8,7 @@ const router = express.Router();
 
 router.get('/api/reconciliation/status', async (req, res) => {
   try {
-    if (hydPg.isPg()) return res.json(await hydPg.runFullReconciliation());
+    if (hydPg.isPg()) return res.json(await reconciliation.runFullReconciliationAsync());
     const report = reconciliation.runFullReconciliation(connection._db);
     res.json(report);
   } catch (err) {
@@ -18,7 +18,7 @@ router.get('/api/reconciliation/status', async (req, res) => {
 
 router.get('/api/reconciliation/completeness', async (req, res) => {
   try {
-    if (hydPg.isPg()) return res.json(await hydPg.checkCompleteness());
+    if (hydPg.isPg()) return res.json(await reconciliation.checkCompletenessAsync());
     const completeness = reconciliation.checkCompleteness(connection._db);
     res.json(completeness);
   } catch (err) {
@@ -28,7 +28,7 @@ router.get('/api/reconciliation/completeness', async (req, res) => {
 
 router.get('/api/reconciliation/inventory', async (req, res) => {
   try {
-    if (hydPg.isPg()) return res.json(await hydPg.reconcileInventory());
+    if (hydPg.isPg()) return res.json(await reconciliation.reconcileInventoryAsync());
     const inv = reconciliation.reconcileInventory(connection._db);
     res.json(inv);
   } catch (err) {
@@ -38,7 +38,7 @@ router.get('/api/reconciliation/inventory', async (req, res) => {
 
 router.get('/api/reconciliation/ar', async (req, res) => {
   try {
-    if (hydPg.isPg()) return res.json(await hydPg.reconcileAR());
+    if (hydPg.isPg()) return res.json(await reconciliation.reconcileAccountsReceivableAsync());
     const ar = reconciliation.reconcileAccountsReceivable(connection._db);
     res.json(ar);
   } catch (err) {
@@ -48,7 +48,7 @@ router.get('/api/reconciliation/ar', async (req, res) => {
 
 router.get('/api/reconciliation/ap', async (req, res) => {
   try {
-    if (hydPg.isPg()) return res.json(await hydPg.reconcileAP());
+    if (hydPg.isPg()) return res.json(await reconciliation.reconcileAccountsPayableAsync());
     const ap = reconciliation.reconcileAccountsPayable(connection._db);
     res.json(ap);
   } catch (err) {

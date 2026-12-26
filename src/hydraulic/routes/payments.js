@@ -143,8 +143,20 @@ router.post('/api/invoices/:id/payments', async (req, res) => {
                     [pay.amountPaid, pay.status, id]
                 );
 
-                // Post the receipt atomically on SQLite (PG GL posting remains off until invoice GL posting is enabled in PG).
-                if (connection._db) {
+                // Post the receipt & business audit atomically inside the active transaction
+                if (connection.client === 'postgres') {
+                    posting = await glPosting.postPaymentAsync(paymentId, { postedBy: req.user && req.user.username }, tx);
+
+                    await auditLog.recordBusinessAuditAsync(tx, {
+                        actorId,
+                        actorRole: req.user && req.user.role,
+                        action: 'payment_received',
+                        entityType: 'Payments',
+                        entityId: String(paymentId),
+                        payloadAfter: { paymentId, invoiceId: id, amount, method: body.method || 'Cash' },
+                        reason: body.notes || 'Customer invoice payment receipt',
+                    });
+                } else if (connection._db) {
                     posting = glPosting.postPayment(paymentId, { postedBy: req.user && req.user.username });
 
                     // Transactional Business Audit (AUD-01, T26)
@@ -257,6 +269,17 @@ router.post('/api/payments/:id/reallocate', async (req, res) => {
                     const tgtPaid = await sumLivePayments(targetInvoiceId, (s, p) => tx.query(s, p));
                     const tgtPay = billing.paymentStatus(targetInv.GrandTotal, tgtPaid);
                     await tx.execute('UPDATE Invoices SET AmountPaid = ?, PaymentStatus = ? WHERE InvoiceID = ?', [tgtPay.amountPaid, tgtPay.status, targetInvoiceId]);
+
+                    await auditLog.recordBusinessAuditAsync(tx, {
+                        actorId,
+                        actorRole: req.user && req.user.role,
+                        action: 'payment_reallocated',
+                        entityType: 'Payments',
+                        entityId: String(paymentId),
+                        payloadBefore: { invoiceId: sourceInvoiceId, amount: payment.Amount },
+                        payloadAfter: { invoiceId: targetInvoiceId, amount },
+                        reason: body.notes || `Reallocated from Invoice #${sourceInv.InvoiceNo} to #${targetInv.InvoiceNo}`,
+                    });
 
                     return {
                         success: true,
@@ -373,35 +396,10 @@ router.post('/api/payments/:id/void', async (req, res) => {
         if (!reason) return res.status(400).json({ error: 'Say why the payment is being voided — the reason is kept on the record.' });
 
         let result;
-        if (!connection._db) {
-            const payId = sql.n(req.params.id);
-            const actor = (req.user && (req.user.username || req.user.sub)) || null;
-            result = await invoiceMutex.runExclusive(() => runPaymentWork(async (tx) => {
-                const rows = await tx.query('SELECT * FROM Payments WHERE PaymentID = ?', [payId]);
-                if (!rows.length) { const e = new Error('Payment not found'); e.httpStatus = 404; throw e; }
-                const p = rows[0];
-                if (p.VoidedAt) { const e = new Error('Payment is already voided.'); e.httpStatus = 400; throw e; }
-                await tx.execute(
-                    'UPDATE Payments SET VoidedAt = Now(), VoidedBy = ?, VoidReason = ? WHERE PaymentID = ?',
-                    [actor, reason, payId]
-                );
-                const invoiceId = Number(p.InvoiceID);
-                const invRows = await tx.query('SELECT GrandTotal FROM Invoices WHERE InvoiceID = ?', [invoiceId]);
-                const newPaid = await sumLivePayments(invoiceId, (s, pr) => tx.query(s, pr));
-                const pay = billing.paymentStatus(invRows[0]?.GrandTotal || 0, newPaid);
-                await tx.execute(
-                    'UPDATE Invoices SET AmountPaid = ?, PaymentStatus = ? WHERE InvoiceID = ?',
-                    [pay.amountPaid, pay.status, invoiceId]
-                );
-                return {
-                    paymentId: payId,
-                    invoiceId,
-                    amount: money.round2(p.Amount),
-                    amountPaid: pay.amountPaid,
-                    balance: pay.balance,
-                    status: pay.status,
-                    paymentStatus: pay.status,
-                };
+        if (connection.client === 'postgres' || !connection._db) {
+            result = await invoiceMutex.runExclusive(() => revision.voidPaymentAsync(sql.n(req.params.id), {
+                reason,
+                actor: (req.user && (req.user.username || req.user.sub)) || null,
             }));
         } else {
             result = await invoiceMutex.runExclusive(() => revision.voidPayment(sql.n(req.params.id), {

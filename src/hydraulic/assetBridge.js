@@ -1923,10 +1923,251 @@ router.post('/api/reconciliation/w1-vehicle-costs/:invoiceId', async (req, res) 
   }
 });
 
-router.get('/api/search', (req, res) => {
+async function searchHydraulicGlobalPg(query, limit = 8) {
+  const q = String(query || '').trim();
+  if (q.length < 2) return [];
+  const lim = Math.max(1, Math.min(20, Number(limit) || 8));
+  const like = `%${q}%`;
+  const results = [];
+
+  try {
+    const invs = await hConn.query(
+      `SELECT InvoiceID, InvoiceNo, BilledToName, GrandTotal, Status, IsInternal, SUBSTR(CAST(InvoiceDate AS TEXT), 1, 10) AS InvoiceDate
+         FROM Invoices
+        WHERE InvoiceNo ILIKE ? OR BilledToName ILIKE ?
+        ORDER BY InvoiceID DESC
+        LIMIT ?`,
+      [like, like, lim]
+    );
+    for (const i of invs) {
+      results.push({
+        kind: 'hydraulic_invoice',
+        title: `${i.InvoiceNo} — ${i.BilledToName || 'Customer'}`,
+        subtitle: `${Number(i.IsInternal) ? 'Internal Fleet' : 'External'} · ${i.Status} · Rs. ${Number(i.GrandTotal || 0).toLocaleString('en-US', { minimumFractionDigits: 2 })} (${i.InvoiceDate || ''})`,
+        hash: '#/hydraulic-invoices',
+        badge: 'Hydraulic Bill',
+      });
+    }
+  } catch (_) {}
+
+  try {
+    const items = await hConn.query(
+      `SELECT InventoryID, UniqueID, ProductName, SpecificationCode, Qty, Unit
+         FROM Inventory
+        WHERE UniqueID ILIKE ? OR ProductName ILIKE ? OR SpecificationCode ILIKE ?
+        ORDER BY ProductName ASC
+        LIMIT ?`,
+      [like, like, like, Math.min(5, lim)]
+    );
+    for (const s of items) {
+      results.push({
+        kind: 'hydraulic_stock',
+        title: `${s.ProductName}${s.SpecificationCode ? ' (' + s.SpecificationCode + ')' : ''}`,
+        subtitle: `SKU ${s.UniqueID || s.InventoryID} · On hand: ${Number(s.Qty || 0)} ${s.Unit || ''}`,
+        hash: '#/hydraulic-inventory',
+        badge: 'Hydraulic Stock',
+      });
+    }
+  } catch (_) {}
+
+  try {
+    const custs = await hConn.query(
+      `SELECT CustomerID, Name, Kind
+         FROM Customers
+        WHERE Name ILIKE ?
+        ORDER BY Name ASC
+        LIMIT ?`,
+      [like, Math.min(4, lim)]
+    );
+    for (const c of custs) {
+      results.push({
+        kind: 'hydraulic_customer',
+        title: c.Name,
+        subtitle: `Hydraulic ${c.Kind === 'internal' ? 'Internal Fleet' : 'Commercial Customer'}`,
+        hash: '#/hydraulic-invoices',
+        badge: 'Hydraulic Client',
+      });
+    }
+  } catch (_) {}
+
+  return results.slice(0, lim);
+}
+
+async function autoSyncMachineLinksPg({ dryRun = false, actor = 'system-auto' } = {}) {
+  const { coreDb } = require('../db/runtime');
+  const cdb = coreDb();
+  const assets = await cdb.all('SELECT id, code, code_norm, registration, ec_code, brand, type, status FROM core.assets');
+  const byId = new Map();
+  const byNorm = new Map();
+  for (const a of assets) {
+    byId.set(Number(a.id), a);
+    for (const raw of [a.code_norm, normCode(a.code), normCode(a.registration), normCode(a.ec_code)]) {
+      if (raw && !byNorm.has(raw)) byNorm.set(raw, a);
+    }
+  }
+  const byAlias = new Map();
+  try {
+    const aliases = await cdb.all('SELECT raw_norm, asset_id FROM core.asset_aliases WHERE asset_id IS NOT NULL');
+    for (const al of aliases) {
+      const aid = Number(al.asset_id);
+      if (al.raw_norm && byId.has(aid) && !byAlias.has(al.raw_norm)) {
+        byAlias.set(al.raw_norm, byId.get(aid));
+      }
+    }
+  } catch (_) {}
+
+  const machines = await hConn.query(`
+    SELECT m.MachineID, m.Code, m.Name, m.Kind, m.W1AssetID, m.LinkStatus, c.Kind AS CustomerKind
+      FROM Machines m
+      LEFT JOIN Customers c ON c.CustomerID = m.CustomerID
+  `);
+  const stats = { total: machines.length, autoMatched: 0, shopOverhead: 0, preserved: 0, unmatched: 0 };
+
+  const apply = async (tx) => {
+    for (const m of machines) {
+      if (m.LinkStatus === 'manual' || (m.W1AssetID && m.LinkStatus === 'auto')) {
+        stats.preserved++;
+        continue;
+      }
+      if (m.CustomerKind === 'external') {
+        if (!dryRun && m.LinkStatus !== 'external') {
+          await tx.execute(
+            `UPDATE Machines SET W1AssetID = NULL, LinkStatus = 'external', LinkedAt = TO_CHAR(NOW(), 'YYYY-MM-DD HH24:MI:SS'), LinkedBy = ?, UpdatedAt = NOW() WHERE MachineID = ?`,
+            [actor, m.MachineID]
+          );
+        }
+        stats.preserved++;
+        continue;
+      }
+      const candidates = [m.Name, m.Code, String(m.Code || '').replace(/^M-/i, '')];
+      let hit = null;
+      for (const c of candidates) {
+        const k = normCode(c);
+        if (!k) continue;
+        hit = byNorm.get(k) || byAlias.get(k) || null;
+        if (hit) break;
+      }
+      if (hit) {
+        stats.autoMatched++;
+        if (!dryRun) {
+          await tx.execute(
+            `UPDATE Machines SET W1AssetID = ?, LinkStatus = 'auto', LinkedAt = TO_CHAR(NOW(), 'YYYY-MM-DD HH24:MI:SS'), LinkedBy = ?, UpdatedAt = NOW() WHERE MachineID = ?`,
+            [Number(hit.id), actor, m.MachineID]
+          );
+        }
+      } else if (SHOP_OVERHEAD_RE.test(`${m.Name || ''} ${m.Code || ''}`)) {
+        stats.shopOverhead++;
+        if (!dryRun) {
+          await tx.execute(
+            `UPDATE Machines SET W1AssetID = NULL, LinkStatus = 'shop_overhead', LinkedAt = TO_CHAR(NOW(), 'YYYY-MM-DD HH24:MI:SS'), LinkedBy = ?, UpdatedAt = NOW() WHERE MachineID = ?`,
+            [actor, m.MachineID]
+          );
+        }
+      } else {
+        stats.unmatched++;
+      }
+    }
+  };
+  if (dryRun) {
+    await apply(hConn);
+  } else {
+    await hConn.withTransaction(apply);
+  }
+  return stats;
+}
+
+async function getMachineLinksReportPg() {
+  const { coreDb } = require('../db/runtime');
+  const [machines, assets] = await Promise.all([
+    hConn.query(`
+      SELECT m.MachineID, m.Code, m.Name, m.Kind, m.Active,
+             m.W1AssetID, m.LinkStatus, m.LinkedAt, m.LinkedBy,
+             c.Name AS CustomerName, c.Kind AS CustomerKind,
+             (SELECT COUNT(*) FROM Invoices i WHERE i.MachineID = m.MachineID AND UPPER(i.Status) = 'FINALIZED') AS FinalizedInvoices,
+             (SELECT ROUND(COALESCE(SUM(i.GrandTotal), 0), 2) FROM Invoices i WHERE i.MachineID = m.MachineID AND UPPER(i.Status) = 'FINALIZED') AS FinalizedTotal
+        FROM Machines m
+        LEFT JOIN Customers c ON c.CustomerID = m.CustomerID
+       ORDER BY m.MachineID ASC
+    `),
+    coreDb().all('SELECT id, code, registration, ec_code, brand, type, status FROM core.assets'),
+  ]);
+  const byId = new Map(assets.map((a) => [Number(a.id), a]));
+  const items = machines.map((r) => {
+    const asset = r.W1AssetID ? byId.get(Number(r.W1AssetID)) : null;
+    return {
+      ...r,
+      w1Asset: asset
+        ? { id: asset.id, code: asset.code, registration: asset.registration, ec_code: asset.ec_code, type: asset.type, brand: asset.brand }
+        : null,
+    };
+  });
+  const summary = {
+    total: items.length,
+    linked: items.filter((x) => Boolean(x.W1AssetID)).length,
+    shop_overhead: items.filter((x) => x.LinkStatus === 'shop_overhead').length,
+    external: items.filter((x) => x.LinkStatus === 'external').length,
+    unmatched: items.filter((x) => !x.W1AssetID && x.LinkStatus !== 'shop_overhead' && x.LinkStatus !== 'external').length,
+  };
+  return { summary, machines: items, total: items.length, linked: summary.linked, unlinked: summary.unmatched, items };
+}
+
+async function syncWorkersFromW1MechanicsPg({ actor = 'system', user = null } = {}) {
+  const { workshopDb } = require('../db/runtime');
+  const wdb = await workshopDb(user);
+  const w1Mechanics = await wdb.all(`
+    SELECT id, name, status
+      FROM ${wdb.schema}.mechanics
+     WHERE COALESCE(active, TRUE) = TRUE
+       AND TRIM(COALESCE(name, '')) != ''
+     ORDER BY name ASC
+  `);
+  const existing = await hConn.query('SELECT WorkerID, Name FROM Workers');
+  const seen = new Set(existing.map((w) => String(w.Name || '').trim().toLowerCase()));
+  let addedCount = 0;
+  const addedNames = [];
+
+  await hConn.withTransaction(async (tx) => {
+    for (const m of w1Mechanics) {
+      const cleanName = String(m.name || '').trim();
+      const key = cleanName.toLowerCase();
+      if (!cleanName || seen.has(key)) continue;
+      await tx.execute(
+        `INSERT INTO Workers (Name, Role, Active, CreatedAt) VALUES (?, 'Workshop Mechanic', TRUE, NOW())`,
+        [cleanName]
+      );
+      seen.add(key);
+      addedCount++;
+      addedNames.push(cleanName);
+    }
+  });
+
+  const workers = await hConn.query('SELECT * FROM Workers WHERE COALESCE(Active, TRUE) = TRUE ORDER BY Name ASC');
+  if (addedCount > 0) {
+    try {
+      audit.log({
+        username: actor,
+        action: 'hydraulic.workers.sync_from_w1',
+        entity: 'hydraulic_workers',
+        details: { addedCount, addedNames: addedNames.slice(0, 20) },
+      });
+    } catch (_) {}
+  }
+  return {
+    ok: true,
+    addedCount,
+    existingCount: existing.length,
+    totalW1Mechanics: w1Mechanics.length,
+    workers,
+  };
+}
+
+router.get('/api/search', async (req, res) => {
   try {
     const q = String(req.query.q || '').trim();
     const limit = parseInt(req.query.limit, 10) || 8;
+    if (hConn.client === 'postgres') {
+      return res.json({ results: await searchHydraulicGlobalPg(q, limit) });
+    }
     res.json({ results: searchHydraulicGlobal(q, limit) });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -1957,9 +2198,14 @@ router.get('/api/machines/w1-links', async (_req, res) => {
   }
 });
 
-router.post('/api/machines/sync-w1-links', (req, res) => {
+router.post('/api/machines/sync-w1-links', async (req, res) => {
   try {
     const actor = (req.user && (req.user.username || req.user.sub)) || 'admin';
+    if (hConn.client === 'postgres') {
+      const stats = await autoSyncMachineLinksPg({ actor });
+      const report = await getMachineLinksReportPg();
+      return res.json({ ok: true, stats, report });
+    }
     const stats = autoSyncMachineLinks({ actor });
     res.json({ ok: true, stats, report: getMachineLinksReport() });
   } catch (err) {
@@ -2145,9 +2391,12 @@ router.get('/api/w1-mechanics', async (req, res) => {
   }
 });
 
-router.post('/api/workers/sync-from-w1', (req, res) => {
+router.post('/api/workers/sync-from-w1', async (req, res) => {
   try {
     const actor = (req.user && (req.user.username || req.user.sub)) || 'system';
+    if (hConn.client === 'postgres') {
+      return res.json(await syncWorkersFromW1MechanicsPg({ actor, user: req.user }));
+    }
     res.json(syncWorkersFromW1Mechanics({ actor }));
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -2157,11 +2406,14 @@ router.post('/api/workers/sync-from-w1', (req, res) => {
 module.exports = {
   router,
   autoSyncMachineLinks,
+  autoSyncMachineLinksPg,
   backfillUnlinkedInternalInvoices,
   ensureHydraulicMachineForAsset,
   ensureHydraulicMachineForAssetPg,
   syncWorkersFromW1Mechanics,
+  syncWorkersFromW1MechanicsPg,
   getMachineLinksReport,
+  getMachineLinksReportPg,
   getHydraulicWorkForJobCard,
   getInternalCostsForAsset,
   getFleetHydraulicCostMap,
@@ -2170,6 +2422,7 @@ module.exports = {
   setInvoiceCostReconciliation,
   bulkApproveCleanInvoices,
   searchHydraulicGlobal,
+  searchHydraulicGlobalPg,
   getExecutiveSummary,
   getNavBadgeCounts,
 };
