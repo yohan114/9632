@@ -8,35 +8,22 @@ const cookieParser = require('cookie-parser');
 const { Server } = require('socket.io');
 
 const config = require('./config');
-const { migrate, multidb } = require('./db');
+// Fail fast before opening any sockets or routes if PostgreSQL 16+ DATABASE_URL is missing/invalid.
+config.assertPostgresConfig();
+
+const { migrate } = require('./db');
 const { coreDb, workshopDb } = require('./db/runtime');
 const authRepo = require('./db/repos/authRepo');
 const { liveSessionAsync } = require('./middleware/asyncAuth');
 const { authenticateAsync, enforcePasswordChange, enforceMfaSetup, requireAuth, hasCap, COOKIE } = require('./lib/auth');
 const { requireModule } = require('./lib/permissions');
 const { errorHandler, asyncHandler } = require('./lib/http');
-const { startScheduler } = require('./lib/backup');
-const backupStatus = require('./lib/backup_status');
 const { securityHeaders, originGuard, trustedOrigins, originAllowed, cspReport, CSP_REPORT_PATH } = require('./lib/security');
-const dailyReports = require('./lib/daily_reports');
 const emitter = require('./lib/emitter');
-const vehicleDocuments = require('./lib/vehicle_documents');
-const ceypetcoSync = require('./lib/fuel/ceypetco_sync');
 const hydraulic = config.hydraulicEnabled ? require('./hydraulic') : null;
 
-const isPostgresRuntime = Boolean(process.env.DB_CLIENT === 'postgres' || process.env.DATABASE_URL);
-
-// Apply schema on boot (idempotent).
-const bootReady = isPostgresRuntime
-  ? Promise.resolve().then(() => migrate())
-  : Promise.resolve((() => {
-      migrate();
-      try {
-        require('./lib/store_locations').seedStoreLocations();
-      } catch (e) {
-        console.warn('Store locations seed warning:', e.message);
-      }
-    })());
+// Apply PostgreSQL 16+ schema & versioned migrations on boot (idempotent under advisory lock).
+const bootReady = Promise.resolve().then(() => migrate());
 
 const app = express();
 // WHO IS ALLOWED TO TELL US THE VISITOR'S ADDRESS.
@@ -109,7 +96,6 @@ app.use((req, res, next) => {
     standardUrlencoded(req, res, next);
   });
 });
-app.use(multidb.multidbMiddleware);
 app.use(require('./lib/context').activeContextMiddleware);
 app.use(enforcePasswordChange);
 // Someone whose role requires two-factor sign-in, and who has not set it up, reaches only the
@@ -226,16 +212,47 @@ const RELEASE_ID = process.env.RELEASE_ID || process.env.GIT_REV || '873c230e212
 
 // Health check. Public: "is it up", nothing more - which build is running is a fingerprint for
 // anyone probing the server (test/security_stage0.test.js). Whoever holds system.status also sees
-// the release id and whether the backups are actually happening - the question nobody asks until
-// the day they are needed.
-app.get('/api/health', (req, res) => {
-  const out = { ok: true, name: 'WorkshopOne' };
-  if (hasCap(req.user, 'system.status')) {
-    out.releaseId = RELEASE_ID;
-    out.backup = backupStatus.summary();
+// the release id, live database/pool health, scheduler telemetry, and whether backups are verified.
+app.get('/api/health', asyncHandler(async (req, res) => {
+  const isAdminStatus = hasCap(req.user, 'system.status');
+  let dbConnected = true;
+  let dbLatencyMs = null;
+  let dbError = null;
+  let poolStats = null;
+
+  const t0 = Date.now();
+  try {
+    const db = coreDb();
+    await db.get('SELECT 1 AS ok');
+    dbLatencyMs = Date.now() - t0;
+    if (db.pool) {
+      poolStats = {
+        total: Number(db.pool.totalCount || 0),
+        idle: Number(db.pool.idleCount || 0),
+        waiting: Number(db.pool.waitingCount || 0),
+      };
+    }
+  } catch (err) {
+    dbConnected = false;
+    dbLatencyMs = Date.now() - t0;
+    dbError = err && err.message ? err.message : String(err);
   }
-  res.json(out);
-});
+
+  const out = { ok: dbConnected, name: 'WorkshopOne' };
+  if (isAdminStatus) {
+    out.releaseId = RELEASE_ID;
+    out.backup = require('./lib/security_audit_pg').buildPgBackupSummary();
+    out.database = {
+      client: 'postgres',
+      connected: dbConnected,
+      latencyMs: dbLatencyMs,
+      pool: poolStats,
+      ...(dbError ? { error: dbError } : {}),
+    };
+    out.schedulers = require('./lib/pg_schedulers').getSchedulerStatus();
+  }
+  res.status(dbConnected ? 200 : 503).json(out);
+}));
 
 let activeMaintenance = null;
 
@@ -730,18 +747,17 @@ function lanUrls(port) {
 }
 
 if (require.main === module) {
+  let pgSchedulerHandle = null;
   const lifecycle = require('./lib/lifecycle').install({
     file: config.crashLog,
     onStop: () => {
-      try { ceypetcoSync.stopScheduler(); } catch (_) {}
+      try { if (pgSchedulerHandle) pgSchedulerHandle.stop(); } catch (_) {}
       try { if (hydraulic) hydraulic.shutdown(); } catch (_) {}
-      try { httpServer.close(); } catch (_) {}
-      if (isPostgresRuntime) {
-        try { require('./db/runtime').closeRuntimeDb(); } catch (_) {}
-      } else {
-        try { require('./db').db.pragma('wal_checkpoint(TRUNCATE)'); } catch (_) {}
-        try { require('./db').db.close(); } catch (_) {}
-      }
+      return (async () => {
+        try { await new Promise((resolve) => io.close(() => resolve())); } catch (_) {}
+        try { await new Promise((resolve) => httpServer.close(() => resolve())); } catch (_) {}
+        try { await require('./db/runtime').closeRuntimeDb(); } catch (_) {}
+      })();
     },
   });
 
@@ -757,36 +773,16 @@ if (require.main === module) {
   });
 
   bootReady.then(() => {
-    if (!isPostgresRuntime) {
-      startScheduler();
-      dailyReports.startScheduler();
-      vehicleDocuments.startScheduler();
-      ceypetcoSync.startScheduler();
-    }
+    pgSchedulerHandle = require('./lib/pg_schedulers').startPgSchedulers();
     if (hydraulic) {
       hydraulic.init().catch((err) => {
         console.error('[hydraulic] Initialization error:', err.message);
       });
     }
-    if (!isPostgresRuntime) {
-      try {
-        const rec = require('./lib/aliases').reconcilePendingAliases();
-        if (rec && rec.linked > 0) {
-          console.log(`[aliases] Reconciled ${rec.linked} pending asset alias(es) against existing fleet assets`);
-        }
-      } catch (_) {}
-    }
     const pruneExpiredSessions = () => {
-      if (isPostgresRuntime) {
-        require('./db/runtime').coreDb()
-          .run(`DELETE FROM core.sessions WHERE (CASE WHEN CAST(expires_at AS TEXT) ~ '(Z|[+-][0-9]{2}(:?[0-9]{2})?)$' THEN CAST(expires_at AS TIMESTAMPTZ) ELSE CAST(expires_at AS TIMESTAMP) AT TIME ZONE 'UTC' END) < CURRENT_TIMESTAMP`)
-          .catch((err) => { console.error('[sessions] pruneExpiredSessions failed:', err.message); });
-        return;
-      }
-      try {
-        const { run } = require('./db');
-        run("DELETE FROM sessions WHERE expires_at < datetime('now')");
-      } catch (_) {}
+      require('./db/runtime').coreDb()
+        .run(`DELETE FROM core.sessions WHERE (CASE WHEN CAST(expires_at AS TEXT) ~ '(Z|[+-][0-9]{2}(:?[0-9]{2})?)$' THEN CAST(expires_at AS TIMESTAMPTZ) ELSE CAST(expires_at AS TIMESTAMP) AT TIME ZONE 'UTC' END) < CURRENT_TIMESTAMP`)
+        .catch((err) => { console.error('[sessions] pruneExpiredSessions failed:', err.message); });
     };
     pruneExpiredSessions();
     setInterval(pruneExpiredSessions, 60 * 60 * 1000).unref();
@@ -794,16 +790,9 @@ if (require.main === module) {
       console.log(`WorkshopOne listening on ${config.host}:${config.port}`);
       console.log('Real-time (socket.io) enabled');
       try {
-        let users = 0;
-        if (isPostgresRuntime) {
-          const row = await require('./db/runtime').coreDb().get('SELECT COUNT(*)::int AS c FROM core.users');
-          users = Number(row?.c || 0);
-          console.log(`Database: PostgreSQL (${users} user account${users === 1 ? '' : 's'})`);
-        } else {
-          const { get } = require('./db');
-          users = get('SELECT COUNT(*) c FROM users').c;
-          console.log(`Database: ${config.dbPath} (${users} user account${users === 1 ? '' : 's'})`);
-        }
+        const row = await require('./db/runtime').coreDb().get('SELECT COUNT(*)::int AS c FROM core.users');
+        const users = Number(row?.c || 0);
+        console.log(`Database: PostgreSQL (${users} user account${users === 1 ? '' : 's'})`);
         if (users === 0) {
           console.warn('  ** NO USER ACCOUNTS — nobody can sign in. **');
         }

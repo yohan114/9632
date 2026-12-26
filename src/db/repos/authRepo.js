@@ -164,10 +164,12 @@ async function listUserStores(user, db = coreDb()) {
   const activeStores = normalized.filter((s) => s.store_active === 1 && s.can_view === 1);
 
   // Co-located Central Workshop stores (1 = MAIN-STORES, 2 = MAIN-WORKSHOP):
-  // Central users assigned to either central store (and not locked to a remote site store > 2)
-  // can access both co-located central stores, without overriding any explicit row.
-  const hasCentral = activeStores.some((s) => s.store_location_id === 1 || s.store_location_id === 2);
-  const hasSiteOnly = activeStores.some((s) => s.store_location_id > 2);
+  // Central users assigned to either central store (and not locked to a remote site store)
+  // can access both co-located central stores, without overriding any explicit row or leaking
+  // across SITE_WORKSHOP_STORE / SITE_STORE boundaries.
+  const CENTRAL_TYPES = new Set(['MAIN_STORE', 'MAIN_WORKSHOP_STORE']);
+  const hasCentral = activeStores.some((s) => (s.store_location_id === 1 || s.store_location_id === 2) && CENTRAL_TYPES.has(String(s.store_type || '').toUpperCase()));
+  const hasSiteOnly = activeStores.some((s) => !CENTRAL_TYPES.has(String(s.store_type || '').toUpperCase()) || s.store_location_id > 2);
   if (hasCentral && !hasSiteOnly) {
     const missingCentral = [1, 2].filter((sid) => !explicitIds.has(sid));
     if (missingCentral.length) {
@@ -175,7 +177,9 @@ async function listUserStores(user, db = coreDb()) {
         `SELECT id AS store_location_id, name AS store_name, code AS store_code, store_type,
                 workshop_id, project_id, is_default, active AS store_active
            FROM core.store_locations
-          WHERE id IN (${marks(missingCentral)}) AND active = TRUE`,
+          WHERE id IN (${marks(missingCentral)})
+            AND active = TRUE
+            AND UPPER(COALESCE(store_type, '')) IN ('MAIN_STORE', 'MAIN_WORKSHOP_STORE')`,
         missingCentral
       ).catch(() => []);
       for (const extra of extras) {

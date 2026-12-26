@@ -419,8 +419,40 @@ async function generateAndStoreApprovedPdf(request, lines, approval) {
   return get('SELECT * FROM outsourcing_documents WHERE id = ?', docId);
 }
 
+/**
+ * PostgreSQL-compatible async version of generateAndStoreApprovedPdf
+ */
+async function generateAndStoreApprovedPdfAsync(request, lines, approval) {
+  const { coreDb } = require('../db/runtime');
+  const isDraft = false;
+  const pdfBuffer = await generatePdf(request, lines, approval, isDraft);
+
+  const hash = crypto.createHash('sha256').update(pdfBuffer).digest('hex');
+  const dir = path.join(process.cwd(), 'data', 'outsourcing');
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+
+  const safeRef = (request.ref_no || `REQ-${request.id}`).replace(/[^a-zA-Z0-9_-]/g, '_');
+  const revId = Number(approval && approval.revision_id ? approval.revision_id : 1);
+  const filename = `${safeRef}_rev${revId}.pdf`;
+  const filePath = path.join(dir, filename);
+
+  fs.writeFileSync(filePath, pdfBuffer);
+
+  const core = coreDb();
+  const res = await core.run(
+    `INSERT INTO core.outsourcing_documents (request_id, revision_id, doc_type, file_path, file_hash, file_size)
+     VALUES (?, ?, 'approved_request_pdf', ?, ?, ?)`,
+    [Number(request.id), revId, filePath, hash, pdfBuffer.length],
+    { returning: 'id' }
+  );
+  return core.get('SELECT * FROM core.outsourcing_documents WHERE id = ?', [Number(res.lastInsertRowid)]);
+}
+
 module.exports = {
   buildHtml,
   generatePdf,
-  generateAndStoreApprovedPdf
+  generateAndStoreApprovedPdf,
+  generateAndStoreApprovedPdfAsync
 };

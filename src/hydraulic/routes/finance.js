@@ -9,6 +9,12 @@ const glPosting = require('../services/glPosting');
 const ledgerSvc = require('../services/ledger');
 const router = express.Router();
 
+function monthOf(dateStr) {
+    if (finance && typeof finance.monthOf === 'function') return finance.monthOf(dateStr);
+    const s = String(dateStr || '').trim();
+    return /^\d{4}-\d{2}/.test(s) ? s.slice(0, 7) : new Date().toISOString().slice(0, 7);
+}
+
 /**
  * Post the row that was just inserted into `table` to the General Ledger.
  *
@@ -21,7 +27,7 @@ async function postLatest(table, idCol, post, req) {
     try {
         const last = await connection.query(`SELECT ${idCol} FROM ${table} ORDER BY ${idCol} DESC LIMIT 1`);
         if (!last.length) return null;
-        return post(last[0][idCol], { postedBy: req.user && req.user.username });
+        return await post(last[0][idCol], { postedBy: req.user && req.user.username });
     } catch (err) {
         console.error(`Ledger posting failed for ${table}:`, err.message);
         return { error: err.message };
@@ -34,6 +40,11 @@ async function postLatest(table, idCol, post, req) {
  */
 async function reverseFor(sourceType, sourceId, req) {
     try {
+        if (connection.client === 'postgres') {
+            const journalId = await ledgerSvc.isPostedAsync(sourceType, sourceId);
+            if (!journalId) return null;
+            return await ledgerSvc.reverseEntryAsync(journalId, { postedBy: req.user && req.user.username });
+        }
         const journalId = ledgerSvc.isPosted(sourceType, sourceId);
         if (!journalId) return null;
         return ledgerSvc.reverseEntry(journalId, { postedBy: req.user && req.user.username });
@@ -58,7 +69,7 @@ router.post('/api/workers', async (req, res) => {
         const b = req.body || {};
         if (!String(b.name || '').trim()) return res.status(400).json({ error: 'Worker name is required' });
         await connection.execute(
-            `INSERT INTO Workers (Name, Role, Active, CreatedAt) VALUES (${sql.q(b.name)}, ${sql.q(b.role)}, ${b.active === false ? 0 : 1}, Now())`
+            `INSERT INTO Workers (Name, Role, Active, CreatedAt) VALUES (${sql.q(b.name)}, ${sql.q(b.role)}, ${b.active === false ? 'FALSE' : 'TRUE'}, Now())`
         );
         res.json({ success: true });
     } catch (err) {
@@ -71,7 +82,7 @@ router.put('/api/workers/:id', async (req, res) => {
     try {
         const b = req.body || {};
         await connection.execute(
-            `UPDATE Workers SET Name = ${sql.q(b.name)}, Role = ${sql.q(b.role)}, Active = ${b.active === false ? 0 : 1} WHERE WorkerID = ${sql.n(req.params.id)}`
+            `UPDATE Workers SET Name = ${sql.q(b.name)}, Role = ${sql.q(b.role)}, Active = ${b.active === false ? 'FALSE' : 'TRUE'} WHERE WorkerID = ${sql.n(req.params.id)}`
         );
         res.json({ success: true });
     } catch (err) {
@@ -115,7 +126,7 @@ router.post('/api/labour', async (req, res) => {
             `INSERT INTO LabourPayments (WorkerID, Amount, PayPeriod, PaymentDate, Method, Notes, CreatedAt)
              VALUES (${workerId}, ${amount}, ${sql.q(period)}, ${sql.dbDate(b.paymentDate) === 'NULL' ? 'Now()' : sql.dbDate(b.paymentDate)}, ${sql.q(b.method || 'Cash')}, ${sql.q(b.notes)}, Now())`
         );
-        const posting = await postLatest('LabourPayments', 'LabourPaymentID', glPosting.postLabourPayment, req);
+        const posting = await postLatest('LabourPayments', 'LabourPaymentID', glPosting.postLabourPaymentAsync, req);
         res.json({ success: true, posting });
     } catch (err) {
         res.status(500).json({ error: err.message });
@@ -250,7 +261,7 @@ router.post('/api/labour/technical/:invoiceId/pay', async (req, res) => {
             `INSERT INTO LabourPayments (WorkerID, Amount, PayPeriod, PaymentDate, Method, Notes, CreatedAt)
              VALUES (${workerId}, ${amount}, ${sql.q(period)}, ${sql.dbDate(b.paidDate) === 'NULL' ? 'Now()' : sql.dbDate(b.paidDate)}, ${sql.q(b.method || 'Cash')}, ${sql.q(notes)}, Now())`
         );
-        const posting = await postLatest('LabourPayments', 'LabourPaymentID', glPosting.postLabourPayment, req);
+        const posting = await postLatest('LabourPayments', 'LabourPaymentID', glPosting.postLabourPaymentAsync, req);
         res.json({ success: true, amount, posting });
     } catch (err) {
         res.status(500).json({ error: err.message });
@@ -289,7 +300,7 @@ router.post('/api/expenses', async (req, res) => {
             `INSERT INTO Expenses (Category, Amount, ExpenseDate, Method, Notes, CreatedAt)
              VALUES (${sql.q(b.category || 'Other')}, ${amount}, ${sql.dbDate(b.expenseDate) === 'NULL' ? 'Now()' : sql.dbDate(b.expenseDate)}, ${sql.q(b.method || 'Cash')}, ${sql.q(b.notes)}, Now())`
         );
-        const posting = await postLatest('Expenses', 'ExpenseID', glPosting.postExpense, req);
+        const posting = await postLatest('Expenses', 'ExpenseID', glPosting.postExpenseAsync, req);
         res.json({ success: true, posting });
     } catch (err) {
         res.status(500).json({ error: err.message });

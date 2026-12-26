@@ -1,7 +1,7 @@
 {
   "name": "workshopone",
   "version": "0.1.0",
-  "description": "WorkshopOne — Central Workshop Master System for Edward & Christie (Pvt) Ltd. Unifies Stores, Oil & Lubricant, and Job Cards so every part, litre, battery and labour hour rolls up to the asset and the job card.",
+  "description": "WorkshopOne — Central Workshop Master System for Edward & Christie (Pvt) Ltd (PostgreSQL 16+). Unifies Stores, Oil & Lubricant, Fuel, Fleet, Hydraulic, and Job Cards so every part, litre, battery and labour hour rolls up to the asset and the job card.",
   "type": "commonjs",
   "main": "src/server.js",
   "scripts": {
@@ -9,17 +9,16 @@
     "dev": "node --watch src/server.js",
     "typecheck": "tsc --noEmit -p tsconfig.typecheck.json",
     "migrate": "node src/db/migrate.js",
-    "migrate:sqlite-to-pg": "node scripts/migrate-sqlite-to-pg.js",
-    "backup:pg": "bash scripts/pg-backup-restore.sh backup",
-    "restore:pg": "bash scripts/pg-backup-restore.sh restore",
     "seed": "node src/db/seed.js",
-    "reset": "node src/db/migrate.js --reset && node src/db/seed.js",
-    "migrate:real": "node src/migrate/run.js --reset",
-    "sync:live": "node scripts/sync_all_live_data.js",
     "backup": "node scripts/backup.js",
     "restore": "node scripts/restore.js",
+    "verify:backup": "node scripts/restore.js --verify --latest",
+    "backup:pg": "bash scripts/pg-backup-restore.sh backup",
+    "restore:pg": "bash scripts/pg-backup-restore.sh restore",
+    "doctor": "node scripts/doctor.js",
     "admin": "node scripts/admin.js",
-    "acceptance": "node scripts/acceptance.js",
+    "verify:cutover": "node scripts/verify-pg-cutover.js",
+    "migrate:sqlite-to-pg": "node scripts/migrate-sqlite-to-pg.js",
     "test": "node --test",
     "build:hydraulic": "npm --prefix hydraulic-frontend run build",
     "cap:init": "cap init WorkshopOne com.edwardchristie.workshopone",
@@ -35,14 +34,13 @@
     "inventory",
     "job-cards",
     "costing",
-    "sqlite"
+    "postgresql"
   ],
   "author": "Edward & Christie Central Work Shop",
   "license": "UNLICENSED",
   "private": true,
   "dependencies": {
     "bcryptjs": "^2.4.3",
-    "better-sqlite3": "^12.4.1",
     "cookie-parser": "^1.4.7",
     "exceljs": "^4.4.0",
     "express": "^4.22.2",
@@ -61,6 +59,7 @@
     "@types/express": "^4.17.25",
     "@types/node": "^22.20.7",
     "@types/pg": "^8.23.1",
+    "better-sqlite3": "^12.4.1",
     "tsx": "^4.23.15",
     "typescript": "^5.9.3"
   }

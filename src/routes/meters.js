@@ -10,7 +10,7 @@ const { asyncHandler } = require('../lib/http');
 const emitter = require('../lib/emitter');
 const audit = require('../lib/audit');
 const v2Engine = require('../lib/fuel/v2_engine');
-const fuelScope = require('../lib/fuel/scope');
+const fuelRepo = require('../db/repos/fuelRepo');
 
 const router = express.Router();
 
@@ -36,7 +36,7 @@ function hasTable(name) {
 router.get(
   '/check',
   requireAuth,
-  fuelScope.requireFuelAccess({
+  fuelRepo.requireFuelAccess({
     sections: ['fuel_readings', 'fuel', 'fuel_transport'],
     level: 'view',
     caps: ['fuel.readings.view', 'fuel.readings.record', 'fuel.view', 'fuel.transport.view'],
@@ -54,7 +54,7 @@ router.get(
 router.get(
   '/',
   requireAuth,
-  fuelScope.requireFuelAccess({
+  fuelRepo.requireFuelAccess({
     sections: 'fuel_readings',
     level: 'view',
     caps: ['fuel.readings.view', 'fuel.readings.record'],
@@ -174,7 +174,7 @@ router.get(
 router.post(
   '/',
   requireAuth,
-  fuelScope.requireFuelAccess({
+  fuelRepo.requireFuelAccess({
     sections: 'fuel_readings',
     level: 'add',
     caps: ['fuel.readings.record'],
@@ -265,7 +265,7 @@ router.post(
 router.get(
   '/conditions',
   requireAuth,
-  fuelScope.requireFuelAccess({
+  fuelRepo.requireFuelAccess({
     sections: 'fuel_readings',
     level: 'view',
     caps: ['fuel.readings.view', 'fuel.readings.record'],
@@ -359,7 +359,7 @@ router.get(
 router.post(
   '/conditions',
   requireAuth,
-  fuelScope.requireFuelAccess({
+  fuelRepo.requireFuelAccess({
     sections: 'fuel_readings',
     level: 'add',
     caps: ['fuel.readings.record'],

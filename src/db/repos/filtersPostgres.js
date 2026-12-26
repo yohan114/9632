@@ -328,6 +328,9 @@ async function listServices(user, query = {}) {
     where.push("LOWER(TRIM(COALESCE(s.service_type, ''))) LIKE ?");
     params.push(`%${String(query.service_type).trim().toLowerCase()}%`);
   }
+  if (query.missing_outside === '1' || query.missing_outside === 'true') {
+    where.push('COALESCE(s.outside_estimate, 0) <= 0');
+  }
   if (query.year && /^\d{4}$/.test(String(query.year).trim())) {
     const yr = String(query.year).trim();
     if (query.month && /^\d{1,2}$/.test(String(query.month).trim())) {
@@ -420,6 +423,7 @@ async function listServices(user, query = {}) {
                ROUND(COALESCE(SUM(COALESCE(s.sundry_amount, 0)), 0)::numeric, 2)::double precision AS sundry_cost,
                ROUND(COALESCE(SUM(COALESCE(s.external_service_charge, 0)), 0)::numeric, 2)::double precision AS external_cost,
                ROUND(COALESCE(SUM(COALESCE(s.outside_estimate, 0)), 0)::numeric, 2)::double precision AS outside_estimate_total,
+               SUM(CASE WHEN COALESCE(s.outside_estimate, 0) <= 0 AND COALESCE(s.status, 'ACTIVE') <> 'VOIDED' THEN 1 ELSE 0 END)::int AS missing_outside_count,
                ROUND(COALESCE(SUM(CASE WHEN (${COST_SQL}) > 0 THEN (${COST_SQL}) ELSE COALESCE(s.grand_total, 0) END), 0)::numeric, 2)::double precision AS total_service_cost
           FROM service_jobs s
           LEFT JOIN core.assets a ON a.id = s.asset_id
@@ -448,6 +452,7 @@ async function listServices(user, query = {}) {
         sundry_cost: r2(agg?.sundry_cost),
         external_cost: r2(agg?.external_cost),
         outside_estimate_total: r2(agg?.outside_estimate_total),
+        missing_outside_count: Number(agg?.missing_outside_count || 0),
         total_service_cost: r2(agg?.total_service_cost),
       },
       years: yearRows.map((r) => Number(r.y)),
@@ -1189,6 +1194,176 @@ async function createServiceRequest(user, assetId, body = {}) {
   return { ok: true, request: row, id: row.id };
 }
 
+async function getOutsideSuggestions(user, query = {}) {
+  const db = await workshopDb(user);
+  const normType = (t) => String(t || '').trim().toUpperCase().replace(/\s+/g, ' ');
+  const medianOf = (arr) => {
+    const nums = arr.map(Number).filter((x) => Number.isFinite(x) && x > 0).sort((a, b) => a - b);
+    if (!nums.length) return 0;
+    const mid = Math.floor(nums.length / 2);
+    return r2(nums.length % 2 === 1 ? nums[mid] : (nums[mid - 1] + nums[mid]) / 2);
+  };
+
+  // Load historical populated outside_estimate records once for deterministic tier-1 (same vehicle) & tier-2 (asset type median) matching
+  const histRows = await safeAll(db, `
+    SELECT s.id, s.asset_id, CAST(s.service_date AS TEXT) AS service_date,
+           s.outside_estimate::double precision AS outside_estimate,
+           a.type AS asset_type
+      FROM service_jobs s
+      LEFT JOIN core.assets a ON a.id = s.asset_id
+     WHERE COALESCE(s.outside_estimate, 0) > 0
+       AND COALESCE(s.status, 'ACTIVE') <> 'VOIDED'
+     ORDER BY s.service_date DESC, s.id DESC
+  `);
+
+  const byAssetAll = new Map();
+  const byAssetFull = new Map();
+  const byTypeVals = new Map();
+  for (const h of histRows) {
+    const val = r2(h.outside_estimate);
+    if (val <= 0) continue;
+    if (h.asset_id) {
+      const aid = Number(h.asset_id);
+      if (!byAssetAll.has(aid)) byAssetAll.set(aid, { val, date: h.service_date, count: 0 });
+      byAssetAll.get(aid).count++;
+      // Prefer full-service rates (>= 2500) over tiny partial top-up outliers when suggesting for full services
+      if (val >= 2500) {
+        if (!byAssetFull.has(aid)) byAssetFull.set(aid, { val, date: h.service_date, count: 0 });
+        byAssetFull.get(aid).count++;
+      }
+    }
+    const nt = normType(h.asset_type);
+    if (nt && val >= 2500) {
+      if (!byTypeVals.has(nt)) byTypeVals.set(nt, []);
+      byTypeVals.get(nt).push(val);
+    }
+  }
+
+  const byTypeMedian = new Map();
+  for (const [nt, vals] of byTypeVals.entries()) {
+    byTypeMedian.set(nt, { val: medianOf(vals), count: vals.length });
+  }
+
+  const resolveForAsset = (assetId, assetTypeRaw, isMinor = false) => {
+    const aid = Number(assetId || 0);
+    const nt = normType(assetTypeRaw);
+    const hit = (!isMinor && byAssetFull.get(aid)) || byAssetAll.get(aid);
+    if (hit) {
+      return {
+        suggested_outside: hit.val,
+        suggestion_source: 'SAME_VEHICLE',
+        reference_date: hit.date || null,
+        sample_count: hit.count,
+      };
+    }
+    const th = nt ? byTypeMedian.get(nt) : null;
+    if (th && th.val > 0) {
+      return {
+        suggested_outside: th.val,
+        suggestion_source: 'ASSET_TYPE',
+        reference_date: null,
+        sample_count: th.count,
+      };
+    }
+    return { suggested_outside: null, suggestion_source: 'NONE', reference_date: null, sample_count: 0 };
+  };
+
+  // Single-vehicle mode (used by New/Edit Service form)
+  if (query.asset_id && !query.service_ids && query.batch !== '1') {
+    const aid = Number(query.asset_id);
+    const asset = await safeGet(db, 'SELECT id, type, registration, code FROM core.assets WHERE id = ?', aid);
+    const sug = resolveForAsset(aid, asset && asset.type, false);
+    return {
+      asset_id: aid,
+      asset_type: (asset && asset.type) || null,
+      ...sug,
+    };
+  }
+
+  // Batch mode (used by Service Records "Fill Missing Outside Values" review modal)
+  const where = ["COALESCE(s.status, 'ACTIVE') <> 'VOIDED'", 'COALESCE(s.outside_estimate, 0) <= 0'];
+  const params = [];
+  if (query.service_ids) {
+    const ids = String(query.service_ids).split(',').map((x) => Number(x.trim())).filter((n) => Number.isFinite(n) && n > 0).slice(0, 500);
+    if (!ids.length) return { items: [], stats: { total: 0, same_vehicle: 0, asset_type: 0, manual: 0 } };
+    where.push(`s.id IN (${ids.map(() => '?').join(',')})`);
+    params.push(...ids);
+  } else {
+    if (query.asset_id) { where.push('s.asset_id = ?'); params.push(Number(query.asset_id)); }
+    if (query.section_id) { where.push('a.section_id = ?'); params.push(Number(query.section_id)); }
+    if (query.year && /^\d{4}$/.test(String(query.year).trim())) {
+      const yr = String(query.year).trim();
+      if (query.month && /^\d{1,2}$/.test(String(query.month).trim())) {
+        const mo = String(Number(query.month)).padStart(2, '0');
+        where.push('LEFT(CAST(s.service_date AS TEXT), 7) = ?');
+        params.push(`${yr}-${mo}`);
+      } else {
+        where.push('LEFT(CAST(s.service_date AS TEXT), 4) = ?');
+        params.push(yr);
+      }
+    }
+    if (query.from && /^\d{4}-\d{2}-\d{2}$/.test(String(query.from).trim())) {
+      where.push('LEFT(CAST(s.service_date AS TEXT), 10) >= ?');
+      params.push(String(query.from).trim());
+    }
+    if (query.to && /^\d{4}-\d{2}-\d{2}$/.test(String(query.to).trim())) {
+      where.push('LEFT(CAST(s.service_date AS TEXT), 10) <= ?');
+      params.push(String(query.to).trim());
+    }
+  }
+  const lim = Math.min(Math.max(Number(query.limit) || 300, 1), 1000);
+  const missingRows = await safeAll(db, `
+    SELECT s.id, s.asset_id, s.vehicle_label, CAST(s.service_date AS TEXT) AS service_date,
+           s.service_type, s.performed_by_type, s.job_no,
+           s.labour_charge::double precision AS labour_charge,
+           s.grand_total::double precision AS grand_total,
+           a.code AS asset_code, a.registration AS asset_reg, a.ec_code AS asset_ec, a.type AS asset_type,
+           (SELECT COUNT(*)::int FROM service_oils o WHERE o.service_id = s.id) AS oil_count,
+           (SELECT COUNT(*)::int FROM service_filters f WHERE f.service_id = s.id) AS filter_count,
+           ${OILS_COST_SQL}::double precision AS oils_cost,
+           ${FILTERS_COST_SQL}::double precision AS filters_cost,
+           ${COST_SQL}::double precision AS computed_cost
+      FROM service_jobs s
+      LEFT JOIN core.assets a ON a.id = s.asset_id
+     WHERE ${where.join(' AND ')}
+     ORDER BY s.service_date DESC, s.id DESC
+     LIMIT ?
+  `, ...params, lim);
+
+  const stats = { total: missingRows.length, same_vehicle: 0, asset_type: 0, manual: 0, minor_flagged: 0 };
+  const items = missingRows.map((r) => {
+    const oilsCost = r2(r.oils_cost);
+    const filtersCost = r2(r.filters_cost);
+    const totalCost = r2(r.computed_cost) > 0 ? r2(r.computed_cost) : r2(r.grand_total);
+    const stLower = String(r.service_type || '').toLowerCase();
+    const isMinor = (oilsCost <= 0 && Number(r.oil_count || 0) === 0) ||
+      /filter\s*only|top\s*up|grease|wash/i.test(stLower);
+    const sug = resolveForAsset(r.asset_id, r.asset_type, isMinor);
+    if (sug.suggestion_source === 'SAME_VEHICLE') stats.same_vehicle++;
+    else if (sug.suggestion_source === 'ASSET_TYPE') stats.asset_type++;
+    else stats.manual++;
+    if (isMinor) stats.minor_flagged++;
+    return {
+      id: r.id,
+      service_date: r.service_date,
+      asset_id: r.asset_id,
+      vehicle_label: r.asset_reg || r.asset_code || r.vehicle_label || '',
+      asset_type: r.asset_type || '',
+      service_type: r.service_type || '',
+      performed_by_type: r.performed_by_type || 'INTERNAL_WORKSHOP',
+      job_no: r.job_no || '',
+      labour_charge: r2(r.labour_charge),
+      oils_cost: oilsCost,
+      filters_cost: filtersCost,
+      total_service_cost: totalCost,
+      is_minor_service: isMinor,
+      ...sug,
+    };
+  });
+
+  return { items, stats };
+}
+
 async function deleteService(user, id, reason = '') {
   const db = await workshopDb(user);
   const sid = Number(id);
@@ -1220,6 +1395,7 @@ module.exports = {
   saveXref,
   pendingRequests,
   listServices,
+  getOutsideSuggestions,
   getService,
   overlapCheck,
   getServiceAttachments,

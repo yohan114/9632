@@ -1100,7 +1100,7 @@ function transferOperations(repo, fuelScope, fuelStock, v2Engine) {
       payload.reason ? String(payload.reason).trim() : null,
       actorId,
       requestedDate,
-      payload.requestedDate ? new Date(`${requestedDate}T00:00:00+05:30`).toISOString() : null,
+      payload.requestedDate ? new Date(requestedDate).toISOString() : null,
       requestDocName, requestDocMime, requestDocPath,
       status === 'APPROVED' ? actorId : null,
       status

@@ -14,15 +14,20 @@ part, litre, battery and labour hour rolls up to the asset and the job card**.
 
 ---
 
-## Quick start
+## Quick start (PostgreSQL 16+)
+
+WorkshopOne is a **PostgreSQL 16+ only** application (single PostgreSQL database hosting `core`, `cw`, `mtr`, `hydraulic`, `public`, and dynamically provisioned workshop schemas). The server fails fast on startup if `DATABASE_URL` is missing or invalid.
 
 ```bash
-npm install          # installs deps (better-sqlite3, express, exceljs, bcryptjs)
-npm run reset        # create the SQLite DB, apply schema, seed demo data
-npm start            # http://localhost:3000
+npm install                                          # installs deps (pg, express, exceljs, bcryptjs, socket.io)
+docker compose -f deploy/docker-compose.postgres.yml up -d
+cp .env.example .env                                 # set DATABASE_URL (and HOST=127.0.0.1 in production)
+npm run migrate                                      # apply idempotent PostgreSQL schema & versioned migrations
+npm run seed                                         # optional: seed starter workshops, roles & demo accounts
+npm start                                            # http://localhost:3000
 ```
 
-Then open http://localhost:3000 and sign in. Demo accounts (username = password):
+Then open http://localhost:3000 and sign in. Starter dev accounts (blocked in production until rotated):
 
 | Login | Roles |
 |---|---|
@@ -35,73 +40,40 @@ Then open http://localhost:3000 and sign in. Demo accounts (username = password)
 | `viewer` / `viewer` | Read-only |
 
 ```bash
-npm test             # run the automated test suite (node --test)
-npm run migrate      # apply schema only (idempotent)
-npm run migrate -- --reset   # drop and recreate the DB file
-npm run seed         # seed demo data (skips if already seeded; --force to override)
+npm run typecheck    # TypeScript & checkJs verification
+npm run migrate      # apply PostgreSQL 16+ schema & migrations (idempotent under advisory lock)
+npm run seed         # seed starter PostgreSQL dev data (skips if admin exists; --force to add missing)
+npm run doctor       # read-only PostgreSQL connectivity, migrations, accounts, keys & backup audit
 npm run dev          # start with --watch for development
 ```
 
-Configuration is via `.env` (see `.env.example`) — port, DB path, session
-lifetime, upload/backup dirs, and the forecasting windows (90-day window,
-14-day low-stock threshold, matching the existing Oil & Lubricant settings).
+Configuration is via `.env` (see `.env.example`) — `DATABASE_URL` (required), pool tuning, bind host/port, session lifetime, upload/backup dirs, encryption key paths (`MFA_SECRET_KEY`, `HYDRAULIC_LABOUR_BILL_KEY_PATH`), and forecasting windows.
 
-## Deployment & operations (Phase 4)
+## Deployment & operations
 
-Runs as one always-on Node process on a single PC that owns the SQLite file;
-other PCs/phones use it via browser over the LAN. Full guides in `deploy/`:
-
-- **`deploy/DEPLOY.md`** — server packaging (pm2 `ecosystem.config.js` /
-  systemd `deploy/workshopone.service`), binding `0.0.0.0`, static IP + firewall
-  for LAN access, and the UPS note.
-- **`deploy/CUTOVER.md`** — parallel-run then switch-over plan; old systems kept
-  archived read-only.
-- **`deploy/RUNBOOK.md`** — operator one-pager: URL, add a user, daily 2-min
-  health check, restart, restore.
+Production installations run with `npm ci --omit=dev` (zero `better-sqlite3` installed) against PostgreSQL 16+, behind nginx with systemd (`deploy/workshopone.service` / `deploy/workshopone-unified.service`) and weekly restore verification (`deploy/workshopone-verify.timer`).
 
 Operational scripts:
 
 ```bash
-npm run backup                          # take a DB snapshot now
-npm run restore -- --verify --latest    # prove a restore works (non-destructive)
-npm run restore -- --replace --yes --latest   # restore into the live DB (stop server first)
-npm run admin -- create-admin boss 'TempPass1'   # real admin (forced pw change on first login)
-npm run admin -- rotate-seed            # force pw change on all demo accounts before go-live
-npm run acceptance                      # run the go-live acceptance checklist (8 checks)
+npm run backup                                # take a PostgreSQL custom-format pg_dump + SHA-256 + TOC check
+npm run verify:backup                         # verify newest dump (SHA-256 + PGDMP + TOC + optional scratch rehearsal)
+npm run restore -- --replace --yes --latest   # restore into DATABASE_URL (stop server first)
+npm run doctor                                # diagnose PostgreSQL connectivity, schema_migrations, accounts & backups
+npm run admin -- create-admin boss 'TempPass1!'  # create real admin (forced pw change on first login)
+npm run admin -- rotate-seed                  # force pw change on all demo accounts before go-live
+npm run verify:cutover                        # read-only PostgreSQL cutover sign-off check
 ```
 
-Backups run automatically every `BACKUP_INTERVAL_MINUTES` (default 30) with
-retention and an optional second-location mirror; a restore is verifiable with
-one command. New/created users are forced to change their password on first
-login (enforced server-side).
+Automatic scheduled tasks (`pg_dump` backups, daily cost snapshots, vehicle document reminders, Ceypetco fuel sync, alias reconciliation, and Hydraulic Labour Bill triggers) run under PostgreSQL advisory locks (`pg_try_advisory_lock`) so multi-instance deployments never duplicate work.
 
 ---
 
-## PostgreSQL 16 Production Cutover & Rollback
+## Historical SQLite One-Time Importer (Isolated Offline Tooling)
 
-WorkshopOne defaults to SQLite / `MULTIDB` when `DATABASE_URL` is unset, and runs natively on **PostgreSQL 16** when `DB_CLIENT=postgres` and `DATABASE_URL` are configured (`src/server.js` automatically runs `migratePostgres()` with a `pg_advisory_xact_lock` on startup).
+Legacy SQLite migration tooling (`scripts/migrate-sqlite-to-pg.js`) is isolated outside the production runtime (`better-sqlite3` is in `devDependencies` only and is never installed by `npm ci --omit=dev` or imported by `src/`).
 
-Before running the data migration (`scripts/migrate-sqlite-to-pg.js`), check for and remediate any legacy orphaned `user_id` rows in SQLite (e.g., `audit_log` or `user_roles` pointing at removed user IDs) so PostgreSQL foreign-key constraints pass cleanly.
-
-```bash
-# Cutover to PostgreSQL 16
-sudo systemctl stop workshopone
-npm run backup
-docker compose -f deploy/docker-compose.postgres.yml up -d
-export DB_CLIENT=postgres
-export DATABASE_URL="postgresql://workshopone:<password>@127.0.0.1:5432/workshopone"
-npm run migrate
-node scripts/migrate-sqlite-to-pg.js
-# Add DB_CLIENT=postgres and DATABASE_URL to .env, then:
-sudo systemctl start workshopone
-
-# Rollback to SQLite
-sudo systemctl stop workshopone
-# Remove DB_CLIENT and DATABASE_URL from .env (defaults back to SQLite/MULTIDB)
-sudo systemctl start workshopone
-```
-
-See `docs/BACKUP_RESTORE.md` for full backup, restore, orphaned-FK remediation, and rollback details.
+For one-time cutover from historical SQLite databases (`data/core.db`, `data/workshops/*.db`, `data/hydraulic.db`, or monolithic `workshopone_merged.db`), see [`docs/POSTGRES_CUTOVER_RUNBOOK.md`](docs/POSTGRES_CUTOVER_RUNBOOK.md) and [`docs/BACKUP_RESTORE.md`](docs/BACKUP_RESTORE.md).
 
 ---
 
@@ -142,19 +114,21 @@ src/
   config.js            env-driven config (zero-dependency .env loader)
   server.js            Express app: wiring, static SPA, backups
   db/
-    schema.sql         the one unified schema (PostgreSQL-portable)
-    index.js           better-sqlite3 connection + helpers (get/all/run/tx)
-    migrate.js         `npm run migrate`
-    seed.js            demo data grounded in the real codes from the brief
+    postgres_schema.sql baseline PostgreSQL 16+ schema (core, cw, mtr, hydraulic, public)
+    pg_migrations/      versioned PostgreSQL SQL migrations (001..004+)
+    adapter.js          PostgreSQL pg.Pool adapter with ? -> $N translation & SAVEPOINTs
+    runtime.js          singleton runtimeDb(), coreDb(), dynamic workshopDb(user)
+    postgres_migrate.js advisory-locked idempotent migration runner + ensureWorkshopSchema()
+    repos/              async PostgreSQL repositories across all modules
+    migrate.js          `npm run migrate` (PostgreSQL-only)
+    seed.js             `npm run seed` (PostgreSQL dev/staging bootstrap)
   lib/
-    aliases.js         the learning alias resolver (the glue)
-    auth.js            password hashing, DB-backed sessions, role guards
-    jobstate.js        the job-card state machine
-    costing.js         the costing engine + the closure gate
-    audit.js           full audit trail
-    backup.js          automatic timestamped DB snapshots with retention
-    export.js          Excel export (ExcelJS)
-    http.js            asyncHandler, validation, error handler
+    pg_backup.js        pg_dump custom-format snapshots, SHA-256, TOC & scratch rehearsal
+    pg_schedulers.js    advisory-locked background jobs (backup, reports, docs, ceypetco, hydraulic)
+    security_audit_pg.js live Security & Hardening posture, MFA policy, backup health
+    auth.js             password hashing, PostgreSQL sessions, role/capability guards
+    export.js           Excel export (ExcelJS)
+    http.js             asyncHandler, validation, error handler
   routes/              one Express Router per module (auth, assets, aliases,
                        projects, stores, oil, batteries, jobcards, users, reports)
 public/                the SPA (index.html, styles.css, app.js) — no build step

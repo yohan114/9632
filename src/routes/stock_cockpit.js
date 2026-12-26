@@ -476,18 +476,18 @@ router.post('/create-reorder-mrn', requireCap('stores.reorder_mrn'), asyncHandle
 
 // ---- Negative Stock Reconciliation & Issue Guard Policy -------------------
 router.get('/negative-stock', requireAuth, requireCap('stores.view'), asyncHandler(async (req, res) => {
-  if (clientName === 'postgres') return res.json(await ocPg.cockpitNegativeStock());
+  if (clientName === 'postgres') return res.json(await ocPg.cockpitNegativeStock(req.user));
   res.json(stockReconcile.listNegativeStock(req.user));
 }));
 
 router.post('/reconcile-negative', requireAuth, requireCap('stores.count.approve'), asyncHandler(async (req, res) => {
-  if (clientName === 'postgres') return res.json({ ok: true, reconciled: 0 });
   const items = Array.isArray(req.body && req.body.items) ? req.body.items : [];
+  if (clientName === 'postgres') return res.json(await ocPg.reconcileNegativeItemsPg(items, req.user));
   res.json(stockReconcile.reconcileNegativeItems(items, req.user));
 }));
 
 router.post('/sync-oil-cache', requireAuth, requireCap('stores.count.approve'), asyncHandler(async (req, res) => {
-  if (clientName === 'postgres') return res.json({ ok: true, synced: 0 });
+  if (clientName === 'postgres') return res.json(await ocPg.syncOilStockCachePg(req.user));
   res.json(stockReconcile.syncOilStockCache(req.user));
 }));
 

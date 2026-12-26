@@ -83,7 +83,7 @@ function lastDayOfMonth(ym) {
 
 async function getCostingOptions() {
   const db = coreDb();
-  const rows = await safeAll(db, "SELECT key, value FROM settings WHERE key LIKE 'billing.%' OR key LIKE 'hire.%'");
+  const rows = await safeAll(db, "SELECT key, value FROM core.settings WHERE key LIKE 'billing.%' OR key LIKE 'hire.%'");
   const map = Object.fromEntries(rows.map((r) => [r.key, r.value]));
   const opts = await siteSummaryPg.getCostingOptionsPg();
   return {

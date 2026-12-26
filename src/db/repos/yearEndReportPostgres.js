@@ -612,7 +612,7 @@ async function buildYearEndCostDataPg(req, year, { computeOverheadVehiclesSummar
              COUNT(*)::int AS slips,
              ROUND(SUM(COALESCE(litres, 0))::numeric, 2)::double precision AS litres,
              ROUND(SUM(COALESCE(total_price, COALESCE(total_cost_cents, 0) / 100.0, 0))::numeric, 2)::double precision AS cost
-        FROM ${s}.fuel_issues
+        FROM core.fuel_issues
        WHERE COALESCE(is_voided, FALSE) = FALSE
          AND COALESCE(voided, FALSE) = FALSE
          AND LEFT(CAST(issue_date AS TEXT), 4) = ?
@@ -626,7 +626,7 @@ async function buildYearEndCostDataPg(req, year, { computeOverheadVehiclesSummar
              COUNT(*)::int AS slips,
              ROUND(SUM(COALESCE(f.litres, 0))::numeric, 2)::double precision AS litres,
              ROUND(SUM(COALESCE(f.total_price, COALESCE(f.total_cost_cents, 0) / 100.0, 0))::numeric, 2)::double precision AS cost
-        FROM ${s}.fuel_issues f
+        FROM core.fuel_issues f
         LEFT JOIN core.assets a ON a.id = f.asset_id
        WHERE COALESCE(f.is_voided, FALSE) = FALSE
          AND COALESCE(f.voided, FALSE) = FALSE
@@ -693,7 +693,7 @@ async function buildYearEndCostDataPg(req, year, { computeOverheadVehiclesSummar
         FROM ${s}.job_cards WHERE completed_at IS NOT NULL AND LEFT(CAST(completed_at AS TEXT),4) < '2015'
       UNION ALL
       SELECT 'fuel_issues', COUNT(*)::int, MIN(LEFT(CAST(issue_date AS TEXT),10))
-        FROM ${s}.fuel_issues WHERE issue_date IS NOT NULL AND LEFT(CAST(issue_date AS TEXT),4) < '2015'
+        FROM core.fuel_issues WHERE issue_date IS NOT NULL AND LEFT(CAST(issue_date AS TEXT),4) < '2015'
     `),
 
     // M. Top 25 Unpriced Items in 2026 (by frequency/qty for immediate storekeeper pricing)

@@ -50,6 +50,45 @@ function recordBusinessAudit(db, {
 }
 
 /**
+ * Asynchronous in-transaction BusinessAuditLog insert for PostgreSQL (and async callers).
+ * Throws on failure so the enclosing PG transaction rolls back (T26).
+ */
+async function recordBusinessAuditAsync(txOrConn, {
+  txId,
+  actorId,
+  actorRole,
+  action,
+  entityType,
+  entityId,
+  payloadBefore,
+  payloadAfter,
+  reason,
+}) {
+  const conn = txOrConn || require('../db');
+  const transactionId = txId || crypto.randomUUID();
+  const beforeStr = payloadBefore != null ? (typeof payloadBefore === 'string' ? payloadBefore : JSON.stringify(payloadBefore)) : null;
+  const afterStr = payloadAfter != null ? (typeof payloadAfter === 'string' ? payloadAfter : JSON.stringify(payloadAfter)) : null;
+
+  await conn.execute(
+    `INSERT INTO BusinessAuditLog (TxID, At, ActorID, ActorRole, Action, EntityType, EntityID, PayloadBefore, PayloadAfter, Reason)
+     VALUES (?, NOW(), ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      transactionId,
+      String(actorId || 'system'),
+      actorRole || null,
+      String(action),
+      String(entityType),
+      String(entityId),
+      beforeStr,
+      afterStr,
+      reason || null,
+    ]
+  );
+
+  return transactionId;
+}
+
+/**
  * Security audit record for access events, downloads, and policy checks.
  */
 function recordSecurityAudit(db, {
@@ -95,5 +134,6 @@ function recordSecurityAudit(db, {
 
 module.exports = {
   recordBusinessAudit,
+  recordBusinessAuditAsync,
   recordSecurityAudit,
 };

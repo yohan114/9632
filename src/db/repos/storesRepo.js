@@ -8,7 +8,7 @@ const { chainKey } = require('../../lib/idempotency');
 
 const shared = new Set(`users roles user_roles role_capabilities approval_limits stand_in_delegations
   store_locations store_location_access store_location_mappings workshops assets asset_aliases asset_moves
-  item_categories products lubricant_aliases product_prices projects audit_log tb_specs`.split(/\s+/));
+  item_categories products lubricant_aliases product_prices projects audit_log tb_specs settings`.split(/\s+/));
 
 function requestAction(req, scope, action) {
   const fingerprint = createHash('sha256').update(JSON.stringify([scope, req.user.id, action, req.params, req.body])).digest('hex');

@@ -19385,6 +19385,10 @@ async function renderServiceRecords(c) {
         <label style="display:flex;align-items:center;gap:5px;font-size:12px;margin:0;width:auto;cursor:pointer">
           <input type="checkbox" id="sshowvoid" style="width:auto;margin:0"> Show voided
         </label>
+        <label style="display:flex;align-items:center;gap:5px;font-size:12px;margin:0;width:auto;cursor:pointer" title="Show only active service records with blank/zero Outside Value">
+          <input type="checkbox" id="smissingout" style="width:auto;margin:0"> Missing Outside Val
+        </label>
+        ${editable ? '<button type="button" class="btn sm" id="btn-fill-outside" style="border-color:#7c3aed;color:#5b21b6" title="Review and bulk-fill missing outside labour values from prior vehicle &amp; asset-type rates">⚡ Fill Missing Outside</button>' : ''}
         <button type="button" class="btn sm" id="sclear" style="display:none">✕ Clear Filters</button>
         <button type="button" class="btn sm" id="btn-toggle-all" title="Expand or collapse all service details on screen">▼ Expand All</button>
         <div class="spacer"></div>
@@ -19628,6 +19632,7 @@ async function renderServiceRecords(c) {
     const perf = qs('#sperf', c).value;
     const stype = qs('#stype', c).value;
     const showVoid = qs('#sshowvoid', c).checked;
+    const missingOut = qs('#smissingout', c) ? qs('#smissingout', c).checked : false;
     const CAP = 500;
 
     if (q) p.set('q', q);
@@ -19639,9 +19644,10 @@ async function renderServiceRecords(c) {
     if (perf) p.set('performed_by_type', perf);
     if (stype) p.set('service_type', stype);
     if (showVoid) p.set('include_voided', '1');
+    if (missingOut) p.set('missing_outside', '1');
     p.set('limit', String(CAP));
 
-    const hasFilters = Boolean(q || secId || projId || assetId || year || month || perf || stype || showVoid);
+    const hasFilters = Boolean(q || secId || projId || assetId || year || month || perf || stype || showVoid || missingOut);
     qs('#sclear', c).style.display = hasFilters ? '' : 'none';
 
     const resp = await api('/filters/services?' + p.toString());
@@ -19667,6 +19673,12 @@ async function renderServiceRecords(c) {
         ? Number(sum.outside_estimate_total)
         : list.reduce((acc, x) => acc + (Number(x.outside_estimate) || 0), 0);
       qs('#sk-out', c).textContent = money(outTot);
+    }
+    if (qs('#btn-fill-outside', c)) {
+      const missCnt = Number(sum.missing_outside_count || 0);
+      qs('#btn-fill-outside', c).textContent = missCnt > 0
+        ? `⚡ Fill Missing Outside (${num(missCnt)})`
+        : '⚡ Fill Missing Outside';
     }
     qs('#sk-tot', c).textContent = money(sum.total_service_cost || 0);
 
@@ -19777,6 +19789,136 @@ async function renderServiceRecords(c) {
   qs('#sperf', c).onchange = load;
   qs('#stype', c).onchange = load;
   qs('#sshowvoid', c).onchange = load;
+  if (qs('#smissingout', c)) qs('#smissingout', c).onchange = load;
+  if (qs('#btn-fill-outside', c)) {
+    qs('#btn-fill-outside', c).onclick = async () => {
+      const sp = new URLSearchParams({ batch: '1', limit: '500' });
+      const year = qs('#syear', c).value;
+      const month = qs('#smonth', c).value;
+      const secId = qs('#ssec', c).value;
+      const assetId = qs('#vselect', c).value;
+      if (year) sp.set('year', year);
+      if (year && month) sp.set('month', month);
+      if (secId) sp.set('section_id', secId);
+      if (assetId) sp.set('asset_id', assetId);
+      try {
+        const res = await api('/filters/outside-suggestions?' + sp.toString());
+        const items = res.items || [];
+        const st = res.stats || {};
+        if (!items.length) {
+          toast('No missing outside values found for the current filters');
+          return;
+        }
+        const badgeFor = (it) => {
+          const src = it.suggestion_source === 'SAME_VEHICLE'
+            ? `<span class="badge green" title="From this vehicle's prior service on ${esc(it.reference_date || '')}">Same Vehicle</span>`
+            : it.suggestion_source === 'ASSET_TYPE'
+              ? `<span class="badge blue" title="Median across ${num(it.sample_count || 0)} service(s) of type ${esc(it.asset_type || '')}">Asset Type</span>`
+              : '<span class="badge amber">Manual</span>';
+          const minor = it.is_minor_service ? ' <span class="badge amber" title="No oils or minor/filter-only service — verify rate before applying">Minor</span>' : '';
+          return src + minor;
+        };
+        const m = modal('Fill Missing Outside Values', `
+          <div style="font-size:12.5px;margin-bottom:10px;display:flex;gap:12px;flex-wrap:wrap;align-items:center">
+            <span>Found <b>${num(st.total || items.length)}</b> active service(s) missing Outside Val:</span>
+            <span class="badge green">Same Vehicle: ${num(st.same_vehicle || 0)}</span>
+            <span class="badge blue">Asset Type: ${num(st.asset_type || 0)}</span>
+            <span class="badge amber">Manual: ${num(st.manual || 0)}</span>
+            ${st.minor_flagged ? `<span class="muted">(${num(st.minor_flagged)} minor/filter-only unchecked by default)</span>` : ''}
+          </div>
+          <div class="table-wrap scroll" style="max-height:55vh;border:1px solid var(--border);border-radius:6px">
+            <table class="table sm" style="margin:0;width:100%;font-size:12px">
+              <thead>
+                <tr>
+                  <th style="width:28px"><input type="checkbox" id="fo_all" style="width:auto;margin:0"></th>
+                  <th>Date</th>
+                  <th>Vehicle</th>
+                  <th>Type / Service</th>
+                  <th class="num">Our Labour</th>
+                  <th>Source</th>
+                  <th class="num" style="width:115px">Outside Val (Rs)</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${items.map((it) => {
+                  const autoCheck = Boolean(it.suggested_outside > 0 && !it.is_minor_service);
+                  return `<tr>
+                    <td><input type="checkbox" class="fo-chk" data-id="${it.id}" style="width:auto;margin:0" ${autoCheck ? 'checked' : ''}></td>
+                    <td>${esc((it.service_date || '').slice(0, 10))}</td>
+                    <td><b>${esc(it.vehicle_label || '—')}</b></td>
+                    <td>${esc([it.asset_type, it.service_type].filter(Boolean).join(' · ') || '—')}</td>
+                    <td class="num">${money(it.labour_charge || 0)}</td>
+                    <td>${badgeFor(it)}</td>
+                    <td class="num"><input type="number" min="0" step="0.01" class="fo-val" data-id="${it.id}" value="${it.suggested_outside != null ? it.suggested_outside : ''}" placeholder="Enter Rs" style="width:100px;text-align:right"></td>
+                  </tr>`;
+                }).join('')}
+              </tbody>
+            </table>
+          </div>
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-top:12px;gap:10px">
+            <span class="muted" id="fo_summary" style="font-size:12px"></span>
+            <div style="display:flex;gap:8px">
+              <button type="button" class="btn sm" id="fo_cancel">Cancel</button>
+              <button type="button" class="primary" id="fo_save">Save Selected</button>
+            </div>
+          </div>
+        `, { wide: true });
+
+        const updateSummary = () => {
+          let cnt = 0, tot = 0;
+          qsa('.fo-chk', m).forEach((chk) => {
+            if (!chk.checked) return;
+            const inp = qs(`.fo-val[data-id="${chk.dataset.id}"]`, m);
+            const v = Number(inp && inp.value);
+            if (Number.isFinite(v) && v > 0) { cnt++; tot += v; }
+          });
+          qs('#fo_summary', m).textContent = `${num(cnt)} row(s) selected · Total Outside Val: ${money(tot)}`;
+        };
+        qs('#fo_all', m).onchange = (e) => {
+          qsa('.fo-chk', m).forEach((chk) => {
+            const inp = qs(`.fo-val[data-id="${chk.dataset.id}"]`, m);
+            if (e.target.checked) chk.checked = Boolean(inp && Number(inp.value) > 0);
+            else chk.checked = false;
+          });
+          updateSummary();
+        };
+        qsa('.fo-chk', m).forEach((chk) => { chk.onchange = updateSummary; });
+        qsa('.fo-val', m).forEach((inp) => {
+          inp.oninput = () => {
+            const chk = qs(`.fo-chk[data-id="${inp.dataset.id}"]`, m);
+            if (chk && Number(inp.value) > 0) chk.checked = true;
+            updateSummary();
+          };
+        });
+        updateSummary();
+        qs('#fo_cancel', m).onclick = () => m.close();
+        qs('#fo_save', m).onclick = async () => {
+          const payloadItems = [];
+          qsa('.fo-chk', m).forEach((chk) => {
+            if (!chk.checked) return;
+            const inp = qs(`.fo-val[data-id="${chk.dataset.id}"]`, m);
+            const v = Number(inp && inp.value);
+            if (Number.isFinite(v) && v > 0) payloadItems.push({ id: Number(chk.dataset.id), outside: v });
+          });
+          if (!payloadItems.length) { toast('Select at least one row with a valid Outside Val', 'err'); return; }
+          const btn = qs('#fo_save', m);
+          btn.disabled = true;
+          btn.textContent = 'Saving…';
+          try {
+            const out = await api('/reports/service-outside', { method: 'POST', body: { items: payloadItems } });
+            m.close();
+            svcCache.clear();
+            toast(`Saved outside values for ${num(out.saved || payloadItems.length)} service record(s)`);
+            load();
+          } catch (err) {
+            toast(err.message, 'err');
+            btn.disabled = false;
+            btn.textContent = 'Save Selected';
+          }
+        };
+      } catch (err) { toast(err.message, 'err'); }
+    };
+  }
   qs('#sclear', c).onclick = () => {
     qs('#sq', c).value = '';
     qs('#ssec', c).value = '';
@@ -19788,6 +19930,7 @@ async function renderServiceRecords(c) {
     qs('#sperf', c).value = '';
     qs('#stype', c).value = '';
     qs('#sshowvoid', c).checked = false;
+    if (qs('#smissingout', c)) qs('#smissingout', c).checked = false;
     load();
   };
   if (qs('#btn-toggle-all', c)) {
@@ -20316,6 +20459,7 @@ async function renderNewServiceForm(c, existing) {
             <span title="Equivalent cost if this service labour were sent to an outside service centre (feeds Reports Make-or-Buy Profit/Loss)"><b>Outside Labour Cost (Rs)</b></span>
             <input type="number" id="outsideEst" min="0" step="0.01" value="" placeholder="Optional" style="width:110px;text-align:right">
           </div>
+          <div id="outsideEstHint" class="muted" style="font-size:11px;margin-top:3px;text-align:right"></div>
           <div class="cost-line" style="font-size:11.5px;margin-top:2px">
             <span class="muted">Labour Saving (Outside − Our Labour)</span>
             <span id="t_lab_saving" class="muted">—</span>
@@ -20630,6 +20774,46 @@ async function renderNewServiceForm(c, existing) {
   listFilter('oilBody', 'oilFind', 'oilOnlyUsed', 'oilCount', 'oils');
   listFilter('filterBody', 'filFind', 'filOnlyUsed', 'filCount', 'filters');
 
+  // Outside Labour Cost auto-suggestion when a vehicle is selected
+  let outsideManuallyEdited = Boolean(edit && edit.outside_estimate != null && Number(edit.outside_estimate) > 0);
+  if (qs('#outsideEst', c)) {
+    qs('#outsideEst', c).addEventListener('input', () => { outsideManuallyEdited = true; });
+  }
+  const resolveOutsideSuggestion = async () => {
+    const aid = qs('input[name=asset_id]', c).value;
+    const hint = qs('#outsideEstHint', c);
+    const inp = qs('#outsideEst', c);
+    if (!aid || !hint || !inp) { if (hint) hint.innerHTML = ''; return; }
+    try {
+      const sug = await api('/filters/outside-suggestions?asset_id=' + encodeURIComponent(aid));
+      if (!sug || !sug.suggested_outside) {
+        hint.innerHTML = '';
+        return;
+      }
+      const srcTxt = sug.suggestion_source === 'SAME_VEHICLE'
+        ? `last service${sug.reference_date ? ' ' + String(sug.reference_date).slice(0, 10) : ''}`
+        : `${sug.asset_type || 'type'} median (${sug.sample_count || 1})`;
+      if (!edit && !outsideManuallyEdited && (!inp.value || Number(inp.value) <= 0)) {
+        inp.value = sug.suggested_outside;
+        recalc();
+        hint.innerHTML = `Auto-filled from ${esc(srcTxt)} (${money(sug.suggested_outside)})`;
+      } else {
+        hint.innerHTML = `Suggested: <b>${money(sug.suggested_outside)}</b> (${esc(srcTxt)}) <button type="button" class="btn sm ghost" id="applyOutsideSug" style="padding:0 5px;font-size:10.5px">Apply</button>`;
+        const ab = qs('#applyOutsideSug', hint);
+        if (ab) {
+          ab.onclick = () => {
+            inp.value = sug.suggested_outside;
+            outsideManuallyEdited = true;
+            recalc();
+            hint.innerHTML = `Applied ${money(sug.suggested_outside)} (${esc(srcTxt)})`;
+          };
+        }
+      }
+    } catch (_) {
+      hint.innerHTML = '';
+    }
+  };
+
   // Fill Reg/E&C/Model/Section and check overlaps when a vehicle is picked.
   c.addEventListener('mousedown', (e) => {
     const it = e.target.closest && e.target.closest('.apick-item');
@@ -20649,6 +20833,7 @@ async function renderNewServiceForm(c, existing) {
       } catch (err) { /* ignore */ }
       checkOverlaps();
       resolveServiceSite();
+      resolveOutsideSuggestion();
     }, 80);
   }, true);
 
@@ -20870,6 +21055,7 @@ async function renderNewServiceForm(c, existing) {
   if (qs('input[name=asset_id]', c).value) {
     checkOverlaps();
     if (!edit) resolveServiceSite();
+    resolveOutsideSuggestion();
   }
 }
 

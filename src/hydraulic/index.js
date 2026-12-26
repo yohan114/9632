@@ -10,12 +10,11 @@
  *     feature routers and the default-deny `endpointAuthorization` policy registry run
  *     unchanged with zero API namespace collisions against WorkshopOne.
  *   - Preserves Hydraulic's cost/margin `fieldScrubber`, SHA-256 hash-chained Labour Bill
- *     approvals, 7 SQLite immutability triggers, and double-entry General Ledger.
+ *     approvals, 7 PostgreSQL PL/pgSQL immutability triggers, and double-entry General Ledger.
  */
 
 const express = require('express');
 const connection = require('./db');
-const { migrateToLatest } = require('./migrate');
 const { auditMiddleware } = require('./lib/audit');
 const { authorizeEndpoint, fieldScrubber } = require('./lib/endpointAuthorization');
 const { attachBridgedUser, bridgeAuthRouter } = require('./authBridge');
@@ -155,52 +154,11 @@ router.use(require('./routes/labourBills'));
 
 let _initialized = false;
 
-async function init(opts = {}) {
+async function init() {
   if (_initialized) return;
-  if (hydraulicRepo.isPg()) {
-    // PostgreSQL hydraulic schema is managed by src/db/postgres_migrate.js
-    _initialized = true;
-    return;
-  }
-  const { baseline, migrations } = await migrateToLatest(connection, {
-    backup: opts.backup !== false,
-    log: opts.log || ((m) => console.log('  [hydraulic]', m)),
-  });
-  if (baseline && baseline.failed && baseline.failed.length) {
-    console.warn('[hydraulic] Baseline warnings:', baseline.failed.map((f) => `${f.name}: ${f.error}`).join('; '));
-  }
-  if (migrations && migrations.applied && migrations.applied.length) {
-    console.log('[hydraulic] Migrations applied:', migrations.applied.join(', '));
-  }
-  if (migrations && migrations.drifted && migrations.drifted.length) {
-    console.warn('[hydraulic] Migration checksum drift:', migrations.drifted.map((d) => `${d.version} ${d.name}`).join(', '));
-  }
-
-  // Sync canonical Machine <-> WorkshopOne asset links if bridge module is installed
-  try {
-    const assetBridge = require('./assetBridge');
-    if (assetBridge && typeof assetBridge.autoSyncMachineLinks === 'function') {
-      assetBridge.autoSyncMachineLinks();
-    }
-    if (assetBridge && typeof assetBridge.backfillUnlinkedInternalInvoices === 'function') {
-      assetBridge.backfillUnlinkedInternalInvoices();
-    }
-  } catch (e) {
-    console.warn('[hydraulic] Asset bridge auto-sync warning:', e.message);
-  }
-
-  // Start automated labour bill trigger evaluator (disabled in unit tests unless requested)
-  if (opts.startSchedulers !== false && process.env.NODE_ENV !== 'test') {
-    try {
-      const trig = await labourBills.evaluateTriggers({ actor: 'system' });
-      if (trig && trig.triggered) {
-        console.log(`[hydraulic] Labour Bill Auto-Generated: ${trig.billNo} (${trig.triggerReason}) — Rs. ${trig.totalAmount} across ${trig.jobCount} jobs.`);
-      }
-      labourBills.startLabourBillScheduler();
-    } catch (e) {
-      console.warn('[hydraulic] Labour bill scheduler warning:', e.message);
-    }
-  }
+  // PostgreSQL hydraulic schema & triggers are managed by src/db/postgres_migrate.js;
+  // automated Labour Bill triggers & machine link sync run via src/lib/pg_schedulers.js.
+  if (typeof connection.resetMetaCache === 'function') connection.resetMetaCache();
   _initialized = true;
 }
 

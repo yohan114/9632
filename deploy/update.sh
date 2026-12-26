@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
 #
-# Update WorkshopOne on the VPS, safely.
+# Update WorkshopOne (PostgreSQL 16+ only) on the VPS, safely.
 #
 #   sudo bash /opt/workshopone-unified/app/deploy/update.sh
 #   # or legacy path:
 #   sudo bash /opt/workshopone/app/deploy/update.sh
 #
 # Auto-detects unified (/opt/workshopone-unified/app -> workshopone-unified :3400) vs
-# legacy (/opt/workshopone/app -> workshopone :3000) installations, reads .env overrides,
-# creates and verifies a cold SQLite backup before merging, uses /usr/bin/npm when present
-# for Node 20 native ABI safety, restarts systemd, verifies health + PRAGMA integrity_check,
+# standard (/opt/workshopone/app -> workshopone :3000) installations, validates DATABASE_URL
+# from .env, creates and verifies a logical PostgreSQL pg_dump backup before merging,
+# installs production dependencies with `npm ci --omit=dev` (zero SQLite), restarts systemd,
+# verifies `/api/health`, PostgreSQL connectivity, `public.schema_migrations`, and `core.users`,
 # and automatically rolls back to the prior commit if any check fails.
 
 set -Eeuo pipefail
@@ -19,30 +20,25 @@ if [ -z "${APP:-}" ]; then
   if [ "$SCRIPT_DIR" = "/opt/workshopone-unified/app" ] || [[ "$SCRIPT_DIR" == *"workshopone-unified"* ]]; then
     APP="$SCRIPT_DIR"
     SVC="${SVC:-workshopone-unified}"
-    DEFAULT_DATA="/opt/workshopone-unified/data/workshopone_merged.db"
     DEFAULT_PORT="3400"
   else
     APP="/opt/workshopone/app"
     [ -d "$SCRIPT_DIR/.git" ] && APP="$SCRIPT_DIR"
     SVC="${SVC:-workshopone}"
-    DEFAULT_DATA="/opt/workshopone/data/workshopone.db"
     DEFAULT_PORT="3000"
   fi
 else
   SVC="${SVC:-workshopone}"
-  DEFAULT_DATA="/opt/workshopone/data/workshopone.db"
   DEFAULT_PORT="3000"
 fi
 
 USER="${USER:-workshopone}"
 PORT="${PORT:-$DEFAULT_PORT}"
-DATA="${DATA:-$DEFAULT_DATA}"
+ENV_DATABASE_URL=""
 
-# Respect explicit DB_PATH and PORT from $APP/.env when present so update checks match runtime config.
 if [ -f "$APP/.env" ]; then
-  ENV_DB_PATH=$(grep -E '^DB_PATH=' "$APP/.env" | tail -1 | cut -d= -f2- | tr -d "\"'\r " || true)
   ENV_PORT=$(grep -E '^PORT=' "$APP/.env" | tail -1 | cut -d= -f2- | tr -d "\"'\r " || true)
-  [ -n "$ENV_DB_PATH" ] && DATA="$ENV_DB_PATH"
+  ENV_DATABASE_URL=$(grep -E '^DATABASE_URL=' "$APP/.env" | tail -1 | cut -d= -f2- | tr -d "\"'\r " || true)
   [ -n "$ENV_PORT" ] && PORT="$ENV_PORT"
 fi
 
@@ -59,6 +55,7 @@ die()  { printf '\n  **  %s\n\n' "$*" >&2; exit 1; }
 
 [ "$(id -u)" -eq 0 ] || die "Run with sudo: sudo bash $APP/deploy/update.sh"
 [ -d "$APP/.git" ]   || die "No git checkout at $APP"
+[ -n "${DATABASE_URL:-$ENV_DATABASE_URL}" ] || die "DATABASE_URL is not configured in $APP/.env (WorkshopOne is PostgreSQL 16+ only)."
 
 # ---------------------------------------------------------------------------
 say "1. Fetching ($SVC @ $APP)"
@@ -72,8 +69,7 @@ if [ "$BEFORE" = "$AFTER" ]; then
   exit 0
 fi
 
-# Local edits would be silently discarded by a hard reset, and on this machine a local edit is
-# probably somebody's emergency fix. Stop and let a human decide.
+# Local edits would be silently discarded by a hard reset. Stop and let a human decide.
 if ! sudo -u "$USER" git -C "$APP" diff --quiet || ! sudo -u "$USER" git -C "$APP" diff --cached --quiet; then
   die "There are uncommitted changes in $APP. Someone edited the server directly.
       Look at them first:  sudo -u $USER git -C $APP diff"
@@ -98,10 +94,10 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-say "3. Taking & verifying cold backup first"
+say "3. Taking & verifying PostgreSQL backup first"
 sudo -u "$USER" bash -c "cd $APP && $NODE_BIN scripts/backup.js" | sed 's/^/  /'
 sudo -u "$USER" bash -c "cd $APP && $NODE_BIN scripts/restore.js --verify --latest" | sed 's/^/  /'
-ok "cold backup verified; current version $(echo "$BEFORE" | cut -c1-8) — rollback target"
+ok "PostgreSQL backup verified; current version $(echo "$BEFORE" | cut -c1-8) — rollback target"
 
 # ---------------------------------------------------------------------------
 say "4. Installing"
@@ -147,21 +143,26 @@ fi
 ok "answering on 127.0.0.1:$PORT"
 
 DB_CHECK=$(sudo -u "$USER" bash -c "cd $APP && $NODE_BIN -e '
-  const c = require(\"./src/config\");
-  const { db, get } = require(\"./src/db\");
-  if (require(\"path\").resolve(c.dbPath) !== require(\"path\").resolve(\"$DATA\")) { console.log(\"WRONGDB\"); process.exit(0); }
-  const ic = db.pragma(\"integrity_check\", { simple: true });
-  if (ic !== \"ok\") { console.log(\"BADIC:\" + ic); process.exit(0); }
-  console.log(get(\"SELECT COUNT(*) c FROM users\").c);
+  (async () => {
+    const { coreDb, closeRuntimeDb } = require(\"./src/db/runtime\");
+    const db = coreDb();
+    try {
+      await db.get(\"SELECT 1 AS ok\");
+      const mig = await db.get(\"SELECT COUNT(*)::int AS c FROM public.schema_migrations\");
+      if (!mig || Number(mig.c) < 1) { console.log(\"NOMIG\"); return; }
+      const u = await db.get(\"SELECT COUNT(*)::int AS c FROM core.users\");
+      console.log(Number(u.c));
+    } finally { await closeRuntimeDb(); }
+  })().catch((e) => { console.log(\"PGERR:\" + e.message); });
 ' 2>/dev/null" | tail -1)
 
-[ "$DB_CHECK" != "WRONGDB" ] || rollback "The app resolved a different database than $DATA — check .env"
+[ "$DB_CHECK" != "NOMIG" ] || rollback "PostgreSQL schema_migrations is empty after restart."
 case "$DB_CHECK" in
-  BADIC:*) rollback "Database integrity check failed ($DB_CHECK) after migration.";;
-  ''|*[!0-9]*) rollback "Could not read the accounts table ($DB_CHECK).";;
+  PGERR:*) rollback "PostgreSQL verification failed ($DB_CHECK).";;
+  ''|*[!0-9]*) rollback "Could not read PostgreSQL core.users ($DB_CHECK).";;
 esac
-[ "$DB_CHECK" -gt 0 ] || rollback "The database has NO user accounts — nobody would be able to sign in."
-ok "$DB_CHECK accounts, PRAGMA integrity_check=ok in $DATA"
+[ "$DB_CHECK" -gt 0 ] || rollback "PostgreSQL core.users has NO user accounts — nobody would be able to sign in."
+ok "$DB_CHECK accounts, PostgreSQL health & schema_migrations verified"
 
 systemctl is-active --quiet nginx || die "The app is fine but nginx is not running: systemctl status nginx"
 ok "nginx is up"

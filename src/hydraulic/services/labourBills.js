@@ -1603,6 +1603,11 @@ function stopLabourBillScheduler() {
 }
 
 module.exports = {
+  isLabourItem,
+  encryptSealedPayload,
+  decryptSealedPayload,
+  computeContentHash,
+  computeApprovalRecordHash,
   fetchUnbilledLabour,
   evaluateTriggers,
   createBillFromInvoices,

@@ -683,6 +683,9 @@ router.get('/services', asyncHandler(async (req, res) => {
     clauses.push('LOWER(TRIM(COALESCE(s.service_type, \'\'))) LIKE ?');
     params.push('%' + String(req.query.service_type).trim().toLowerCase() + '%');
   }
+  if (req.query.missing_outside === '1' || req.query.missing_outside === 'true') {
+    clauses.push('COALESCE(s.outside_estimate, 0) <= 0');
+  }
   if (req.query.year && /^\d{4}$/.test(String(req.query.year).trim())) {
     const yr = String(req.query.year).trim();
     if (req.query.month && /^\d{1,2}$/.test(String(req.query.month).trim())) {
@@ -794,6 +797,8 @@ router.get('/services', asyncHandler(async (req, res) => {
               ROUND(SUM(COALESCE(s.labour_charge, 0)), 2) AS labour_cost,
               ROUND(SUM(COALESCE(s.sundry_amount, 0)), 2) AS sundry_cost,
               ROUND(SUM(COALESCE(s.external_service_charge, 0)), 2) AS external_cost,
+              ROUND(SUM(COALESCE(s.outside_estimate, 0)), 2) AS outside_estimate_total,
+              SUM(CASE WHEN COALESCE(s.outside_estimate, 0) <= 0 AND COALESCE(s.status, 'ACTIVE') <> 'VOIDED' THEN 1 ELSE 0 END) AS missing_outside_count,
               ROUND(SUM(CASE WHEN (${COST_SQL}) > 0 THEN (${COST_SQL}) ELSE COALESCE(s.grand_total, 0) END), 2) AS total_service_cost
          FROM service_jobs s
          LEFT JOIN assets a ON a.id = s.asset_id
@@ -820,6 +825,8 @@ router.get('/services', asyncHandler(async (req, res) => {
         labour_cost: Number(agg.labour_cost) || 0,
         sundry_cost: Number(agg.sundry_cost) || 0,
         external_cost: Number(agg.external_cost) || 0,
+        outside_estimate_total: Number(agg.outside_estimate_total) || 0,
+        missing_outside_count: Number(agg.missing_outside_count) || 0,
         total_service_cost: Number(agg.total_service_cost) || 0,
       },
       years,
@@ -827,6 +834,138 @@ router.get('/services', asyncHandler(async (req, res) => {
   }
 
   res.json(rows);
+}));
+
+// Outside-service labour rate suggestion engine (single-vehicle for New Service form, or batch for Service Records bulk review)
+router.get('/outside-suggestions', asyncHandler(async (req, res) => {
+  const filtersPg = require('../db/repos/filtersPostgres');
+  if (filtersPg.isPg()) return res.json(await filtersPg.getOutsideSuggestions(req.user, req.query || {}));
+
+  const normType = (t) => String(t || '').trim().toUpperCase().replace(/\s+/g, ' ');
+  const medianOf = (arr) => {
+    const nums = arr.map(Number).filter((x) => Number.isFinite(x) && x > 0).sort((a, b) => a - b);
+    if (!nums.length) return 0;
+    const mid = Math.floor(nums.length / 2);
+    return Math.round((nums.length % 2 === 1 ? nums[mid] : (nums[mid - 1] + nums[mid]) / 2) * 100) / 100;
+  };
+  const r2 = (v) => Math.round((Number(v) || 0) * 100) / 100;
+
+  const histRows = all(`
+    SELECT s.id, s.asset_id, s.service_date, s.outside_estimate, a.type AS asset_type
+      FROM service_jobs s
+      LEFT JOIN assets a ON a.id = s.asset_id
+     WHERE COALESCE(s.outside_estimate, 0) > 0
+       AND COALESCE(s.status, 'ACTIVE') <> 'VOIDED'
+     ORDER BY s.service_date DESC, s.id DESC
+  `);
+  const byAssetAll = new Map();
+  const byAssetFull = new Map();
+  const byTypeVals = new Map();
+  for (const h of histRows) {
+    const val = r2(h.outside_estimate);
+    if (val <= 0) continue;
+    if (h.asset_id) {
+      const aid = Number(h.asset_id);
+      if (!byAssetAll.has(aid)) byAssetAll.set(aid, { val, date: h.service_date, count: 0 });
+      byAssetAll.get(aid).count++;
+      if (val >= 2500) {
+        if (!byAssetFull.has(aid)) byAssetFull.set(aid, { val, date: h.service_date, count: 0 });
+        byAssetFull.get(aid).count++;
+      }
+    }
+    const nt = normType(h.asset_type);
+    if (nt && val >= 2500) {
+      if (!byTypeVals.has(nt)) byTypeVals.set(nt, []);
+      byTypeVals.get(nt).push(val);
+    }
+  }
+  const byTypeMedian = new Map();
+  for (const [nt, vals] of byTypeVals.entries()) byTypeMedian.set(nt, { val: medianOf(vals), count: vals.length });
+
+  const resolveForAsset = (assetId, assetTypeRaw, isMinor = false) => {
+    const aid = Number(assetId || 0);
+    const nt = normType(assetTypeRaw);
+    const hit = (!isMinor && byAssetFull.get(aid)) || byAssetAll.get(aid);
+    if (hit) return { suggested_outside: hit.val, suggestion_source: 'SAME_VEHICLE', reference_date: hit.date || null, sample_count: hit.count };
+    const th = nt ? byTypeMedian.get(nt) : null;
+    if (th && th.val > 0) return { suggested_outside: th.val, suggestion_source: 'ASSET_TYPE', reference_date: null, sample_count: th.count };
+    return { suggested_outside: null, suggestion_source: 'NONE', reference_date: null, sample_count: 0 };
+  };
+
+  if (req.query.asset_id && !req.query.service_ids && req.query.batch !== '1') {
+    const aid = toInt(req.query.asset_id);
+    const asset = get('SELECT id, type, registration, code FROM assets WHERE id = ?', aid);
+    return res.json({ asset_id: aid, asset_type: (asset && asset.type) || null, ...resolveForAsset(aid, asset && asset.type, false) });
+  }
+
+  const clauses = ["COALESCE(s.status, 'ACTIVE') <> 'VOIDED'", 'COALESCE(s.outside_estimate, 0) <= 0'];
+  const params = [];
+  if (req.query.service_ids) {
+    const ids = String(req.query.service_ids).split(',').map((x) => toInt(x)).filter(Boolean).slice(0, 500);
+    if (!ids.length) return res.json({ items: [], stats: { total: 0, same_vehicle: 0, asset_type: 0, manual: 0 } });
+    clauses.push(`s.id IN (${ids.map(() => '?').join(',')})`);
+    params.push(...ids);
+  } else {
+    if (req.query.asset_id) { clauses.push('s.asset_id = ?'); params.push(toInt(req.query.asset_id)); }
+    if (req.query.section_id) { clauses.push('a.section_id = ?'); params.push(toInt(req.query.section_id)); }
+    if (req.query.year && /^\d{4}$/.test(String(req.query.year).trim())) {
+      const yr = String(req.query.year).trim();
+      if (req.query.month && /^\d{1,2}$/.test(String(req.query.month).trim())) {
+        clauses.push('substr(s.service_date, 1, 7) = ?');
+        params.push(`${yr}-${String(Number(req.query.month)).padStart(2, '0')}`);
+      } else {
+        clauses.push('substr(s.service_date, 1, 4) = ?');
+        params.push(yr);
+      }
+    }
+  }
+  const lim = Math.min(Math.max(toInt(req.query.limit, 300), 1), 1000);
+  const missingRows = all(`
+    SELECT s.id, s.asset_id, s.vehicle_label, s.service_date, s.service_type, s.performed_by_type, s.job_no,
+           s.labour_charge, s.grand_total,
+           a.code AS asset_code, a.registration AS asset_reg, a.type AS asset_type,
+           (SELECT COUNT(*) FROM service_oils o WHERE o.service_id = s.id) AS oil_count,
+           (SELECT COUNT(*) FROM service_filters f WHERE f.service_id = s.id) AS filter_count,
+           ${OILS_COST_SQL} AS oils_cost,
+           ${FILTERS_COST_SQL} AS filters_cost,
+           ${COST_SQL} AS computed_cost
+      FROM service_jobs s
+      LEFT JOIN assets a ON a.id = s.asset_id
+     WHERE ${clauses.join(' AND ')}
+     ORDER BY s.service_date DESC, s.id DESC
+     LIMIT ${lim}
+  `, ...params);
+
+  const stats = { total: missingRows.length, same_vehicle: 0, asset_type: 0, manual: 0, minor_flagged: 0 };
+  const items = missingRows.map((r) => {
+    const oilsCost = r2(r.oils_cost);
+    const filtersCost = r2(r.filters_cost);
+    const totalCost = r2(r.computed_cost) > 0 ? r2(r.computed_cost) : r2(r.grand_total);
+    const isMinor = (oilsCost <= 0 && Number(r.oil_count || 0) === 0) ||
+      /filter\s*only|top\s*up|grease|wash/i.test(String(r.service_type || ''));
+    const sug = resolveForAsset(r.asset_id, r.asset_type, isMinor);
+    if (sug.suggestion_source === 'SAME_VEHICLE') stats.same_vehicle++;
+    else if (sug.suggestion_source === 'ASSET_TYPE') stats.asset_type++;
+    else stats.manual++;
+    if (isMinor) stats.minor_flagged++;
+    return {
+      id: r.id,
+      service_date: r.service_date,
+      asset_id: r.asset_id,
+      vehicle_label: r.asset_reg || r.asset_code || r.vehicle_label || '',
+      asset_type: r.asset_type || '',
+      service_type: r.service_type || '',
+      performed_by_type: r.performed_by_type || 'INTERNAL_WORKSHOP',
+      job_no: r.job_no || '',
+      labour_charge: r2(r.labour_charge),
+      oils_cost: oilsCost,
+      filters_cost: filtersCost,
+      total_service_cost: totalCost,
+      is_minor_service: isMinor,
+      ...sug,
+    };
+  });
+  res.json({ items, stats });
 }));
 
 // Double-counting & duplicate pre-save advisory check:
@@ -2050,18 +2189,25 @@ router.delete(
 router.get('/services/:id/print.html', asyncHandler(async (req, res) => {
   const id = toInt(req.params.id);
   const filtersPg = require('../db/repos/filtersPostgres');
+  let s;
+  let oils;
+  let filters;
+  let parts;
   if (filtersPg.isPg()) {
     const out = await filtersPg.getService(req.user, id);
     if (!out) return res.status(404).send('Service not found');
-    res.setHeader('Content-Type', 'text/html; charset=utf-8');
-    return res.send(`<html><body><h2>Service Job ${out.job_no || out.id}</h2></body></html>`);
+    s = out.service || out;
+    oils = out.oils || [];
+    filters = (out.filters || []).map((f) => ({ ...f, book: f.price != null ? f.price : f.book_price }));
+    parts = out.parts || [];
+  } else {
+    mustReadService(req.user, id);
+    s = get(`SELECT s.*, a.code AS asset_code, a.registration AS asset_reg, a.ec_code AS asset_ec FROM service_jobs s LEFT JOIN assets a ON a.id = s.asset_id WHERE s.id = ?`, id);
+    if (!s) return res.status(404).send('Service not found');
+    oils = all('SELECT oil_name, oil_type, action_type, qty, price FROM service_oils WHERE service_id = ? ORDER BY id', id);
+    filters = all(`SELECT f.category, f.filter_no, f.qty, f.action_type, p.unit_price book FROM service_filters f LEFT JOIN filter_prices p ON p.filter_no_norm=f.filter_no_norm WHERE f.service_id=? ORDER BY f.id`, id);
+    parts = all('SELECT description, unit, rate, qty, amount FROM service_parts WHERE service_id = ? ORDER BY id', id);
   }
-  mustReadService(req.user, id);
-  const s = get(`SELECT s.*, a.code AS asset_code, a.registration AS asset_reg, a.ec_code AS asset_ec FROM service_jobs s LEFT JOIN assets a ON a.id = s.asset_id WHERE s.id = ?`, id);
-  if (!s) return res.status(404).send('Service not found');
-  const oils = all('SELECT oil_name, oil_type, action_type, qty, price FROM service_oils WHERE service_id = ? ORDER BY id', id);
-  const filters = all(`SELECT f.category, f.filter_no, f.qty, f.action_type, p.unit_price book FROM service_filters f LEFT JOIN filter_prices p ON p.filter_no_norm=f.filter_no_norm WHERE f.service_id=? ORDER BY f.id`, id);
-  const parts = all('SELECT description, unit, rate, qty, amount FROM service_parts WHERE service_id = ? ORDER BY id', id);
   const esc = (v) => String(v == null ? '' : v).replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
   const d = (v) => (v ? String(v).slice(0, 10) : '');
   const m = (n) => 'Rs ' + (Number(n) || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });

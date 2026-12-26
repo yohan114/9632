@@ -39,7 +39,7 @@ router.get('/api/dashboard', async (req, res) => {
             WHERE i.Status = 'Finalized' AND COALESCE(i.IsWarranty, 0) = 1
         `;
         const [invItems, invQty, lowStockItems, recentInvoices, movements, finalized, wStatsRows] = await Promise.all([
-            connection.query('SELECT COUNT(*) AS total FROM Inventory'),
+            connection.query('SELECT COUNT(*) AS total_items FROM Inventory'),
             connection.query('SELECT SUM(Qty) AS totalQty FROM Inventory'),
             connection.query(lowStockSql).catch(() => connection.query('SELECT InventoryID, ProductName, Qty, Unit, 5 AS ReorderLevel FROM Inventory WHERE Qty <= 5')),
             connection.query("SELECT * FROM Invoices WHERE Status = 'Finalized' ORDER BY FinalizedAt DESC LIMIT 5"),
@@ -65,7 +65,7 @@ router.get('/api/dashboard', async (req, res) => {
 
         res.json({
             stats: {
-                totalInventory: invItems[0]?.total || 0,
+                totalInventory: invItems[0]?.total_items ?? invItems[0]?.total ?? 0,
                 totalQty: invQty[0]?.totalQty || 0,
                 lowStock: lowStockItems.length,
                 outstandingTotal,

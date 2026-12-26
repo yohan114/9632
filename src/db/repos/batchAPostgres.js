@@ -103,10 +103,10 @@ async function getProjectDetail(user, id, query = {}) {
          UNION
          SELECT asset_id FROM service_jobs WHERE project_id = ? AND asset_id IS NOT NULL AND COALESCE(status, 'ACTIVE') <> 'VOIDED'
          UNION
-         SELECT asset_id FROM fleet_bills WHERE project_id = ? AND asset_id IS NOT NULL AND status != 'VOID'
+         SELECT asset_id FROM core.fleet_bills WHERE project_id = ? AND asset_id IS NOT NULL AND status != 'VOID'
          UNION
-         SELECT fi.asset_id FROM fuel_issues fi
-           LEFT JOIN fuel_tanks ft ON CAST(ft.id AS TEXT) = CAST(COALESCE(fi.source_tank_id, fi.bulk_tank_id) AS TEXT)
+         SELECT fi.asset_id FROM core.fuel_issues fi
+           LEFT JOIN core.fuel_tanks ft ON CAST(ft.id AS TEXT) = CAST(COALESCE(fi.source_tank_id, fi.bulk_tank_id) AS TEXT)
           WHERE fi.asset_id IS NOT NULL AND COALESCE(fi.is_voided, FALSE) = FALSE
             AND COALESCE(ft.project_id, fi.target_project_id, fi.project_id, fi.source_project_id) = ?
          UNION
@@ -167,7 +167,7 @@ async function getProjectDetail(user, id, query = {}) {
 
   const hireRow = await db.get(`
     SELECT ROUND((COALESCE(SUM(rental_amount_cents), 0) / 100.0)::numeric, 2) AS v
-      FROM fleet_bills
+      FROM core.fleet_bills
      WHERE project_id = ? AND status != 'VOID'
   `, pid);
   const hiringRevenue = Number((hireRow && hireRow.v) || 0);
@@ -182,8 +182,8 @@ async function getProjectDetail(user, id, query = {}) {
                ELSE COALESCE(fi.litres, 0) * COALESCE(fi.unit_price, 0)
              END
            ), 0)::numeric, 2) AS cost
-      FROM fuel_issues fi
-      LEFT JOIN fuel_tanks ft ON CAST(ft.id AS TEXT) = CAST(COALESCE(fi.source_tank_id, fi.bulk_tank_id) AS TEXT)
+      FROM core.fuel_issues fi
+      LEFT JOIN core.fuel_tanks ft ON CAST(ft.id AS TEXT) = CAST(COALESCE(fi.source_tank_id, fi.bulk_tank_id) AS TEXT)
      WHERE COALESCE(fi.is_voided, FALSE) = FALSE
        AND COALESCE(ft.project_id, fi.target_project_id, fi.project_id, fi.source_project_id) = ?
   `, pid) || { litres: 0, cost: 0 };
@@ -1233,7 +1233,7 @@ async function listPendingDualAuth(user) {
     SELECT r.*,
            COALESCE(u1.full_name, u1.username) AS requester_name,
            COALESCE(u2.full_name, u2.username) AS approver_name
-      FROM dual_auth_requests r
+      FROM core.dual_auth_requests r
       LEFT JOIN users u1 ON u1.id = r.requested_by
       LEFT JOIN users u2 ON u2.id = r.approved_by
      WHERE r.status = 'PENDING'
@@ -1260,7 +1260,7 @@ async function verifyLedgerIntegrity() {
 async function approveDualAuth(user, id, note = '') {
   const db = coreDb();
   const reqId = Number(id);
-  const request = await db.get('SELECT * FROM dual_auth_requests WHERE id = ?', reqId);
+  const request = await db.get('SELECT * FROM core.dual_auth_requests WHERE id = ?', reqId);
   if (!request) return { status: 404, error: 'Request not found' };
   if (request.status !== 'PENDING') return { status: 400, error: `Request already ${request.status}` };
   if (Number(request.requested_by) === Number(user.id)) {
@@ -1270,7 +1270,7 @@ async function approveDualAuth(user, id, note = '') {
     return { status: 409, error: 'Reopen this job from its job card.', job_id: request.entity_id };
   }
   await db.run(
-    "UPDATE dual_auth_requests SET status = 'APPROVED', approved_by = ?, approved_at = CURRENT_TIMESTAMP, decision_note = ? WHERE id = ?",
+    "UPDATE core.dual_auth_requests SET status = 'APPROVED', approved_by = ?, approved_at = CURRENT_TIMESTAMP, decision_note = ? WHERE id = ?",
     user.id, note || '', reqId
   );
   return { status: 200, ok: true, message: 'Dual-authorization granted. Action executed.', request_id: reqId, executionResult: null };
@@ -1279,14 +1279,14 @@ async function approveDualAuth(user, id, note = '') {
 async function rejectDualAuth(user, id, note = '') {
   const db = coreDb();
   const reqId = Number(id);
-  const request = await db.get('SELECT * FROM dual_auth_requests WHERE id = ?', reqId);
+  const request = await db.get('SELECT * FROM core.dual_auth_requests WHERE id = ?', reqId);
   if (!request) return { status: 404, error: 'Request not found' };
   if (request.status !== 'PENDING') return { status: 400, error: `Request already ${request.status}` };
   if (Number(request.requested_by) === Number(user.id)) {
     return { status: 403, error: 'Cannot reject your own request. Cancel it instead.' };
   }
   await db.run(
-    "UPDATE dual_auth_requests SET status = 'REJECTED', approved_by = ?, approved_at = CURRENT_TIMESTAMP, decision_note = ? WHERE id = ?",
+    "UPDATE core.dual_auth_requests SET status = 'REJECTED', approved_by = ?, approved_at = CURRENT_TIMESTAMP, decision_note = ? WHERE id = ?",
     user.id, note || 'Rejected by second reviewer', reqId
   );
   return { status: 200, ok: true, message: 'Request rejected', request_id: reqId };
@@ -1522,7 +1522,7 @@ async function getExport3SystemDataPg(user, y, m) {
   const openJobsRow = await db.get(`SELECT COUNT(*) AS c FROM job_cards WHERE ${jobstate.openSql()}`) || { c: 0 };
   const assetRow = await db.get('SELECT COUNT(*) AS total, SUM(CASE WHEN COALESCE(in_register, 0) = 1 THEN 1 ELSE 0 END) AS reg FROM assets') || { total: 0, reg: 0 };
   const fuelMonth = await db.get(
-    'SELECT COUNT(*) AS cnt, COALESCE(SUM(litres), 0) AS litres, COALESCE(SUM(total_cost_cents), 0) AS cents FROM fuel_issues WHERE COALESCE(is_voided, FALSE) = FALSE AND CAST(issue_date AS TEXT) >= ? AND CAST(issue_date AS TEXT) <= ?',
+    'SELECT COUNT(*) AS cnt, COALESCE(SUM(litres), 0) AS litres, COALESCE(SUM(total_cost_cents), 0) AS cents FROM core.fuel_issues WHERE COALESCE(is_voided, FALSE) = FALSE AND CAST(issue_date AS TEXT) >= ? AND CAST(issue_date AS TEXT) <= ?',
     monthStart, monthEnd + ' 23:59:59'
   ) || { cnt: 0, litres: 0, cents: 0 };
 

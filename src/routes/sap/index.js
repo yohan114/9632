@@ -5,6 +5,8 @@ const router = express.Router();
 const odataRouter = require('./odata');
 const { getOpenApiSpec } = require('./spec');
 const { requireSapAuth } = require('./auth');
+const { asyncHandler } = require('../../lib/http');
+const { clientName } = require('../../db/adapter');
 
 // 1. Gateway Information & Health
 router.get('/', requireSapAuth(), (req, res) => {
@@ -39,15 +41,15 @@ router.get('/openapi.json', requireSapAuth(), (req, res) => {
 
 // 3. SAP BTP MDI Sync & Queue Status (sap-btp-master-data-integration)
 const sapSync = require('../../lib/sap_sync');
-router.get('/sync/status', requireSapAuth(), (req, res) => {
-  res.json(sapSync.getSyncStatus());
-});
+router.get('/sync/status', requireSapAuth(), asyncHandler(async (req, res) => {
+  res.json(clientName === 'postgres' ? await sapSync.getSyncStatusAsync() : sapSync.getSyncStatus());
+}));
 
 // 4. SAP Analytics, CDS & Datasphere Exporter (sap-datasphere & sap-abap-cds)
 const sapAnalytics = require('../../lib/sap_analytics');
-router.get('/analytics/datasphere-package', requireSapAuth(), (req, res) => {
-  res.json(sapAnalytics.extractDataspherePackage());
-});
+router.get('/analytics/datasphere-package', requireSapAuth(), asyncHandler(async (req, res) => {
+  res.json(clientName === 'postgres' ? await sapAnalytics.extractDataspherePackageAsync(req.user) : sapAnalytics.extractDataspherePackage());
+}));
 
 router.get('/analytics/cds-models', requireSapAuth(), (req, res) => {
   res.type('text/plain').send(sapAnalytics.getCdsAnalyticalModels());

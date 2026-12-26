@@ -29,7 +29,19 @@ const router = express.Router();
 // workshop's line is not yours to open, prioritise or buy — the lists (src/lib/purchasing_flow.js)
 // already show your own workshops' only. Head office buys for every workshop, as before.
 router.param('id', (req, res, next, id) => {
-  if (clientName === 'postgres') return next();
+  if (clientName === 'postgres') {
+    const { workshopDb } = require('../db/runtime');
+    const scope = require('../lib/scope');
+    return Promise.resolve()
+      .then(async () => {
+        const ws = await workshopDb(req.user);
+        const l = await ws.get(`SELECT mrn_id FROM ${ws.schema}.mrn_lines WHERE id = ?`, [Number(id) || 0]);
+        if (!l || !l.mrn_id) return next();
+        const no = await scope.mrnRefusalAsync(req.user, l.mrn_id);
+        return no ? res.status(no.status || 403).json(no) : next();
+      })
+      .catch(next);
+  }
   const l = get('SELECT mrn_id FROM mrn_lines WHERE id = ?', Number(id) || 0);
   const no = l && require('../lib/scope').mrnRefusal(req.user, l.mrn_id);
   return no ? res.status(403).json(no) : next();

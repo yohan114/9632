@@ -3,6 +3,8 @@
 const express = require('express');
 const router = express.Router();
 const { all, get } = require('../../db');
+const { clientName } = require('../../db/adapter');
+const { asyncHandler } = require('../../lib/http');
 const { requireSapAuth } = require('./auth');
 
 /**
@@ -117,60 +119,114 @@ router.get('/\\$metadata', requireSapAuth(), (req, res) => {
 });
 
 // 3. Equipments Entity Set (SAP PM / EAM Equipment Master)
-router.get('/Equipments', requireSapAuth('EAM_Tech'), (req, res) => {
+router.get('/Equipments', requireSapAuth('EAM_Tech'), asyncHandler(async (req, res) => {
   const { top, skip, count } = parseODataParams(req.query);
+  let total;
+  let rows;
+  if (clientName === 'postgres') {
+    const { coreDb } = require('../../db/runtime');
+    const core = coreDb();
+    if (count) {
+      const c = await core.get('SELECT COUNT(*)::int AS cnt FROM core.assets');
+      total = Number(c && c.cnt) || 0;
+    }
+    rows = await core.all(`
+      SELECT a.id::int AS "EquipmentId",
+             a.code AS "EquipmentNumber",
+             COALESCE(a.registration, a.code) AS "LicensePlate",
+             TRIM(COALESCE(a.brand, '') || ' ' || COALESCE(a.type, '')) AS "Description",
+             a.brand AS "Brand",
+             a.type AS "Category",
+             COALESCE(a.status, 'active') AS "OperatingStatus",
+             COALESCE(p.name, 'Central Workshop') AS "CurrentWorkshop"
+        FROM core.assets a
+        LEFT JOIN core.projects p ON p.id = a.current_project_id
+       ORDER BY a.id ASC
+       LIMIT ? OFFSET ?
+    `, [top, skip]);
+  } else {
+    total = count ? (get('SELECT COUNT(*) as cnt FROM assets') || {}).cnt || 0 : undefined;
+    rows = all(`
+      SELECT a.id AS EquipmentId,
+             a.code AS EquipmentNumber,
+             COALESCE(a.registration, a.code) AS LicensePlate,
+             TRIM(COALESCE(a.brand, '') || ' ' || COALESCE(a.type, '')) AS Description,
+             a.brand AS Brand,
+             a.type AS Category,
+             COALESCE(a.status, 'active') AS OperatingStatus,
+             COALESCE(p.name, 'Central Workshop') AS CurrentWorkshop
+        FROM assets a
+        LEFT JOIN projects p ON p.id = a.current_project_id
+       ORDER BY a.id ASC
+       LIMIT ? OFFSET ?
+    `, top, skip);
+  }
 
-  const total = count ? (get('SELECT COUNT(*) as cnt FROM assets') || {}).cnt || 0 : undefined;
-  const rows = all(`
-    SELECT a.id AS EquipmentId,
-           a.code AS EquipmentNumber,
-           COALESCE(a.registration, a.code) AS LicensePlate,
-           TRIM(COALESCE(a.brand, '') || ' ' || COALESCE(a.type, '')) AS Description,
-           a.brand AS Brand,
-           a.type AS Category,
-           COALESCE(a.status, 'active') AS OperatingStatus,
-           COALESCE(p.name, 'Central Workshop') AS CurrentWorkshop
-      FROM assets a
-      LEFT JOIN projects p ON p.id = a.current_project_id
-     ORDER BY a.id ASC
-     LIMIT ? OFFSET ?
-  `, top, skip);
-
-  const baseUrl = `${req.protocol}://${req.get('host')}${req.baseUrl}`;
+  const baseUrl = safeODataBase(req);
   const response = {
     '@odata.context': `${baseUrl}/$metadata#Equipments`,
     value: rows
   };
   if (count) response['@odata.count'] = total;
   res.json(response);
-});
+}));
 
 // 4. MaintenanceOrders Entity Set (SAP PM Maintenance Orders / IW31)
-router.get('/MaintenanceOrders', requireSapAuth('EAM_Tech'), (req, res) => {
+router.get('/MaintenanceOrders', requireSapAuth('EAM_Tech'), asyncHandler(async (req, res) => {
   const { top, skip, count } = parseODataParams(req.query);
   const scope = require('../../lib/scope');
   const isUserSession = !!(req.user && (!req.sapClient || req.sapClient.id !== 'sap-integration-gateway'));
-  const wsFilter = isUserSession ? scope.wsSql('j.workshop_id', scope.reach(req.user)) : '';
-  const fabFilter = isUserSession ? scope.fabricationFilter(req.user, 'j') : '';
-  const whereSql = `WHERE 1=1${wsFilter}${fabFilter}`;
-
-  const total = count ? (get(`SELECT COUNT(*) as cnt FROM job_cards j ${whereSql}`) || {}).cnt || 0 : undefined;
-  const rows = all(`
-    SELECT j.id AS OrderId,
-           j.job_no AS OrderNumber,
-           j.asset_id AS EquipmentId,
-           j.type AS OrderType,
-           COALESCE(j.severity, 'normal') AS Priority,
-           j.description AS WorkDescription,
-           SUBSTR(COALESCE(j.requested_at, CURRENT_TIMESTAMP), 1, 10) AS OrderDate,
-           j.status AS Status,
-           COALESCE(w.name, 'Central Workshop') AS Workshop
-      FROM job_cards j
-      LEFT JOIN workshops w ON w.id = j.workshop_id
-      ${whereSql}
-     ORDER BY j.id DESC
-     LIMIT ? OFFSET ?
-  `, top, skip);
+  let total;
+  let rows;
+  if (clientName === 'postgres') {
+    const { workshopDb } = require('../../db/runtime');
+    const ws = await workshopDb(req.user || null);
+    const s = ws.schema;
+    const wsFilter = isUserSession ? scope.wsSql('j.workshop_id', await scope.reachAsync(req.user)) : '';
+    const fabFilter = isUserSession ? scope.fabricationFilter(req.user, 'j') : '';
+    const whereSql = `WHERE 1=1${wsFilter}${fabFilter}`;
+    if (count) {
+      const c = await ws.get(`SELECT COUNT(*)::int AS cnt FROM ${s}.job_cards j ${whereSql}`);
+      total = Number(c && c.cnt) || 0;
+    }
+    rows = await ws.all(`
+      SELECT j.id::int AS "OrderId",
+             j.job_no AS "OrderNumber",
+             j.asset_id::int AS "EquipmentId",
+             j.type AS "OrderType",
+             COALESCE(j.severity, 'normal') AS "Priority",
+             j.description AS "WorkDescription",
+             TO_CHAR(COALESCE(j.requested_at, CURRENT_TIMESTAMP), 'YYYY-MM-DD') AS "OrderDate",
+             j.status AS "Status",
+             COALESCE(w.name, 'Central Workshop') AS "Workshop"
+        FROM ${s}.job_cards j
+        LEFT JOIN core.workshops w ON w.id = j.workshop_id
+        ${whereSql}
+       ORDER BY j.id DESC
+       LIMIT ? OFFSET ?
+    `, [top, skip]);
+  } else {
+    const wsFilter = isUserSession ? scope.wsSql('j.workshop_id', scope.reach(req.user)) : '';
+    const fabFilter = isUserSession ? scope.fabricationFilter(req.user, 'j') : '';
+    const whereSql = `WHERE 1=1${wsFilter}${fabFilter}`;
+    total = count ? (get(`SELECT COUNT(*) as cnt FROM job_cards j ${whereSql}`) || {}).cnt || 0 : undefined;
+    rows = all(`
+      SELECT j.id AS OrderId,
+             j.job_no AS OrderNumber,
+             j.asset_id AS EquipmentId,
+             j.type AS OrderType,
+             COALESCE(j.severity, 'normal') AS Priority,
+             j.description AS WorkDescription,
+             SUBSTR(COALESCE(j.requested_at, CURRENT_TIMESTAMP), 1, 10) AS OrderDate,
+             j.status AS Status,
+             COALESCE(w.name, 'Central Workshop') AS Workshop
+        FROM job_cards j
+        LEFT JOIN workshops w ON w.id = j.workshop_id
+        ${whereSql}
+       ORDER BY j.id DESC
+       LIMIT ? OFFSET ?
+    `, top, skip);
+  }
 
   const baseUrl = safeODataBase(req);
   const response = {
@@ -179,60 +235,106 @@ router.get('/MaintenanceOrders', requireSapAuth('EAM_Tech'), (req, res) => {
   };
   if (count) response['@odata.count'] = total;
   res.json(response);
-});
+}));
 
 // 5. MaterialMaster Entity Set (SAP MM Material Master / MARA)
-router.get('/MaterialMaster', requireSapAuth('MM_Clerk'), (req, res) => {
+router.get('/MaterialMaster', requireSapAuth('MM_Clerk'), asyncHandler(async (req, res) => {
   const { top, skip, count } = parseODataParams(req.query);
+  let total;
+  let rows;
+  if (clientName === 'postgres') {
+    const { workshopDb } = require('../../db/runtime');
+    const ws = await workshopDb(req.user || null);
+    const s = ws.schema;
+    if (count) {
+      const c = await ws.get(`SELECT COUNT(*)::int AS cnt FROM ${s}.store_items`);
+      total = Number(c && c.cnt) || 0;
+    }
+    rows = await ws.all(`
+      SELECT i.id::int AS "MaterialId",
+             COALESCE(i.part_number, i.item_no, 'MAT-' || CAST(i.id AS TEXT)) AS "MaterialNumber",
+             COALESCE(i.name, i.description, '') AS "Description",
+             i.category AS "Category",
+             COALESCE(i.unit, 'EA') AS "StockUoM",
+             COALESCE(i.balance, 0)::double precision AS "CurrentStock",
+             COALESCE(i.rack, 'CENTRAL') AS "BinLocation"
+        FROM ${s}.store_items i
+       ORDER BY i.id ASC
+       LIMIT ? OFFSET ?
+    `, [top, skip]);
+  } else {
+    total = count ? (get('SELECT COUNT(*) as cnt FROM store_items') || {}).cnt || 0 : undefined;
+    rows = all(`
+      SELECT i.id AS MaterialId,
+             COALESCE(i.part_number, i.item_no, 'MAT-' || i.id) AS MaterialNumber,
+             COALESCE(i.name, i.description, '') AS Description,
+             i.category AS Category,
+             COALESCE(i.unit, 'EA') AS StockUoM,
+             COALESCE(i.balance, 0) AS CurrentStock,
+             COALESCE(i.rack, 'CENTRAL') AS BinLocation
+        FROM store_items i
+       ORDER BY i.id ASC
+       LIMIT ? OFFSET ?
+    `, top, skip);
+  }
 
-  const total = count ? (get('SELECT COUNT(*) as cnt FROM store_items') || {}).cnt || 0 : undefined;
-  const rows = all(`
-    SELECT i.id AS MaterialId,
-           COALESCE(i.part_number, i.item_no, 'MAT-' || i.id) AS MaterialNumber,
-           COALESCE(i.name, i.description, '') AS Description,
-           i.category AS Category,
-           COALESCE(i.unit, 'EA') AS StockUoM,
-           COALESCE(i.balance, 0) AS CurrentStock,
-           COALESCE(i.rack, 'CENTRAL') AS BinLocation
-      FROM store_items i
-     ORDER BY i.id ASC
-     LIMIT ? OFFSET ?
-  `, top, skip);
-
-  const baseUrl = `${req.protocol}://${req.get('host')}${req.baseUrl}`;
+  const baseUrl = safeODataBase(req);
   const response = {
     '@odata.context': `${baseUrl}/$metadata#MaterialMaster`,
     value: rows
   };
   if (count) response['@odata.count'] = total;
   res.json(response);
-});
+}));
 
 // 6. GoodsMovements Entity Set (SAP MM Inventory Transactions / MSEG)
-router.get('/GoodsMovements', requireSapAuth('MM_Clerk'), (req, res) => {
+router.get('/GoodsMovements', requireSapAuth('MM_Clerk'), asyncHandler(async (req, res) => {
   const { top, skip, count } = parseODataParams(req.query);
+  let total;
+  let rows;
+  if (clientName === 'postgres') {
+    const { workshopDb } = require('../../db/runtime');
+    const ws = await workshopDb(req.user || null);
+    const s = ws.schema;
+    if (count) {
+      const c = await ws.get(`SELECT COUNT(*)::int AS cnt FROM ${s}.issues`);
+      total = Number(c && c.cnt) || 0;
+    }
+    rows = await ws.all(`
+      SELECT iss.id::int AS "MovementId",
+             COALESCE(iss.min_no, 'ISS-' || CAST(iss.id AS TEXT)) AS "DocumentNumber",
+             '201-GI-Workshop' AS "MovementType",
+             TO_CHAR(COALESCE(iss.issue_date, CURRENT_DATE), 'YYYY-MM-DD') AS "PostingDate",
+             COALESCE(item.part_number, item.item_no, 'MAT-' || CAST(iss.store_item_id AS TEXT)) AS "MaterialNumber",
+             COALESCE(iss.qty, 0)::double precision AS "Quantity"
+        FROM ${s}.issues iss
+        LEFT JOIN ${s}.store_items item ON item.id = iss.store_item_id
+       ORDER BY iss.id DESC
+       LIMIT ? OFFSET ?
+    `, [top, skip]);
+  } else {
+    total = count ? (get('SELECT COUNT(*) as cnt FROM issues') || {}).cnt || 0 : undefined;
+    rows = all(`
+      SELECT iss.id AS MovementId,
+             COALESCE(iss.min_no, 'ISS-' || iss.id) AS DocumentNumber,
+             '201-GI-Workshop' AS MovementType,
+             SUBSTR(COALESCE(iss.issue_date, CURRENT_TIMESTAMP), 1, 10) AS PostingDate,
+             COALESCE(item.part_number, item.item_no, 'MAT-' || iss.store_item_id) AS MaterialNumber,
+             iss.qty AS Quantity
+        FROM issues iss
+        LEFT JOIN store_items item ON item.id = iss.store_item_id
+       ORDER BY iss.id DESC
+       LIMIT ? OFFSET ?
+    `, top, skip);
+  }
 
-  const total = count ? (get('SELECT COUNT(*) as cnt FROM issues') || {}).cnt || 0 : undefined;
-  const rows = all(`
-    SELECT iss.id AS MovementId,
-           COALESCE(iss.min_no, 'ISS-' || iss.id) AS DocumentNumber,
-           '201-GI-Workshop' AS MovementType,
-           SUBSTR(COALESCE(iss.issue_date, CURRENT_TIMESTAMP), 1, 10) AS PostingDate,
-           COALESCE(item.part_number, item.item_no, 'MAT-' || iss.store_item_id) AS MaterialNumber,
-           iss.qty AS Quantity
-      FROM issues iss
-      LEFT JOIN store_items item ON item.id = iss.store_item_id
-     ORDER BY iss.id DESC
-     LIMIT ? OFFSET ?
-  `, top, skip);
-
-  const baseUrl = `${req.protocol}://${req.get('host')}${req.baseUrl}`;
+  const baseUrl = safeODataBase(req);
   const response = {
     '@odata.context': `${baseUrl}/$metadata#GoodsMovements`,
     value: rows
   };
   if (count) response['@odata.count'] = total;
   res.json(response);
-});
+}));
 
 module.exports = router;

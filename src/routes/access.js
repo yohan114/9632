@@ -96,12 +96,6 @@ async function safeAllRoles(db) {
     .map((r) => ({ id: Number(r.id), name: r.name, label: r.label, active: Number(toBool(r.active ?? true)) }));
 }
 
-// Cold backups and release posture still inspect SQLite-specific state.
-function sqliteSecurityAudit() {
-  if (coreDb().client !== 'sqlite') bad(501, 'Security posture operations are not yet available on PostgreSQL.');
-  return require('../lib/security_audit');
-}
-
 const router = express.Router();
 
 const clean = (v, max) => (v == null ? '' : String(v).trim().slice(0, max));
@@ -1866,131 +1860,11 @@ router.post('/stand-ins/:id/revoke', requireAuth, asyncHandler(async (req, res) 
 }));
 
 // ---- security & release hardening posture (Stage D) -----------------------------------------
+const securityAuditPg = require('../lib/security_audit_pg');
+
 router.get('/security-posture', requireCap('access.manage', 'users.manage'), asyncHandler(async (req, res) => {
-  const db = coreDb();
-  if (db.client === 'postgres') {
-    const [rawRoles, rawUsers, userRoleRows, sessRows] = await Promise.all([
-      db.all('SELECT id, name, label, description, is_system, active, COALESCE(require_mfa, 0) AS require_mfa FROM core.roles ORDER BY active DESC, id'),
-      db.all('SELECT id, username, full_name, active, COALESCE(must_change_password, 0) AS must_change_password, COALESCE(mfa_enabled, 0) AS mfa_enabled, mfa_enabled_at, access_until, created_at FROM core.users ORDER BY active DESC, LOWER(username)'),
-      db.all('SELECT ur.user_id, r.name AS role_name, r.label AS role_label, r.active AS role_active, COALESCE(r.require_mfa, 0) AS require_mfa FROM core.user_roles ur JOIN core.roles r ON r.id = ur.role_id ORDER BY r.id'),
-      db.all(`SELECT user_id, COUNT(*)::int AS cnt FROM core.sessions WHERE (CASE WHEN CAST(expires_at AS TEXT) ~ '(Z|[+-][0-9]{2}(:?[0-9]{2})?)$' THEN CAST(expires_at AS TIMESTAMPTZ) ELSE CAST(expires_at AS TIMESTAMP) AT TIME ZONE 'UTC' END) > CURRENT_TIMESTAMP GROUP BY user_id`),
-    ]);
-    const rolesByUser = new Map();
-    for (const row of userRoleRows) {
-      const uid = Number(row.user_id);
-      if (!rolesByUser.has(uid)) rolesByUser.set(uid, []);
-      rolesByUser.get(uid).push(row);
-    }
-    const sessByUser = new Map(sessRows.map((s) => [Number(s.user_id), Number(s.cnt || 0)]));
-    const privSet = new Set(['admin', 'operations_manager', 'operational_manager', 'transport_manager', 'store_manager', 'workshop_manager']);
-    const today = new Date().toISOString().slice(0, 10);
-    const roleStats = new Map();
-    const users = rawUsers.map((u) => {
-      const uid = Number(u.id);
-      const rRows = rolesByUser.get(uid) || [];
-      const roleNames = rRows.map((r) => r.role_name);
-      const active = toBool(u.active);
-      const mfaEnabled = Number(u.mfa_enabled) > 0;
-      const isPrivileged = roleNames.some((n) => privSet.has(n));
-      if (active) {
-        for (const r of rRows) {
-          const st = roleStats.get(r.role_name) || { active_holders: 0, mfa_enrolled_holders: 0 };
-          st.active_holders += 1;
-          if (mfaEnabled) st.mfa_enrolled_holders += 1;
-          roleStats.set(r.role_name, st);
-        }
-      }
-      return {
-        id: uid,
-        username: u.username,
-        full_name: u.full_name || '',
-        active,
-        roles: roleNames,
-        role_labels: rRows.map((r) => r.role_label || r.role_name),
-        is_privileged: isPrivileged,
-        mfa_enabled: mfaEnabled,
-        mfa_enabled_at: u.mfa_enabled_at || null,
-        mfa_required_by_role: rRows.some((r) => Number(r.require_mfa) > 0),
-        must_change_password: Number(u.must_change_password) > 0,
-        is_default_seed: false,
-        is_dormant: false,
-        access_until: u.access_until || null,
-        is_expired_access: Boolean(u.access_until && String(u.access_until).slice(0, 10) < today),
-        active_sessions: sessByUser.get(uid) || 0,
-        audit_count: 0,
-        last_activity_at: null,
-        created_at: asTime(u.created_at) || null,
-        can_deactivate: active && !roleNames.includes('admin'),
-      };
-    });
-    const roles = rawRoles.map((r) => {
-      const st = roleStats.get(r.name) || { active_holders: 0, mfa_enrolled_holders: 0 };
-      return {
-        id: Number(r.id),
-        name: r.name,
-        label: r.label || r.name,
-        description: r.description || '',
-        is_system: toBool(r.is_system),
-        active: toBool(r.active),
-        is_privileged: privSet.has(r.name),
-        require_mfa: Number(r.require_mfa) > 0,
-        active_holders: st.active_holders,
-        mfa_enrolled_holders: st.mfa_enrolled_holders,
-      };
-    });
-    const activeUsers = users.filter((u) => u.active);
-    const privActiveUsers = activeUsers.filter((u) => u.is_privileged);
-    const privRolesPresent = roles.filter((r) => r.active && r.is_privileged);
-    const activeAdmins = activeUsers.filter((u) => u.roles.includes('admin')).length;
-    const actorRow = req.user && req.user.id ? users.find((u) => u.id === Number(req.user.id)) : null;
-    return res.json({
-      generated_at: new Date().toISOString(),
-      summary: {
-        total_users: users.length,
-        active_users: activeUsers.length,
-        inactive_users: users.length - activeUsers.length,
-        active_admins: activeAdmins,
-        mfa_enrolled_users: activeUsers.filter((u) => u.mfa_enabled).length,
-        mfa_enrolled_pct: activeUsers.length ? Math.round((activeUsers.filter((u) => u.mfa_enabled).length / activeUsers.length) * 100) : 0,
-        privileged_active_users: privActiveUsers.length,
-        privileged_mfa_enrolled: privActiveUsers.filter((u) => u.mfa_enabled).length,
-        privileged_roles_enforced: privRolesPresent.filter((r) => r.require_mfa).length,
-        privileged_roles_total: privRolesPresent.length,
-        must_change_password_count: activeUsers.filter((u) => u.must_change_password).length,
-        dormant_accounts_count: 0,
-        default_seed_active_count: 0,
-        expired_access_count: activeUsers.filter((u) => u.is_expired_access).length,
-        active_sessions_total: activeUsers.reduce((sum, u) => sum + u.active_sessions, 0),
-        actor_mfa_enabled: Boolean(actorRow && actorRow.mfa_enabled),
-      },
-      roles,
-      privileged_roles: privRolesPresent.map((r) => r.name),
-      users,
-      backup: {
-        backup_dir: null,
-        has_users: users.length > 0,
-        interval_minutes: 0,
-        last_snapshot: null,
-        last_verify: null,
-        newest_snapshot: null,
-        ok: true,
-        retention: 0,
-        snapshot_count: 0,
-        snapshot_stale: false,
-        total_mb: 0,
-        verify_overdue: false,
-        client: 'postgres',
-      },
-      runtime: {
-        db_file: 'postgresql',
-        host: process.env.HOST || '127.0.0.1',
-        multidb: true,
-        node_env: process.env.NODE_ENV || 'production',
-        node_version: process.version,
-        port: Number(process.env.PORT || 3400),
-      },
-      checks: [],
-    });
+  if (coreDb().client === 'postgres') {
+    return res.json(await securityAuditPg.getSecurityPosturePg(req.user));
   }
   res.json(sqliteSecurityAudit().getSecurityPosture(req.user));
 }));
@@ -1998,26 +1872,14 @@ router.get('/security-posture', requireCap('access.manage', 'users.manage'), asy
 router.post('/security-posture/mfa-policy', requireCap('access.manage'), asyncHandler(async (req, res) => {
   const rolesList = Array.isArray(req.body && req.body.roles) ? req.body.roles : [];
   const requireMfa = !!(req.body && req.body.require_mfa);
-  if (coreDb().client === 'postgres') {
-    const db = coreDb();
-    let updated = 0;
-    for (const r of rolesList) {
-      const name = String(r || '').trim();
-      if (!name) continue;
-      if (!requireMfa && !access.isAdmin(req.user)) bad(403, 'Only an admin can disable MFA requirement.');
-      const resRun = await db.run('UPDATE core.roles SET require_mfa = ? WHERE name = ?', [requireMfa ? 1 : 0, name]);
-      if (resRun && resRun.changes) updated += Number(resRun.changes);
-    }
-    await access.recordAudit({ userId: req.user.id, entity: 'security_posture', action: 'mfa_policy', after: { roles: rolesList, require_mfa: requireMfa, updated } });
-    return res.json({ ok: true, updated, require_mfa: requireMfa, roles: rolesList });
-  }
+  const confirmSelfUnenrolled = !!(req.body && req.body.confirm_self_unenrolled);
   try {
-    const out = sqliteSecurityAudit().setRolesMfaPolicy(req.user, rolesList, requireMfa, {
-      confirmSelfUnenrolled: !!(req.body && req.body.confirm_self_unenrolled),
-    });
+    const out = coreDb().client === 'postgres'
+      ? await securityAuditPg.setRolesMfaPolicyPg(req.user, rolesList, requireMfa, { confirmSelfUnenrolled })
+      : sqliteSecurityAudit().setRolesMfaPolicy(req.user, rolesList, requireMfa, { confirmSelfUnenrolled });
     res.json(out);
   } catch (err) {
-    if (err.status && err.extra) {
+    if (err && err.status && err.extra) {
       return res.status(err.status).json({ error: err.message, ...err.extra });
     }
     throw err;
@@ -2028,26 +1890,14 @@ router.post('/security-posture/deactivate-users', requireCap('users.manage'), as
   const userIds = Array.isArray(req.body && req.body.user_ids) ? req.body.user_ids : [];
   const reason = req.body && req.body.reason;
   if (coreDb().client === 'postgres') {
-    const db = coreDb();
-    const deactivated = [];
-    for (const rawId of userIds) {
-      const uid = Number(rawId);
-      if (!uid || uid === Number(req.user.id)) continue;
-      await db.run('UPDATE core.users SET active = FALSE WHERE id = ?', [uid]);
-      deactivated.push(uid);
-    }
-    await access.recordAudit({ userId: req.user.id, entity: 'security_posture', action: 'bulk_deactivate_users', after: { deactivated, reason } });
-    return res.json({ ok: true, deactivated });
+    return res.json(await securityAuditPg.bulkDeactivateUsersPg(req.user, userIds, reason));
   }
   res.json(sqliteSecurityAudit().bulkDeactivateUsers(req.user, userIds, reason));
 }));
 
 router.post('/security-posture/backup-verify', requireCap('access.manage'), asyncHandler(async (req, res) => {
   if (coreDb().client === 'postgres') {
-    const db = coreDb();
-    const row = await db.get('SELECT COUNT(*)::int AS users_count FROM core.users');
-    await access.recordAudit({ userId: req.user.id, entity: 'security_posture', action: 'backup_verify', after: { mode: 'postgres', users_count: Number(row?.users_count || 0) } });
-    return res.json({ ok: true, mode: 'postgres', verified: true, users_count: Number(row?.users_count || 0), verified_at: new Date().toISOString() });
+    return res.json(await securityAuditPg.runVerifiedPgBackup(req.user));
   }
   res.json(await sqliteSecurityAudit().runVerifiedColdBackup(req.user));
 }));

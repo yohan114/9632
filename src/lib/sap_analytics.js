@@ -6,6 +6,7 @@
  */
 
 const { all } = require('../db');
+const { clientName } = require('../db/adapter');
 
 /**
  * Return semantic Core Data Services (CDS) model definitions
@@ -115,8 +116,50 @@ function extractDataspherePackage() {
   };
 }
 
+/**
+ * Extract Datasphere-ready aggregated dataset for Space ingestion (async PG + SQLite)
+ */
+async function extractDataspherePackageAsync(user = null) {
+  if (clientName !== 'postgres') {
+    return extractDataspherePackage();
+  }
+  const { workshopDb } = require('../db/runtime');
+  const ws = await workshopDb(user);
+  const s = ws.schema;
+  const equipmentAnalytics = await ws.all(`
+    SELECT a.id::int AS "EquipmentId",
+           a.code AS "EquipmentNumber",
+           COALESCE(a.type, 'Unknown') AS "Category",
+           COALESCE(a.brand, 'Unknown') AS "Brand",
+           COALESCE(a.status, 'active') AS "OperatingStatus",
+           COALESCE(p.name, 'Central Workshop') AS "CurrentWorkshop",
+           COUNT(j.id)::int AS "TotalJobOrders",
+           COALESCE(SUM(j.labour_cost), 0)::double precision AS "TotalLabourCost",
+           COALESCE(SUM(j.material_cost), 0)::double precision AS "TotalMaterialCost",
+           COALESCE(SUM(j.total_cost), 0)::double precision AS "TotalMaintenanceCost"
+      FROM core.assets a
+      LEFT JOIN core.projects p ON p.id = a.current_project_id
+      LEFT JOIN ${s}.job_cards j ON j.asset_id = a.id
+     GROUP BY a.id, a.code, a.type, a.brand, a.status, p.name
+     ORDER BY "TotalMaintenanceCost" DESC
+     LIMIT 500
+  `);
+
+  return {
+    metadata: {
+      datasphereSpace: 'WORKSHOP_ANALYTICS',
+      generatedAt: new Date().toISOString(),
+      recordCount: equipmentAnalytics.length,
+      modelType: 'FACT_TABLE',
+      engine: 'postgres',
+    },
+    data: equipmentAnalytics,
+  };
+}
+
 module.exports = {
   getCdsAnalyticalModels,
   getHanaSqlScriptDdl,
-  extractDataspherePackage
+  extractDataspherePackage,
+  extractDataspherePackageAsync
 };

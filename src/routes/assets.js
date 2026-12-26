@@ -237,26 +237,34 @@ router.get('/duplicate-candidates', requireCap('assets.view'), asyncHandler(asyn
   });
 }));
 
-// Preview and execution share the same reference inventory. PostgreSQL needs a complete
-// cross-schema inventory (including non-FK references) before either can be enabled.
-router.post('/merge-preview', requireCap('assets.repoint'), asyncHandler((req, res) => {
-  if (clientName !== 'sqlite') return res.status(501).json({ error: 'Asset merge is not available on PostgreSQL' });
+router.post('/merge-preview', requireCap('assets.repoint'), asyncHandler(async (req, res) => {
   const b = req.body || {};
+  if (clientName === 'postgres') {
+    return res.json(await assetMerge.previewMergeAsync(toInt(b.source_id), toInt(b.target_id)));
+  }
   res.json(assetMerge.previewMerge(toInt(b.source_id), toInt(b.target_id)));
 }));
 
-router.post('/merge', requireCap('assets.repoint'), asyncHandler((req, res) => {
-  if (clientName !== 'sqlite') return res.status(501).json({ error: 'Asset merge is not available on PostgreSQL' });
+router.post('/merge', requireCap('assets.repoint'), asyncHandler(async (req, res) => {
   const b = req.body || {};
   try {
-    const result = assetMerge.executeMerge({
-      sourceId: toInt(b.source_id),
-      targetId: toInt(b.target_id),
-      user: req.user,
-      reason: b.reason,
-      keepAlias: b.keep_alias !== false,
-      confirmRegistered: Boolean(b.confirm_registered),
-    });
+    const result = clientName === 'postgres'
+      ? await assetMerge.executeMergeAsync({
+          sourceId: toInt(b.source_id),
+          targetId: toInt(b.target_id),
+          user: req.user,
+          reason: b.reason,
+          keepAlias: b.keep_alias !== false,
+          confirmRegistered: Boolean(b.confirm_registered),
+        })
+      : assetMerge.executeMerge({
+          sourceId: toInt(b.source_id),
+          targetId: toInt(b.target_id),
+          user: req.user,
+          reason: b.reason,
+          keepAlias: b.keep_alias !== false,
+          confirmRegistered: Boolean(b.confirm_registered),
+        });
     res.json(result);
   } catch (err) {
     if (err && err.status && err.extra) {
@@ -581,29 +589,6 @@ router.get('/:id/erl-checklist', requireCap('vehicle_docs.view'), asyncHandler(a
   const evaluation = await require('../lib/vehicle_documents').evaluateErlChecklistAsync(id, { targetDate }, db);
   res.json(evaluation);
 }));
-
-// Legacy SQLite callers expect the gallery table to exist at route load.
-if (clientName === 'sqlite') {
-  try {
-    require('../db').multidb.getCoreDb().exec(`
-      CREATE TABLE IF NOT EXISTS asset_images (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        asset_id INTEGER NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
-        url TEXT NOT NULL,
-        category TEXT NOT NULL DEFAULT 'exterior',
-        title TEXT,
-        description TEXT,
-        file_size INTEGER,
-        uploaded_by INTEGER REFERENCES users(id),
-        created_at TEXT NOT NULL DEFAULT (datetime('now'))
-      );
-      CREATE INDEX IF NOT EXISTS idx_asset_images_asset ON asset_images(asset_id);
-      CREATE INDEX IF NOT EXISTS idx_asset_images_category ON asset_images(category);
-    `);
-  } catch (err) {
-    console.error('Failed to init asset_images table:', err);
-  }
-}
 
 // Multi-category image gallery endpoints (Images 2 & 4)
 router.get('/:id/images', requireCap('assets.view'), asyncHandler(async (req, res) => {

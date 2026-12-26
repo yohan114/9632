@@ -439,14 +439,17 @@ router.get('/job/:id/report', requireView('jobs', 'reports'), asyncHandler(async
 }));
 
 router.get('/job/:id/report.html', requireView('jobs', 'reports'), asyncHandler(async (req, res) => {
+  const jobId = toInt(req.params.id);
+  let s;
   if (reportsRepo.isPg()) {
-    const r = await reportsExtrasPg.jobReportPg(req, toInt(req.params.id));
-    if (!r) return res.status(404).send('Job not found');
-    res.setHeader('Content-Type', 'text/html; charset=utf-8');
-    return res.send(`<!doctype html><html><body><h2>Job Report ${r.job.job_no || r.job.id}</h2><p>Total Cost: ${r.total_cost}</p></body></html>`);
+    const no = await require('../lib/scope').jobRefusalAsync(req.user, jobId);
+    if (no) return res.status(no.status || 403).json(no);
+    s = await reportsExtrasPg.jobReportPg(req, jobId);
+  } else {
+    const no = require('../lib/scope').jobRefusal(req.user, jobId);
+    if (no) return res.status(no.status || 403).json(no);
+    s = jobReport(jobId);
   }
-  { const no = require('../lib/scope').jobRefusal(req.user, toInt(req.params.id)); if (no) return res.status(403).json(no); }
-  const s = jobReport(toInt(req.params.id));
   if (!s) return res.status(404).send('Job not found');
   const esc = (v) => String(v == null ? '' : v).replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
   const m = (n) => 'Rs ' + (Number(n) || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -1200,14 +1203,17 @@ router.get('/job/:id/costsheet', canViewJobCost, asyncHandler(async (req, res) =
 }));
 
 router.get('/job/:id/costsheet.html', canViewJobCost, asyncHandler(async (req, res) => {
+  const jobId = toInt(req.params.id);
+  let s;
   if (clientName === 'postgres') {
-    const sheet = await reportsExtrasPg.jobCostsheetPg(req, toInt(req.params.id));
-    if (!sheet) return res.status(404).send('Job not found');
-    res.setHeader('Content-Type', 'text/html; charset=utf-8');
-    return res.send(`<html><body><h2>Job Cost Sheet: ${sheet.job.job_no || sheet.job.id}</h2></body></html>`);
+    const no = await require('../lib/scope').jobRefusalAsync(req.user, jobId);
+    if (no) return res.status(no.status || 403).json(no);
+    s = await reportsExtrasPg.jobCostsheetPg(req, jobId);
+  } else {
+    const no = require('../lib/scope').jobRefusal(req.user, jobId);
+    if (no) return res.status(no.status || 403).json(no);
+    s = costSheet(jobId);
   }
-  { const no = require('../lib/scope').jobRefusal(req.user, toInt(req.params.id)); if (no) return res.status(403).json(no); }
-  const s = costSheet(toInt(req.params.id));
   if (!s) return res.status(404).send('Job not found');
   const money = (n) => (Number(n) || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   const esc = (v) => String(v == null ? '' : v).replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
@@ -1647,14 +1653,14 @@ router.get('/teardown/asset/:id', requireModule('cost_teardown'), asyncHandler(a
 }));
 
 router.get('/teardown/asset/:id/print.html', requireModule('cost_teardown'), asyncHandler(async (req, res) => {
-  if (reportsRepo.isPg()) {
-    const t = await reportsExtrasPg.teardownAssetPg(req, toInt(req.params.id));
-    if (!t) return res.status(404).send('Asset not found');
-    res.setHeader('Content-Type', 'text/html; charset=utf-8');
-    return res.send(`<!doctype html><html><body><h2>Cost Teardown ${t.asset.code || t.asset.id}</h2></body></html>`);
-  }
-  const t = assetTeardown(toInt(req.params.id), reportWs(req));
+  const assetId = toInt(req.params.id);
+  const t = reportsRepo.isPg()
+    ? await reportsExtrasPg.teardownAssetPg(req, assetId)
+    : assetTeardown(assetId, reportWs(req));
   if (!t) return res.status(404).send('Asset not found');
+  const wsTitleStr = reportsRepo.isPg()
+    ? (t.workshop_name ? ` · ${t.workshop_name}` : '')
+    : wsTitle(t.workshop_id);
   const esc = (v) => String(v == null ? '' : v).replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
   const m = (n) => 'Rs ' + (Number(n) || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   const b = t.buckets;
@@ -1670,7 +1676,7 @@ router.get('/teardown/asset/:id/print.html', requireModule('cost_teardown'), asy
   @media print { .noprint { display:none; } }
 </style></head><body>
 <button class="noprint" data-print>🖨 Print / Save as PDF</button><script src="/js/dom-actions.js"></script>
-<h1>Edward &amp; Christie (Pvt) Ltd — Cost Teardown${esc(wsTitle(t.workshop_id))}</h1>
+<h1>Edward &amp; Christie (Pvt) Ltd — Cost Teardown${esc(wsTitleStr)}</h1>
 <div class="sub">Vehicle: <b>${esc(veh)}</b> · ${esc([t.asset.brand, t.asset.type].filter(Boolean).join(' '))} · ${b.jobs} job(s) · lifetime <b>${m(b.total)}</b></div>
 <table><thead><tr><th>Cost bucket</th><th class="num">Amount</th><th class="num">Share</th></tr></thead><tbody>
   ${bucketRow('Labour', b.labour)}${bucketRow('Material', b.material)}${bucketRow('Oil &amp; Lube', b.oil)}${bucketRow('General', b.general)}${bucketRow('External repair', b.external)}${b.hydraulic_hose ? bucketRow('Hydraulic Hose Shop (Verified)', b.hydraulic_hose) : ''}${bucketRow('Other', b.other)}
@@ -1830,7 +1836,11 @@ const canEditMonthlyInputs = (req, res, next) => {
 const canEditServiceOutside = (req, res, next) => {
   if (req.user && req.user.roles && req.user.roles.includes('admin')) return next();
   const perm = require('../lib/permissions');
-  if (perm.meets(perm.effectiveLevel(req.user, 'services'), 'edit') || perm.meets(perm.effectiveLevel(req.user, 'reports'), 'edit')) return next();
+  if (
+    perm.meets(perm.effectiveLevel(req.user, 'filters'), 'edit') ||
+    perm.meets(perm.effectiveLevel(req.user, 'services'), 'edit') ||
+    perm.meets(perm.effectiveLevel(req.user, 'reports'), 'edit')
+  ) return next();
   return res.status(403).json({ error: 'Your account does not have edit access to services' });
 };
 

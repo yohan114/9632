@@ -274,3 +274,199 @@ export interface FuelTankTransferCreate {
 }
 
 export interface FuelMeterCheck { found: boolean; ok: boolean; asset: { id: number; code: string; ec_code: string | null; registration: string | null; display: string; category: string | null; meter_type: FuelMeterType } | null; previous: { value: number; reading_date: string; source: string } | null; delta?: number | null; warning?: string | null; band?: { econ: number | null; typ: number | null; heavy: number | null; unit: string } | null; consumptionBand?: FuelMeterCheck['band'] }
+
+export type WorkingFleetOperationStatus =
+  | 'WORK-VERIFIED-SAME-DAY'
+  | 'WORK-VERIFIED-INTERVAL'
+  | 'FUEL-ISSUED-ONLY'
+  | 'CONDITION-CONFLICT';
+
+export type WorkingFleetOwnership = 'OWNED' | 'HIRED' | 'THIRD_PARTY' | 'UNKNOWN';
+
+export interface WorkingFleetRunMeta {
+  runId: string;
+  reportName: string;
+  reportVersion: string;
+  generatedAt: string;
+  generatedAtSlst: string;
+  fromDate: string;
+  toDate: string;
+  sourceCutoff: string | null;
+  filters: {
+    projectId: number | string | null;
+    subSiteId: number | null;
+    category: string | null;
+    ownership: string | null;
+    fuelType: string | null;
+    assetSearch: string | null;
+    operationStatus: string | null;
+  };
+  scope: {
+    scoped: boolean;
+    projectId: number | null;
+    allowedTankIds: string[] | null;
+    unassigned: boolean;
+  };
+  costVisible: boolean;
+  totals: {
+    qualifyingIssues: number;
+    uniqueAssets: number;
+    totalAssetDays: number;
+    totalSiteAssetDays: number;
+    activeSites: number;
+    totalLitres: number;
+    totalCostLkr: number | null;
+    exceptionsCount: number;
+  };
+}
+
+export interface WorkingFleetDailyRow {
+  key: string;
+  date: string;
+  operatingProjectId: number | null;
+  operatingProjectCode: string | null;
+  operatingProjectName: string;
+  operatingSiteId: number | null;
+  operatingSiteName: string;
+  operatingSiteSource: string;
+  operatingSiteSourceLabel: string;
+  siteConfidence: 'HIGH' | 'MEDIUM' | 'UNRESOLVED';
+  siteUnresolved: boolean;
+  assetId: number;
+  assetCode: string;
+  ecCode: string | null;
+  registration: string | null;
+  assetDisplay: string;
+  category: string;
+  classificationGroup: string;
+  broadBucket: 'VEHICLE' | 'MACHINERY' | 'UNCLASSIFIED';
+  makeModel: string | null;
+  ownership: WorkingFleetOwnership;
+  ownershipLabel: string;
+  lifecycleStatus: string;
+  fuelType: string;
+  issueCount: number;
+  totalLitres: number;
+  totalCostCents: number;
+  totalCostLkr: number | null;
+  meterReading: number | null;
+  meterType: FuelMeterType;
+  meterFaulty: boolean;
+  driverName: string | null;
+  issueNos: string[];
+  issueIds: string[];
+  fuelSource: string;
+  fuelSourceProject: string | null;
+  multiSiteDay: boolean;
+  sourceDiffersFromOperating: boolean;
+  operationStatus: WorkingFleetOperationStatus;
+  operationStatusLabel: string;
+  fuelConfirmed: true;
+}
+
+export interface WorkingFleetAssetRow {
+  assetId: number;
+  assetCode: string;
+  ecCode: string | null;
+  registration: string | null;
+  assetDisplay: string;
+  category: string;
+  classificationGroup: string;
+  classificationLabel: string;
+  broadBucket: 'VEHICLE' | 'MACHINERY' | 'UNCLASSIFIED';
+  isVehicle: boolean;
+  isMachinery: boolean;
+  isUnclassified: boolean;
+  makeModel: string | null;
+  ownership: WorkingFleetOwnership;
+  ownershipLabel: string;
+  lifecycleStatus: string;
+  firstFuelDate: string;
+  lastFuelDate: string;
+  activeDays: number;
+  sitesVisited: number;
+  historicalSites: string[];
+  hasUnresolvedSite: boolean;
+  issueCount: number;
+  totalLitres: number;
+  totalCostCents: number;
+  totalCostLkr: number | null;
+  avgLitresPerDay: number;
+  latestMeter: number | null;
+  latestMeterDate: string | null;
+  meterType: FuelMeterType;
+  meterIntervalDelta: number | null;
+  latestDriver: string | null;
+  operationStatus: WorkingFleetOperationStatus;
+  operationStatusLabel: string;
+  sameDayVerifiedDays: number;
+  intervalVerifiedDays: number;
+  fuelOnlyDays: number;
+  conflictDays: number;
+  fuelConfirmed: true;
+}
+
+export interface WorkingFleetSiteRow {
+  projectKey: string;
+  projectId: number | null;
+  projectCode: string;
+  projectName: string;
+  unresolved: boolean;
+  distinctVehicles: number;
+  distinctMachinery: number;
+  distinctUnclassified: number;
+  totalUniqueAssets: number;
+  distinctActiveDays: number;
+  issueCount: number;
+  totalLitres: number;
+  totalCostCents: number;
+  totalCostLkr: number | null;
+  firstFuelDate: string;
+  lastFuelDate: string;
+  assets: Array<{
+    assetId: number;
+    assetCode: string;
+    ecCode: string | null;
+    registration: string | null;
+    assetDisplay: string;
+    category: string;
+    broadBucket: 'VEHICLE' | 'MACHINERY' | 'UNCLASSIFIED';
+    ownershipLabel: string;
+    firstFuelDate: string;
+    lastFuelDate: string;
+    activeDays: number;
+    issueCount: number;
+    totalLitres: number;
+    totalCostCents: number;
+    totalCostLkr: number | null;
+  }>;
+}
+
+export interface WorkingFleetExceptionRow {
+  id: string;
+  type: string;
+  severity: 'HIGH' | 'WARNING' | 'INFO';
+  excludedFromMain: boolean;
+  issueId: string | null;
+  issueNo: string | null;
+  localDate: string | null;
+  assetId: number | null;
+  assetCode: string | null;
+  assetDisplay: string;
+  operatingProjectId: number | null;
+  operatingProjectName: string;
+  dispensingProjectName: string;
+  litres: number | null;
+  totalCostLkr: number | null;
+  reason: string;
+  reviewStatus: string;
+}
+
+export interface WorkingFleetPagination {
+  page: number;
+  pageSize: number;
+  total: number;
+  totalPages: number;
+  hasPrev: boolean;
+  hasNext: boolean;
+}

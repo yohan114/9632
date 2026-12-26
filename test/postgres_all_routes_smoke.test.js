@@ -40,6 +40,7 @@ function collectGetRoutes(stack, prefix = '', out = new Set()) {
 
 function materializePath(routePath) {
   let materialized = routePath
+    .replace(/\\\$/g, '$')
     .replace(/:yearMonth\b/gi, '2026-12')
     .replace(/:month\b/gi, '2026-12')
     .replace(/:year\b/gi, '2026')
@@ -147,7 +148,7 @@ test('Full-app PostgreSQL GET route crawler returns zero HTTP 500s', {
 
   const discovered = [...collectGetRoutes(app._router && app._router.stack)]
     .filter((p) => p.startsWith('/api/'))
-    .filter((p) => !p.includes('/download') && !p.includes('/stream') && !p.includes('/backup') && !p.includes('cutover-status') && !p.startsWith('/api/sap/'))
+    .filter((p) => !p.includes('/download') && !p.includes('/stream') && !p.includes('/backup'))
     .map(materializePath);
 
   const allTargets = [...new Set([...explicitVpsRoutes, ...discovered])].sort();

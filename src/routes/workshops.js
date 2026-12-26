@@ -122,7 +122,12 @@ router.post('/mechanics/:id/move', requireCap('mechanics.move'), asyncHandler(as
 }));
 
 // Multi-database management and Main Store Access (§5, §6, §8)
-router.get('/databases', requireCap('workshops.manage'), asyncHandler((_req, res) => {
+const workshopsPgAdmin = require('../db/repos/workshopsPgAdmin');
+
+router.get('/databases', requireCap('workshops.manage'), asyncHandler(async (_req, res) => {
+  if (operationsRepo.isPg()) {
+    return res.json(await workshopsPgAdmin.listWorkshopDatabasesPg());
+  }
   const { multidb } = require('../db');
   res.json({
     multidb_enabled: multidb && typeof multidb.isMultiDb === 'function' ? multidb.isMultiDb() : false,
@@ -130,7 +135,12 @@ router.get('/databases', requireCap('workshops.manage'), asyncHandler((_req, res
   });
 }));
 
-router.post('/verify', requireCap('workshops.manage'), asyncHandler((req, res) => {
+router.post('/verify', requireCap('workshops.manage'), asyncHandler(async (req, res) => {
+  if (operationsRepo.isPg()) {
+    const results = await workshopsPgAdmin.runIntegrityVerificationPg();
+    await audit.recordAsync({ userId: req.user && req.user.id, entity: 'multidb_integrity', action: 'verify', after: { results } });
+    return res.json({ ok: true, results });
+  }
   const { multidb } = require('../db');
   if (!multidb || typeof multidb.isMultiDb !== 'function' || !multidb.isMultiDb()) return res.json({ ok: true, message: 'Single database mode' });
   const results = multidb.runIntegrityVerification();
@@ -138,17 +148,28 @@ router.post('/verify', requireCap('workshops.manage'), asyncHandler((req, res) =
   res.json({ ok: true, results });
 }));
 
-router.get('/grants', requireCap('workshops.manage', 'workshops.all'), asyncHandler((req, res) => {
+router.get('/grants', requireCap('workshops.manage', 'workshops.all'), asyncHandler(async (req, res) => {
+  if (operationsRepo.isPg()) {
+    return res.json(await workshopsPgAdmin.listStoreGrantsPg());
+  }
   const { multidb } = require('../db');
   res.json((multidb && typeof multidb.isMultiDb === 'function' && multidb.isMultiDb()) ? multidb.listStoreGrants() : []);
 }));
 
-router.get('/:id/grants', requireCap('workshops.manage', 'workshops.all'), asyncHandler((req, res) => {
+router.get('/:id/grants', requireCap('workshops.manage', 'workshops.all'), asyncHandler(async (req, res) => {
+  if (operationsRepo.isPg()) {
+    return res.json(await workshopsPgAdmin.listStoreGrantsPg(toInt(req.params.id)));
+  }
   const { multidb } = require('../db');
   res.json((multidb && typeof multidb.isMultiDb === 'function' && multidb.isMultiDb()) ? multidb.listStoreGrants(toInt(req.params.id)) : []);
 }));
 
-router.post('/:id/grants', requireCap('workshops.manage'), asyncHandler((req, res) => {
+router.post('/:id/grants', requireCap('workshops.manage'), asyncHandler(async (req, res) => {
+  if (operationsRepo.isPg()) {
+    const grant = await workshopsPgAdmin.createStoreGrantPg(req.user, { ...(req.body || {}), workshop_id: toInt(req.params.id) });
+    await audit.recordAsync({ userId: req.user.id, entity: 'store_grant', entityId: grant && grant.id, action: 'create', after: grant });
+    return res.status(201).json(grant);
+  }
   const { multidb } = require('../db');
   if (!multidb || typeof multidb.isMultiDb !== 'function' || !multidb.isMultiDb()) return res.status(400).json({ error: 'Multi-database not enabled' });
   const grant = multidb.createStoreGrant(req.user, { ...req.body, workshop_id: toInt(req.params.id) });
@@ -156,7 +177,13 @@ router.post('/:id/grants', requireCap('workshops.manage'), asyncHandler((req, re
   res.status(201).json(grant);
 }));
 
-router.put('/grants/:gid/approve', requireCap('workshops.manage'), asyncHandler((req, res) => {
+router.put('/grants/:gid/approve', requireCap('workshops.manage'), asyncHandler(async (req, res) => {
+  if (operationsRepo.isPg()) {
+    const gid = toInt(req.params.gid);
+    const approved = await workshopsPgAdmin.approveStoreGrantPg(req.user, gid);
+    await audit.recordAsync({ userId: req.user.id, entity: 'store_grant', entityId: gid, action: 'approve', after: approved });
+    return res.json(approved);
+  }
   const { multidb } = require('../db');
   if (!multidb || typeof multidb.isMultiDb !== 'function' || !multidb.isMultiDb()) return res.status(400).json({ error: 'Multi-database not enabled' });
   try {
@@ -169,7 +196,13 @@ router.put('/grants/:gid/approve', requireCap('workshops.manage'), asyncHandler(
   }
 }));
 
-router.put('/grants/:gid/suspend', requireCap('workshops.manage'), asyncHandler((req, res) => {
+router.put('/grants/:gid/suspend', requireCap('workshops.manage'), asyncHandler(async (req, res) => {
+  if (operationsRepo.isPg()) {
+    const gid = toInt(req.params.gid);
+    const suspended = await workshopsPgAdmin.updateStoreGrantStatePg(req.user, gid, 'suspended', req.body && req.body.reason);
+    await audit.recordAsync({ userId: req.user.id, entity: 'store_grant', entityId: gid, action: 'suspend', reason: req.body && req.body.reason });
+    return res.json(suspended);
+  }
   const { multidb } = require('../db');
   if (!multidb || typeof multidb.isMultiDb !== 'function' || !multidb.isMultiDb()) return res.status(400).json({ error: 'Multi-database not enabled' });
   const gid = toInt(req.params.gid);
@@ -178,7 +211,13 @@ router.put('/grants/:gid/suspend', requireCap('workshops.manage'), asyncHandler(
   res.json(suspended);
 }));
 
-router.put('/grants/:gid/revoke', requireCap('workshops.manage'), asyncHandler((req, res) => {
+router.put('/grants/:gid/revoke', requireCap('workshops.manage'), asyncHandler(async (req, res) => {
+  if (operationsRepo.isPg()) {
+    const gid = toInt(req.params.gid);
+    const revoked = await workshopsPgAdmin.updateStoreGrantStatePg(req.user, gid, 'revoked', req.body && req.body.reason);
+    await audit.recordAsync({ userId: req.user.id, entity: 'store_grant', entityId: gid, action: 'revoke', reason: req.body && req.body.reason });
+    return res.json(revoked);
+  }
   const { multidb } = require('../db');
   if (!multidb || typeof multidb.isMultiDb !== 'function' || !multidb.isMultiDb()) return res.status(400).json({ error: 'Multi-database not enabled' });
   const gid = toInt(req.params.gid);

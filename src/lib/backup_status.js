@@ -14,30 +14,30 @@ const fs = require('fs');
 const path = require('path');
 const config = require('../config');
 
-const FILE = () => path.join(config.backupDir, 'backup-status.json');
+const FILE = (dir = config.backupDir) => path.join(dir, 'backup-status.json');
 
-function read() {
-  try { return JSON.parse(fs.readFileSync(FILE(), 'utf8')); } catch { return {}; }
+function read(dir = config.backupDir) {
+  try { return JSON.parse(fs.readFileSync(FILE(dir), 'utf8')); } catch { return {}; }
 }
 
 /** Merge one job's result into the status file. Never throws — a status write must not fail a backup. */
-function write(key, value) {
+function write(key, value, dir = config.backupDir) {
   try {
-    fs.mkdirSync(config.backupDir, { recursive: true });
-    const next = { ...read(), [key]: { ...value, at: new Date().toISOString() } };
-    const tmp = FILE() + '.tmp';
+    fs.mkdirSync(dir, { recursive: true });
+    const next = { ...read(dir), [key]: { ...value, at: new Date().toISOString() } };
+    const tmp = FILE(dir) + '.tmp';
     fs.writeFileSync(tmp, JSON.stringify(next, null, 2));
-    fs.renameSync(tmp, FILE()); // whole file or nothing: a crash mid-write cannot leave half a JSON
+    fs.renameSync(tmp, FILE(dir)); // whole file or nothing: a crash mid-write cannot leave half a JSON
   } catch (e) {
     console.error('Could not record backup status:', e.message);
   }
 }
 
 /** Newest snapshot on disk, by name (names are ISO timestamps). */
-function newestSnapshot(prefix = 'workshopone-') {
+function newestSnapshot(prefix = 'workshopone-', dir = config.backupDir) {
   try {
-    if (!fs.existsSync(config.backupDir)) return null;
-    const entries = fs.readdirSync(config.backupDir, { withFileTypes: true });
+    if (!fs.existsSync(dir)) return null;
+    const entries = fs.readdirSync(dir, { withFileTypes: true });
     const candidates = entries
       .filter((e) => e.name.startsWith(prefix) && !e.name.endsWith('.manifest.json') && !e.name.endsWith('.tmp') && e.name !== 'backup-status.json')
       .map((e) => e.name)
@@ -45,7 +45,7 @@ function newestSnapshot(prefix = 'workshopone-') {
 
     if (!candidates.length) return null;
     const name = candidates[candidates.length - 1];
-    const fullPath = path.join(config.backupDir, name);
+    const fullPath = path.join(dir, name);
     const st = fs.statSync(fullPath);
 
     let isMulti = false;
@@ -64,7 +64,7 @@ function newestSnapshot(prefix = 'workshopone-') {
         } catch (_) {}
       }
     } else {
-      const manifestPath = path.join(config.backupDir, name.replace(/\.db$/, '.manifest.json'));
+      const manifestPath = path.join(dir, name.replace(/\.db$/, '.manifest.json'));
       if (fs.existsSync(manifestPath)) {
         try {
           manifestData = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
@@ -85,9 +85,9 @@ function newestSnapshot(prefix = 'workshopone-') {
 }
 
 /** The summary /api/health shows an admin. */
-function summary() {
-  const s = read();
-  const newest = newestSnapshot();
+function summary(dir = config.backupDir) {
+  const s = read(dir);
+  const newest = newestSnapshot('workshopone-', dir);
   const intervalMin = config.backupIntervalMinutes || 0;
   // "Stale" = more than two missed intervals. With snapshots every 30 minutes, an hour and a half
   // without one means the scheduler, the disk or the database is in trouble.

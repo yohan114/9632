@@ -220,7 +220,10 @@ async function listToolScrapRequests(user, query = {}) {
 async function getToolScrapRequest(user, id) {
   const db = await workshopDb(user);
   return safeGet(db, `
-    SELECT sr.*, t.name AS tool_name, t.tool_code
+    SELECT sr.*, t.name AS tool_name, t.tool_code,
+           t.brand AS tool_brand, t.model_no AS tool_model, t.serial_no AS tool_serial,
+           t.specifications AS tool_specs, t.purchase_cost, t.replacement_cost,
+           t.location, t.category
       FROM tool_scrap_requests sr
       LEFT JOIN workshop_tools t ON t.id = sr.tool_id
      WHERE sr.id = ?
@@ -496,7 +499,7 @@ async function runningChartsMeta(user) {
     safeAll(db, 'SELECT id, code, name FROM projects WHERE COALESCE(active, TRUE) = TRUE ORDER BY name'),
     safeAll(db, 'SELECT * FROM core.standard_fuel_rates ORDER BY id ASC'),
     safeAll(db, 'SELECT id, code, registration, ec_code, type, category FROM assets ORDER BY code'),
-    safeAll(db, 'SELECT * FROM running_chart_imports ORDER BY id DESC LIMIT 50'),
+    safeAll(db, 'SELECT * FROM core.running_chart_imports ORDER BY id DESC LIMIT 50'),
   ]);
   return {
     active_project_id: (user && user.activeProjectId) || null,
@@ -527,14 +530,14 @@ async function listRunningCharts(user, query = {}) {
   const [entries, imports] = await Promise.all([
     safeAll(db, `
       SELECT rc.*, a.code AS asset_code, a.registration AS asset_registration, p.name AS project_name
-        FROM running_chart_entries rc
-        LEFT JOIN assets a ON a.id = rc.asset_id
-        LEFT JOIN projects p ON p.id = rc.project_id
+        FROM core.running_chart_entries rc
+        LEFT JOIN core.assets a ON a.id = rc.asset_id
+        LEFT JOIN core.projects p ON p.id = rc.project_id
         ${w}
        ORDER BY rc.id DESC
        LIMIT 500
     `, ...params),
-    safeAll(db, 'SELECT * FROM running_chart_imports ORDER BY id DESC LIMIT 30'),
+    safeAll(db, 'SELECT * FROM core.running_chart_imports ORDER BY id DESC LIMIT 30'),
   ]);
   return { entries, imports, summaries: [], service_hints: [], total: entries.length };
 }
@@ -1112,7 +1115,7 @@ async function listFabricationCategories(user) {
 
 async function getFabricationSettings() {
   const db = coreDb();
-  const rows = await safeAll(db, "SELECT key, value FROM settings WHERE key LIKE 'fabrication.%'");
+  const rows = await safeAll(db, "SELECT key, value FROM core.settings WHERE key LIKE 'fabrication.%'");
   return Object.fromEntries(rows.map((r) => [r.key, r.value]));
 }
 
@@ -1121,7 +1124,7 @@ async function saveFabricationSettings(body = {}) {
   for (const [k, v] of Object.entries(body || {})) {
     const key = k.startsWith('fabrication.') ? k : `fabrication.${k}`;
     await db.run(
-      'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value',
+      'INSERT INTO core.settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value',
       key, String(v)
     );
   }

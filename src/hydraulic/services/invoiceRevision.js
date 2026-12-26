@@ -105,9 +105,10 @@ function carriedValues(original) {
  */
 async function livePaidTotal(invoiceId) {
   const rows = await connection.query(
-    `SELECT SUM(Amount) AS total FROM Payments WHERE InvoiceID = ${sql.n(invoiceId)} AND VoidedAt IS NULL`
+    `SELECT COALESCE(SUM(Amount), 0) AS total_paid FROM Payments WHERE InvoiceID = ${sql.n(invoiceId)} AND VoidedAt IS NULL`
   );
-  return money.round2(money.num(rows[0] && rows[0].total));
+  const row = rows && rows[0];
+  return money.round2(money.num(row && (row.total_paid ?? row.TotalPaid ?? row.total ?? row.Total)));
 }
 
 /**
@@ -173,8 +174,8 @@ async function voidPayment(paymentId, opts = {}) {
     db.prepare('UPDATE Payments SET VoidedAt = ?, VoidedBy = ?, VoidReason = ? WHERE PaymentID = ?')
       .run(nowStamp(), opts.actor || null, opts.reason || null, money.num(paymentId));
     const row = db.prepare(
-      'SELECT SUM(Amount) AS total FROM Payments WHERE InvoiceID = ? AND VoidedAt IS NULL').get(invoiceId);
-    const paid = money.round2(money.num(row && row.total));
+      'SELECT SUM(Amount) AS total_paid FROM Payments WHERE InvoiceID = ? AND VoidedAt IS NULL').get(invoiceId);
+    const paid = money.round2(money.num(row && row.total_paid));
     const status = billing.paymentStatus(grandTotal, paid);
     db.prepare('UPDATE Invoices SET AmountPaid = ?, PaymentStatus = ? WHERE InvoiceID = ?')
       .run(status.amountPaid, status.status, invoiceId);
@@ -328,6 +329,101 @@ async function chain(invoiceId) {
     .sort((a, b) => invoiceNoLib.revisionIndex(a.InvoiceNo) - invoiceNoLib.revisionIndex(b.InvoiceNo));
 }
 
+// ===========================================================================
+// Async PostgreSQL-native Revision & Void Payment Helpers (PR 5)
+// ===========================================================================
+
+async function isClosedAsync(date, tx = null) {
+  const d = String(date || '').slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(d)) return false;
+  return (await ledgerSvc.periodStatusAsync(d.slice(0, 7), tx)) === 'closed';
+}
+
+async function correctionDateAsync(originalDate, fallbackDate, tx = null) {
+  const original = String(originalDate || '').slice(0, 10);
+  const fallback = String(fallbackDate || '').slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(original)) return fallback;
+  return (await isClosedAsync(original, tx)) ? fallback : original;
+}
+
+async function assertPostableAsync(date, tx = null) {
+  if (await isClosedAsync(date, tx)) {
+    throw new RevisionError(
+      `Period ${String(date).slice(0, 7)} is closed, so the correction cannot reach the books. `
+      + 'Give the revision a date in an open period, or reopen that period first.', 409);
+  }
+}
+
+async function reversePaymentJournalAsync(paymentId, opts = {}, tx = null) {
+  if (connection.client !== 'postgres' && connection._db) return reversePaymentJournal(paymentId, opts);
+  const conn = tx || connection;
+  const journalId = await ledgerSvc.isPostedAsync('payment', paymentId, conn);
+  if (!journalId) return null;
+  const already = await conn.query('SELECT JournalID FROM JournalEntries WHERE ReversalOf = ?', [journalId]);
+  if (already[0]) return null;
+  return ledgerSvc.reverseEntryAsync(journalId, opts, conn);
+}
+
+async function reverseInvoiceJournalAsync(invoiceId, opts = {}, tx = null) {
+  if (connection.client !== 'postgres' && connection._db) return reverseInvoiceJournal(invoiceId, opts);
+  const conn = tx || connection;
+  const journalId = await ledgerSvc.isPostedAsync('invoice', invoiceId, conn);
+  if (!journalId) return null;
+  const already = await conn.query('SELECT JournalID FROM JournalEntries WHERE ReversalOf = ?', [journalId]);
+  if (already[0]) return null;
+  return ledgerSvc.reverseEntryAsync(journalId, opts, conn);
+}
+
+async function voidPaymentAsync(paymentId, opts = {}) {
+  if (connection.client !== 'postgres' && connection._db) return voidPayment(paymentId, opts);
+  const id = sql.n(paymentId);
+  return connection.withTransaction(async (tx) => {
+    const rows = await tx.query('SELECT * FROM Payments WHERE PaymentID = ?', [id]);
+    if (!rows.length) throw new RevisionError('Payment not found', 404);
+    const payment = rows[0];
+    if (payment.VoidedAt) throw new RevisionError('That payment has already been voided.');
+
+    const invoiceId = money.num(payment.InvoiceID);
+    const inv = await tx.query('SELECT GrandTotal FROM Invoices WHERE InvoiceID = ?', [invoiceId]);
+    const grandTotal = inv.length ? inv[0].GrandTotal : 0;
+
+    if (await ledgerSvc.isPostedAsync('payment', id, tx)) {
+      await assertPostableAsync(payment.PaymentDate, tx);
+    }
+
+    await tx.execute(
+      'UPDATE Payments SET VoidedAt = NOW(), VoidedBy = ?, VoidReason = ? WHERE PaymentID = ?',
+      [opts.actor || null, opts.reason || null, id]
+    );
+    const paidRows = await tx.query(
+      'SELECT COALESCE(SUM(Amount), 0) AS total_paid FROM Payments WHERE InvoiceID = ? AND VoidedAt IS NULL',
+      [invoiceId]
+    );
+    const paid = money.round2(money.num(paidRows[0] && (paidRows[0].total_paid ?? paidRows[0].TotalPaid)));
+    const pay = billing.paymentStatus(grandTotal, paid);
+    await tx.execute(
+      'UPDATE Invoices SET AmountPaid = ?, PaymentStatus = ? WHERE InvoiceID = ?',
+      [pay.amountPaid, pay.status, invoiceId]
+    );
+
+    const reversal = await reversePaymentJournalAsync(id, {
+      postedBy: opts.actor,
+      memo: `Payment voided — ${opts.reason || 'no reason given'}`,
+    }, tx);
+
+    return {
+      paymentId: id,
+      invoiceId,
+      amount: money.round2(payment.Amount),
+      amountPaid: pay.amountPaid,
+      balance: pay.balance,
+      status: pay.status,
+      paymentStatus: pay.status,
+      reversal,
+    };
+  });
+}
+
 module.exports = {
   RevisionError,
   CARRIED_COLUMNS,
@@ -343,4 +439,10 @@ module.exports = {
   assertPostable,
   loadRevisable,
   chain,
+  isClosedAsync,
+  correctionDateAsync,
+  assertPostableAsync,
+  reversePaymentJournalAsync,
+  reverseInvoiceJournalAsync,
+  voidPaymentAsync,
 };

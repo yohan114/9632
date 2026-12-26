@@ -799,7 +799,7 @@ async function buildFleetVehiclesAnnualPg(req, year, options = {}) {
              ROUND(COALESCE(subtotal_cents, rental_amount_cents, 0) / 100.0, 2)::double precision AS sub_rs,
              ROUND(COALESCE(grand_total_cents, subtotal_cents, rental_amount_cents, 0) / 100.0, 2)::double precision AS grand_rs,
              COALESCE(breakdown_days, 0)::int AS breakdown_days
-        FROM ${s}.fleet_bills
+        FROM core.fleet_bills
        WHERE year = ? AND asset_id IS NOT NULL
        ORDER BY asset_id, month, id
     `, [yr]),
@@ -923,7 +923,7 @@ async function buildFleetVehiclesAnnualPg(req, year, options = {}) {
          AND LEFT(COALESCE(CAST(issue_date AS TEXT), CAST(created_at AS TEXT), ''), 4) = ?
        GROUP BY asset_id
     `, [yrStr]),
-    // Fuel issues at (asset_id, month) grain from canonical cw.fuel_issues!
+    // Fuel issues at (asset_id, month) grain from canonical core.fuel_issues
     safeAll(ws, `
       SELECT f.asset_id,
              EXTRACT(MONTH FROM CAST(f.issue_date AS DATE))::int AS mo,
@@ -931,7 +931,7 @@ async function buildFleetVehiclesAnnualPg(req, year, options = {}) {
              ROUND(SUM(COALESCE(f.litres, 0))::numeric, 2)::double precision AS litres,
              ROUND(SUM(COALESCE(f.total_price, COALESCE(f.total_cost_cents, 0) / 100.0, 0))::numeric, 2)::double precision AS cost,
              ROUND(SUM(CASE WHEN COALESCE(f.project_id, -1) NOT IN (12, 38) AND COALESCE(p.name, '') !~* 'galagedara|cep-03\\s*f' THEN COALESCE(f.litres, 0) ELSE 0 END)::numeric, 2)::double precision AS non_gala_litres
-        FROM ${s}.fuel_issues f
+        FROM core.fuel_issues f
         LEFT JOIN core.projects p ON p.id = f.project_id
        WHERE f.asset_id IS NOT NULL
          AND COALESCE(f.is_voided, FALSE) = FALSE
@@ -944,7 +944,7 @@ async function buildFleetVehiclesAnnualPg(req, year, options = {}) {
       SELECT COUNT(*)::int AS slips,
              ROUND(COALESCE(SUM(COALESCE(litres, 0)), 0)::numeric, 2)::double precision AS litres,
              ROUND(COALESCE(SUM(COALESCE(total_price, COALESCE(total_cost_cents, 0) / 100.0, 0)), 0)::numeric, 2)::double precision AS cost
-        FROM ${s}.fuel_issues
+        FROM core.fuel_issues
        WHERE asset_id IS NULL
          AND COALESCE(is_voided, FALSE) = FALSE
          AND COALESCE(voided, FALSE) = FALSE
@@ -954,7 +954,7 @@ async function buildFleetVehiclesAnnualPg(req, year, options = {}) {
       SELECT asset_id,
              COUNT(*)::int AS rc_rows,
              ROUND(SUM(COALESCE(corrected_worked_units, worked_units, corrected_clock_hours, clock_hours, 0))::numeric, 1)::double precision AS rc_units
-        FROM ${s}.running_chart_entries
+        FROM core.running_chart_entries
        WHERE asset_id IS NOT NULL AND LEFT(COALESCE(CAST(entry_date AS TEXT), year_month, ''), 4) = ?
        GROUP BY asset_id
     `, [yrStr]),
@@ -962,15 +962,15 @@ async function buildFleetVehiclesAnnualPg(req, year, options = {}) {
       SELECT asset_id, ARRAY_AGG(mval ORDER BY mdt) AS readings
         FROM (
           SELECT asset_id, CAST(reading_date AS TEXT) AS mdt, meter_reading::double precision AS mval
-            FROM ${s}.fuel_meter_readings
+            FROM core.fuel_meter_readings
            WHERE asset_id IS NOT NULL AND meter_reading > 0 AND LEFT(CAST(reading_date AS TEXT), 4) = ?
           UNION ALL
           SELECT asset_id, CAST(issue_date AS TEXT), meter_reading::double precision
-            FROM ${s}.fuel_issues
+            FROM core.fuel_issues
            WHERE asset_id IS NOT NULL AND meter_reading > 0 AND COALESCE(is_voided, FALSE) = FALSE AND COALESCE(voided, FALSE) = FALSE AND LEFT(CAST(issue_date AS TEXT), 4) = ?
           UNION ALL
           SELECT asset_id, CAST(reading_date AS TEXT), reading::double precision
-            FROM ${s}.meter_readings
+            FROM core.meter_readings
            WHERE asset_id IS NOT NULL AND reading > 0 AND LEFT(CAST(reading_date AS TEXT), 4) = ?
         ) u
        GROUP BY asset_id
@@ -1529,7 +1529,7 @@ async function buildSingleVehicleAnnualPg(req, assetId, year, options = {}) {
              ROUND(COALESCE(subtotal_cents, rental_amount_cents, 0) / 100.0, 2)::double precision AS sub_rs,
              ROUND(COALESCE(grand_total_cents, subtotal_cents, rental_amount_cents, 0) / 100.0, 2)::double precision AS grand_rs,
              COALESCE(breakdown_days, 0)::int AS breakdown_days, status
-        FROM ${s}.fleet_bills
+        FROM core.fleet_bills
        WHERE asset_id = ? AND year = ?
        ORDER BY month, id
     `, [id, yr]),
@@ -1615,7 +1615,7 @@ async function buildSingleVehicleAnnualPg(req, assetId, year, options = {}) {
              COALESCE(litres, 0)::double precision AS litres,
              COALESCE(total_price, COALESCE(total_cost_cents, 0) / 100.0, 0)::double precision AS cost,
              meter_reading, station_name, driver_name
-        FROM ${s}.fuel_issues
+        FROM core.fuel_issues
        WHERE asset_id = ? AND COALESCE(is_voided, FALSE) = FALSE AND COALESCE(voided, FALSE) = FALSE
          AND LEFT(CAST(issue_date AS TEXT), 4) = ?
        ORDER BY issue_date, id
@@ -1624,7 +1624,7 @@ async function buildSingleVehicleAnnualPg(req, assetId, year, options = {}) {
       SELECT id, CAST(entry_date AS TEXT) AS entry_date, year_month, start_meter, end_meter,
              COALESCE(corrected_worked_units, worked_units, corrected_clock_hours, clock_hours, 0)::double precision AS worked_units,
              unit_type, remarks
-        FROM ${s}.running_chart_entries
+        FROM core.running_chart_entries
        WHERE asset_id = ? AND LEFT(COALESCE(CAST(entry_date AS TEXT), year_month, ''), 4) = ?
        ORDER BY COALESCE(CAST(entry_date AS TEXT), year_month), id
     `, [id, yrStr]),
@@ -1632,13 +1632,13 @@ async function buildSingleVehicleAnnualPg(req, assetId, year, options = {}) {
       SELECT mdt AS reading_date, mval AS meter_reading, src AS source
         FROM (
           SELECT CAST(reading_date AS TEXT) AS mdt, meter_reading::double precision AS mval, 'Fuel Meter' AS src
-            FROM ${s}.fuel_meter_readings WHERE asset_id = ? AND meter_reading > 0 AND LEFT(CAST(reading_date AS TEXT), 4) = ?
+            FROM core.fuel_meter_readings WHERE asset_id = ? AND meter_reading > 0 AND LEFT(CAST(reading_date AS TEXT), 4) = ?
           UNION ALL
           SELECT CAST(issue_date AS TEXT), meter_reading::double precision, 'Fuel Issue'
-            FROM ${s}.fuel_issues WHERE asset_id = ? AND meter_reading > 0 AND COALESCE(is_voided, FALSE) = FALSE AND COALESCE(voided, FALSE) = FALSE AND LEFT(CAST(issue_date AS TEXT), 4) = ?
+            FROM core.fuel_issues WHERE asset_id = ? AND meter_reading > 0 AND COALESCE(is_voided, FALSE) = FALSE AND COALESCE(voided, FALSE) = FALSE AND LEFT(CAST(issue_date AS TEXT), 4) = ?
           UNION ALL
           SELECT CAST(reading_date AS TEXT), reading::double precision, 'Meter Log'
-            FROM ${s}.meter_readings WHERE asset_id = ? AND reading > 0 AND LEFT(CAST(reading_date AS TEXT), 4) = ?
+            FROM core.meter_readings WHERE asset_id = ? AND reading > 0 AND LEFT(CAST(reading_date AS TEXT), 4) = ?
         ) u
        ORDER BY reading_date
     `, [id, yrStr, id, yrStr, id, yrStr]),

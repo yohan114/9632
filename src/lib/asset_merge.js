@@ -661,9 +661,13 @@ async function triageAssetAsync(id, patch = {}, user = null) {
   return after;
 }
 
+const pgMerge = require('./asset_merge_pg');
+
 module.exports = {
   previewMerge,
   executeMerge,
+  previewMergeAsync: pgMerge.previewMergeAsync,
+  executeMergeAsync: pgMerge.executeMergeAsync,
   getTriageSummary,
   findDuplicateCandidates,
   triageAsset,

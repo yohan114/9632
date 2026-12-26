@@ -49,7 +49,7 @@ test('PostgreSQL 16 Stores integration', { skip: !process.env.DATABASE_URL }, as
     const requestId = await insert(`INSERT INTO ${schema}.job_requests
       (jr_no, asset_id, workshop_id, description, severity, requested_by_user, approval_status)
       VALUES (?, ?, ?, 'Replace bearing', 'minor', ?, 'approved')`, [code, assetId, workshopId, users.keeper.id]);
-    await db.run(`INSERT INTO ${schema}.settings (key, value) VALUES ('stock.block_negative_issue', '1')
+    await db.run(`INSERT INTO core.settings (key, value) VALUES ('stock.block_negative_issue', '1')
       ON CONFLICT (key) DO UPDATE SET value = excluded.value`);
     sites.push({ schema, storeId, assetId, requestId, users, code });
   }
