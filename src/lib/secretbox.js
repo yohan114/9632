@@ -28,6 +28,9 @@ let cached = null;
 
 function keyFile() {
   if (process.env.MFA_KEY_PATH) return path.resolve(process.env.MFA_KEY_PATH);
+  if (config.dbClient === 'postgres') {
+    return path.join(config.root, 'data', 'mfa.key');
+  }
   return path.join(path.dirname(config.dbPath), 'mfa.key');
 }
 

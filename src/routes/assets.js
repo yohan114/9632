@@ -237,26 +237,34 @@ router.get('/duplicate-candidates', requireCap('assets.view'), asyncHandler(asyn
   });
 }));
 
-// Preview and execution share the same reference inventory. PostgreSQL needs a complete
-// cross-schema inventory (including non-FK references) before either can be enabled.
-router.post('/merge-preview', requireCap('assets.repoint'), asyncHandler((req, res) => {
-  if (clientName !== 'sqlite') return res.status(501).json({ error: 'Asset merge is not available on PostgreSQL' });
+router.post('/merge-preview', requireCap('assets.repoint'), asyncHandler(async (req, res) => {
   const b = req.body || {};
+  if (clientName === 'postgres') {
+    return res.json(await assetMerge.previewMergeAsync(toInt(b.source_id), toInt(b.target_id)));
+  }
   res.json(assetMerge.previewMerge(toInt(b.source_id), toInt(b.target_id)));
 }));
 
-router.post('/merge', requireCap('assets.repoint'), asyncHandler((req, res) => {
-  if (clientName !== 'sqlite') return res.status(501).json({ error: 'Asset merge is not available on PostgreSQL' });
+router.post('/merge', requireCap('assets.repoint'), asyncHandler(async (req, res) => {
   const b = req.body || {};
   try {
-    const result = assetMerge.executeMerge({
-      sourceId: toInt(b.source_id),
-      targetId: toInt(b.target_id),
-      user: req.user,
-      reason: b.reason,
-      keepAlias: b.keep_alias !== false,
-      confirmRegistered: Boolean(b.confirm_registered),
-    });
+    const result = clientName === 'postgres'
+      ? await assetMerge.executeMergeAsync({
+          sourceId: toInt(b.source_id),
+          targetId: toInt(b.target_id),
+          user: req.user,
+          reason: b.reason,
+          keepAlias: b.keep_alias !== false,
+          confirmRegistered: Boolean(b.confirm_registered),
+        })
+      : assetMerge.executeMerge({
+          sourceId: toInt(b.source_id),
+          targetId: toInt(b.target_id),
+          user: req.user,
+          reason: b.reason,
+          keepAlias: b.keep_alias !== false,
+          confirmRegistered: Boolean(b.confirm_registered),
+        });
     res.json(result);
   } catch (err) {
     if (err && err.status && err.extra) {

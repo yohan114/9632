@@ -1902,7 +1902,7 @@ router.post(
 router.post(
   '/prices/reprice-preview',
   requireAuth,
-  fuelScope.requireFuelAccess({ sections: 'fuel_prices', level: 'edit', caps: ['fuel.prices.manage'] }),
+  fuelRepo.requireFuelAccess({ sections: 'fuel_prices', level: 'edit', caps: ['fuel.prices.manage'] }),
   asyncHandler(async (req, res) => {
     const {
       fromDate,
@@ -1911,6 +1911,17 @@ router.post(
       includeManual = false,
       projectId = null,
     } = req.body || {};
+    if (clientName === 'postgres') {
+      const preview = await require('../lib/fuel/async_reprice').previewFuelRepricePg({
+        fromDate,
+        toDate,
+        fuelType,
+        includeManual: Boolean(includeManual),
+        projectId,
+      });
+      const { _eligible, ...clean } = preview;
+      return res.json(clean);
+    }
     const preview = fuelReprice.previewFuelReprice({
       fromDate,
       toDate,
@@ -1926,7 +1937,7 @@ router.post(
 router.post(
   '/prices/reprice-apply',
   requireAuth,
-  fuelScope.requireFuelAccess({ sections: 'fuel_prices', level: 'edit', caps: ['fuel.prices.manage'] }),
+  fuelRepo.requireFuelAccess({ sections: 'fuel_prices', level: 'edit', caps: ['fuel.prices.manage'] }),
   asyncHandler(async (req, res) => {
     const {
       fromDate,
@@ -1938,6 +1949,19 @@ router.post(
       reason = null,
     } = req.body || {};
     const actorId = req.user ? req.user.id : null;
+    if (clientName === 'postgres') {
+      const result = await require('../lib/fuel/async_reprice').applyFuelRepricePg({
+        fromDate,
+        toDate,
+        fuelType,
+        includeManual: Boolean(includeManual),
+        projectId,
+        refreshDraftBills: refreshDraftBills !== false,
+        actorId,
+        reason,
+      });
+      return res.json({ success: true, ...result });
+    }
     const result = fuelReprice.applyFuelReprice({
       fromDate,
       toDate,

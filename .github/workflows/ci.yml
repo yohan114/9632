@@ -113,6 +113,7 @@ jobs:
           node --test --test-concurrency=1 \
             test/db_adapter_postgres.test.js \
             test/pr2_postgres_foundation.test.js \
+            test/pr3_core_parity.test.js \
             test/sqlite_to_pg_reconcile.test.js \
             test/auth_rbac_postgres.test.js \
             test/assets_batteries_postgres.test.js \

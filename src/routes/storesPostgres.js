@@ -4842,4 +4842,8 @@ router.post('/mrn/:id/site-authority-review', requireCap('stores.mrn.approve', '
   return ok(await document(repo, 'mrn', mrn.id, access));
 }));
 
+require('./storesPostgresExtras').registerStoresPostgresExtras(router, {
+  read, write, ok, created, limitOf, document, fail, clean, day, idOf, workshopId, nextNo,
+});
+
 module.exports = router;
