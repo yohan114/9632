@@ -114,6 +114,7 @@ test('PR 9 static audit: postgres_schema.sql scopes every pg_constraint guard wi
   const schemaSql = fs.readFileSync(path.join(ROOT, 'src/db/postgres_schema.sql'), 'utf8');
   const unscopedGuards = [];
   const overlongConnames = [];
+  const unsafeConstraintGuards = [];
   const lines = schemaSql.split(/\r?\n/);
   for (let i = 0; i < lines.length; i++) {
     if (/FROM\s+pg_constraint\s+WHERE\s+conname\s*=/i.test(lines[i]) && !/conrelid/i.test(lines[i])) {
@@ -123,9 +124,16 @@ test('PR 9 static audit: postgres_schema.sql scopes every pg_constraint guard wi
     if (m && m[1].length > 63) {
       overlongConnames.push(`line ${i + 1} (${m[1].length} bytes): ${m[1]}`);
     }
+    if (/ADD CONSTRAINT "[^"]+" UNIQUE /i.test(lines[i]) && !/EXCEPTION WHEN unique_violation/i.test(lines[i])) {
+      unsafeConstraintGuards.push(`line ${i + 1}: unguarded UNIQUE`);
+    }
+    if (/ADD CONSTRAINT "[^"]+" FOREIGN KEY /i.test(lines[i]) && !/NOT VALID/i.test(lines[i])) {
+      unsafeConstraintGuards.push(`line ${i + 1}: unguarded FOREIGN KEY (missing NOT VALID)`);
+    }
   }
   assert.deepEqual(unscopedGuards, [], `Found unscoped pg_constraint guards in postgres_schema.sql:\n${unscopedGuards.join('\n')}`);
   assert.deepEqual(overlongConnames, [], `Found >63-byte conname guards (PostgreSQL NAMEDATALEN truncation bug):\n${overlongConnames.join('\n')}`);
+  assert.deepEqual(unsafeConstraintGuards, [], `Found production-unsafe constraint guards in postgres_schema.sql:\n${unsafeConstraintGuards.join('\n')}`);
 
   const { splitSql, listVersionedMigrationFiles } = require('../src/db/postgres_migrate');
   const migFiles = listVersionedMigrationFiles();

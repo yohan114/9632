@@ -69,8 +69,8 @@ BEGIN
 
   BEGIN
     EXECUTE format('ALTER TABLE %I.%I ADD CONSTRAINT %I UNIQUE (%s)', p_schema, p_table, v_conname, p_cols_sql);
-  EXCEPTION WHEN unique_violation THEN
-    RAISE NOTICE 'Skipped UNIQUE constraint %.%.% due to existing duplicate data', p_schema, p_table, v_conname;
+  EXCEPTION WHEN unique_violation OR duplicate_object THEN
+    RAISE NOTICE 'Skipped UNIQUE constraint %.%.% due to existing duplicate data or constraint', p_schema, p_table, v_conname;
   END;
 END;
 $$;
@@ -114,7 +114,11 @@ BEGIN
   v_stmt := format('ALTER TABLE %I.%I ADD CONSTRAINT %I FOREIGN KEY (%s) REFERENCES %I.%I (%s)%s NOT VALID',
     p_schema, p_table, v_conname, p_local_cols, p_ref_schema, p_ref_table, p_ref_cols,
     CASE WHEN length(btrim(COALESCE(p_tail, ''))) > 0 THEN ' ' || btrim(p_tail) ELSE '' END);
-  EXECUTE v_stmt;
+  BEGIN
+    EXECUTE v_stmt;
+  EXCEPTION WHEN duplicate_object THEN
+    RETURN;
+  END;
 
   BEGIN
     EXECUTE format('ALTER TABLE %I.%I VALIDATE CONSTRAINT %I', p_schema, p_table, v_conname);
