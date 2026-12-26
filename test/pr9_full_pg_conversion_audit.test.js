@@ -303,8 +303,9 @@ test('PR 9 live PostgreSQL 16: migration 006 restores workshop UNIQUE/FK constra
   );
   assert.ok(dynSnapUq, 'ensureWorkshopSchema must attach daily_report_snapshots UNIQUE constraint');
 
-  // Verify core.settings workshops.separate typo normalization
+  // Verify core.settings workshops.separate typo normalization (re-applying migration 006 idempotently)
   await coreDb().run("INSERT INTO core.settings (key, value) VALUES ('workshops.separate', '1') ON CONFLICT (key) DO UPDATE SET value = '1'");
+  await db.run("DELETE FROM public.schema_migrations WHERE version = 'pg-migration:006_pr9_schema_constraints_and_parity.sql'");
   await migratePostgres(db);
   const oldKey = await coreDb().get("SELECT value FROM core.settings WHERE key = 'workshops.separate'");
   const newKey = await coreDb().get("SELECT value FROM core.settings WHERE key = 'workshops_separate'");
@@ -329,11 +330,22 @@ test('PR 9 live PostgreSQL 16: daily snapshots, annual budgets, vehicle complian
   await migratePostgres(runtimeDb());
   await seedPostgres();
 
+  let cwWorkshop = await coreDb().get("SELECT id FROM core.workshops WHERE UPPER(code) = 'CW' AND COALESCE(active, TRUE) = TRUE ORDER BY id LIMIT 1");
+  if (!cwWorkshop) {
+    const ins = await coreDb().run(
+      "INSERT INTO core.workshops (code, name, is_default, active) VALUES ('CW', 'Central Workshop', TRUE, TRUE)",
+      [],
+      { returning: 'id' }
+    );
+    cwWorkshop = { id: Number(ins.lastInsertRowid) };
+  }
+  const wsId = Number(cwWorkshop.id);
+
   const admin = await coreDb().get('SELECT id, username FROM core.users WHERE username = ?', ['admin']);
   const adminReq = {
-    user: { id: admin ? Number(admin.id) : 1, username: 'admin', role: 'admin', roles: ['admin'], workshop_id: 1, activeWorkshopId: 1 },
+    user: { id: admin ? Number(admin.id) : 1, username: 'admin', role: 'admin', roles: ['admin'], workshop_id: wsId, activeWorkshopId: wsId },
     query: {},
-    body: { date: '2026-12-26', workshop_id: 1 },
+    body: { date: '2026-12-26', workshop_id: wsId },
   };
 
   // 1. Idempotent saveDailySnapshotPg upsert (requires restored UNIQUE constraint on cw.daily_report_snapshots)

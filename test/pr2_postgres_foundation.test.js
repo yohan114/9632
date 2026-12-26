@@ -349,11 +349,18 @@ test('Live PostgreSQL 16 PR 2 verification: savepoints, triggers, cancelled_by B
 
   // 3. stock_transactions immutability triggers block UPDATE & DELETE
   await db.withTransaction(async (tx) => {
+    const tag = randomUUID().slice(0, 8);
+    const stockItem = await tx.run(
+      `INSERT INTO core.stock_items (code, section, name, item_key, source_table, part_number)
+       VALUES (?, 'general', 'PR2 Probe Item', ?, 'pr2_probe', 'PR2-PROBE')`,
+      [`PR2-SI-${tag}`, `pr2:${tag}`],
+      { returning: 'id' }
+    );
     const ins = await tx.run(
       `INSERT INTO cw.stock_transactions
          (txn_no, stock_item_id, part_number, store_id, txn_type, qty_delta, balance_before, balance_after)
-       VALUES (?, 1, 'PR2-PROBE', 1, 'ADJUSTMENT', 1, 0, 1)`,
-      [`PR2-TXN-${randomUUID().slice(0, 8)}`],
+       VALUES (?, ?, 'PR2-PROBE', 1, 'ADJUSTMENT', 1, 0, 1)`,
+      [`PR2-TXN-${tag}`, stockItem.lastInsertRowid],
       { returning: 'id' }
     );
     await assert.rejects(
