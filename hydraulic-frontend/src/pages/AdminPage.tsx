@@ -340,7 +340,7 @@ export const AdminPage: React.FC<{ route: string }> = ({ route }) => {
   const backupVerifyMut = useMutation({
     mutationFn: runVerifiedBackup,
     onSuccess: (res) => {
-      notify(res.message || 'Verified cold SQLite backup completed');
+      notify(res.message || 'Verified PostgreSQL backup completed');
       void queryClient.invalidateQueries({ queryKey: ['admin', 'posture'] });
     },
     onError: (err: Error) => notify(err.message, 'err'),
@@ -931,7 +931,7 @@ export const AdminPage: React.FC<{ route: string }> = ({ route }) => {
                 <div className="mt-1 text-2xl font-bold">{postureQuery.data.summary.active_sessions_total}</div>
               </div>
               <div className="rounded-2xl border bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
-                <div className="text-xs text-slate-500">SQLite Snapshots</div>
+                <div className="text-xs text-slate-500">PostgreSQL Dumps</div>
                 <div className="mt-1 text-2xl font-bold">{postureQuery.data.backup.snapshot_count}</div>
               </div>
             </div>
@@ -939,7 +939,7 @@ export const AdminPage: React.FC<{ route: string }> = ({ route }) => {
 
           <div className="grid gap-6 lg:grid-cols-2">
             <section className="space-y-3 rounded-2xl border bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
-              <h2 className="flex items-center gap-2 text-base font-semibold"><ShieldCheck className="h-4 w-4 text-indigo-600" /> SQLite Backup Health</h2>
+              <h2 className="flex items-center gap-2 text-base font-semibold"><ShieldCheck className="h-4 w-4 text-indigo-600" /> PostgreSQL Backup Health</h2>
               {postureQuery.data ? (
                 <div className="space-y-2 text-sm">
                   <div className="flex items-center gap-2">
@@ -956,7 +956,7 @@ export const AdminPage: React.FC<{ route: string }> = ({ route }) => {
                       onClick={() => backupVerifyMut.mutate()}
                       className="rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white"
                     >
-                      {backupVerifyMut.isPending ? 'Verifying…' : 'Run Verified Cold Backup'}
+                      {backupVerifyMut.isPending ? 'Verifying…' : 'Run Verified PG Backup'}
                     </button>
                   )}
                 </div>

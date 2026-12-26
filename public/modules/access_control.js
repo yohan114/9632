@@ -3538,16 +3538,16 @@ async function renderSecurityHardeningTab(c) {
       <div class="card">
         <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:10px">
           <div>
-            <h3 style="margin:0">💾 Cold Backup, Restore Verify &amp; Release Readiness</h3>
-            <p class="muted" style="margin:2px 0 0;font-size:12px">Takes an online SQLite snapshot and runs read-only <code>PRAGMA integrity_check</code> without interrupting live users.</p>
+            <h3 style="margin:0">💾 PostgreSQL Backup, Restore Verify &amp; Release Readiness</h3>
+            <p class="muted" style="margin:2px 0 0;font-size:12px">Takes a logical PostgreSQL 16+ <code>pg_dump</code> snapshot with SHA-256 and <code>pg_restore --list</code> verification without interrupting live users.</p>
           </div>
-          ${canManageAccess ? '<button type="button" class="btn sm primary" id="btn-sec-backup-now">🛡️ Take Cold Backup &amp; Verify Now</button>' : ''}
+          ${canManageAccess ? '<button type="button" class="btn sm primary" id="btn-sec-backup-now">🛡️ Take PG Backup &amp; Verify Now</button>' : ''}
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;font-size:12px">
           <span class="badge">Node ${esc(rt.node_version || '—')}</span>
           <span class="badge">Env: ${esc(rt.node_env || 'development')}</span>
           <span class="badge">Bind: ${esc(rt.host || '—')}:${esc(rt.port || '—')}</span>
-          <span class="badge">DB: ${esc(rt.db_file || '—')} (${rt.multidb ? 'MultiDB' : 'Single DB'})</span>
+          <span class="badge">DB: ${esc(rt.db_file || 'PostgreSQL 16+')} (${esc(rt.db_client || 'postgres')})</span>
           <span class="badge">Retention: ${b.retention || 10} · Schedule: ${b.interval_minutes || 0} min</span>
         </div>
         <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:10px;font-size:12.5px">
@@ -3562,7 +3562,7 @@ async function renderSecurityHardeningTab(c) {
             <div class="muted" style="font-size:11px;font-weight:600">LAST INTEGRITY VERIFICATION</div>
             ${lastVerify ? `
               <div style="margin-top:4px">
-                <span class="badge ${lastVerify.ok ? 'green' : 'red'}">${lastVerify.ok ? 'PASSED (integrity_check = ok)' : 'FAILED'}</span>
+                <span class="badge ${lastVerify.ok ? 'green' : 'red'}">${lastVerify.ok ? 'PASSED (SHA-256 + TOC verified)' : 'FAILED'}</span>
               </div>
               <div class="muted" style="font-size:11.5px;margin-top:2px">${esc(lastVerify.snapshot || '')} · ${esc(String(lastVerify.at || '').slice(0, 19).replace('T', ' '))} UTC</div>
             ` : '<div class="muted" style="margin-top:4px">No restore verification recorded yet. Click Verify Now above.</div>'}
