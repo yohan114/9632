@@ -430,20 +430,26 @@ async function runDailyReportSnapshotsPg({ asOf = getColomboToday(), core = core
 
     for (const p of payloads) {
       const json = JSON.stringify(p.data);
+      const rowCount = Number(p.data.count || 0);
+      const generatedAt = new Date().toISOString();
       const updated = await wdb.run(
         `UPDATE ${s}.daily_report_snapshots
-            SET payload_json = ?, created_at = CURRENT_TIMESTAMP
+            SET payload = ?, row_count = ?, generated_at = ?
           WHERE report_date = ? AND kind = ? AND COALESCE(workshop_id, 0) = ?`,
-        [json, asOf, p.kind, Number(ws.id)]
-      ).catch(() => ({ changes: 0 }));
+        [json, rowCount, generatedAt, asOf, p.kind, Number(ws.id)]
+      );
       if (!updated || !updated.changes) {
         await wdb.run(
-          `INSERT INTO ${s}.daily_report_snapshots (report_date, kind, workshop_id, payload_json, created_at)
-           VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)`,
-          [asOf, p.kind, Number(ws.id), json]
-        ).catch(() => {});
+          `INSERT INTO ${s}.daily_report_snapshots (kind, report_date, workshop_id, generated_at, generated_by, row_count, payload)
+           VALUES (?, ?, ?, ?, NULL, ?, ?)
+           ON CONFLICT (kind, report_date, workshop_id) DO UPDATE SET
+             generated_at = EXCLUDED.generated_at,
+             row_count = EXCLUDED.row_count,
+             payload = EXCLUDED.payload`,
+          [p.kind, asOf, Number(ws.id), generatedAt, rowCount, json]
+        );
       }
-      saved.push({ schema: s, workshopId: Number(ws.id), kind: p.kind, count: p.data.count });
+      saved.push({ schema: s, workshopId: Number(ws.id), kind: p.kind, count: rowCount });
     }
   }
 

@@ -92,6 +92,7 @@ test('snapshotPg + verifyPgBackup + restorePgBackup enforce checksums, TOC, mirr
     const ver = await pgBackup.verifyPgBackup({
       dumpPath: snap.dumpPath,
       backupDir,
+      scratchDatabaseUrl: '',
       execFileImpl,
     });
     assert.equal(ver.ok, true);
@@ -137,7 +138,7 @@ test('snapshotPg + verifyPgBackup + restorePgBackup enforce checksums, TOC, mirr
     // 1f. Tampering with dump bytes fails SHA-256 verification and records verify.ok=false
     fs.appendFileSync(snap.dumpPath, 'CORRUPT');
     await assert.rejects(
-      () => pgBackup.verifyPgBackup({ dumpPath: snap.dumpPath, backupDir, execFileImpl }),
+      () => pgBackup.verifyPgBackup({ dumpPath: snap.dumpPath, backupDir, scratchDatabaseUrl: '', execFileImpl }),
       /SHA-256 checksum mismatch/i
     );
     assert.equal(backupStatus.read(backupDir).verify.ok, false);
@@ -396,7 +397,17 @@ test('PR 7 live PostgreSQL 16: two-connection pg_try_advisory_lock mutual exclus
     const docRes = await pgSchedulers.runVehicleDocReminderCheckPg(db);
     assert.ok(typeof docRes.promoted_count === 'number');
     const snapRes = await pgSchedulers.runDailyReportSnapshotsPg({ core: db });
-    assert.ok(typeof snapRes.savedCount === 'number');
+    assert.ok(snapRes.savedCount >= 2, `Expected >= 2 saved workshop daily snapshots, got ${snapRes.savedCount}`);
+    const savedSnap = await db.get(
+      "SELECT kind, row_count, payload FROM cw.daily_report_snapshots WHERE report_date = ? AND kind = 'pending_parts' LIMIT 1",
+      [snapRes.asOf]
+    );
+    assert.ok(savedSnap && typeof savedSnap.payload === 'string', 'cw.daily_report_snapshots row must persist payload column');
+    const parsedSnap = JSON.parse(savedSnap.payload);
+    assert.equal(parsedSnap.as_of, snapRes.asOf);
+    // Second invocation must upsert cleanly without unique-constraint error
+    const snapRes2 = await pgSchedulers.runDailyReportSnapshotsPg({ asOf: snapRes.asOf, core: db });
+    assert.equal(snapRes2.savedCount, snapRes.savedCount);
   } finally {
     await closeRuntimeDb();
   }

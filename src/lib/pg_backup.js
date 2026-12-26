@@ -299,7 +299,9 @@ async function snapshotPg(opts = {}) {
 async function verifyPgBackup(opts = {}) {
   const backupDir = opts.backupDir || config.backupDir;
   const execFileImpl = opts.execFileImpl || defaultExecFile;
-  const scratchUrl = opts.scratchDatabaseUrl || process.env.PG_VERIFY_DATABASE_URL || null;
+  const scratchUrl = opts.scratchDatabaseUrl !== undefined
+    ? (opts.scratchDatabaseUrl || null)
+    : (process.env.PG_VERIFY_DATABASE_URL || null);
 
   let dumpPath = opts.dumpPath || null;
   if (!dumpPath) {
@@ -418,10 +420,11 @@ async function restorePgBackup(opts = {}) {
   if (!databaseUrl) throw new Error('DATABASE_URL is required for PostgreSQL restore');
   if (!dumpPath || !fs.existsSync(dumpPath)) throw new Error(`Backup dump not found: ${dumpPath}`);
 
-  // Pre-verify archive integrity & checksum BEFORE touching the target database
+  // Pre-verify archive integrity, checksum & TOC BEFORE touching the target database
   const preCheck = await verifyPgBackup({
     dumpPath,
     backupDir: opts.backupDir || path.dirname(dumpPath),
+    scratchDatabaseUrl: null,
     execFileImpl,
   });
 
