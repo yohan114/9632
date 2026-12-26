@@ -558,7 +558,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({ onNavigate }) => {
                   <li className="flex items-center justify-between p-2.5 rounded-lg bg-slate-50 border border-slate-100">
                     <span className="font-medium text-slate-700">Database Engine:</span>
                     <span className="font-semibold text-indigo-700 bg-indigo-100/60 px-2 py-0.5 rounded">
-                      SQLite WAL (Concurrent Readers)
+                      PostgreSQL 16+ (ACID MVCC)
                     </span>
                   </li>
                   <li className="flex items-center justify-between p-2.5 rounded-lg bg-slate-50 border border-slate-100">

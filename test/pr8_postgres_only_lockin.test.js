@@ -11,12 +11,14 @@ const ROOT = path.resolve(__dirname, '..');
 
 function cleanEnv(overrides = {}) {
   const env = { ...process.env };
-  delete env.DATABASE_URL;
-  delete env.DB_CLIENT;
-  delete env.DB_PATH;
-  delete env.HYDRAULIC_DB;
-  delete env.HYDRAULIC_DB_PATH;
-  delete env.MULTIDB;
+  // Set empty strings so src/config.js's loadDotEnv() (`!(key in process.env)`)
+  // does not bleed a developer's local .env DATABASE_URL into fail-fast tests.
+  env.DATABASE_URL = '';
+  env.DB_CLIENT = '';
+  env.DB_PATH = '';
+  env.HYDRAULIC_DB = '';
+  env.HYDRAULIC_DB_PATH = '';
+  env.MULTIDB = '';
   return { ...env, ...overrides };
 }
 
@@ -230,6 +232,17 @@ test('ops scripts (offsite-pull.ps1, stage-rehearse.sh, pg-cutover.sh) and runbo
   const eco = fs.readFileSync(path.join(ROOT, 'ecosystem.config.js'), 'utf8');
   assert.match(eco, /DB_CLIENT:\s*'postgres'/);
   assert.doesNotMatch(eco, /SQLite/i);
+
+  const hydDash = fs.readFileSync(path.join(ROOT, 'hydraulic-frontend/src/pages/DashboardPage.tsx'), 'utf8');
+  assert.match(hydDash, /PostgreSQL 16\+/);
+  assert.doesNotMatch(hydDash, /SQLite WAL/i);
+
+  const hydAdmin = fs.readFileSync(path.join(ROOT, 'hydraulic-frontend/src/pages/AdminPage.tsx'), 'utf8');
+  assert.match(hydAdmin, /PostgreSQL Backup Health/);
+  assert.doesNotMatch(hydAdmin, /SQLite Snapshots|SQLite Backup Health/i);
+
+  const accessJs = fs.readFileSync(path.join(ROOT, 'public/modules/access_control.js'), 'utf8');
+  assert.doesNotMatch(accessJs, /online SQLite snapshot|PRAGMA integrity_check/i);
 });
 
 test('Live PostgreSQL 16 PR 8 lock-in: pool telemetry, idempotent seed, and live /api/health', {
