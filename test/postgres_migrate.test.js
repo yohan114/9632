@@ -49,10 +49,19 @@ test('live PostgreSQL migration is idempotent when DATABASE_URL is supplied', { 
       GROUP BY n.nspname ORDER BY n.nspname`);
     assert.deepEqual(counts, [
       { schema: 'core', tables: 124 }, { schema: 'cw', tables: 150 },
-      { schema: 'hydraulic', tables: 56 }, { schema: 'mtr', tables: 147 }, { schema: 'public', tables: 2 },
+      { schema: 'hydraulic', tables: 56 }, { schema: 'mtr', tables: 150 }, { schema: 'public', tables: 2 },
     ]);
     assert.deepEqual(await adapter.all(`SELECT table_schema FROM information_schema.tables
       WHERE table_name = 'store_items' AND table_schema IN ('core', 'cw', 'mtr') ORDER BY table_schema`),
     ['core', 'cw', 'mtr'].map((table_schema) => ({ table_schema })));
+    const triggers = await adapter.all(`SELECT DISTINCT trigger_name
+      FROM information_schema.triggers
+      WHERE trigger_name IN (
+        'trg_stock_transactions_no_update', 'trg_stock_transactions_no_delete',
+        'trg_lba_no_update', 'trg_lba_no_delete', 'trg_lb_no_delete', 'trg_lb_closed_locked',
+        'trg_lbi_insert_locked', 'trg_lbi_update_locked', 'trg_lbi_delete_locked',
+        'trg_mrn_target_store', 'trg_mrnl_target_store'
+      )`);
+    assert.equal(triggers.length, 11);
   } finally { await adapter.close(); }
 });

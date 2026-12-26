@@ -9,7 +9,12 @@ const { asyncHandler } = require('../../lib/http');
 
 const shared = new Set(`assets asset_aliases asset_moves users workshops projects sites audit_log
   products product_prices lubricant_aliases vehicle_lubricant_capacities store_locations user_permissions role_permissions
-  store_location_access store_location_mappings`.split(/\s+/));
+  store_location_access store_location_mappings settings filter_catalogue
+  fuel_tanks fuel_issues fuel_requests fuel_prices fuel_tank_dips fuel_tank_transfers
+  fuel_bulk_deliveries fuel_corrections fuel_issue_corrections fuel_daily_conditions
+  fuel_meter_readings fuel_pm_tasks meter_readings site_fuel_budgets
+  fleet_asset_assignments fleet_financial_events fleet_rental_rates fleet_bills
+  running_chart_entries running_chart_imports running_chart_monthly_summaries`.split(/\s+/));
 
 function repository(db, module, inTransaction = false) {
   const pg = db.client === 'postgres';

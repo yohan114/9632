@@ -70,8 +70,8 @@ test('PostgreSQL 16 Oil and Fuel integration', { skip: !process.env.DATABASE_URL
     const product = forecast.products.find((p) => p.product_id === productId);
     assert.deepEqual([product.balance, product.consumption_window, product.days_of_cover], [opening - 30, 30, (opening - 30) * 3]);
 
-    const source = `${marker}-src`;
-    const dest = `${marker}-dst`;
+    const source = `${marker}-${site}-src`;
+    const dest = `${marker}-${site}-dst`;
     await request('/fuel/tanks', 201, { id: source, code: source, name: 'Source', currentLitres: 500 });
     await request('/fuel/tanks', 201, { id: dest, code: dest, name: 'Destination', currentLitres: 50 });
     const transfer = await replay('/fuel/tank-transfers', 201, { sourceTankId: source, destTankId: dest, litres: 100,
@@ -100,8 +100,8 @@ test('PostgreSQL 16 Oil and Fuel integration', { skip: !process.env.DATABASE_URL
     assert.equal(issue.meter_reading, 250);
     assert.equal((await request(`/fuel/tanks/${dest}`, 200)).payload.tank.current_litres, 125);
     assert.equal(Number((await db.get('SELECT running_km FROM core.assets WHERE id = ?', [assetId])).running_km), 250);
-    assert.equal(Number((await db.get(`SELECT COUNT(*) AS n FROM ${site}.fuel_issues WHERE asset_id = ?`, [assetId])).n), 1);
-    assert.equal(Number((await db.get(`SELECT COUNT(*) AS n FROM ${site}.meter_readings WHERE asset_id = ?`, [assetId])).n), 1);
+    assert.equal(Number((await db.get('SELECT COUNT(*) AS n FROM core.fuel_issues WHERE asset_id = ?', [assetId])).n), 1);
+    assert.equal(Number((await db.get('SELECT COUNT(*) AS n FROM core.meter_readings WHERE asset_id = ?', [assetId])).n), 1);
     const correction = await replay('/fuel/corrections', 201, { fuelIssueId: issue.id, correctionType: 'EDIT', newMeter: 225,
       reason: 'Rechecked the meter' });
     if (correction.status === 'PENDING') await replay(`/fuel/corrections/${correction.id}/review`, 200, { action: 'approve' });

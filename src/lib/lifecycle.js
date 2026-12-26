@@ -47,13 +47,35 @@ function install({ file, onStop } = {}) {
   // SIGHUP is what Windows sends when the console window is closed; SIGINT is Ctrl+C;
   // SIGTERM is systemd / pm2 / taskkill without /F.
   const reasons = { SIGINT: 'Ctrl+C', SIGTERM: 'asked to stop (service stop / restart)', SIGHUP: 'console window closed' };
+  const stopTimeoutMs = Number(process.env.SHUTDOWN_TIMEOUT_MS) > 0 ? Number(process.env.SHUTDOWN_TIMEOUT_MS) : 5000;
   for (const sig of Object.keys(reasons)) {
     process.on(sig, () => {
       if (stopping) return;
       stopping = true;
       write(`STOPPED — ${reasons[sig]} (${sig})`);
-      try { if (onStop) onStop(); } catch (e) { write(`  (while stopping: ${errText(e)})`); }
-      process.exit(0);
+      let pending;
+      try {
+        pending = onStop ? onStop() : null;
+      } catch (e) {
+        write(`  (while stopping: ${errText(e)})`);
+        process.exit(0);
+        return;
+      }
+      if (pending && typeof pending.then === 'function') {
+        const timer = setTimeout(() => {
+          write(`  (shutdown timed out after ${stopTimeoutMs}ms; forcing exit)`);
+          process.exit(0);
+        }, stopTimeoutMs);
+        timer.unref();
+        Promise.resolve(pending)
+          .catch((e) => { write(`  (while stopping: ${errText(e)})`); })
+          .finally(() => {
+            clearTimeout(timer);
+            process.exit(0);
+          });
+      } else {
+        process.exit(0);
+      }
     });
   }
 

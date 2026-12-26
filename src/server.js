@@ -735,13 +735,16 @@ if (require.main === module) {
     onStop: () => {
       try { ceypetcoSync.stopScheduler(); } catch (_) {}
       try { if (hydraulic) hydraulic.shutdown(); } catch (_) {}
-      try { httpServer.close(); } catch (_) {}
       if (isPostgresRuntime) {
-        try { require('./db/runtime').closeRuntimeDb(); } catch (_) {}
-      } else {
-        try { require('./db').db.pragma('wal_checkpoint(TRUNCATE)'); } catch (_) {}
-        try { require('./db').db.close(); } catch (_) {}
+        return (async () => {
+          try { await new Promise((resolve) => io.close(() => resolve())); } catch (_) {}
+          try { await new Promise((resolve) => httpServer.close(() => resolve())); } catch (_) {}
+          try { await require('./db/runtime').closeRuntimeDb(); } catch (_) {}
+        })();
       }
+      try { httpServer.close(); } catch (_) {}
+      try { require('./db').db.pragma('wal_checkpoint(TRUNCATE)'); } catch (_) {}
+      try { require('./db').db.close(); } catch (_) {}
     },
   });
 
