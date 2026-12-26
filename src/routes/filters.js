@@ -2189,18 +2189,25 @@ router.delete(
 router.get('/services/:id/print.html', asyncHandler(async (req, res) => {
   const id = toInt(req.params.id);
   const filtersPg = require('../db/repos/filtersPostgres');
+  let s;
+  let oils;
+  let filters;
+  let parts;
   if (filtersPg.isPg()) {
     const out = await filtersPg.getService(req.user, id);
     if (!out) return res.status(404).send('Service not found');
-    res.setHeader('Content-Type', 'text/html; charset=utf-8');
-    return res.send(`<html><body><h2>Service Job ${out.job_no || out.id}</h2></body></html>`);
+    s = out.service || out;
+    oils = out.oils || [];
+    filters = (out.filters || []).map((f) => ({ ...f, book: f.price != null ? f.price : f.book_price }));
+    parts = out.parts || [];
+  } else {
+    mustReadService(req.user, id);
+    s = get(`SELECT s.*, a.code AS asset_code, a.registration AS asset_reg, a.ec_code AS asset_ec FROM service_jobs s LEFT JOIN assets a ON a.id = s.asset_id WHERE s.id = ?`, id);
+    if (!s) return res.status(404).send('Service not found');
+    oils = all('SELECT oil_name, oil_type, action_type, qty, price FROM service_oils WHERE service_id = ? ORDER BY id', id);
+    filters = all(`SELECT f.category, f.filter_no, f.qty, f.action_type, p.unit_price book FROM service_filters f LEFT JOIN filter_prices p ON p.filter_no_norm=f.filter_no_norm WHERE f.service_id=? ORDER BY f.id`, id);
+    parts = all('SELECT description, unit, rate, qty, amount FROM service_parts WHERE service_id = ? ORDER BY id', id);
   }
-  mustReadService(req.user, id);
-  const s = get(`SELECT s.*, a.code AS asset_code, a.registration AS asset_reg, a.ec_code AS asset_ec FROM service_jobs s LEFT JOIN assets a ON a.id = s.asset_id WHERE s.id = ?`, id);
-  if (!s) return res.status(404).send('Service not found');
-  const oils = all('SELECT oil_name, oil_type, action_type, qty, price FROM service_oils WHERE service_id = ? ORDER BY id', id);
-  const filters = all(`SELECT f.category, f.filter_no, f.qty, f.action_type, p.unit_price book FROM service_filters f LEFT JOIN filter_prices p ON p.filter_no_norm=f.filter_no_norm WHERE f.service_id=? ORDER BY f.id`, id);
-  const parts = all('SELECT description, unit, rate, qty, amount FROM service_parts WHERE service_id = ? ORDER BY id', id);
   const esc = (v) => String(v == null ? '' : v).replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
   const d = (v) => (v ? String(v).slice(0, 10) : '');
   const m = (n) => 'Rs ' + (Number(n) || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });

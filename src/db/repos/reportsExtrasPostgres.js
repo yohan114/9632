@@ -817,25 +817,218 @@ async function workshopOverheadVehiclesPg(req, year, month) {
 async function jobReportPg(req, jobId) {
   const ws = await workshopDb(req.user);
   const s = ws.schema;
+  const jid = Number(jobId);
   const job = await safeGet(ws, `
-    SELECT j.*, a.code AS asset_code, a.registration, a.brand, a.model_no AS model
+    SELECT j.*, a.code AS asset_code, a.registration AS asset_reg, a.registration,
+           a.ec_code AS asset_ec, a.type AS asset_type, a.brand AS asset_brand, a.brand,
+           a.model_no AS model, p.name AS project_name
       FROM ${s}.job_cards j
       LEFT JOIN core.assets a ON a.id = j.asset_id
+      LEFT JOIN core.projects p ON p.id = j.project_id
      WHERE j.id = ?
-  `, [jobId]);
+  `, [jid]);
   if (!job) return null;
-  const [labour, parts] = await Promise.all([
-    safeAll(ws, `SELECT * FROM ${s}.job_labour WHERE job_id = ? ORDER BY work_date, id`, [jobId]),
-    safeAll(ws, `SELECT * FROM ${s}.job_parts WHERE job_id = ? ORDER BY id`, [jobId]),
+
+  const [labour, parts, requested, received, dailyWork, oil, general] = await Promise.all([
+    safeAll(ws, `SELECT * FROM ${s}.job_labour WHERE job_id = ? ORDER BY work_date, id`, [jid]),
+    safeAll(ws, `SELECT * FROM ${s}.job_parts WHERE job_id = ? ORDER BY id`, [jid]),
+    safeAll(ws, `
+      SELECT DISTINCT ml.id, m.mrn_no, CAST(m.req_date AS TEXT) AS req_date, ml.description, ml.category,
+             COALESCE(ml.qty, 0)::double precision AS qty,
+             COALESCE(ml.qty_received, 0)::double precision AS qty_received,
+             (COALESCE(ml.qty, 0) - COALESCE(ml.qty_received, 0))::double precision AS pending,
+             COALESCE(ml.purchase_source, m.purchase_source,
+                      (SELECT g.purchase_source_norm FROM ${s}.grn g
+                        WHERE g.mrn_line_id = ml.id AND g.purchase_source_norm IS NOT NULL LIMIT 1)) AS source
+        FROM ${s}.mrn_lines ml
+        JOIN ${s}.mrn m ON m.id = ml.mrn_id
+       WHERE m.job_id = ?
+          OR ml.id IN (SELECT jp.mrn_line_id FROM ${s}.job_parts jp WHERE jp.job_id = ? AND jp.mrn_line_id IS NOT NULL)
+       ORDER BY req_date NULLS LAST, m.mrn_no, ml.id
+    `, [jid, jid]),
+    safeAll(ws, `
+      SELECT DISTINCT g.id, g.grn_no, g.description, COALESCE(g.qty, 0)::double precision AS qty,
+             g.unit_price::double precision AS unit_price, g.supplier, g.invoice_no,
+             CAST(COALESCE(g.delivery_date, g.grn_date) AS TEXT) AS delivery_date,
+             COALESCE(g.purchase_source_norm, ml.purchase_source, m.purchase_source) AS source,
+             m.mrn_no
+        FROM ${s}.grn g
+        LEFT JOIN ${s}.mrn m ON m.id = g.mrn_id
+        LEFT JOIN ${s}.mrn_lines ml ON ml.id = g.mrn_line_id
+       WHERE m.job_id = ?
+          OR g.id IN (SELECT jp.source_id FROM ${s}.job_parts jp WHERE jp.job_id = ? AND jp.source_type = 'grn')
+       ORDER BY delivery_date NULLS LAST, g.id
+    `, [jid, jid]),
+    safeAll(ws, `
+      SELECT CAST(work_date AS TEXT) AS work_date, mechanic, description,
+             COALESCE(hours, 0)::double precision AS hours,
+             COALESCE(is_external, FALSE) AS is_external,
+             COALESCE(external_value, 0)::double precision AS external_value,
+             COALESCE(outside_labour, 0)::double precision AS outside_labour
+        FROM ${s}.job_daily_work
+       WHERE job_id = ?
+       ORDER BY work_date, id
+    `, [jid]),
+    safeAll(ws, `
+      SELECT CAST(sl.txn_date AS TEXT) AS txn_date, sl.qty::double precision AS qty,
+             COALESCE(sl.unit_price, pr.unit_price, 0)::double precision AS unit_price,
+             pr.name AS product_name, pr.unit
+        FROM ${s}.stock_ledger sl
+        JOIN core.products pr ON pr.id = sl.product_id
+       WHERE sl.job_id = ? AND sl.kind = 'issue' AND COALESCE(sl.voided, FALSE) = FALSE
+       ORDER BY sl.txn_date, sl.id
+    `, [jid]),
+    safeAll(ws, `
+      SELECT CAST(g.txn_date AS TEXT) AS txn_date, g.qty::double precision AS qty,
+             COALESCE(g.unit_price, si.unit_cost, 0)::double precision AS unit_price,
+             si.name AS item_name
+        FROM ${s}.general_item_txns g
+        JOIN ${s}.store_items si ON si.id = g.store_item_id
+       WHERE g.job_id = ? AND g.txn_type = 'issue'
+       ORDER BY g.txn_date, g.id
+    `, [jid]),
   ]);
-  return { job, labour, parts, total_cost: num(job.total_cost) };
+
+  let inspections = null;
+  try {
+    const jobCardsRepo = require('./jobCardsRepo');
+    const repo = await jobCardsRepo.forUser(req.user);
+    inspections = await require('../../lib/job_inspections').getJobInspectionDataAsync(repo, jid, { job, readOnly: true });
+  } catch (_) { inspections = null; }
+
+  const labourCost = r2(job.labour_cost);
+  const materialCost = r2(job.material_cost);
+  const oilCost = r2(job.oil_cost);
+  const generalCost = r2(job.general_cost);
+  const externalCost = r2(job.external_cost);
+  const otherCost = r2(job.other_cost);
+  const totalCost = r2(job.total_cost);
+
+  const totals = {
+    labour_cost: labourCost,
+    material_cost: materialCost,
+    oil_cost: oilCost,
+    general_cost: generalCost,
+    external_cost: externalCost,
+    other_cost: otherCost,
+    total_cost: totalCost,
+    hours: r2(dailyWork.reduce((acc, w) => acc + num(w.hours), 0)),
+    requested_lines: requested.length,
+    requested_qty: r2(requested.reduce((acc, r) => acc + num(r.qty), 0)),
+    received_qty: r2(requested.reduce((acc, r) => acc + num(r.qty_received), 0)),
+    pending_qty: r2(requested.reduce((acc, r) => acc + Math.max(0, num(r.pending)), 0)),
+    received_value: r2(received.reduce((acc, g) => acc + num(g.qty) * num(g.unit_price), 0)),
+    unpriced: received.filter((g) => g.unit_price == null).length,
+    outside_labour: r2(dailyWork.reduce((acc, w) => acc + num(w.outside_labour), 0)),
+  };
+  return { job, requested, received, dailyWork, parts, labour, oil, general, totals, inspections, total_cost: totalCost };
 }
 
 async function teardownAssetPg(req, assetId) {
   const core = coreDb();
-  const asset = await safeGet(core, 'SELECT * FROM core.assets WHERE id = ?', [assetId]);
+  const ws = await workshopDb(req.user);
+  const s = ws.schema;
+  const aid = Number(assetId);
+  const asset = await safeGet(core, 'SELECT id, code, registration, ec_code, brand, type, asset_class FROM core.assets WHERE id = ?', [aid]);
   if (!asset) return null;
-  return { asset, sections: [], totals: { total: 0 } };
+
+  const wsId = await scope.reportWsAsync(req.user, req.query && req.query.workshop_id);
+  const wsFilter = wsId ? ' AND j.workshop_id = ?' : '';
+  const wsParams = wsId ? [aid, Number(wsId)] : [aid];
+
+  const [bucketRow, jobs, parts, mechRows] = await Promise.all([
+    safeGet(ws, `
+      SELECT COALESCE(SUM(labour_cost), 0)::double precision AS labour,
+             COALESCE(SUM(material_cost), 0)::double precision AS material,
+             COALESCE(SUM(oil_cost), 0)::double precision AS oil,
+             COALESCE(SUM(general_cost), 0)::double precision AS general,
+             COALESCE(SUM(external_cost), 0)::double precision AS external,
+             COALESCE(SUM(other_cost), 0)::double precision AS other,
+             COALESCE(SUM(total_cost), 0)::double precision AS total,
+             COUNT(*)::int AS jobs
+        FROM ${s}.job_cards j
+       WHERE j.asset_id = ?${wsFilter}
+    `, wsParams, { labour: 0, material: 0, oil: 0, general: 0, external: 0, other: 0, total: 0, jobs: 0 }),
+    safeAll(ws, `
+      SELECT j.id, j.job_no, j.type, j.status, CAST(j.requested_at AS TEXT) AS requested_at,
+             COALESCE(j.labour_cost, 0)::double precision AS labour_cost,
+             COALESCE(j.material_cost, 0)::double precision AS material_cost,
+             COALESCE(j.oil_cost, 0)::double precision AS oil_cost,
+             COALESCE(j.external_cost, 0)::double precision AS external_cost,
+             COALESCE(j.total_cost, 0)::double precision AS total_cost,
+             j.workshop_id, w.name AS workshop_name
+        FROM ${s}.job_cards j
+        LEFT JOIN core.workshops w ON w.id = j.workshop_id
+       WHERE j.asset_id = ?${wsFilter}
+       ORDER BY j.total_cost DESC NULLS LAST, j.id DESC
+       LIMIT 50
+    `, wsParams),
+    safeAll(ws, `
+      SELECT MAX(jp.description) AS description, COUNT(*)::int AS lines,
+             COALESCE(SUM(COALESCE(jp.qty, 0) * COALESCE(jp.unit_price, 0)), 0)::double precision AS value
+        FROM ${s}.job_parts jp
+        JOIN ${s}.job_cards j ON j.id = jp.job_id
+       WHERE j.asset_id = ? AND jp.unit_price IS NOT NULL AND jp.description IS NOT NULL${wsFilter}
+       GROUP BY LOWER(jp.description)
+       ORDER BY value DESC
+       LIMIT 10
+    `, wsParams),
+    safeAll(ws, `
+      SELECT jl.mechanic,
+             COALESCE(SUM(jl.hours), 0)::double precision AS hours,
+             COALESCE(SUM(jl.amount), 0)::double precision AS amount
+        FROM ${s}.job_labour jl
+        JOIN ${s}.job_cards j ON j.id = jl.job_id
+       WHERE j.asset_id = ? AND jl.mechanic IS NOT NULL${wsFilter}
+       GROUP BY jl.mechanic
+       ORDER BY amount DESC
+       LIMIT 10
+    `, wsParams),
+  ]);
+
+  let hydVerified = 0;
+  let hydPending = 0;
+  try {
+    const hRow = await safeGet(core, `
+      SELECT COALESCE(SUM(CASE WHEN UPPER(COALESCE(i."ReconStatus", '')) = 'VERIFIED' THEN COALESCE(i."TotalAmount", 0) ELSE 0 END), 0)::double precision AS verified,
+             COALESCE(SUM(CASE WHEN UPPER(COALESCE(i."ReconStatus", '')) <> 'VERIFIED' THEN COALESCE(i."TotalAmount", 0) ELSE 0 END), 0)::double precision AS pending
+        FROM hydraulic."Invoices" i
+        JOIN hydraulic."Machines" m ON m."MachineID" = i."MachineID"
+       WHERE m."W1AssetID" = ?
+         AND COALESCE(i."IsVoid", FALSE) = FALSE
+    `, [aid], { verified: 0, pending: 0 });
+    hydVerified = r2(hRow && hRow.verified);
+    hydPending = r2(hRow && hRow.pending);
+  } catch (_) {}
+
+  const wsName = wsId
+    ? ((await safeGet(core, 'SELECT name FROM core.workshops WHERE id = ?', [Number(wsId)])) || {}).name || null
+    : null;
+
+  const buckets = {
+    jobs: num(bucketRow.jobs),
+    labour: r2(bucketRow.labour),
+    material: r2(bucketRow.material),
+    oil: r2(bucketRow.oil),
+    general: r2(bucketRow.general),
+    external: r2(bucketRow.external),
+    hydraulic_hose: hydVerified,
+    hydraulic_hose_pending: hydPending,
+    other: r2(bucketRow.other),
+    total: r2(num(bucketRow.total) + hydVerified),
+  };
+
+  return {
+    asset,
+    workshop_id: wsId || null,
+    workshop_name: wsName,
+    buckets,
+    jobs,
+    parts,
+    mechanics: mechRows,
+    sections: [],
+    totals: { total: buckets.total },
+  };
 }
 
 async function dailyReportPg(req, kind) {
@@ -2232,23 +2425,49 @@ async function jobCostsheetPg(req, jobId) {
      WHERE j.id = ?
   `, [jid]);
   if (!job) return null;
-  const [labour, issues, dailyWork] = await Promise.all([
-    safeAll(ws, `SELECT * FROM ${s}.job_labour WHERE job_id = ? ORDER BY id`, [jid]),
+  const [labour, parts, issues, dailyWork, oilLines, generalLines] = await Promise.all([
+    safeAll(ws, `SELECT id, CAST(work_date AS TEXT) AS work_date, mechanic, COALESCE(hours, 0)::double precision AS hours, COALESCE(rate, 0)::double precision AS rate, COALESCE(amount, 0)::double precision AS amount FROM ${s}.job_labour WHERE job_id = ? ORDER BY work_date, id`, [jid]),
+    safeAll(ws, `SELECT * FROM ${s}.job_parts WHERE job_id = ? ORDER BY id`, [jid]),
     safeAll(ws, `SELECT * FROM ${s}.issues WHERE job_id = ? AND COALESCE(voided, FALSE) = FALSE ORDER BY id`, [jid]),
-    safeAll(ws, `SELECT * FROM ${s}.job_daily_work WHERE job_id = ? ORDER BY work_date, id`, [jid]),
+    safeAll(ws, `SELECT id, CAST(work_date AS TEXT) AS work_date, mechanic, description, COALESCE(hours, 0)::double precision AS hours, COALESCE(is_external, FALSE) AS is_external, COALESCE(external_value, 0)::double precision AS external_value FROM ${s}.job_daily_work WHERE job_id = ? ORDER BY work_date, id`, [jid]),
+    safeAll(ws, `SELECT sl.*, pr.name AS product_name, pr.unit FROM ${s}.stock_ledger sl JOIN core.products pr ON pr.id = sl.product_id WHERE sl.job_id = ? AND sl.kind = 'issue' AND COALESCE(sl.voided, FALSE) = FALSE ORDER BY sl.id`, [jid]),
+    safeAll(ws, `SELECT g.*, si.name AS item_name FROM ${s}.general_item_txns g JOIN ${s}.store_items si ON si.id = g.store_item_id WHERE g.job_id = ? AND g.txn_type = 'issue' ORDER BY g.id`, [jid]),
   ]);
+  const externalLines = dailyWork
+    .filter((w) => Boolean(w.is_external))
+    .map((w) => ({ work_date: w.work_date, description: w.description || '', value: r2(w.external_value) }));
+  const labourCost = r2(job.labour_cost);
+  const materialCost = r2(job.material_cost);
+  const oilCost = r2(job.oil_cost);
+  const generalCost = r2(job.general_cost);
+  const externalCost = r2(job.external_cost);
+  const otherCost = r2(job.other_cost);
+  const totalCost = r2(job.total_cost);
   return {
     job,
+    asset_code: job.asset_code || null,
+    labour_lines: labour,
+    part_lines: parts,
+    oil_lines: oilLines,
+    general_lines: generalLines,
+    external_lines: externalLines,
     labour,
     issues,
     daily_work: dailyWork,
     totals: {
-      labour: r2(job.labour_cost),
-      material: r2(job.material_cost),
-      oil: r2(job.oil_cost),
-      general: r2(job.general_cost),
-      external: r2(job.external_cost),
-      total: r2(job.total_cost),
+      labour_cost: labourCost,
+      material_cost: materialCost,
+      oil_cost: oilCost,
+      general_cost: generalCost,
+      external_cost: externalCost,
+      other_cost: otherCost,
+      total_cost: totalCost,
+      labour: labourCost,
+      material: materialCost,
+      oil: oilCost,
+      general: generalCost,
+      external: externalCost,
+      total: totalCost,
     },
   };
 }

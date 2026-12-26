@@ -533,10 +533,61 @@ async function mayReadAsync(user, workshopId, kind) {
   return false;
 }
 
+async function refusalAsync(what, workshopId) {
+  const w = workshopId ? await workshops.byIdAsync(Number(workshopId)) : null;
+  const name = w ? w.name : 'another workshop';
+  return { error: `This ${what} belongs to ${name}.`, other_workshop: w ? { id: Number(w.id), name: w.name } : null };
+}
+
+async function mrnRefusalAsync(user, mrnId) {
+  if (!user || !mrnId) return null;
+  const { coreDb, workshopDb } = require('../db/runtime');
+  const ws = await workshopDb(user);
+  const m = await ws.get(`SELECT target_store_location_id, workshop_id FROM ${ws.schema}.mrn WHERE id = ?`, [Number(mrnId)]);
+  if (!m) return null;
+
+  const isGlobal = headOffice(user) || Boolean(user.isAllSitesMode);
+  if (!isGlobal && m.target_store_location_id) {
+    const targetStoreId = Number(m.target_store_location_id);
+    const activeStoreId = user.activeStoreId ? Number(user.activeStoreId) : null;
+    const isOwnWorkshop = user.workshop_id && m.workshop_id && Number(user.workshop_id) === Number(m.workshop_id);
+    if (activeStoreId && activeStoreId !== targetStoreId && !isOwnWorkshop) {
+      const accessRow = await coreDb().get(
+        `SELECT can_view FROM core.store_location_access WHERE user_id = ? AND store_location_id = ? LIMIT 1`,
+        [Number(user.id), targetStoreId]
+      ).catch(() => null);
+      if (!accessRow || !accessRow.can_view) {
+        return { error: `Tenancy boundary violation: MRN #${mrnId} belongs to a different store location.`, status: 403 };
+      }
+    }
+  }
+
+  if (!(await enabledAsync())) return null;
+  if (m.workshop_id == null || await mayReachAsync(user, m.workshop_id)) return null;
+  return { ...(await refusalAsync('request', m.workshop_id)), status: 403 };
+}
+
+async function jobRefusalAsync(user, jobId) {
+  if (!user || !jobId) return null;
+  const { workshopDb } = require('../db/runtime');
+  const ws = await workshopDb(user);
+  const j = await ws.get(`SELECT workshop_id, type FROM ${ws.schema}.job_cards WHERE id = ?`, [Number(jobId)]);
+  if (!j) return null;
+  if (j.type === 'fabrication') {
+    if (!isAdmin(user) && !require('./auth').hasCap(user, 'fabrication.view', 'fabrication.issue_target')) {
+      return { error: 'Job not found', status: 404 };
+    }
+  }
+  if (!(await enabledAsync())) return null;
+  if (j.workshop_id == null || await mayReachAsync(user, j.workshop_id)) return null;
+  return { ...(await refusalAsync('job card', j.workshop_id)), status: 403 };
+}
+
 module.exports = {
   FLAG, switchedOn, setSwitch, enabled, headOffice, storeStaff, seesAll, seesAllJobs, reach, onlyWorkshop,
   filter, mayReach, mayRead, readFilter, isReadOnly, reportWorkshop, refusal, jobRefusal, jobReadRefusal, mrnRefusal, jobRequestRefusal, jobParam,
   jobReadParam, serviceRefusal, serviceReadRefusal, toolRefusal, ownStore, storeOfRow, storeFilter, storeRefusal, reportWs, wsSql,
   fabricationFilter, fabricationClause, fabricationJobRefusal, fabricationRequestRefusal,
   switchedOnAsync, enabledAsync, seesAllAsync, reachAsync, filterAsync, mayReachAsync, mayReadAsync, reportWorkshopAsync, reportWsAsync, ownStoreAsync, storeFilterAsync,
+  refusalAsync, mrnRefusalAsync, jobRefusalAsync,
 };

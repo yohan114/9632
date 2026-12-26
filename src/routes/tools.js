@@ -989,20 +989,16 @@ router.post('/scrap-requests/:id/reject', requireCap('tools.scrap.approve'), rea
 
 router.get('/scrap-requests/:id/print.html', requireCap('tools.view', 'tools.scrap.approve', 'tools.export'), reachScrap, asyncHandler(async (req, res) => {
   const id = toInt(req.params.id);
-  if (b2Pg.isPg()) {
-    const sr = await b2Pg.getToolScrapRequest(req.user, id);
-    if (!sr) return res.status(404).send('Scrap request not found');
-    res.setHeader('Content-Type', 'text/html; charset=utf-8');
-    return res.send(`<html><body><h2>Tool Scrap Request #${sr.id}</h2></body></html>`);
-  }
-  const sr = get(`
-    SELECT sr.*,
-           t.brand AS tool_brand, t.model_no AS tool_model, t.serial_no AS tool_serial,
-           t.specifications AS tool_specs, t.purchase_cost, t.replacement_cost, t.location, t.category
-      FROM tool_scrap_requests sr
-      JOIN workshop_tools t ON t.id = sr.tool_id
-     WHERE sr.id = ?
-  `, id);
+  const sr = b2Pg.isPg()
+    ? await b2Pg.getToolScrapRequest(req.user, id)
+    : get(`
+        SELECT sr.*,
+               t.brand AS tool_brand, t.model_no AS tool_model, t.serial_no AS tool_serial,
+               t.specifications AS tool_specs, t.purchase_cost, t.replacement_cost, t.location, t.category
+          FROM tool_scrap_requests sr
+          JOIN workshop_tools t ON t.id = sr.tool_id
+         WHERE sr.id = ?
+      `, id);
   if (!sr) return res.status(404).send('Scrap request not found');
 
   const html = renderScrapCertificateHtml(sr, false);
@@ -1012,20 +1008,23 @@ router.get('/scrap-requests/:id/print.html', requireCap('tools.view', 'tools.scr
 
 router.get('/scrap-requests/:id/download.pdf', requireCap('tools.view', 'tools.scrap.approve', 'tools.export'), reachScrap, asyncHandler(async (req, res) => {
   const id = toInt(req.params.id);
-  const sr = get(`
-    SELECT sr.*,
-           t.brand AS tool_brand, t.model_no AS tool_model, t.serial_no AS tool_serial,
-           t.specifications AS tool_specs, t.purchase_cost, t.replacement_cost, t.location, t.category
-      FROM tool_scrap_requests sr
-      JOIN workshop_tools t ON t.id = sr.tool_id
-     WHERE sr.id = ?
-  `, id);
+  const sr = b2Pg.isPg()
+    ? await b2Pg.getToolScrapRequest(req.user, id)
+    : get(`
+        SELECT sr.*,
+               t.brand AS tool_brand, t.model_no AS tool_model, t.serial_no AS tool_serial,
+               t.specifications AS tool_specs, t.purchase_cost, t.replacement_cost, t.location, t.category
+          FROM tool_scrap_requests sr
+          JOIN workshop_tools t ON t.id = sr.tool_id
+         WHERE sr.id = ?
+      `, id);
   if (!sr) return res.status(404).json({ error: 'Scrap request not found' });
 
   try {
     const { sendPdf } = require('../lib/pdf_generator');
     const html = renderScrapCertificateHtml(sr, true);
-    return await sendPdf(res, `${sr.request_no}_Scrap_Certificate.pdf`, html);
+    const safeReqNo = String(sr.request_no || `SCRAP-${sr.id}`).replace(/[^a-zA-Z0-9_-]/g, '_');
+    return await sendPdf(res, `${safeReqNo}_Scrap_Certificate.pdf`, html);
   } catch (err) {
     res.status(500).json({ error: 'PDF generation failed: ' + err.message });
   }

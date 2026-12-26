@@ -554,6 +554,28 @@ async function runVerifiedPgBackup(actor = null, db = coreDb(), { backupDir = co
   };
 }
 
+function prunePgBackups(backupDir = config.backupDir, keep = 10) {
+  const safeKeep = Math.max(3, Number(keep) || 10);
+  const { files } = listPgBackupFiles(backupDir);
+  const toRemove = files.slice(safeKeep);
+  const removedFiles = [];
+  for (const f of toRemove) {
+    try {
+      fs.unlinkSync(f.full);
+      removedFiles.push(f.name);
+    } catch (_) {}
+  }
+  return {
+    mode: 'postgres',
+    keep: safeKeep,
+    total_before: files.length,
+    kept: Math.min(files.length, safeKeep),
+    removed: removedFiles.length,
+    removed_files: removedFiles,
+    total_after: files.length - removedFiles.length,
+  };
+}
+
 module.exports = {
   PRIVILEGED_ROLES,
   DEFAULT_SEED_USERNAMES,
@@ -563,4 +585,5 @@ module.exports = {
   runVerifiedPgBackup,
   buildPgBackupSummary,
   listPgBackupFiles,
+  prunePgBackups,
 };

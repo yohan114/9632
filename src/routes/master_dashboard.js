@@ -173,6 +173,35 @@ router.get('/cutover-status', requireAuth, asyncHandler(async (req, res) => {
   if (!req.user || !req.user.roles || !req.user.roles.includes('admin')) {
     return res.status(403).json({ error: 'Only System Administrators can inspect legacy cutover parity' });
   }
+  if (clientName === 'postgres') {
+    const { coreDb, workshopDb } = require('../db/runtime');
+    const core = coreDb();
+    const ws = await workshopDb(req.user);
+    const [schemaRows, counts] = await Promise.all([
+      core.all(`
+        SELECT table_schema, COUNT(*)::int AS tables
+          FROM information_schema.tables
+         WHERE table_type = 'BASE TABLE'
+           AND table_schema NOT IN ('pg_catalog', 'information_schema')
+         GROUP BY table_schema
+         ORDER BY table_schema
+      `),
+      core.get(`
+        SELECT (SELECT COUNT(*)::int FROM core.users) AS users,
+               (SELECT COUNT(*)::int FROM core.assets) AS assets,
+               (SELECT COUNT(*)::int FROM core.workshops) AS workshops,
+               (SELECT COUNT(*)::int FROM "${ws.schema}".job_cards) AS job_cards
+      `).catch(() => ({})),
+    ]);
+    return res.json({
+      mode: 'postgres',
+      legacy_cutover_required: false,
+      parity_status: 'postgresql_primary',
+      schemas: schemaRows,
+      counts: counts || {},
+      checked_at: new Date().toISOString(),
+    });
+  }
   const { getCutoverParityReport } = require('../../scripts/sync_all_live_data');
   const report = getCutoverParityReport({ mergedPath: config.dbPath });
   res.json(report);
@@ -181,6 +210,20 @@ router.get('/cutover-status', requireAuth, asyncHandler(async (req, res) => {
 router.post('/sync-live', requireAuth, asyncHandler(async (req, res) => {
   if (!req.user || !req.user.roles || !req.user.roles.includes('admin')) {
     return res.status(403).json({ error: 'Only System Administrators can trigger a live database delta sync' });
+  }
+  if (clientName === 'postgres') {
+    if (req.body && req.body.dryRun) {
+      return res.json({
+        ok: true,
+        dryRun: true,
+        mode: 'postgres',
+        message: 'WorkshopOne is running natively on PostgreSQL; legacy SQLite live delta sync is not needed.',
+      });
+    }
+    return res.status(409).json({
+      error: 'Legacy SQLite live delta sync is disabled in PostgreSQL mode. PostgreSQL is the primary database.',
+      mode: 'postgres',
+    });
   }
   const { runLiveDeltaSync, getCutoverParityReport } = require('../../scripts/sync_all_live_data');
   if (req.body && req.body.dryRun) {
@@ -213,68 +256,127 @@ router.get('/data-hygiene.xlsx', requireAuth, requireCap('master_dashboard.view'
   const today = new Date().toISOString().slice(0, 10);
 
   let unpricedIssues = [];
-  try {
-    unpricedIssues = all(`
-      SELECT i.id, i.issue_date, i.min_no,
-             COALESCE(a.code, '') AS asset_code,
-             COALESCE(j.job_no, '') AS job_no,
-             i.description, i.qty, i.unit, i.category, i.issued_by
-        FROM issues i
-        LEFT JOIN assets a ON a.id = i.asset_id
-        LEFT JOIN job_cards j ON j.id = i.job_id
-       WHERE (i.unit_price IS NULL OR i.unit_price <= 0)
-         AND COALESCE(i.voided, 0) = 0
-       ORDER BY i.issue_date DESC, i.id DESC
-       LIMIT 5000
-    `);
-  } catch (_) {}
-
   let overdueMrns = [];
-  try {
-    overdueMrns = all(`
-      SELECT m.id, m.mrn_no, m.req_date, m.status,
-             CAST(julianday('now') - julianday(m.req_date) AS INTEGER) AS age_days,
-             COALESCE(a.code, '') AS asset_code,
-             m.purpose, m.requested_by,
-             (SELECT COUNT(*) FROM mrn_lines ml WHERE ml.mrn_id = m.id) AS line_count,
-             (SELECT ROUND(COALESCE(SUM(ml.qty), 0), 2) FROM mrn_lines ml WHERE ml.mrn_id = m.id AND COALESCE(ml.is_cancelled, 0) = 0) AS qty_req,
-             (SELECT ROUND(COALESCE(SUM(ml.qty_received), 0), 2) FROM mrn_lines ml WHERE ml.mrn_id = m.id AND COALESCE(ml.is_cancelled, 0) = 0) AS qty_recd
-        FROM mrn m
-        LEFT JOIN assets a ON a.id = m.asset_id
-       WHERE m.status IN ('open', 'pending', 'approved', 'ordered')
-         AND m.req_date < date('now', '-30 days')
-       ORDER BY m.req_date ASC, m.id ASC
-    `);
-  } catch (_) {}
-
   let unresolvedAliases = [];
-  try {
-    unresolvedAliases = all(`
-      SELECT id, raw_text, COALESCE(source, 'general') AS source, hit_count, updated_at
-        FROM asset_aliases
-       WHERE resolved = 0
-       ORDER BY hit_count DESC, updated_at DESC
-    `);
-  } catch (_) {}
-
   let missingDocs = [];
-  try {
-    missingDocs = all(`
-      SELECT a.code AS asset_code,
-             COALESCE(a.registration, '') AS registration,
-             COALESCE(a.type, '') AS asset_type,
-             COUNT(vd.id) AS missing_count,
-             GROUP_CONCAT(vdt.name, ', ') AS missing_types
-        FROM vehicle_documents vd
-        JOIN assets a ON a.id = vd.asset_id
-        JOIN vehicle_doc_types vdt ON vdt.id = vd.doc_type_id
-       WHERE vd.is_required = 1
-         AND vd.is_exempt = 0
-         AND vd.current_version_id IS NULL
-       GROUP BY a.id
-       ORDER BY missing_count DESC, a.code ASC
-    `);
-  } catch (_) {}
+
+  if (clientName === 'postgres') {
+    const { coreDb, workshopDb } = require('../db/runtime');
+    const core = coreDb();
+    const ws = await workshopDb(req.user);
+    const s = ws.schema;
+    [unpricedIssues, overdueMrns, unresolvedAliases, missingDocs] = await Promise.all([
+      ws.all(`
+        SELECT i.id, CAST(i.issue_date AS TEXT) AS issue_date, i.min_no,
+               COALESCE(a.code, '') AS asset_code,
+               COALESCE(j.job_no, '') AS job_no,
+               i.description, i.qty::double precision AS qty, i.unit, i.category, i.issued_by
+          FROM ${s}.issues i
+          LEFT JOIN core.assets a ON a.id = i.asset_id
+          LEFT JOIN ${s}.job_cards j ON j.id = i.job_id
+         WHERE (i.unit_price IS NULL OR i.unit_price <= 0)
+           AND COALESCE(i.voided, FALSE) = FALSE
+         ORDER BY i.issue_date DESC, i.id DESC
+         LIMIT 5000
+      `),
+      ws.all(`
+        SELECT m.id, m.mrn_no, CAST(m.req_date AS TEXT) AS req_date, m.status,
+               (CURRENT_DATE - CAST(m.req_date AS DATE))::int AS age_days,
+               COALESCE(a.code, '') AS asset_code,
+               m.purpose, m.requested_by,
+               (SELECT COUNT(*)::int FROM ${s}.mrn_lines ml WHERE ml.mrn_id = m.id) AS line_count,
+               (SELECT ROUND(COALESCE(SUM(ml.qty), 0)::numeric, 2)::double precision FROM ${s}.mrn_lines ml WHERE ml.mrn_id = m.id AND COALESCE(ml.is_cancelled, FALSE) = FALSE) AS qty_req,
+               (SELECT ROUND(COALESCE(SUM(ml.qty_received), 0)::numeric, 2)::double precision FROM ${s}.mrn_lines ml WHERE ml.mrn_id = m.id AND COALESCE(ml.is_cancelled, FALSE) = FALSE) AS qty_recd
+          FROM ${s}.mrn m
+          LEFT JOIN core.assets a ON a.id = m.asset_id
+         WHERE LOWER(COALESCE(m.status, '')) IN ('open', 'pending', 'approved', 'ordered')
+           AND m.req_date IS NOT NULL
+           AND CAST(m.req_date AS DATE) < CURRENT_DATE - INTERVAL '30 days'
+         ORDER BY m.req_date ASC, m.id ASC
+      `),
+      core.all(`
+        SELECT id, raw_text, COALESCE(source, 'general') AS source, hit_count, CAST(updated_at AS TEXT) AS updated_at
+          FROM core.asset_aliases
+         WHERE COALESCE(resolved, 0) = 0
+         ORDER BY hit_count DESC, updated_at DESC
+      `),
+      core.all(`
+        SELECT a.code AS asset_code,
+               COALESCE(a.registration, '') AS registration,
+               COALESCE(a.type, '') AS asset_type,
+               COUNT(vd.id)::int AS missing_count,
+               STRING_AGG(vdt.name, ', ' ORDER BY vdt.name) AS missing_types
+          FROM core.vehicle_documents vd
+          JOIN core.assets a ON a.id = vd.asset_id
+          JOIN core.vehicle_doc_types vdt ON vdt.id = vd.doc_type_id
+         WHERE COALESCE(vd.is_required, FALSE) = TRUE
+           AND COALESCE(vd.is_exempt, FALSE) = FALSE
+           AND vd.current_version_id IS NULL
+         GROUP BY a.id, a.code, a.registration, a.type
+         ORDER BY missing_count DESC, a.code ASC
+      `),
+    ]);
+  } else {
+    try {
+      unpricedIssues = all(`
+        SELECT i.id, i.issue_date, i.min_no,
+               COALESCE(a.code, '') AS asset_code,
+               COALESCE(j.job_no, '') AS job_no,
+               i.description, i.qty, i.unit, i.category, i.issued_by
+          FROM issues i
+          LEFT JOIN assets a ON a.id = i.asset_id
+          LEFT JOIN job_cards j ON j.id = i.job_id
+         WHERE (i.unit_price IS NULL OR i.unit_price <= 0)
+           AND COALESCE(i.voided, 0) = 0
+         ORDER BY i.issue_date DESC, i.id DESC
+         LIMIT 5000
+      `);
+    } catch (_) {}
+
+    try {
+      overdueMrns = all(`
+        SELECT m.id, m.mrn_no, m.req_date, m.status,
+               CAST(julianday('now') - julianday(m.req_date) AS INTEGER) AS age_days,
+               COALESCE(a.code, '') AS asset_code,
+               m.purpose, m.requested_by,
+               (SELECT COUNT(*) FROM mrn_lines ml WHERE ml.mrn_id = m.id) AS line_count,
+               (SELECT ROUND(COALESCE(SUM(ml.qty), 0), 2) FROM mrn_lines ml WHERE ml.mrn_id = m.id AND COALESCE(ml.is_cancelled, 0) = 0) AS qty_req,
+               (SELECT ROUND(COALESCE(SUM(ml.qty_received), 0), 2) FROM mrn_lines ml WHERE ml.mrn_id = m.id AND COALESCE(ml.is_cancelled, 0) = 0) AS qty_recd
+          FROM mrn m
+          LEFT JOIN assets a ON a.id = m.asset_id
+         WHERE m.status IN ('open', 'pending', 'approved', 'ordered')
+           AND m.req_date < date('now', '-30 days')
+         ORDER BY m.req_date ASC, m.id ASC
+      `);
+    } catch (_) {}
+
+    try {
+      unresolvedAliases = all(`
+        SELECT id, raw_text, COALESCE(source, 'general') AS source, hit_count, updated_at
+          FROM asset_aliases
+         WHERE resolved = 0
+         ORDER BY hit_count DESC, updated_at DESC
+      `);
+    } catch (_) {}
+
+    try {
+      missingDocs = all(`
+        SELECT a.code AS asset_code,
+               COALESCE(a.registration, '') AS registration,
+               COALESCE(a.type, '') AS asset_type,
+               COUNT(vd.id) AS missing_count,
+               GROUP_CONCAT(vdt.name, ', ') AS missing_types
+          FROM vehicle_documents vd
+          JOIN assets a ON a.id = vd.asset_id
+          JOIN vehicle_doc_types vdt ON vdt.id = vd.doc_type_id
+         WHERE vd.is_required = 1
+           AND vd.is_exempt = 0
+           AND vd.current_version_id IS NULL
+         GROUP BY a.id
+         ORDER BY missing_count DESC, a.code ASC
+      `);
+    } catch (_) {}
+  }
 
   await sendXlsx(res, `data-hygiene-worklist-${today}.xlsx`, [
     {
@@ -494,6 +596,22 @@ router.get('/backups', requireAuth, asyncHandler((req, res) => {
   if (!req.user || !req.user.roles || !req.user.roles.includes('admin')) {
     return res.status(403).json({ error: 'Only System Administrators can inspect system backups' });
   }
+  if (clientName === 'postgres') {
+    const secPg = require('../lib/security_audit_pg');
+    const summary = secPg.buildPgBackupSummary(config.backupDir);
+    const listed = secPg.listPgBackupFiles(config.backupDir);
+    return res.json({
+      mode: 'postgres',
+      dir: listed.dir,
+      count: listed.files.length,
+      backups: listed.files.map((f) => ({
+        name: f.name,
+        bytes: f.bytes,
+        mtime: f.mtime,
+      })),
+      ...summary,
+    });
+  }
   res.json(backup.listBackups(config.backupDir));
 }));
 
@@ -503,6 +621,17 @@ router.post('/backups/prune', requireAuth, asyncHandler(async (req, res) => {
   }
   const requested = req.body && req.body.keep !== undefined ? toInt(req.body.keep) : null;
   const keep = requested ? Math.max(3, requested) : Math.max(3, config.backupRetention || 10);
+  if (clientName === 'postgres') {
+    const secPg = require('../lib/security_audit_pg');
+    const result = secPg.prunePgBackups(config.backupDir, keep);
+    await audit.recordAsync({
+      userId: req.user.id,
+      entity: 'system_backup',
+      action: 'prune',
+      after: result,
+    });
+    return res.json({ ok: true, ...result, summary: secPg.buildPgBackupSummary(config.backupDir) });
+  }
   const result = backup.prune(config.backupDir, keep);
   await audit.recordAsync({
     userId: req.user.id,

@@ -115,7 +115,7 @@ function canApproveRequest(user, request) {
   }
 
   // Rule 1: The requester CANNOT approve their own request!
-  if (request.created_by === user.id) {
+  if (Number(request.created_by) === Number(user.id)) {
     return { allowed: false, reason: 'Separation of duties: The requester cannot approve their own outsourcing request.' };
   }
 
@@ -146,11 +146,23 @@ function verifyEngineerReauth(user, password) {
   return bcrypt.compareSync(String(password), u.password_hash);
 }
 
+/**
+ * PostgreSQL-compatible async engineer re-authentication check
+ */
+async function verifyEngineerReauthAsync(user, password) {
+  if (!user || !user.id || !password) return false;
+  const { coreDb } = require('../db/runtime');
+  const u = await coreDb().get('SELECT id, password_hash, signature, full_name, username FROM core.users WHERE id = ?', [Number(user.id)]);
+  if (!u || !u.password_hash) return false;
+  return bcrypt.compareSync(String(password), u.password_hash);
+}
+
 module.exports = {
   hasCap,
   checkParentAccess,
   canViewRequest,
   canEditDraft,
   canApproveRequest,
-  verifyEngineerReauth
+  verifyEngineerReauth,
+  verifyEngineerReauthAsync
 };

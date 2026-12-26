@@ -1785,13 +1785,20 @@ router.patch(
     // -- workshop (who does the repair)
     let newWorkshopId;
     let handoverReason = null;
-    if (b.workshop_id !== undefined && Number(b.workshop_id) !== job.workshop_id) {
+    let pgHandoverPlan = null;
+    if (b.workshop_id !== undefined && Number(b.workshop_id) !== Number(job.workshop_id)) {
       // A finished card stays with the workshop that did the work: its cost is already reported there.
       if (jobstate.isFinal(job.status)) return reply(409, { error: 'A closed job card stays with the workshop that did the work.' });
-      if (pg) return reply(409, { error: 'Workshop handover is unavailable between PostgreSQL schemas' });
-      newWorkshopId = workshops.mustBeActive(b.workshop_id).id;
-      // Stage 7: sending a card to another workshop needs a reason, kept with the card (S7-D6).
-      handoverReason = require('../lib/operations').handoverReason(b);
+      if (pg) {
+        const jobHandoverPg = require('../lib/job_handover_pg');
+        pgHandoverPlan = await jobHandoverPg.prepareHandoverPg(repo, job, b);
+        newWorkshopId = pgHandoverPlan.newWorkshopId;
+        handoverReason = pgHandoverPlan.handoverReason;
+      } else {
+        newWorkshopId = workshops.mustBeActive(b.workshop_id).id;
+        // Stage 7: sending a card to another workshop needs a reason, kept with the card (S7-D6).
+        handoverReason = require('../lib/operations').handoverReason(b);
+      }
       sets.push('workshop_id = ?'); params.push(newWorkshopId);
     }
 
@@ -1865,6 +1872,45 @@ router.patch(
     }
 
     if (!sets.length) return reply(200, { ...await loadJobAsync(repo, id), warnings });
+
+    // Cross-schema PostgreSQL workshop handover (e.g. CW <-> MTR):
+    // atomically relocate the job card + child rows to the destination schema.
+    if (pg && pgHandoverPlan && pgHandoverPlan.mode === 'cross_schema') {
+      const jobHandoverPg = require('../lib/job_handover_pg');
+      const overrides = {};
+      if (b.description !== undefined) overrides.description = String(b.description || '').trim();
+      if (newType !== null) overrides.type = newType;
+      if (newAssetId !== undefined) overrides.asset_id = newAssetId;
+      if (b.driver_name !== undefined) overrides.driver_name = String(b.driver_name || '').trim() || null;
+      if (b.contact_no !== undefined || b.contact_number !== undefined) {
+        overrides.contact_no = String(b.contact_no !== undefined ? b.contact_no : b.contact_number || '').trim() || null;
+      }
+      if (b.meter_reading !== undefined) overrides.meter_reading = String(b.meter_reading || '').trim() || null;
+
+      const xfer = await jobHandoverPg.executeCrossSchemaHandoverPg(repo, job, pgHandoverPlan, overrides, req.user);
+      if (!xfer.ok) return reply(xfer.status, xfer.body);
+      const after = {
+        asset_id: newAssetId !== undefined ? newAssetId : job.asset_id,
+        description: b.description,
+        type: newType,
+        workshop_id: newWorkshopId,
+        moved_from_schema: xfer.srcSchema,
+        moved_to_schema: xfer.dstSchema,
+        new_job_id: xfer.newJobId,
+      };
+      await repo.audit({ userId: req.user.id, entity: 'job_card', entityId: xfer.newJobId, action: 'handover', before, after, reason: handoverReason });
+      return {
+        ...reply(200, {
+          ...xfer.transferredJob,
+          handed_over: true,
+          previous_job_id: id,
+          from_schema: xfer.srcSchema,
+          to_schema: xfer.dstSchema,
+          warnings,
+        }),
+        changed: true,
+      };
+    }
 
     // Buckets the job's money sits in BEFORE the move — they have to be recomputed after it,
     // or the vehicle it left keeps costs it no longer has.

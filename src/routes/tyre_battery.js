@@ -60,22 +60,20 @@ router.get('/categories', requireAuth, asyncHandler(async (req, res) => {
 router.get('/categories/print.html', requireAuth, asyncHandler(async (req, res) => {
   const kind = reqKind(req.query.kind);
   if (!kind) return res.status(400).send('kind must be tyre or battery');
+  let rows;
   if (clientName === 'postgres') {
     const data = await tbPg.categories(req.user, kind);
-    const rows = data.categories || [];
-    const esc = (s) => String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
-    const body = rows.map((r, i) => `<tr><td>${i + 1}</td><td>${esc(r.category || r.category_norm)}</td><td>${r.issues}</td><td>${r.qty}</td><td>${r.unit_price ?? ''}</td></tr>`).join('');
-    res.setHeader('Content-Type', 'text/html; charset=utf-8');
-    return res.send(`<!doctype html><html><body><h2>${esc(kind)} categories</h2><table><tbody>${body}</tbody></table></body></html>`);
+    rows = (data && data.categories) || [];
+  } else {
+    const own = ownIssues(req.user);
+    rows = all(
+      `SELECT i.category_norm, MAX(i.category) category, COUNT(*) issues, ROUND(COALESCE(SUM(i.qty),0),2) qty,
+              MAX(p.unit_price) unit_price
+         FROM tyre_battery_issues i
+         LEFT JOIN tyre_battery_prices p ON p.kind = i.kind AND p.category_norm = i.category_norm
+        WHERE i.kind = ? AND COALESCE(i.category_norm,'') <> ''${own.sql}
+        GROUP BY i.category_norm ORDER BY issues DESC, i.category_norm`, kind, ...own.params);
   }
-  const own = ownIssues(req.user);
-  const rows = all(
-    `SELECT i.category_norm, MAX(i.category) category, COUNT(*) issues, ROUND(COALESCE(SUM(i.qty),0),2) qty,
-            MAX(p.unit_price) unit_price
-       FROM tyre_battery_issues i
-       LEFT JOIN tyre_battery_prices p ON p.kind = i.kind AND p.category_norm = i.category_norm
-      WHERE i.kind = ? AND COALESCE(i.category_norm,'') <> ''${own.sql}
-      GROUP BY i.category_norm ORDER BY issues DESC, i.category_norm`, kind, ...own.params);
   const esc = (v) => String(v == null ? '' : v).replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
   const money = (n) => (Number(n) || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   const title = kind === 'tyre' ? 'Tyre Category Prices' : 'Battery Category Prices';
@@ -84,7 +82,7 @@ router.get('/categories/print.html', requireAuth, asyncHandler(async (req, res) 
   const priced = rows.filter((r) => Number(r.unit_price) > 0).length;
   const printed = new Date().toISOString().slice(0, 10);
   const body = rows.map((r, i) => `<tr>
-      <td class="num">${i + 1}</td><td>${esc(r.category)}</td>
+      <td class="num">${i + 1}</td><td>${esc(r.category || r.category_norm)}</td>
       <td class="num">${r.issues}</td><td class="num">${money(r.qty)}</td>
       <td class="num">${r.unit_price == null ? '' : money(r.unit_price)}</td>
       <td class="num">${r.unit_price == null ? '' : money((Number(r.qty) || 0) * (Number(r.unit_price) || 0))}</td></tr>`).join('') ||
