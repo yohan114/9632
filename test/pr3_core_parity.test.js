@@ -325,7 +325,11 @@ test('5. security_audit_pg reports honest backup status, enforces MFA self-locko
     // Backup verify succeeds honestly when a valid PGDMP custom-format dump exists
     const fakeDump = path.join(tmpBackupDir, 'workshopone-pg-2026-12-26.dump');
     fs.writeFileSync(fakeDump, Buffer.concat([Buffer.from('PGDMP'), Buffer.alloc(64, 1)]));
-    const ver = await runVerifiedPgBackup(actor, mockDb, { backupDir: tmpBackupDir, databaseUrl: null });
+    const ver = await runVerifiedPgBackup(actor, mockDb, {
+      backupDir: tmpBackupDir,
+      databaseUrl: null,
+      execFileFn: async () => ({ stdout: '1; 0 0 TABLE DATA core users\n2; 0 0 SCHEMA - core\n' }),
+    });
     assert.equal(ver.ok, true);
     assert.equal(ver.verified, true);
     assert.equal(ver.verify.integrity, 'ok');
@@ -379,7 +383,7 @@ test('6. storesPostgres registers 100% of stores.js routes (zero missing) and ex
     CREATE TABLE stock_items (id INTEGER PRIMARY KEY, code TEXT, name TEXT, part_number TEXT, section TEXT, item_key TEXT, unit TEXT, unit_price REAL, source_table TEXT, source_id INTEGER, active INTEGER DEFAULT 1);
     CREATE TABLE mrn (id INTEGER PRIMARY KEY, mrn_no TEXT, req_date TEXT, asset_id INTEGER, project_id INTEGER, job_id INTEGER, requested_by TEXT, approval_status TEXT, status TEXT, purchase_source TEXT, chain_no TEXT, target_store_location_id INTEGER);
     CREATE TABLE mrn_lines (id INTEGER PRIMARY KEY, mrn_id INTEGER, description TEXT, category TEXT, category_id INTEGER, unit TEXT, qty REAL, qty_received REAL DEFAULT 0, purchase_source TEXT, is_cancelled INTEGER DEFAULT 0, part_number TEXT, supply_route TEXT);
-    CREATE TABLE grn (id INTEGER PRIMARY KEY, grn_no TEXT, grn_date TEXT, delivery_date TEXT, mrn_id INTEGER, mrn_line_id INTEGER, voucher_id INTEGER, description TEXT, category TEXT, unit TEXT, qty REAL, unit_price REAL, supplier TEXT, invoice_no TEXT, purchase_source TEXT, purchase_source_norm TEXT, physical_store_id INTEGER, status TEXT, chain_no TEXT);
+    CREATE TABLE grn (id INTEGER PRIMARY KEY, grn_no TEXT, grn_date TEXT, delivery_date TEXT, mrn_id INTEGER, mrn_line_id INTEGER, store_item_id INTEGER, voucher_id INTEGER, description TEXT, unit TEXT, qty REAL, unit_price REAL, supplier TEXT, invoice_no TEXT, purchase_source TEXT, purchase_source_norm TEXT, physical_store_id INTEGER, status TEXT, chain_no TEXT);
     CREATE TABLE grn_vouchers (id INTEGER PRIMARY KEY, grn_no TEXT, received_date TEXT, supplier TEXT, invoice_no TEXT, physical_store_id INTEGER, status TEXT, prepared_by TEXT, prepared_sig TEXT, prepared_at TEXT, approved_by TEXT, approved_sig TEXT, approved_at TEXT, chain_no TEXT);
     CREATE TABLE issues (id INTEGER PRIMARY KEY, min_id INTEGER, asset_id INTEGER, job_id INTEGER, grn_id INTEGER, description TEXT, category TEXT, category_id INTEGER, unit TEXT, qty REAL, unit_price REAL, issue_date TEXT, issued_by TEXT, received_by TEXT, physical_store_id INTEGER, voided INTEGER DEFAULT 0);
     CREATE TABLE issue_returns (id INTEGER PRIMARY KEY, issue_id INTEGER, qty REAL);
@@ -407,7 +411,7 @@ test('6. storesPostgres registers 100% of stores.js routes (zero missing) and ex
     INSERT INTO store_items VALUES (50, 'Hydraulic Filter', 'FLT-01', 'Filter Old', 2, 'nos', 1500, 10);
     INSERT INTO mrn VALUES (100, 'MRN-0001', '2026-12-01', 10, NULL, NULL, 'sk1', 'approved', 'open', 'local_purchase', 'CHN-2026-00001', 2);
     INSERT INTO mrn_lines VALUES (101, 100, 'Hydraulic Filter', 'Filter Old', 2, 'nos', 5, 2, 'local_purchase', 0, 'FLT-01', 'local_purchase');
-    INSERT INTO grn VALUES (200, 'GRN-0001', '2026-12-02', '2026-12-02', 100, 101, NULL, 'Hydraulic Filter', 'Filter Old', 'nos', 2, NULL, 'Lanka Filters', 'INV-1', 'local_purchase', 'local_purchase', 2, 'approved', 'CHN-2026-00001');
+    INSERT INTO grn VALUES (200, 'GRN-0001', '2026-12-02', '2026-12-02', 100, 101, 50, NULL, 'Hydraulic Filter', 'nos', 2, NULL, 'Lanka Filters', 'INV-1', 'local_purchase', 'local_purchase', 2, 'approved', 'CHN-2026-00001');
     INSERT INTO issues VALUES (300, NULL, 10, NULL, 200, 'Hydraulic Filter', 'Filter Old', 2, 'nos', 1, 1500, '2026-12-03', 'sk1', 'Mech', 2, 0);
     INSERT INTO mtn VALUES (400, 'MTN-0001', '2026-12-03', 'Hydraulic Filter', 'Filters', 1, 2, 2, 'CW', 'MTR', 'dispatched', 100, 'sk1', NULL, NULL, 'admin', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 'CHN-2026-00001', 'Transfer');
     INSERT INTO stock_moves VALUES (1, 'filter', 'filter:hydraulic-filter', 'Hydraulic Filter', 50, 'in', 10, 1500, '2026-12-01', 'grn', 200, 1, 1, 'init');

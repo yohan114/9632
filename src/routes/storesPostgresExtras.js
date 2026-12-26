@@ -253,11 +253,14 @@ function registerStoresPostgresExtras(router, helpers) {
     const rows = await repo.all(`
       SELECT g.id, g.grn_no, CAST(g.grn_date AS TEXT) AS grn_date,
              CAST(COALESCE(g.delivery_date, g.grn_date) AS TEXT) AS delivery_date,
-             m.mrn_no, a.code AS asset_code, g.description, g.category, g.qty, g.supplier, g.invoice_no,
+             m.mrn_no, a.code AS asset_code, g.description,
+             COALESCE(si.category, ml.category, g.purchase_source_norm, '') AS category,
+             g.qty, g.supplier, g.invoice_no,
              COALESCE(g.purchase_source_norm, ml.purchase_source, m.purchase_source) AS source
         FROM grn g
         LEFT JOIN mrn m ON m.id = g.mrn_id
         LEFT JOIN mrn_lines ml ON ml.id = g.mrn_line_id
+        LEFT JOIN store_items si ON si.id = g.store_item_id
         LEFT JOIN core.assets a ON a.id = m.asset_id
        WHERE g.unit_price IS NULL OR g.unit_price <= 0
        ORDER BY g.id DESC

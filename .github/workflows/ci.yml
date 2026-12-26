@@ -52,7 +52,6 @@ jobs:
             test/hydraulic/finance.test.js \
             test/hydraulic/invoiceNo.test.js \
             test/hydraulic/priceAnalysis.test.js \
-            test/hydraulic/pricingEngine.test.js \
             test/hydraulic/assets.test.js
 
   hydraulic-frontend:

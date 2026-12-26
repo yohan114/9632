@@ -149,6 +149,8 @@ async function seedWorkshopCatalogue(tx, schemas = ['cw', 'mtr']) {
       SELECT id, name, part_number, category, unit, rack, min_stock, is_general, 0, created_at,
              item_no, catalogue_kind, part_numbers, req_count, unit_cost, description, category_id
         FROM core.store_items ON CONFLICT (id) DO NOTHING`);
+    await tx.query(`SELECT setval(pg_get_serial_sequence('${safe}.store_items', 'id'),
+      COALESCE(MAX(id), 1), COUNT(*) > 0) FROM ${quoteIdent(safe)}.store_items`);
   }
 }
 

@@ -459,7 +459,7 @@ async function bulkDeactivateUsersPg(actor, userIds, reason, db = coreDb()) {
  *    (validating PGDMP header / non-empty SQL structure).
  *  - Never fakes verified:true if no snapshot exists or verification fails (throws 503).
  */
-async function runVerifiedPgBackup(actor = null, db = coreDb(), { backupDir = config.backupDir, databaseUrl = config.databaseUrl } = {}) {
+async function runVerifiedPgBackup(actor = null, db = coreDb(), { backupDir = config.backupDir, databaseUrl = config.databaseUrl, execFileFn = execFileAsync } = {}) {
   const countsRow = await db.get(`
     SELECT (SELECT COUNT(*)::int FROM core.users) AS users_count,
            (SELECT COUNT(*)::int FROM information_schema.tables
@@ -478,8 +478,8 @@ async function runVerifiedPgBackup(actor = null, db = coreDb(), { backupDir = co
       fs.mkdirSync(backupDir, { recursive: true });
       const stamp = new Date().toISOString().replace(/[:.]/g, '-');
       const outPath = path.join(backupDir, `workshopone-pg-${stamp}.dump`);
-      await execFileAsync('pg_dump', ['--format=custom', '--no-owner', '--no-privileges', `--file=${outPath}`, databaseUrl]);
-      const { stdout: toc } = await execFileAsync('pg_restore', ['--list', outPath]);
+      await execFileFn('pg_dump', ['--format=custom', '--no-owner', '--no-privileges', `--file=${outPath}`, databaseUrl]);
+      const { stdout: toc } = await execFileFn('pg_restore', ['--list', outPath]);
       if (!toc || !/TABLE DATA|SCHEMA/i.test(toc)) {
         throw fail(500, 'pg_restore --list returned an empty or invalid table of contents');
       }
@@ -511,7 +511,7 @@ async function runVerifiedPgBackup(actor = null, db = coreDb(), { backupDir = co
     }
     if (isPgCustom) {
       try {
-        const { stdout: toc } = await execFileAsync('pg_restore', ['--list', existing.full]);
+        const { stdout: toc } = await execFileFn('pg_restore', ['--list', existing.full]);
         if (!toc || !/TABLE|SCHEMA/i.test(toc)) throw new Error('Empty pg_restore TOC');
         method = 'existing_pg_dump_toc_verified';
       } catch (err) {

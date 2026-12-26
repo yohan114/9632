@@ -174,11 +174,11 @@ async function buildWorkingFleetReportPg(repo, user, query = {}, opts = {}) {
   ] = await Promise.all([
     safeAll(
       repo,
-      `SELECT fi.*, TO_CHAR(fi.issue_date, 'YYYY-MM-DD') AS issue_date
+      `SELECT fi.*, LEFT(CAST(fi.issue_date AS TEXT), 10) AS issue_date
          FROM fuel_issues fi
-        WHERE fi.issue_date >= CAST(? AS DATE)
-          AND fi.issue_date <= CAST(? AS DATE)
-        ORDER BY fi.issue_date ASC, fi.id ASC`,
+        WHERE LEFT(CAST(fi.issue_date AS TEXT), 10) >= ?
+          AND LEFT(CAST(fi.issue_date AS TEXT), 10) <= ?
+        ORDER BY LEFT(CAST(fi.issue_date AS TEXT), 10) ASC, fi.id ASC`,
       sqlStart,
       sqlEnd
     ),
@@ -195,58 +195,58 @@ async function buildWorkingFleetReportPg(repo, user, query = {}, opts = {}) {
     safeAll(repo, 'SELECT asset_id, category_name, equip_type FROM fleet_rental_rates WHERE asset_id IS NOT NULL'),
     safeAll(
       repo,
-      `SELECT asset_id, TO_CHAR(entry_date, 'YYYY-MM-DD') AS entry_date, run_status,
+      `SELECT asset_id, LEFT(CAST(entry_date AS TEXT), 10) AS entry_date, run_status,
               worked_units, corrected_worked_units, clock_hours, corrected_clock_hours,
               normalized_clock_hours, r_chart_no
          FROM running_chart_entries
-        WHERE entry_date >= CAST(? AS DATE)
-          AND entry_date <= CAST(? AS DATE)`,
+        WHERE LEFT(CAST(entry_date AS TEXT), 10) >= ?
+          AND LEFT(CAST(entry_date AS TEXT), 10) <= ?`,
       sqlStart,
       sqlEnd
     ),
     safeAll(
       repo,
-      `SELECT asset_id, TO_CHAR(condition_date, 'YYYY-MM-DD') AS condition_date,
+      `SELECT asset_id, LEFT(CAST(condition_date AS TEXT), 10) AS condition_date,
               working_status, breakdown_reason, location
          FROM fuel_daily_conditions
-        WHERE condition_date >= CAST(? AS DATE)
-          AND condition_date <= CAST(? AS DATE)`,
+        WHERE LEFT(CAST(condition_date AS TEXT), 10) >= ?
+          AND LEFT(CAST(condition_date AS TEXT), 10) <= ?`,
       sqlStart,
       sqlEnd
     ),
     safeAll(
       repo,
       `SELECT asset_id, job_no, jr_no,
-              TO_CHAR(breakdown_start, 'YYYY-MM-DD') AS breakdown_start,
-              TO_CHAR(breakdown_end, 'YYYY-MM-DD') AS breakdown_end,
+              LEFT(CAST(breakdown_start AS TEXT), 10) AS breakdown_start,
+              LEFT(CAST(breakdown_end AS TEXT), 10) AS breakdown_end,
               reason, status
          FROM fleet_breakdowns
-        WHERE breakdown_start <= CAST(? AS DATE)
-          AND (breakdown_end IS NULL OR breakdown_end >= CAST(? AS DATE))`,
+        WHERE LEFT(CAST(breakdown_start AS TEXT), 10) <= ?
+          AND (breakdown_end IS NULL OR LEFT(CAST(breakdown_end AS TEXT), 10) >= ?)`,
       sqlEnd,
       sqlStart
     ),
     safeAll(
       repo,
       `SELECT asset_id, reading, meter_type,
-              TO_CHAR(reading_date, 'YYYY-MM-DD') AS reading_date,
+              LEFT(CAST(reading_date AS TEXT), 10) AS reading_date,
               source, created_at
          FROM meter_readings
         WHERE asset_id IS NOT NULL AND reading > 0
-          AND reading_date >= CAST(? AS DATE)
-          AND reading_date <= CAST(? AS DATE)`,
+          AND LEFT(CAST(reading_date AS TEXT), 10) >= ?
+          AND LEFT(CAST(reading_date AS TEXT), 10) <= ?`,
       meterStart,
       meterEnd
     ),
     safeAll(
       repo,
       `SELECT asset_id, meter_reading, meter_type,
-              TO_CHAR(reading_date, 'YYYY-MM-DD') AS reading_date,
+              LEFT(CAST(reading_date AS TEXT), 10) AS reading_date,
               source, created_at
          FROM fuel_meter_readings
         WHERE asset_id IS NOT NULL AND meter_reading > 0
-          AND reading_date >= CAST(? AS DATE)
-          AND reading_date <= CAST(? AS DATE)`,
+          AND LEFT(CAST(reading_date AS TEXT), 10) >= ?
+          AND LEFT(CAST(reading_date AS TEXT), 10) <= ?`,
       meterStart,
       meterEnd
     ),

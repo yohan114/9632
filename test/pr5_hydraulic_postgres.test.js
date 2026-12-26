@@ -914,11 +914,12 @@ const hasLivePg = Boolean(process.env.DATABASE_URL && /^postgres(ql)?:\/\//i.tes
 
 test('PR 5 live PostgreSQL 16 end-to-end: migration 003, double-entry GL, reconciliation, labour bill seal & immutability triggers', {
   skip: !hasLivePg && 'DATABASE_URL not set — runs on GitHub Actions postgres-16 CI',
-}, async () => {
+}, async (t) => {
   process.env.DB_CLIENT = 'postgres';
-  const { runPostgresMigrations } = require('../src/db/migrate');
-  const { runtimeDb } = require('../src/db/runtime');
-  await runPostgresMigrations({ log: () => {} });
+  const { migratePostgres } = require('../src/db/postgres_migrate');
+  const { runtimeDb, closeRuntimeDb } = require('../src/db/runtime');
+  t.after(async () => { await closeRuntimeDb().catch(() => {}); });
+  await migratePostgres();
 
   const hConn = require('../src/hydraulic/db');
   if (typeof hConn.resetMetaCache === 'function') hConn.resetMetaCache();

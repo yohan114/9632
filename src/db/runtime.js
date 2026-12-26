@@ -135,5 +135,6 @@ module.exports = {
   workshopDb,
   closeRuntimeDb,
   resolveWorkshopSchema,
+  listProvisionedWorkshopSchemas,
   invalidateSchemaCache,
 };

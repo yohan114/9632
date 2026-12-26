@@ -41,10 +41,18 @@ test('PostgreSQL 16 Oil and Fuel integration', { skip: !process.env.DATABASE_URL
   for (const [site, opening] of [['cw', 90], ['mtr', 180]]) await t.test(`${site} oil receipts, fuel transfers and vehicle meter`, async () => {
     async function request(path, status, body, key) {
       const headers = { 'x-test-workshop': site };
-      if (body !== undefined) headers['content-type'] = 'application/json';
       if (key) headers['idempotency-key'] = key;
+      let fetchBody;
+      if (body !== undefined) {
+        if (typeof body === 'function') {
+          fetchBody = body();
+        } else {
+          headers['content-type'] = 'application/json';
+          fetchBody = JSON.stringify(body);
+        }
+      }
       const response = await fetch(`http://127.0.0.1:${server.address().port}${path}`, {
-        method: body === undefined ? 'GET' : 'POST', headers, body: body === undefined ? undefined : JSON.stringify(body),
+        method: body === undefined ? 'GET' : 'POST', headers, body: fetchBody,
       });
       const payload = await response.json();
       assert.equal(response.status, status, `${path}: ${JSON.stringify(payload)}`);
@@ -74,8 +82,18 @@ test('PostgreSQL 16 Oil and Fuel integration', { skip: !process.env.DATABASE_URL
     const dest = `${marker}-${site}-dst`;
     await request('/fuel/tanks', 201, { id: source, code: source, name: 'Source', currentLitres: 500 });
     await request('/fuel/tanks', 201, { id: dest, code: dest, name: 'Destination', currentLitres: 50 });
-    const transfer = await replay('/fuel/tank-transfers', 201, { sourceTankId: source, destTankId: dest, litres: 100,
-      requireApproval: true, requestedDate: today });
+    const buildTransferForm = () => {
+      const fd = new FormData();
+      fd.append('sourceTankId', source);
+      fd.append('destTankId', dest);
+      fd.append('litres', '100');
+      fd.append('requireApproval', 'true');
+      fd.append('requestedDate', today);
+      fd.append('mrnNo', `MRN-${site.toUpperCase()}-100`);
+      fd.append('requestDoc', new Blob(['%PDF-1.4\n%test\n'], { type: 'application/pdf' }), 'mrn.pdf');
+      return fd;
+    };
+    const transfer = await replay('/fuel/tank-transfers', 201, buildTransferForm);
     assert.equal(transfer.requested_at.slice(0, 10), today);
     assert.equal(transfer.status, 'PENDING');
     const url = `/fuel/tank-transfers/${transfer.id}`;

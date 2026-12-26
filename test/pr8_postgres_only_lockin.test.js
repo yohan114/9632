@@ -179,6 +179,14 @@ test('deployment templates, .env.example, and update.sh are PostgreSQL-only', ()
     assert.match(unit, /Environment=DB_CLIENT=postgres/);
     assert.doesNotMatch(unit, /better-sqlite3/i);
   }
+
+  // Verify 005_pr8_runtime_column_parity.sql parses cleanly via splitSql
+  const { splitSql } = require('../src/db/postgres_migrate');
+  const mig005 = fs.readFileSync(path.join(ROOT, 'src/db/pg_migrations/005_pr8_runtime_column_parity.sql'), 'utf8').replace(/\r\n/g, '\n');
+  const stmts = splitSql(mig005);
+  assert.ok(stmts.length >= 7, `Expected >= 7 statements in 005 migration, got ${stmts.length}`);
+  assert.ok(stmts.some((s) => /wo_ensure_workshop_pr8_parity/.test(s)));
+  assert.ok(stmts.some((s) => /fuel_tank_transfers.*mrn_no/.test(s)));
 });
 
 test('Live PostgreSQL 16 PR 8 lock-in: pool telemetry, idempotent seed, and live /api/health', {
