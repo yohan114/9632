@@ -173,7 +173,7 @@ async function buildWorkshopBudgetWorkbook(plan) {
 
     // Separate Fleet Fuel Budget
     r = subHeader(ws, r, 9, 'B. SEPARATE FLEET FUEL BUDGET & COMBINED CASH REQUIREMENT');
-    putText(ws, r, 1, 'Fleet Fuel Budget (cw.fuel_issues)', { bold: true });
+    putText(ws, r, 1, 'Fleet Fuel Budget (core.fuel_issues)', { bold: true });
     putText(ws, r, 2, 'Variable', { align: 'center' });
     putMoney(ws, r, 3, S.fuel_actual);
     putMoney(ws, r, 4, S.fuel_annualized);

@@ -5,9 +5,11 @@ const { workshopDb } = require('../runtime');
 const { readAll, readOne } = require('./assetsRepo');
 const { chainKey } = require('../../lib/idempotency');
 
-const shared = new Set(`users roles user_roles role_capabilities approval_limits stand_in_delegations
+const shared = new Set(`users roles user_roles role_capabilities approval_limits user_approval_limits stand_in_delegations
   store_locations store_location_access store_location_mappings workshops assets asset_aliases asset_moves
-  item_categories products lubricant_aliases product_prices projects audit_log tb_specs settings`.split(/\s+/));
+  item_categories products lubricant_aliases product_prices projects audit_log tb_specs settings
+  outsourcing_requests outsourcing_vendors outsourcing_cost_links fuel_issues fuel_tanks fleet_bills
+  fleet_asset_assignments dual_auth_requests`.split(/\s+/));
 
 function requestAction(req, scope, action) {
   const fingerprint = createHash('sha256').update(JSON.stringify([scope, req.user.id, action, req.params, req.body])).digest('hex');

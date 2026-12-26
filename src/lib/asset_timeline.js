@@ -80,8 +80,8 @@ async function assetTimeline(id, user) {
     }
   }
   if (reaches(user, 'fuel') && hasCap(user, 'fuel.view', 'fuel.console.view', 'fuel.issue')) {
-    const canReadIssue = await postgresFuelAccess(db, user);
-    for (const r of await all(`SELECT * FROM ${table('fuel_issues')} WHERE asset_id = ? AND ${notVoided('is_voided')} AND ${notVoided('voided')}`, id)) {
+    const canReadIssue = await postgresFuelAccess(core, user);
+    for (const r of await all(`SELECT * FROM ${core.table('fuel_issues')} WHERE asset_id = ? AND ${notVoided('is_voided')} AND ${notVoided('voided')}`, id)) {
       if (canReadIssue && !canReadIssue(r)) continue;
       const cents = r.total_cost_cents ?? r.cost_cents;
       add('fuel', { id: r.id, ref: r.issue_no, date: r.issue_date },
@@ -89,7 +89,7 @@ async function assetTimeline(id, user) {
         cents == null ? r.total_price ?? null : cents / 100);
     }
     if (!canReadIssue) for (const r of await all(`SELECT id, reading_date AS date, meter_reading, meter_type
-      FROM ${table('fuel_meter_readings')} WHERE asset_id = ? AND COALESCE(source, '') <> 'FUEL_ISSUE'`, id)) {
+      FROM ${core.table('fuel_meter_readings')} WHERE asset_id = ? AND COALESCE(source, '') <> 'FUEL_ISSUE'`, id)) {
       add('meter', { ...r, ref: 'Meter reading' }, `${r.meter_reading} ${r.meter_type}`);
     }
   }

@@ -738,7 +738,7 @@ async function buildFleetVehiclesAnnualWorkbook(fleet) {
   [18, 22, 18, 24, 10, 14, 15, 15, 15, 28].forEach((w, i) => { ws7.getColumn(i + 1).width = w; });
   titleBand(ws7, 10, 'SEGREGATED NON-FLEET FUEL, 100% FUEL CONSERVATION & EXCLUDED BILLS LOG', sub, ct);
   let r7 = 4;
-  r7 = subHeader(ws7, r7, 10, 'A. 100% FUEL-LITRE CONSERVATION CHECK (cw.fuel_issues)');
+  r7 = subHeader(ws7, r7, 10, 'A. 100% FUEL-LITRE CONSERVATION CHECK (core.fuel_issues)');
   r7 = addHeaders(ws7, r7, ['Fuel Cohort', 'Description', 'Litres (L)', 'Fuel Cost (Rs)', 'Share %', '', '', '', '', '']);
   const s7ConsStart = r7;
   putText(ws7, r7, 1, '1. Own-Fleet Vehicles (Sheet 2)', { bold: true });
@@ -758,7 +758,7 @@ async function buildFleetVehiclesAnnualWorkbook(fleet) {
   r7++;
 
   const s7ConsTotRow = r7;
-  putText(ws7, r7, 1, 'TOTAL cw.fuel_issues (2026)', { bold: true, fill: 'FFE8EEF5' });
+  putText(ws7, r7, 1, 'TOTAL core.fuel_issues (2026)', { bold: true, fill: 'FFE8EEF5' });
   putText(ws7, r7, 2, '100.0% Fuel Conservation Proof (Variance = 0.00 L)', { bold: true, fill: 'FFE8EEF5', color: 'FF137333' });
   putFormulaQty(ws7, r7, 3, sumFormula('C', s7ConsStart, s7ConsTotRow - 1), R.total_cw_fuel_litres, { fill: 'FFE8EEF5' });
   putFormulaMoney(ws7, r7, 4, sumFormula('D', s7ConsStart, s7ConsTotRow - 1), R.total_cw_fuel_cost, { fill: 'FFE8EEF5' });
@@ -884,7 +884,7 @@ async function buildFleetVehiclesAnnualWorkbook(fleet) {
     ['Status & Void Hygiene', 'Case-insensitive exclusion of VOID, VOIDED, and CANCELLED bills/service jobs across all tables. Legacy unfinalized non-Galagedara DRAFT bills are excluded from P&L and audited on Sheet 7.'],
     ['Fuel-Physics Plausibility Guard', 'Monthly non-Galagedara bills exceeding 600 hrs/mo (or 18,000 km/mo) or >4.5x monthly fuel physics are rejected and flagged (e.g. ZB-1496 9,816 hrs odometer-as-hours). Working hours/km tiers falling outside [0.25x, 3.0x] of fuel physics (e.g. HEX-37 0.4 hrs on 11,562 L) fall back to Tier 4 Fuel Physics.'],
     ['Maintenance Bridge (Rs 0.00 Gap)', 'Sheet 2 displays Repair, Service, Direct Oil, Direct General Store, and Tyre & Battery explicitly so Total Maint. is a live Excel sum with Rs 0.00 hidden gap. Sheet 3 additionally reconciles unlinked Direct Store Parts (cw.issues) and Non-Repair Jobs.'],
-    ['100% Fuel Conservation', 'Non-own accounts (Project Site bulk tanks, Fuel Transfers, Subcontractors, Hired equipment) are segregated on Sheet 7 so Sheet 2 + Sheet 7 + Unlinked = 100.0% of cw.fuel_issues.'],
+    ['100% Fuel Conservation', 'Non-own accounts (Project Site bulk tanks, Fuel Transfers, Subcontractors, Hired equipment) are segregated on Sheet 7 so Sheet 2 + Sheet 7 + Unlinked = 100.0% of core.fuel_issues.'],
     ['Formula Integrity', 'Workbook sets calcProperties.fullCalcOnLoad = true and writes exact precomputed cached numeric results on every formula cell so totals display accurately in Excel, LibreOffice, Google Sheets, and automated auditors.'],
   ];
   for (const [k, v] of notes) {
@@ -946,7 +946,7 @@ async function buildFleetVehiclesAnnualWorkbook(fleet) {
   putText(ws1, r1Row, 3, `${T.excluded_non_fleet_count || 0} accounts`, { align: 'center' });
   putText(ws1, r1Row, 4, 'Sheet 7 Section B (Site bulk, Transfers, Subcontractors)');
   r1Row++;
-  putText(ws1, r1Row, 1, 'Total cw.fuel_issues Conserved (L)');
+  putText(ws1, r1Row, 1, 'Total core.fuel_issues Conserved (L)');
   putFormulaQty(ws1, r1Row, 2, `${s7Ref}!C${s7ConsTotRow}`, R.total_cw_fuel_litres, { bold: true, fill: 'FFE8EEF5' });
   putText(ws1, r1Row, 3, '100.0% MATCH', { bold: true, color: 'FF137333', fill: 'FFE8EEF5', align: 'center' });
   putText(ws1, r1Row, 4, 'Own Fleet + Non-Fleet + Unlinked = 100% DB Fuel', { fill: 'FFE8EEF5' });

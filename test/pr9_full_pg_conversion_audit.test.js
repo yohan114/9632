@@ -135,6 +135,17 @@ test('PR 9 static audit: postgres_schema.sql scopes every pg_constraint guard wi
   assert.deepEqual(overlongConnames, [], `Found >63-byte conname guards (PostgreSQL NAMEDATALEN truncation bug):\n${overlongConnames.join('\n')}`);
   assert.deepEqual(unsafeConstraintGuards, [], `Found production-unsafe constraint guards in postgres_schema.sql:\n${unsafeConstraintGuards.join('\n')}`);
 
+  // Enforce Phase C deduplication invariant: zero baseline table overlap between core and cw/mtr, and cw === mtr
+  const baselineBySchema = { core: new Set(), cw: new Set(), mtr: new Set() };
+  for (const m of schemaSql.matchAll(/CREATE TABLE IF NOT EXISTS\s+"(core|cw|mtr)"\."([^"]+)"/g)) {
+    baselineBySchema[m[1]].add(m[2]);
+  }
+  const coreCwOverlap = [...baselineBySchema.core].filter((t) => baselineBySchema.cw.has(t));
+  const coreMtrOverlap = [...baselineBySchema.core].filter((t) => baselineBySchema.mtr.has(t));
+  assert.deepEqual(coreCwOverlap, [], `Unexpected core/cw baseline table overlap: ${coreCwOverlap.join(', ')}`);
+  assert.deepEqual(coreMtrOverlap, [], `Unexpected core/mtr baseline table overlap: ${coreMtrOverlap.join(', ')}`);
+  assert.deepEqual([...baselineBySchema.cw].sort(), [...baselineBySchema.mtr].sort(), 'cw and mtr baseline tables must be identical');
+
   const { splitSql, listVersionedMigrationFiles } = require('../src/db/postgres_migrate');
   const migFiles = listVersionedMigrationFiles();
   assert.ok(
@@ -344,12 +355,11 @@ test('PR 9 live PostgreSQL 16: migration 006 restores workshop UNIQUE/FK constra
             'idx_tbi_issue_date',
             'idx_tbi_project_id',
             'idx_tbi_job_id',
-            'idx_tbi_source_request',
-            'idx_meter_readings_asset_date_id'
+            'idx_tbi_source_request'
           )`,
       [wsSchema]
     );
-    assert.equal(wsIdxRows.length, 6, `${wsSchema} must have all 6 PR 10 workshop performance indexes`);
+    assert.equal(wsIdxRows.length, 5, `${wsSchema} must have all 5 PR 10 workshop performance indexes`);
   }
 
   // Verify core.settings workshops.separate typo normalization (re-applying migration 006 idempotently)
