@@ -33,6 +33,7 @@ LANGUAGE plpgsql
 AS $$
 DECLARE
   v_rel REGCLASS;
+  v_conname TEXT := left(p_conname, 63);
   v_clean_cols TEXT[];
 BEGIN
   IF NOT EXISTS (
@@ -46,7 +47,7 @@ BEGIN
 
   IF EXISTS (
     SELECT 1 FROM pg_constraint
-     WHERE conrelid = v_rel AND conname = p_conname
+     WHERE conrelid = v_rel AND conname = v_conname
   ) THEN
     RETURN;
   END IF;
@@ -67,9 +68,9 @@ BEGIN
   END IF;
 
   BEGIN
-    EXECUTE format('ALTER TABLE %I.%I ADD CONSTRAINT %I UNIQUE (%s)', p_schema, p_table, p_conname, p_cols_sql);
+    EXECUTE format('ALTER TABLE %I.%I ADD CONSTRAINT %I UNIQUE (%s)', p_schema, p_table, v_conname, p_cols_sql);
   EXCEPTION WHEN unique_violation THEN
-    RAISE NOTICE 'Skipped UNIQUE constraint %.%.% due to existing duplicate data', p_schema, p_table, p_conname;
+    RAISE NOTICE 'Skipped UNIQUE constraint %.%.% due to existing duplicate data', p_schema, p_table, v_conname;
   END;
 END;
 $$;
@@ -89,6 +90,7 @@ LANGUAGE plpgsql
 AS $$
 DECLARE
   v_rel REGCLASS;
+  v_conname TEXT := left(p_conname, 63);
   v_stmt TEXT;
 BEGIN
   IF NOT EXISTS (
@@ -104,20 +106,20 @@ BEGIN
   v_rel := format('%I.%I', p_schema, p_table)::regclass;
   IF EXISTS (
     SELECT 1 FROM pg_constraint
-     WHERE conrelid = v_rel AND conname = p_conname
+     WHERE conrelid = v_rel AND conname = v_conname
   ) THEN
     RETURN;
   END IF;
 
   v_stmt := format('ALTER TABLE %I.%I ADD CONSTRAINT %I FOREIGN KEY (%s) REFERENCES %I.%I (%s)%s NOT VALID',
-    p_schema, p_table, p_conname, p_local_cols, p_ref_schema, p_ref_table, p_ref_cols,
+    p_schema, p_table, v_conname, p_local_cols, p_ref_schema, p_ref_table, p_ref_cols,
     CASE WHEN length(btrim(COALESCE(p_tail, ''))) > 0 THEN ' ' || btrim(p_tail) ELSE '' END);
   EXECUTE v_stmt;
 
   BEGIN
-    EXECUTE format('ALTER TABLE %I.%I VALIDATE CONSTRAINT %I', p_schema, p_table, p_conname);
+    EXECUTE format('ALTER TABLE %I.%I VALIDATE CONSTRAINT %I', p_schema, p_table, v_conname);
   EXCEPTION WHEN foreign_key_violation THEN
-    RAISE NOTICE 'Kept FK %.%.% as NOT VALID due to legacy historical orphans', p_schema, p_table, p_conname;
+    RAISE NOTICE 'Kept FK %.%.% as NOT VALID due to legacy historical orphans', p_schema, p_table, v_conname;
   END;
 END;
 $$;

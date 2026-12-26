@@ -113,13 +113,19 @@ test('PR 9 static audit: src/db/adapter.js removes translateDialect and enforces
 test('PR 9 static audit: postgres_schema.sql scopes every pg_constraint guard with conrelid and migration 006 is valid', () => {
   const schemaSql = fs.readFileSync(path.join(ROOT, 'src/db/postgres_schema.sql'), 'utf8');
   const unscopedGuards = [];
+  const overlongConnames = [];
   const lines = schemaSql.split(/\r?\n/);
   for (let i = 0; i < lines.length; i++) {
     if (/FROM\s+pg_constraint\s+WHERE\s+conname\s*=/i.test(lines[i]) && !/conrelid/i.test(lines[i])) {
       unscopedGuards.push(`line ${i + 1}: ${lines[i].trim()}`);
     }
+    const m = lines[i].match(/WHERE\s+conname\s*=\s*'([^']+)'/i);
+    if (m && m[1].length > 63) {
+      overlongConnames.push(`line ${i + 1} (${m[1].length} bytes): ${m[1]}`);
+    }
   }
   assert.deepEqual(unscopedGuards, [], `Found unscoped pg_constraint guards in postgres_schema.sql:\n${unscopedGuards.join('\n')}`);
+  assert.deepEqual(overlongConnames, [], `Found >63-byte conname guards (PostgreSQL NAMEDATALEN truncation bug):\n${overlongConnames.join('\n')}`);
 
   const { splitSql, listVersionedMigrationFiles } = require('../src/db/postgres_migrate');
   const migFiles = listVersionedMigrationFiles();
