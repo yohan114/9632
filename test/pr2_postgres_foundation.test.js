@@ -332,7 +332,7 @@ test('Live PostgreSQL 16 PR 2 verification: savepoints, triggers, cancelled_by B
     assert.deepEqual(rows, [{ id: 1 }]);
   });
 
-  // 2. outsourcing_requests.cancelled_by is BIGINT across core, cw, mtr
+  // 2. outsourcing_requests.cancelled_by is BIGINT on canonical core.outsourcing_requests
   const colTypes = await db.all(
     `SELECT table_schema, data_type
        FROM information_schema.columns
@@ -343,11 +343,9 @@ test('Live PostgreSQL 16 PR 2 verification: savepoints, triggers, cancelled_by B
   );
   assert.deepEqual(colTypes, [
     { table_schema: 'core', data_type: 'bigint' },
-    { table_schema: 'cw', data_type: 'bigint' },
-    { table_schema: 'mtr', data_type: 'bigint' },
   ]);
 
-  // 3. stock_transactions immutability triggers block UPDATE & DELETE
+  // 3. stock_transactions immutability triggers block UPDATE & DELETE on canonical core.stock_transactions
   await db.withTransaction(async (tx) => {
     const tag = randomUUID().slice(0, 8);
     const stockItem = await tx.run(
@@ -357,7 +355,7 @@ test('Live PostgreSQL 16 PR 2 verification: savepoints, triggers, cancelled_by B
       { returning: 'id' }
     );
     const ins = await tx.run(
-      `INSERT INTO cw.stock_transactions
+      `INSERT INTO core.stock_transactions
          (txn_no, stock_item_id, part_number, store_id, txn_type, qty_delta, balance_before, balance_after)
        VALUES (?, ?, 'PR2-PROBE', 1, 'ADJUSTMENT', 1, 0, 1)`,
       [`PR2-TXN-${tag}`, stockItem.lastInsertRowid],
@@ -365,13 +363,13 @@ test('Live PostgreSQL 16 PR 2 verification: savepoints, triggers, cancelled_by B
     );
     await assert.rejects(
       tx.withTransaction(async (inner) => {
-        await inner.run('UPDATE cw.stock_transactions SET qty_delta = 2 WHERE id = ?', [ins.lastInsertRowid]);
+        await inner.run('UPDATE core.stock_transactions SET qty_delta = 2 WHERE id = ?', [ins.lastInsertRowid]);
       }),
       /stock_transactions is immutable/
     );
     await assert.rejects(
       tx.withTransaction(async (inner) => {
-        await inner.run('DELETE FROM cw.stock_transactions WHERE id = ?', [ins.lastInsertRowid]);
+        await inner.run('DELETE FROM core.stock_transactions WHERE id = ?', [ins.lastInsertRowid]);
       }),
       /stock_transactions is immutable/
     );
@@ -404,14 +402,14 @@ test('Live PostgreSQL 16 PR 2 verification: savepoints, triggers, cancelled_by B
     throw Object.assign(new Error('__cleanup_tx__'), { cleanup: true });
   }).catch((err) => { if (!err?.cleanup) throw err; });
 
-  // 5. Dynamic workshop schema provisioning clones cw tables + triggers cleanly
+  // 5. Dynamic workshop schema provisioning clones cw tables + workshop triggers cleanly
   const prov = await ensureWorkshopSchema(db, dynSchema);
   assert.equal(prov.schema, dynSchema);
   const trgs = await db.all(
     `SELECT trigger_name FROM information_schema.triggers
-      WHERE event_object_schema = ? AND trigger_name IN ('trg_stock_transactions_no_update', 'trg_mrn_target_store', 'trg_grn_phys_store')
+      WHERE event_object_schema = ? AND trigger_name IN ('trg_mrn_target_store', 'trg_grn_phys_store')
       ORDER BY trigger_name`,
     [dynSchema]
   );
-  assert.equal(trgs.length, 3);
+  assert.equal(trgs.length, 2);
 });
