@@ -178,6 +178,9 @@ async function ensureWorkshopSchema(adapter, rawCode) {
     await seedWorkshopCatalogue(tx, [schema]);
     await tx.query(`SELECT setval(pg_get_serial_sequence('${schema}.store_items', 'id'),
       COALESCE(MAX(id), 1), COUNT(*) > 0) FROM ${quoteIdent(schema)}.store_items`);
+    await tx.query('SELECT public.wo_ensure_workshop_pr6_parity($1)', [schema]);
+    await tx.query('SELECT public.wo_ensure_workshop_pr8_parity($1)', [schema]);
+    await tx.query('SELECT public.wo_ensure_workshop_pr9_parity($1)', [schema]);
     await tx.query('SELECT public.wo_attach_workshop_triggers($1)', [schema]);
   });
   try {

@@ -14,7 +14,7 @@
 // THIS IS A STORED JOIN KEY (tb_specs.spec_key). Changing how it is built silently re-points
 // history to different shelves, so improve it as a deliberate migration, never in passing.
 
-const { get, all, run } = require('../db');
+// Pure tyre/battery size, type, rating, and spec-key parsers (zero DB dependency).
 
 // ---- tyre type ------------------------------------------------------------
 // The workshop writes the same four ideas a dozen ways. A compound like
@@ -118,25 +118,4 @@ function parse(kind, text) {
   return { kind, size, tyre_type, label, radial: hasRadialMark(text), spec_key: specKey('tyre', { size, tyre_type }) };
 }
 
-/** The catalogue row a written line belongs to, or null when the picklist has never seen it. */
-function resolve(kind, text) {
-  const p = parse(kind, text);
-  if (!p.spec_key) return null;
-  return get('SELECT * FROM tb_specs WHERE kind = ? AND spec_key = ? AND COALESCE(active,1) = 1', kind, p.spec_key) || null;
-}
-
-/** The picklist, commonest first — what the workshop actually fits, not an alphabet. */
-function catalogue(kind, q) {
-  const like = q ? '%' + String(q).trim().toUpperCase() + '%' : null;
-  return all(
-    `SELECT s.*,
-            (SELECT COUNT(*) FROM tyre_battery_issues i
-              WHERE i.kind = s.kind AND i.category_norm IS NOT NULL AND i.spec_id = s.id) AS used
-       FROM tb_specs s
-      WHERE s.kind = ? AND COALESCE(s.active,1) = 1
-        ${like ? 'AND (UPPER(s.label) LIKE ? OR UPPER(s.spec_key) LIKE ?)' : ''}
-      ORDER BY used DESC, s.label`,
-    ...(like ? [kind, like, like] : [kind]));
-}
-
-module.exports = { tyreType, tyreSize, hasRadialMark, batteryRating, specKey, parse, resolve, catalogue };
+module.exports = { tyreType, tyreSize, hasRadialMark, batteryRating, specKey, parse };

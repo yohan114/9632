@@ -1,7 +1,6 @@
 'use strict';
 
 const crypto = require('crypto');
-const { clientName } = require('../adapter');
 const { coreDb: rawCoreDb, workshopDb: rawWorkshopDb } = require('../runtime');
 const { rethrowIfPgSqlError } = require('./pgErrorGuard');
 const audit = require('../../lib/audit');
@@ -12,7 +11,7 @@ const { resolveAsset } = require('./assetsRepo');
 function wrapDb(raw, inTx = false) {
   const sp = raw.schema === 'core' ? 'core, public' : `${raw.schema}, core, public`;
   const runScoped = (method, sql, params) => {
-    if (inTx || clientName !== 'postgres') return raw[method](sql, params);
+    if (inTx) return raw[method](sql, params);
     return raw.withTransaction(async (txRaw) => {
       await txRaw.query(`SET LOCAL search_path TO ${sp}`);
       return txRaw[method](sql, params);
@@ -23,7 +22,7 @@ function wrapDb(raw, inTx = false) {
     all: (sql, ...params) => runScoped('all', sql, params),
     run: (sql, ...params) => runScoped('run', sql, params),
     tx: (fn) => raw.withTransaction(async (txRaw) => {
-      if (clientName === 'postgres') await txRaw.query(`SET LOCAL search_path TO ${sp}`);
+      await txRaw.query(`SET LOCAL search_path TO ${sp}`);
       return fn(wrapDb(txRaw, true));
     }),
   };
@@ -39,7 +38,7 @@ const { hasCap } = require('../../lib/auth');
 const { loadLabourRateContextPg, computeEntryLabour, toIsoDate } = require('./dailyWorkLabourPostgres');
 
 function isPg() {
-  return clientName === 'postgres';
+  return true;
 }
 
 function todayIso() {
@@ -114,7 +113,7 @@ async function getProjectDetail(user, id, query = {}) {
          UNION
          SELECT asset_id FROM tyre_battery_issues WHERE project_id = ? AND asset_id IS NOT NULL
          UNION
-         SELECT asset_id FROM vehicle_hiring_revenue WHERE project_id = ? AND asset_id IS NOT NULL
+         SELECT asset_id FROM core.vehicle_hiring_revenue WHERE project_id = ? AND asset_id IS NOT NULL
        )
      ORDER BY a.code
   `, pid, pid, pid, pid, pid, pid, pid, pid);
@@ -1297,15 +1296,15 @@ async function workshopsForUser(userId) {
   const uid = Number(userId);
   const rows = await db.all(`
     SELECT uw.workshop_id, uw.is_primary, w.code, w.name
-      FROM user_workshops uw
-      JOIN workshops w ON w.id = uw.workshop_id
+      FROM core.user_workshops uw
+      JOIN core.workshops w ON w.id = uw.workshop_id
      WHERE uw.user_id = ?
      ORDER BY uw.is_primary DESC, w.id ASC
   `, uid);
   if (rows.length) return rows;
-  const u = await db.get('SELECT workshop_id FROM users WHERE id = ?', uid);
+  const u = await db.get('SELECT workshop_id FROM core.users WHERE id = ?', uid);
   if (u && u.workshop_id) {
-    const w = await db.get('SELECT id AS workshop_id, code, name, TRUE AS is_primary FROM workshops WHERE id = ?', u.workshop_id);
+    const w = await db.get('SELECT id AS workshop_id, code, name, TRUE AS is_primary FROM core.workshops WHERE id = ?', u.workshop_id);
     if (w) return [w];
   }
   return [];
@@ -1316,15 +1315,15 @@ async function setUserWorkshops(userId, workshopIds = [], primaryId = null) {
   const uid = Number(userId);
   const prim = primaryId || workshopIds[0] || null;
   await db.tx(async (txDb) => {
-    await txDb.run('DELETE FROM user_workshops WHERE user_id = ?', uid);
+    await txDb.run('DELETE FROM core.user_workshops WHERE user_id = ?', uid);
     for (const wsId of workshopIds) {
       await txDb.run(
-        'INSERT INTO user_workshops (user_id, workshop_id, is_primary) VALUES (?, ?, ?)',
+        'INSERT INTO core.user_workshops (user_id, workshop_id, is_primary) VALUES (?, ?, ?)',
         uid, Number(wsId), Number(wsId) === Number(prim)
       );
     }
     if (prim) {
-      await txDb.run('UPDATE users SET workshop_id = ? WHERE id = ?', Number(prim), uid);
+      await txDb.run('UPDATE core.users SET workshop_id = ? WHERE id = ?', Number(prim), uid);
     }
   });
   return workshopsForUser(uid);

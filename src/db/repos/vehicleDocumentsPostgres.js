@@ -330,6 +330,54 @@ async function getComplianceBadges({ assetIds } = {}) {
   return { as_of: refDate, by_asset_id, by_code };
 }
 
+async function getAssetComplianceMap({ assetIds, today } = {}) {
+  const core = coreDb();
+  const refDate = today && /^\d{4}-\d{2}-\d{2}$/.test(today) ? today : new Date().toISOString().slice(0, 10);
+  const by_asset_id = {};
+  if (!Array.isArray(assetIds) || !assetIds.length) {
+    return { as_of: refDate, by_asset_id };
+  }
+  const cleanIds = [...new Set(assetIds.map(Number).filter((n) => Number.isFinite(n) && n > 0))];
+  if (!cleanIds.length) return { as_of: refDate, by_asset_id };
+  const marks = cleanIds.map(() => '?').join(',');
+  const rows = await safeAll(core, `
+    SELECT d.asset_id, a.code AS asset_code, d.is_required, d.is_exempt, d.current_version_id,
+           t.code AS doc_type_code, t.name AS doc_type_name, v.valid_until
+      FROM core.vehicle_documents d
+      JOIN core.vehicle_doc_types t ON t.id = d.doc_type_id
+      LEFT JOIN core.assets a ON a.id = d.asset_id
+      LEFT JOIN core.vehicle_doc_versions v ON v.id = d.current_version_id
+     WHERE d.asset_id IN (${marks})
+  `, cleanIds);
+
+  for (const r of rows) {
+    const aid = num(r.asset_id);
+    const key = String(aid);
+    if (!by_asset_id[key]) {
+      by_asset_id[key] = {
+        asset_id: aid,
+        asset_code: r.asset_code || `#${aid}`,
+        insurance_expired: false,
+        rl_expired: false,
+        expired_docs: [],
+      };
+    }
+    const ev = evaluateDocStatusPg(r, r.current_version_id ? { valid_until: r.valid_until } : null, refDate);
+    if (!ev.is_exempt && (ev.status === 'expired' || ev.status === 'expires_today')) {
+      const code = String(r.doc_type_code || '').toLowerCase();
+      if (code === 'insurance') by_asset_id[key].insurance_expired = true;
+      if (code === 'revenue_licence') by_asset_id[key].rl_expired = true;
+      by_asset_id[key].expired_docs.push({
+        doc_type_code: r.doc_type_code,
+        doc_type_name: r.doc_type_name,
+        valid_until: r.valid_until ? String(r.valid_until).slice(0, 10) : null,
+        days_remaining: ev.days_remaining,
+      });
+    }
+  }
+  return { as_of: refDate, by_asset_id };
+}
+
 async function listTasks() {
   return safeAll(coreDb(), `
     SELECT t.*, a.code AS asset_code, a.registration
@@ -838,14 +886,258 @@ async function bulkRenew(items, { autoVerifyDefault = false, canVerify = false, 
   };
 }
 
+const COMMERCIAL_FITNESS_TYPES = new Set([
+  'lorry', 'truck', 'mixer', 'truck mixer', 'self loader mixer', 'bowser',
+  'bitumen bowser', 'tipper', 'bus', 'prime mover', 'trailer', 'bed',
+  'crane', 'mobile crane', 'pump truck', 'boom truck', 'heavy_commercial', 'commercial',
+]);
+
+function getColomboToday() {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Colombo',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(new Date());
+}
+
+function getColomboNow() {
+  const d = new Date();
+  const dateStr = getColomboToday();
+  const timeStr = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Colombo',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  }).format(d);
+  return `${dateStr} ${timeStr}`;
+}
+
+function calculateDaysRemaining(validUntil, fromDate = getColomboToday()) {
+  if (!validUntil || !fromDate) return null;
+  const d1 = new Date(`${fromDate}T00:00:00Z`);
+  const d2 = new Date(`${validUntil}T00:00:00Z`);
+  if (Number.isNaN(d1.getTime()) || Number.isNaN(d2.getTime())) return null;
+  return Math.round((d2.getTime() - d1.getTime()) / (1000 * 60 * 60 * 24));
+}
+
+function evaluateDocStatus(doc, currentVersion, options = {}) {
+  const today = options.today || getColomboToday();
+  if (doc && doc.is_exempt) {
+    return {
+      status: 'exempt',
+      days_remaining: null,
+      is_expired: false,
+      is_exempt: true,
+      badge: { text: 'Exempt', color: 'gray', level: 'exempt' },
+      needs_action: false,
+    };
+  }
+  if (!currentVersion || currentVersion.status !== 'verified') {
+    return {
+      status: 'missing',
+      days_remaining: null,
+      is_expired: true,
+      is_exempt: false,
+      badge: { text: 'Missing', color: 'red', level: 'danger' },
+      needs_action: true,
+    };
+  }
+  if (currentVersion.valid_until === '9999-12-31' || !currentVersion.valid_until) {
+    return {
+      status: 'valid',
+      days_remaining: null,
+      is_expired: false,
+      is_exempt: false,
+      badge: { text: 'Active (Master)', color: 'green', level: 'ok' },
+      needs_action: false,
+    };
+  }
+  const days = calculateDaysRemaining(currentVersion.valid_until, today);
+  if (days < 0) {
+    const overdueDays = Math.abs(days);
+    return {
+      status: 'expired',
+      days_remaining: days,
+      overdue_days: overdueDays,
+      is_expired: true,
+      is_exempt: false,
+      badge: { text: `Expired (${overdueDays}d ago)`, color: 'red', level: 'danger' },
+      needs_action: true,
+    };
+  }
+  if (days === 0) {
+    return { status: 'expires_today', days_remaining: 0, is_expired: false, is_exempt: false, badge: { text: 'Expires Today', color: 'red', level: 'danger' }, needs_action: true };
+  }
+  if (days <= 7) {
+    return { status: 'critical', days_remaining: days, is_expired: false, is_exempt: false, badge: { text: `${days}d Left`, color: 'red', level: 'critical' }, needs_action: true };
+  }
+  if (days <= 14) {
+    return { status: 'expiring_soon', days_remaining: days, is_expired: false, is_exempt: false, badge: { text: `${days}d Left`, color: 'amber', level: 'warning' }, needs_action: true };
+  }
+  if (days <= 30) {
+    return { status: 'due_for_renewal', days_remaining: days, is_expired: false, is_exempt: false, badge: { text: `${days}d Left`, color: 'blue', level: 'info' }, needs_action: true };
+  }
+  return { status: 'valid', days_remaining: days, is_expired: false, is_exempt: false, badge: { text: 'Valid', color: 'green', level: 'ok' }, needs_action: false };
+}
+
+function isFitnessRequiredForAsset(asset) {
+  if (!asset) return false;
+  const t = String(asset.type || '').trim().toLowerCase();
+  const c = String(asset.asset_class || '').trim().toLowerCase();
+  if (c === 'heavy_commercial') return true;
+  for (const k of COMMERCIAL_FITNESS_TYPES) {
+    if (t.includes(k)) return true;
+  }
+  return false;
+}
+
+function buildErlChecklist(asset, docs, targetDate) {
+  const byCode = new Map(docs.map((d) => [d.doc_type_code, d]));
+  const items = [];
+
+  const crDoc = byCode.get('cr');
+  const hasCr = Boolean(crDoc && crDoc.current_version && crDoc.current_version.status === 'verified');
+  items.push({
+    key: 'cr',
+    label: 'Certificate of Registration (CR)',
+    required: true,
+    passed: hasCr,
+    details: hasCr ? `CR No: ${crDoc.current_version.doc_number} on file` : 'CR document missing or not verified',
+  });
+
+  const rlDoc = byCode.get('revenue_licence');
+  const hasPrevRl = Boolean(rlDoc && rlDoc.current_version);
+  items.push({
+    key: 'previous_rl',
+    label: 'Previous Revenue Licence',
+    required: true,
+    passed: hasPrevRl,
+    details: hasPrevRl
+      ? `Previous Licence No: ${rlDoc.current_version.doc_number} (Exp: ${rlDoc.current_version.valid_until})`
+      : 'No previous revenue licence on record (first registration requires DMT assessment)',
+  });
+
+  const insDoc = byCode.get('insurance');
+  const hasActiveIns = Boolean(insDoc && insDoc.current_version && insDoc.current_version.status === 'verified' && insDoc.current_version.valid_until >= targetDate);
+  items.push({
+    key: 'insurance',
+    label: 'Active Insurance Coverage',
+    required: true,
+    passed: hasActiveIns,
+    details: hasActiveIns
+      ? `Policy No: ${insDoc.current_version.doc_number} (Valid until ${insDoc.current_version.valid_until})`
+      : (insDoc && insDoc.current_version ? `Policy expired on ${insDoc.current_version.valid_until} — renewal requires valid cover` : 'Insurance policy record missing'),
+  });
+
+  const emDoc = byCode.get('emission');
+  const hasValidEmission = Boolean(emDoc && emDoc.current_version && emDoc.current_version.status === 'verified' && emDoc.current_version.valid_until >= targetDate);
+  items.push({
+    key: 'emission',
+    label: 'Valid Vehicle Emission Certificate',
+    required: true,
+    passed: hasValidEmission,
+    details: hasValidEmission
+      ? `Test Certificate No: ${emDoc.current_version.doc_number} (Valid until ${emDoc.current_version.valid_until})`
+      : (emDoc && emDoc.current_version ? `Emission test expired on ${emDoc.current_version.valid_until} — must pass test first` : 'Emission certificate missing'),
+  });
+
+  const fitDoc = byCode.get('fitness');
+  const fitnessRequired = isFitnessRequiredForAsset(asset);
+  if (!fitnessRequired) {
+    items.push({ key: 'fitness', label: 'Vehicle Fitness Certificate', required: false, passed: true, details: 'Not required for this vehicle category (light / non-commercial)' });
+  } else {
+    const hasValidFitness = Boolean(fitDoc && fitDoc.current_version && fitDoc.current_version.status === 'verified' && fitDoc.current_version.valid_until >= targetDate);
+    items.push({
+      key: 'fitness',
+      label: 'Vehicle Fitness Certificate (Commercial/Heavy)',
+      required: true,
+      passed: hasValidFitness,
+      details: hasValidFitness
+        ? `Fitness Certificate No: ${fitDoc.current_version.doc_number} (Valid until ${fitDoc.current_version.valid_until})`
+        : (fitDoc && fitDoc.current_version ? `Fitness certificate expired on ${fitDoc.current_version.valid_until}` : 'Fitness inspection certificate missing for commercial vehicle'),
+    });
+  }
+
+  const mandatoryItems = items.filter((i) => i.required);
+  const ready = mandatoryItems.every((i) => i.passed);
+  const blockers = items.filter((i) => i.required && !i.passed).map((i) => i.label);
+
+  return {
+    asset_id: asset.id,
+    registration: asset.registration,
+    asset_code: asset.code,
+    ready_for_renewal: ready,
+    items,
+    blockers,
+    evaluated_at: getColomboNow(),
+  };
+}
+
+const vehicleDocumentsSql = (table) => `
+    SELECT vd.*,
+           vdt.code AS doc_type_code,
+           vdt.name AS doc_type_name,
+           vdt.category AS doc_type_category,
+           vdt.is_renewable,
+           vdt.is_master,
+           vdt.default_remind_days,
+           vdt.requires_fitness
+      FROM ${table('vehicle_documents')} vd
+      JOIN ${table('vehicle_doc_types')} vdt ON vdt.id = vd.doc_type_id
+     WHERE vd.asset_id = ?
+     ORDER BY vdt.sort_order, vdt.id
+  `;
+
+async function getVehicleDocumentsAsync(assetId, options = {}, db = coreDb()) {
+  const { readAll, readOne } = require('./assetsRepo');
+  const today = options.today || getColomboToday();
+  const table = (name) => db.table(name);
+  await db.run(`INSERT INTO ${table('vehicle_documents')} (asset_id, doc_type_id, is_required)
+    SELECT ?, id, TRUE FROM ${table('vehicle_doc_types')} WHERE active = TRUE
+    ON CONFLICT (asset_id, doc_type_id) DO NOTHING`, [assetId]);
+  const rows = await readAll(db, vehicleDocumentsSql(table), [assetId]);
+  return Promise.all(rows.map(async (doc) => {
+    const [curVer, futureVer, activeTask] = await Promise.all([
+      doc.current_version_id ? readOne(db, `SELECT * FROM ${table('vehicle_doc_versions')} WHERE id = ?`, [doc.current_version_id]) : null,
+      readOne(db, `SELECT * FROM ${table('vehicle_doc_versions')} WHERE document_id = ? AND status = 'verified'
+        AND valid_from > ? ORDER BY valid_from ASC LIMIT 1`, [doc.id, today]),
+      readOne(db, `SELECT * FROM ${table('vehicle_renewal_tasks')} WHERE document_id = ? AND stage != 'completed' ORDER BY id DESC LIMIT 1`, [doc.id]),
+    ]);
+    return {
+      ...doc,
+      current_version: curVer,
+      future_version: futureVer,
+      evaluation: evaluateDocStatus(doc, curVer, { today }),
+      active_renewal_task: activeTask,
+      attachments: curVer
+        ? await readAll(db, `SELECT * FROM ${table('vehicle_doc_attachments')} WHERE version_id = ?`, [curVer.id])
+        : [],
+    };
+  }));
+}
+
+async function evaluateErlChecklistAsync(assetId, options = {}, db = coreDb()) {
+  const { readOne } = require('./assetsRepo');
+  const targetDate = options.targetDate || getColomboToday();
+  const asset = await readOne(db, `SELECT * FROM ${db.table('assets')} WHERE id = ?`, [assetId]);
+  if (!asset) throw Object.assign(new Error(`Asset #${assetId} not found`), { status: 404 });
+  const docs = await getVehicleDocumentsAsync(assetId, { today: targetDate }, db);
+  return buildErlChecklist(asset, docs, targetDate);
+}
+
 module.exports = {
   listDocTypes,
   getFleetComplianceSummary,
   getUpcomingExpirations,
   getExpiryDashboard,
   getComplianceBadges,
+  getAssetComplianceMap,
   listTasks,
   getAssetDocuments,
+  getVehicleDocumentsAsync,
+  evaluateErlChecklistAsync,
   getDocumentById,
   getDocumentHistory,
   getAttachment,

@@ -31,7 +31,29 @@ const Database = require('better-sqlite3');
 const { Pool } = require('pg');
 const { migratePostgres, seedWorkshopCatalogue, ensureWorkshopSchema } = require('../src/db/postgres_migrate');
 const { translatePlaceholders, normalizeSchemaCode } = require('../src/db/adapter');
-const { pgType: schemaPgType } = require('./generate-pg-schema');
+
+function isBooleanColumn(name, column) {
+  if (!/^(INTEGER|INT|BOOLEAN)$/i.test(column.type || '')) return false;
+  if (/_(by|at|reason|id|date|no|count|qty|amount|cents)$/i.test(name)) return false;
+  return /^(active|enabled|disabled|deleted|voided|cancelled|is_|has_|can_|allow_|own_store$|auto_|posted_to_|field$|breakdown$|direct_|granted$|paid$|archived$|default$|primary$|verified$|reversed$|locked$|approved$|received$|completed$|external$|taxable$|billable$|is_current$)/i.test(name);
+}
+
+function schemaPgType(column) {
+  const name = String(column.name).toLowerCase();
+  const declared = String(column.type || '').toUpperCase();
+  if (name === 'entity_id') return 'TEXT';
+  if (isBooleanColumn(name, column)) return 'BOOLEAN';
+  if (declared.includes('INT')) return 'BIGINT';
+  if (declared.includes('REAL') || declared.includes('FLOA') || declared.includes('DOUB') || declared.includes('NUM')) {
+    return /(^|_)(amount|cost|price|rate|total|value|revenue|payment|profit|margin)(_|$)/i.test(name)
+      ? 'NUMERIC(14,2)' : 'NUMERIC(18,6)';
+  }
+  if (declared.includes('BLOB')) return 'BYTEA';
+  if (/(snapshot|payload|details|changes|report|asset)_?json$|snapshot_json|payload_snapshot/i.test(name)) return 'JSONB';
+  if (/(^|_)(created|updated|deleted|approved|requested|reviewed|uploaded|issued|received|completed|cancelled|voided|verified|effective|closed|opened|signed|applied|reported|arrived|working|paid)_at$/i.test(name) || /^(timestamp|at|RequestedAt|CreatedAt|UpdatedAt|LastSeenAt)$/i.test(column.name)) return 'TIMESTAMPTZ';
+  if (/(^|_)(date|day)$/i.test(name) || /_date$/i.test(name)) return 'DATE';
+  return 'TEXT';
+}
 
 const BASE_SCHEMAS = ['core', 'cw', 'mtr', 'hydraulic', 'public'];
 const IMPORTS = [
@@ -1365,6 +1387,7 @@ module.exports = {
   preflightAudit,
   auditKeysAndAttachments,
   pgType,
+  isBooleanColumn,
   createTableSql,
   convertValue,
   reconcile,

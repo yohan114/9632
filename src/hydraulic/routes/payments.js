@@ -11,10 +11,7 @@ const auditLog = require('../lib/auditLog');
 const router = express.Router();
 
 function runPaymentWork(fn) {
-    if (connection.client === 'postgres' && typeof connection.withTransaction === 'function') {
-        return connection.withTransaction(fn);
-    }
-    return fn(connection);
+    return connection.withTransaction(fn);
 }
 
 async function sumLivePayments(invoiceId, queryFn = (s, p) => connection.query(s, p)) {
@@ -128,68 +125,32 @@ router.post('/api/invoices/:id/payments', async (req, res) => {
             }
             createdPaymentId = paymentId;
 
-            try {
-                await tx.execute(
-                    `INSERT INTO ReceiptAllocations (PaymentID, InvoiceID, Amount, AllocatedAt, AllocatedBy)
-                     VALUES (?, ?, ?, ?, ?)`,
-                    [paymentId, id, amount, allocatedAt, actorId]
-                );
+            await tx.execute(
+                `INSERT INTO ReceiptAllocations (PaymentID, InvoiceID, Amount, AllocatedAt, AllocatedBy)
+                 VALUES (?, ?, ?, ?, ?)`,
+                [paymentId, id, amount, allocatedAt, actorId]
+            );
 
-                // Derive AmountPaid from the authoritative payment history using an unambiguous alias.
-                const newPaid = await sumLivePayments(id, (s, p) => tx.query(s, p));
-                const pay = billing.paymentStatus(invoice[0].GrandTotal, newPaid);
-                await tx.execute(
-                    `UPDATE Invoices SET AmountPaid = ?, PaymentStatus = ? WHERE InvoiceID = ?`,
-                    [pay.amountPaid, pay.status, id]
-                );
+            // Derive AmountPaid from the authoritative payment history using an unambiguous alias.
+            const newPaid = await sumLivePayments(id, (s, p) => tx.query(s, p));
+            const pay = billing.paymentStatus(invoice[0].GrandTotal, newPaid);
+            await tx.execute(
+                `UPDATE Invoices SET AmountPaid = ?, PaymentStatus = ? WHERE InvoiceID = ?`,
+                [pay.amountPaid, pay.status, id]
+            );
 
-                // Post the receipt & business audit atomically inside the active transaction
-                if (connection.client === 'postgres') {
-                    posting = await glPosting.postPaymentAsync(paymentId, { postedBy: req.user && req.user.username }, tx);
+            // Post the receipt & business audit atomically inside the active transaction
+            posting = await glPosting.postPaymentAsync(paymentId, { postedBy: req.user && req.user.username }, tx);
 
-                    await auditLog.recordBusinessAuditAsync(tx, {
-                        actorId,
-                        actorRole: req.user && req.user.role,
-                        action: 'payment_received',
-                        entityType: 'Payments',
-                        entityId: String(paymentId),
-                        payloadAfter: { paymentId, invoiceId: id, amount, method: body.method || 'Cash' },
-                        reason: body.notes || 'Customer invoice payment receipt',
-                    });
-                } else if (connection._db) {
-                    posting = glPosting.postPayment(paymentId, { postedBy: req.user && req.user.username });
-
-                    // Transactional Business Audit (AUD-01, T26)
-                    auditLog.recordBusinessAudit(connection._db, {
-                        actorId,
-                        actorRole: req.user && req.user.role,
-                        action: 'payment_received',
-                        entityType: 'Payments',
-                        entityId: String(paymentId),
-                        payloadAfter: { paymentId, invoiceId: id, amount, method: body.method || 'Cash' },
-                        reason: body.notes || 'Customer invoice payment receipt',
-                    });
-                }
-            } catch (postErr) {
-                // On PostgreSQL the enclosing withTransaction rolls back automatically on throw.
-                if (connection._db) {
-                    try {
-                        await tx.execute(`DELETE FROM ReceiptAllocations WHERE PaymentID = ?`, [paymentId]);
-                    } catch (_) {}
-                    try {
-                        await tx.execute(`DELETE FROM Payments WHERE PaymentID = ?`, [paymentId]);
-                    } catch (_) {}
-                    try {
-                        const rollbackPaid = await sumLivePayments(id, (s, p) => tx.query(s, p));
-                        const rollbackPay = billing.paymentStatus(invoice[0].GrandTotal, rollbackPaid);
-                        await tx.execute(
-                            `UPDATE Invoices SET AmountPaid = ?, PaymentStatus = ? WHERE InvoiceID = ?`,
-                            [rollbackPay.amountPaid, rollbackPay.status, id]
-                        );
-                    } catch (_) {}
-                }
-                throw postErr;
-            }
+            await auditLog.recordBusinessAuditAsync(tx, {
+                actorId,
+                actorRole: req.user && req.user.role,
+                action: 'payment_received',
+                entityType: 'Payments',
+                entityId: String(paymentId),
+                payloadAfter: { paymentId, invoiceId: id, amount, method: body.method || 'Cash' },
+                reason: body.notes || 'Customer invoice payment receipt',
+            });
         }));
 
         const invoice = await connection.query(`SELECT GrandTotal, AmountPaid FROM Invoices WHERE InvoiceID = ${id}`);
@@ -216,97 +177,22 @@ router.post('/api/payments/:id/reallocate', async (req, res) => {
         if (!targetInvoiceId) return res.status(400).json({ error: 'targetInvoiceId is required.' });
         const actorId = (req.user && (req.user.sub || req.user.username)) || 'system';
 
-        const result = await invoiceMutex.runExclusive(async () => {
-            if (!connection._db) {
-                return runPaymentWork(async (tx) => {
-                    const payRows = await tx.query('SELECT * FROM Payments WHERE PaymentID = ?', [paymentId]);
-                    const payment = payRows[0];
-                    if (!payment) { const e = new Error('Payment not found.'); e.httpStatus = 404; throw e; }
-                    if (payment.VoidedAt) { const e = new Error('Cannot reallocate a voided payment.'); e.httpStatus = 400; throw e; }
-
-                    const sourceInvoiceId = Number(payment.InvoiceID);
-                    if (sourceInvoiceId === targetInvoiceId) {
-                        const e = new Error('Target invoice must be different from source invoice.'); e.httpStatus = 400; throw e;
-                    }
-
-                    const [srcRows, tgtRows] = await Promise.all([
-                        tx.query('SELECT * FROM Invoices WHERE InvoiceID = ?', [sourceInvoiceId]),
-                        tx.query('SELECT * FROM Invoices WHERE InvoiceID = ?', [targetInvoiceId]),
-                    ]);
-                    const sourceInv = srcRows[0];
-                    const targetInv = tgtRows[0];
-                    if (!sourceInv || !targetInv) { const e = new Error('Source or target invoice not found.'); e.httpStatus = 404; throw e; }
-                    if (targetInv.Status !== 'Finalized') { const e = new Error('Target invoice must be Finalized.'); e.httpStatus = 400; throw e; }
-                    if (Number(targetInv.IsWarranty) === 1) { const e = new Error('Cannot reallocate payment to a zero-charge Warranty Repair invoice.'); e.httpStatus = 409; throw e; }
-                    if (Number(targetInv.IsInternal) === 1) { const e = new Error('Cannot reallocate payment to internal work.'); e.httpStatus = 409; throw e; }
-
-                    const moveAmount = money.round2(payment.Amount);
-                    const amount = body.amount != null ? money.round2(Number(body.amount)) : moveAmount;
-                    if (!(amount > 0) || amount > moveAmount + 0.005) {
-                        const e = new Error('Reallocation amount exceeds payment amount.'); e.httpStatus = 400; throw e;
-                    }
-
-                    const tgtLiveBefore = await sumLivePayments(targetInvoiceId, (s, p) => tx.query(s, p));
-                    const tgtBefore = billing.paymentStatus(targetInv.GrandTotal, tgtLiveBefore);
-                    if (moveAmount > tgtBefore.balance + 0.005) {
-                        const e = new Error(`Payment ${money.formatLKR(moveAmount)} exceeds target invoice balance ${money.formatLKR(tgtBefore.balance)}.`);
-                        e.httpStatus = 400;
-                        throw e;
-                    }
-
-                    await tx.execute('UPDATE Payments SET InvoiceID = ? WHERE PaymentID = ?', [targetInvoiceId, paymentId]);
-                    await tx.execute('DELETE FROM ReceiptAllocations WHERE PaymentID = ?', [paymentId]);
-                    await tx.execute(
-                        `INSERT INTO ReceiptAllocations (PaymentID, InvoiceID, Amount, AllocatedAt, AllocatedBy)
-                         VALUES (?, ?, ?, Now(), ?)`,
-                        [paymentId, targetInvoiceId, amount, actorId]
-                    );
-
-                    const srcPaid = await sumLivePayments(sourceInvoiceId, (s, p) => tx.query(s, p));
-                    const srcPay = billing.paymentStatus(sourceInv.GrandTotal, srcPaid);
-                    await tx.execute('UPDATE Invoices SET AmountPaid = ?, PaymentStatus = ? WHERE InvoiceID = ?', [srcPay.amountPaid, srcPay.status, sourceInvoiceId]);
-
-                    const tgtPaid = await sumLivePayments(targetInvoiceId, (s, p) => tx.query(s, p));
-                    const tgtPay = billing.paymentStatus(targetInv.GrandTotal, tgtPaid);
-                    await tx.execute('UPDATE Invoices SET AmountPaid = ?, PaymentStatus = ? WHERE InvoiceID = ?', [tgtPay.amountPaid, tgtPay.status, targetInvoiceId]);
-
-                    await auditLog.recordBusinessAuditAsync(tx, {
-                        actorId,
-                        actorRole: req.user && req.user.role,
-                        action: 'payment_reallocated',
-                        entityType: 'Payments',
-                        entityId: String(paymentId),
-                        payloadBefore: { invoiceId: sourceInvoiceId, amount: payment.Amount },
-                        payloadAfter: { invoiceId: targetInvoiceId, amount },
-                        reason: body.notes || `Reallocated from Invoice #${sourceInv.InvoiceNo} to #${targetInv.InvoiceNo}`,
-                    });
-
-                    return {
-                        success: true,
-                        paymentId,
-                        sourceInvoiceId,
-                        targetInvoiceId,
-                        amount,
-                        sourceAmountPaid: srcPay.amountPaid,
-                        sourceStatus: srcPay.status,
-                        targetAmountPaid: tgtPay.amountPaid,
-                        targetStatus: tgtPay.status,
-                    };
-                });
-            }
-
-            const db = connection._db;
-            const payment = db.prepare('SELECT * FROM Payments WHERE PaymentID = ?').get(paymentId);
+        const result = await invoiceMutex.runExclusive(() => runPaymentWork(async (tx) => {
+            const payRows = await tx.query('SELECT * FROM Payments WHERE PaymentID = ?', [paymentId]);
+            const payment = payRows[0];
             if (!payment) { const e = new Error('Payment not found.'); e.httpStatus = 404; throw e; }
             if (payment.VoidedAt) { const e = new Error('Cannot reallocate a voided payment.'); e.httpStatus = 400; throw e; }
 
             const sourceInvoiceId = Number(payment.InvoiceID);
             if (sourceInvoiceId === targetInvoiceId) {
-                const e = new Error('Target invoice must be different from source invoice.'); e.httpStatus = 400; throw e;
-            }
+                const e = new Error('Target invoice must be different from source invoice.'); e.httpStatus = 400; throw e; }
 
-            const sourceInv = db.prepare('SELECT * FROM Invoices WHERE InvoiceID = ?').get(sourceInvoiceId);
-            const targetInv = db.prepare('SELECT * FROM Invoices WHERE InvoiceID = ?').get(targetInvoiceId);
+            const [srcRows, tgtRows] = await Promise.all([
+                tx.query('SELECT * FROM Invoices WHERE InvoiceID = ?', [sourceInvoiceId]),
+                tx.query('SELECT * FROM Invoices WHERE InvoiceID = ?', [targetInvoiceId]),
+            ]);
+            const sourceInv = srcRows[0];
+            const targetInv = tgtRows[0];
             if (!sourceInv || !targetInv) { const e = new Error('Source or target invoice not found.'); e.httpStatus = 404; throw e; }
             if (targetInv.Status !== 'Finalized') { const e = new Error('Target invoice must be Finalized.'); e.httpStatus = 400; throw e; }
             if (Number(targetInv.IsWarranty) === 1) { const e = new Error('Cannot reallocate payment to a zero-charge Warranty Repair invoice.'); e.httpStatus = 409; throw e; }
@@ -318,64 +204,53 @@ router.post('/api/payments/:id/reallocate', async (req, res) => {
                 const e = new Error('Reallocation amount exceeds payment amount.'); e.httpStatus = 400; throw e;
             }
 
-            const tgtBeforeSum = db.prepare('SELECT COALESCE(SUM(Amount), 0) AS total_paid FROM Payments WHERE InvoiceID = ? AND VoidedAt IS NULL').get(targetInvoiceId);
-            const tgtBefore = billing.paymentStatus(targetInv.GrandTotal, money.round2(money.num(tgtBeforeSum && tgtBeforeSum.total_paid)));
+            const tgtLiveBefore = await sumLivePayments(targetInvoiceId, (s, p) => tx.query(s, p));
+            const tgtBefore = billing.paymentStatus(targetInv.GrandTotal, tgtLiveBefore);
             if (moveAmount > tgtBefore.balance + 0.005) {
                 const e = new Error(`Payment ${money.formatLKR(moveAmount)} exceeds target invoice balance ${money.formatLKR(tgtBefore.balance)}.`);
                 e.httpStatus = 400;
                 throw e;
             }
 
-            return db.transaction(() => {
-                // Update Payments row to point to target invoice
-                db.prepare('UPDATE Payments SET InvoiceID = ? WHERE PaymentID = ?').run(targetInvoiceId, paymentId);
+            await tx.execute('UPDATE Payments SET InvoiceID = ? WHERE PaymentID = ?', [targetInvoiceId, paymentId]);
+            await tx.execute('DELETE FROM ReceiptAllocations WHERE PaymentID = ?', [paymentId]);
+            await tx.execute(
+                `INSERT INTO ReceiptAllocations (PaymentID, InvoiceID, Amount, AllocatedAt, AllocatedBy)
+                 VALUES (?, ?, ?, Now(), ?)`,
+                [paymentId, targetInvoiceId, amount, actorId]
+            );
 
-                // Replace ReceiptAllocations
-                db.prepare('DELETE FROM ReceiptAllocations WHERE PaymentID = ?').run(paymentId);
-                db.prepare(`
-                    INSERT INTO ReceiptAllocations (PaymentID, InvoiceID, Amount, AllocatedAt, AllocatedBy)
-                    VALUES (?, ?, ?, datetime('now', 'localtime'), ?)
-                `).run(paymentId, targetInvoiceId, amount, actorId);
+            const srcPaid = await sumLivePayments(sourceInvoiceId, (s, p) => tx.query(s, p));
+            const srcPay = billing.paymentStatus(sourceInv.GrandTotal, srcPaid);
+            await tx.execute('UPDATE Invoices SET AmountPaid = ?, PaymentStatus = ? WHERE InvoiceID = ?', [srcPay.amountPaid, srcPay.status, sourceInvoiceId]);
 
-                // Re-derive source invoice balance
-                const srcSum = db.prepare('SELECT COALESCE(SUM(Amount), 0) AS total_paid FROM Payments WHERE InvoiceID = ? AND VoidedAt IS NULL').get(sourceInvoiceId);
-                const srcPaid = money.round2(money.num(srcSum && srcSum.total_paid));
-                const srcPay = billing.paymentStatus(sourceInv.GrandTotal, srcPaid);
-                db.prepare('UPDATE Invoices SET AmountPaid = ?, PaymentStatus = ? WHERE InvoiceID = ?')
-                    .run(srcPay.amountPaid, srcPay.status, sourceInvoiceId);
+            const tgtPaid = await sumLivePayments(targetInvoiceId, (s, p) => tx.query(s, p));
+            const tgtPay = billing.paymentStatus(targetInv.GrandTotal, tgtPaid);
+            await tx.execute('UPDATE Invoices SET AmountPaid = ?, PaymentStatus = ? WHERE InvoiceID = ?', [tgtPay.amountPaid, tgtPay.status, targetInvoiceId]);
 
-                // Re-derive target invoice balance
-                const tgtSum = db.prepare('SELECT COALESCE(SUM(Amount), 0) AS total_paid FROM Payments WHERE InvoiceID = ? AND VoidedAt IS NULL').get(targetInvoiceId);
-                const tgtPaid = money.round2(money.num(tgtSum && tgtSum.total_paid));
-                const tgtPay = billing.paymentStatus(targetInv.GrandTotal, tgtPaid);
-                db.prepare('UPDATE Invoices SET AmountPaid = ?, PaymentStatus = ? WHERE InvoiceID = ?')
-                    .run(tgtPay.amountPaid, tgtPay.status, targetInvoiceId);
+            await auditLog.recordBusinessAuditAsync(tx, {
+                actorId,
+                actorRole: req.user && req.user.role,
+                action: 'payment_reallocated',
+                entityType: 'Payments',
+                entityId: String(paymentId),
+                payloadBefore: { invoiceId: sourceInvoiceId, amount: payment.Amount },
+                payloadAfter: { invoiceId: targetInvoiceId, amount },
+                reason: body.notes || `Reallocated from Invoice #${sourceInv.InvoiceNo} to #${targetInv.InvoiceNo}`,
+            });
 
-                // Audit log
-                auditLog.recordBusinessAudit(db, {
-                    actorId,
-                    actorRole: req.user && req.user.role,
-                    action: 'payment_reallocated',
-                    entityType: 'Payments',
-                    entityId: String(paymentId),
-                    payloadBefore: { invoiceId: sourceInvoiceId, amount: payment.Amount },
-                    payloadAfter: { invoiceId: targetInvoiceId, amount },
-                    reason: body.notes || `Reallocated from Invoice #${sourceInv.InvoiceNo} to #${targetInv.InvoiceNo}`,
-                });
-
-                return {
-                    success: true,
-                    paymentId,
-                    sourceInvoiceId,
-                    targetInvoiceId,
-                    amount,
-                    sourceAmountPaid: srcPay.amountPaid,
-                    sourceStatus: srcPay.status,
-                    targetAmountPaid: tgtPay.amountPaid,
-                    targetStatus: tgtPay.status,
-                };
-            })();
-        });
+            return {
+                success: true,
+                paymentId,
+                sourceInvoiceId,
+                targetInvoiceId,
+                amount,
+                sourceAmountPaid: srcPay.amountPaid,
+                sourceStatus: srcPay.status,
+                targetAmountPaid: tgtPay.amountPaid,
+                targetStatus: tgtPay.status,
+            };
+        }));
 
         res.json(result);
     } catch (err) {
@@ -395,18 +270,10 @@ router.post('/api/payments/:id/void', async (req, res) => {
         const reason = String((req.body && req.body.reason) || '').trim();
         if (!reason) return res.status(400).json({ error: 'Say why the payment is being voided — the reason is kept on the record.' });
 
-        let result;
-        if (connection.client === 'postgres' || !connection._db) {
-            result = await invoiceMutex.runExclusive(() => revision.voidPaymentAsync(sql.n(req.params.id), {
-                reason,
-                actor: (req.user && (req.user.username || req.user.sub)) || null,
-            }));
-        } else {
-            result = await invoiceMutex.runExclusive(() => revision.voidPayment(sql.n(req.params.id), {
-                reason,
-                actor: (req.user && req.user.username) || null,
-            }));
-        }
+        const result = await invoiceMutex.runExclusive(() => revision.voidPaymentAsync(sql.n(req.params.id), {
+            reason,
+            actor: (req.user && (req.user.username || req.user.sub)) || null,
+        }));
         res.locals.audit = {
             entity: 'payment',
             entityId: result.paymentId,

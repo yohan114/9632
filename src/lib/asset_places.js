@@ -62,22 +62,14 @@ async function recordEdit(tx, actor, before, after) {
   const note = 'Changed on the machine page';
   await tx.run(`INSERT INTO ${moves} (asset_id, move_date, from_project_id, from_site_id, to_project_id, to_site_id, note, moved_by)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, [after.id, date, from, before.current_site_id || null, to, site, note, actor.id]);
-  try {
-    await syncAssignment(tx, core, after, to, date, note, actor.id);
-  } catch (err) {
-    // Legacy SQLite allowed asset moves against incomplete fleet billing schemas.
-    if (tx.client !== 'sqlite') throw err;
-  }
+  await syncAssignment(tx, core, after, to, date, note, actor.id);
   return { ...after, current_site_id: site };
 }
 
 async function syncAssignment(tx, core, asset, projectId, date, note, actorId) {
-  if (tx.client === 'sqlite' && !await tx.get("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'fleet_asset_assignments'")) return;
   const table = core.table('fleet_asset_assignments');
   const previousDay = new Date(Date.parse(`${date}T00:00:00Z`) - 86400000).toISOString().slice(0, 10);
-  const start = tx.client === 'postgres' ? 'start_date' : 'substr(start_date, 1, 10)';
-  const end = tx.client === 'postgres' ? 'CAST(? AS DATE)' : '?';
-  await tx.run(`UPDATE ${table} SET end_date = CASE WHEN ${start} <= ${end} THEN ${end} ELSE ${start} END,
+  await tx.run(`UPDATE ${table} SET end_date = CASE WHEN start_date <= CAST(? AS DATE) THEN CAST(? AS DATE) ELSE start_date END,
     updated_at = ${tx.now()} WHERE asset_id = ? AND end_date IS NULL`, [previousDay, previousDay, asset.id]);
   if (!projectId) return;
   const project = await tx.get(`SELECT code FROM ${core.table('projects')} WHERE id = ?`, [projectId]);
@@ -87,14 +79,6 @@ async function syncAssignment(tx, core, asset, projectId, date, note, actorId) {
 }
 
 async function scopeFor(user, db = coreDb()) {
-  if (db.client === 'sqlite') {
-    const scope = require('./scope');
-    return {
-      mayReach: (id) => scope.mayReach(user, id),
-      mayReadJob: (id) => scope.mayRead(user, id, 'job'),
-      isReadOnly: (id) => scope.isReadOnly(user, id),
-    };
-  }
   const flag = await db.get(`SELECT value FROM ${db.table('settings')} WHERE key = 'workshops_separate'`);
   const active = await readAll(db, `SELECT id, is_default, own_store, uses_store, store_opened FROM ${db.table('workshops')} WHERE active = TRUE ORDER BY id`);
   const enabled = flag?.value === '1' && active.length > 1;

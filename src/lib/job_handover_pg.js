@@ -73,7 +73,12 @@ async function sharedColumns(repo, srcSchema, dstSchema, tableName, exclude = ['
 
 async function prepareHandoverPg(repo, job, body) {
   const target = await mustBeActiveWorkshopPg(repo, body.workshop_id);
-  const handoverReason = require('./operations').handoverReason(body);
+  const handoverReason = String((body && body.workshop_reason) || '').trim().slice(0, 300);
+  if (handoverReason.length < 3) {
+    const e = new Error('Say why the job goes to another workshop.');
+    e.status = 400;
+    throw e;
+  }
   const srcSchema = validateSchema(repo.schema);
   const dstSchema = validateSchema(await resolveWorkshopSchema({ activeWorkshopId: Number(target.id) }));
   return {

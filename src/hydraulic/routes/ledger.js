@@ -191,28 +191,7 @@ router.post('/api/ledger/periods/:period/reopen', async (req, res) => {
  */
 router.get('/api/ledger/reversal-logs', async (req, res) => {
   try {
-    if (connection.client === 'postgres') {
-      return res.json(await ledgerSvc.reversalLogsAsync({ sourceId: req.query.sourceId, limit: req.query.limit }));
-    }
-    const db = connection._db;
-    ledgerSvc.ensureAuditReversalLogTable(db);
-    const { sourceId, limit } = req.query;
-    const max = Math.min(Math.max(parseInt(limit, 10) || 50, 1), 200);
-
-    let rows;
-    if (sourceId) {
-      rows = db.prepare(`
-        SELECT * FROM audit_reversal_log
-        WHERE SourceID = ?
-        ORDER BY LogID DESC LIMIT ?
-      `).all(String(sourceId), max);
-    } else {
-      rows = db.prepare(`
-        SELECT * FROM audit_reversal_log
-        ORDER BY LogID DESC LIMIT ?
-      `).all(max);
-    }
-    res.json(rows);
+    res.json(await ledgerSvc.reversalLogsAsync({ sourceId: req.query.sourceId, limit: req.query.limit }));
   } catch (err) {
     fail(res, err);
   }

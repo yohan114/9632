@@ -161,7 +161,7 @@ const SL_TZ = 'Asia/Colombo';
 
 /**
  * Safely parse any date/time string or Date from server/DB as a JS Date object.
- * SQLite timestamps like "YYYY-MM-DD HH:MM:SS" without TZ are stored in UTC.
+ * Database timestamps like "YYYY-MM-DD HH:MM:SS" without TZ are stored in UTC.
  */
 function parseServerDate(s) {
   if (!s) return null;

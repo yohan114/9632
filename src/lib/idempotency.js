@@ -4,14 +4,13 @@ const DEFAULT_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const IN_FLIGHT_MS = 60 * 1000;
 
 function tableFor(db) {
-  if (db.client === 'sqlite') return 'idempotency_keys';
   return typeof db.table === 'function'
     ? db.table('public', 'idempotency_keys')
-    : 'idempotency_keys';
+    : 'public.idempotency_keys';
 }
 
 function nowFor(db) {
-  return typeof db.now === 'function' ? db.now() : 'CURRENT_TIMESTAMP';
+  return typeof db.now === 'function' ? db.now() : 'NOW()';
 }
 
 function makeDb(options = {}) {
@@ -29,12 +28,8 @@ async function claim(db, { key, userId, action, actionConflict = false }) {
   return db.withTransaction(async (tx) => {
     const table = tableFor(tx);
     const now = nowFor(tx);
-    const stalePending = tx.client === 'postgres'
-      ? `created_at < (${now} - INTERVAL '60 seconds')`
-      : `created_at < datetime('now', '-60 seconds')`;
-    const expired = tx.client === 'postgres'
-      ? `created_at < (${now} - INTERVAL '7 days')`
-      : `created_at < datetime('now', '-7 days')`;
+    const stalePending = `created_at < (${now} - INTERVAL '60 seconds')`;
+    const expired = `created_at < (${now} - INTERVAL '7 days')`;
     await tx.run(`DELETE FROM ${table} WHERE ${expired}`, []);
     const inserted = await tx.run(`
       INSERT INTO ${table} (key, user_id, action, status)
@@ -43,7 +38,7 @@ async function claim(db, { key, userId, action, actionConflict = false }) {
     `, [key, userId == null ? null : userId, action]);
 
     if (inserted.changes > 0) return { kind: 'claimed' };
-    const existing = await tx.get(`SELECT * FROM ${table} WHERE key = ?${tx.client === 'postgres' ? ' FOR UPDATE' : ''}`, [key]);
+    const existing = await tx.get(`SELECT * FROM ${table} WHERE key = ? FOR UPDATE`, [key]);
     if (!existing) return { kind: 'claimed' };
     if (existing.status === 'completed' && existing.response_code != null) {
       if (actionConflict && existing.action !== action) return { kind: 'conflict' };
@@ -147,4 +142,8 @@ function batteryKey(req) {
   return `battery:${req.user.id}:${createHash('sha256').update(supplied).digest('hex')}`;
 }
 
-module.exports = { middleware, chainKey, batteryKey, claim, makeDb, sendReplay, pendingResponse, IN_FLIGHT_MS, DEFAULT_TTL_MS };
+function idempotencyGuard(actionName = 'stores_op', options = {}) {
+  return middleware(actionName, chainKey, options);
+}
+
+module.exports = { middleware, idempotencyGuard, chainKey, batteryKey, claim, makeDb, sendReplay, pendingResponse, IN_FLIGHT_MS, DEFAULT_TTL_MS };

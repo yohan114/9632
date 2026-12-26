@@ -11,17 +11,15 @@ const CORE = new Set(`assets asset_aliases asset_moves projects sites workshops 
 const NUMERIC = new Set([16, 20, 21, 23, 700, 701, 1700]);
 
 function repository(db, schema) {
-  const pg = db.client === 'postgres';
   const table = (name) => db.withSchema(name === 'idempotency_keys' ? 'public' : CORE.has(name) ? 'core' : schema).table(name);
   // Only static SQL from this module and the Job Card helpers reaches this boundary.
   // Qualify relation names without changing aliases, literals, or already qualified names.
-  const qualify = (sql) => pg ? sql.replace(
+  const qualify = (sql) => sql.replace(
     /'(?:''|[^'])*'|\b(FROM|JOIN|UPDATE|INTO|LOCK TABLE)\s+([a-z_][a-z_\d]*)(?![.\w])/gi,
     (match, keyword, name) => !name || ['set', 'of', 'excluded', 'select', 'lateral'].includes(name.toLowerCase())
       ? match : `${keyword} ${table(name.toLowerCase())}`,
-  ) : sql;
+  );
   async function all(sql, ...params) {
-    if (!pg) return db.all(sql, params);
     const { rows, fields } = await db.query(qualify(sql), params);
     return rows.map((row) => Object.fromEntries(fields.map(({ name, dataTypeID }) => {
       const value = row[name];
@@ -31,15 +29,15 @@ function repository(db, schema) {
       return [name, value];
     })));
   }
-  const get = pg ? async (sql, ...params) => (await all(sql, ...params))[0] : (sql, ...params) => db.get(sql, params);
+  const get = async (sql, ...params) => (await all(sql, ...params))[0];
   const run = async (sql, ...params) => {
-    const insert = /^\s*INSERT\s+(?:OR IGNORE\s+)?INTO\s+(\w+)/i.exec(sql);
-    const returning = pg && insert && !['settings', 'idempotency_keys'].includes(insert[1]) ? { returning: 'id' } : undefined;
+    const insert = /^\s*INSERT\s+INTO\s+(\w+)/i.exec(sql);
+    const returning = insert && !['settings', 'idempotency_keys'].includes(insert[1]) ? { returning: 'id' } : undefined;
     const result = await db.run(qualify(sql), params, returning);
     return { ...result, lastInsertRowid: result.lastInsertRowid == null ? null : Number(result.lastInsertRowid) };
   };
   const tx = (fn) => db.withTransaction((connection) => fn(repository(connection, schema)));
-  const forUpdate = pg ? ' FOR UPDATE' : '';
+  const forUpdate = ' FOR UPDATE';
   const now = () => db.now();
   const repo = { all, get, run, tx, now, table, schema, forUpdate, client: db.client,
     audit: ({ userId, entity, entityId, action, before, after, reason }) => run(`INSERT INTO audit_log
@@ -52,9 +50,8 @@ function repository(db, schema) {
         if (!key) return work(connection);
         const scope = `${schema}:${req.user.id}:${action}`;
         const fingerprint = createHash('sha256').update(JSON.stringify([scope, req.params, req.body || {}])).digest('hex');
-        const expired = pg ? "NOW() - INTERVAL '7 days'" : "datetime('now', '-7 days')";
         const keys = table('idempotency_keys');
-        await connection.run(`DELETE FROM ${keys} WHERE key = ? AND created_at < ${expired}`, key);
+        await connection.run(`DELETE FROM ${keys} WHERE key = ? AND created_at < NOW() - INTERVAL '7 days'`, key);
         const claim = await connection.run(`INSERT INTO ${keys} (key, user_id, action, status)
           VALUES (?, ?, ?, 'pending') ON CONFLICT (key) DO NOTHING`, key, req.user.id, `job:${fingerprint}`);
         if (!claim.changes) {
@@ -75,8 +72,6 @@ function repository(db, schema) {
 }
 
 async function forUser(user) {
-  // Initialize the legacy schema and split context before opening a SQLite adapter.
-  if (require('../adapter').clientName === 'sqlite') require('..');
   const db = await workshopDb(user);
   return repository(db, db.schema);
 }

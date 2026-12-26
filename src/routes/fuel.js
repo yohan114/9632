@@ -35,24 +35,16 @@ const tankTransferUpload = multer({
   },
 });
 
-const { clientName } = require('../db/adapter');
-const legacy = (load) => new Proxy({}, { get: (_target, key) => load()[key] });
-const { get, all, run, tx } = Object.fromEntries(['get', 'all', 'run', 'tx'].map((name) => [name, (...args) => require('../db')[name](...args)]));
 const fuelRepo = require('../db/repos/fuelRepo');
+const vehicleDocsPg = require('../db/repos/vehicleDocumentsPostgres');
+const filtersPg = require('../db/repos/filtersPostgres');
+const { rethrowIfPgSqlError } = require('../db/repos/pgErrorGuard');
+const { previewFuelRepricePg, applyFuelRepricePg } = require('../lib/fuel/async_reprice');
 const { requireAuth, requireCap, hasCap } = require('../lib/auth');
 const { asyncHandler } = require('../lib/http');
-const fuelIssue = legacy(() => require('../lib/fuel/issue'));
-const fuelStock = legacy(() => require('../lib/fuel/stock'));
-const v2Engine = legacy(() => require('../lib/fuel/v2_engine'));
-const transportRequests = legacy(() => require('../lib/fuel/transport_requests'));
-const tankTransfers = legacy(() => require('../lib/fuel/tank_transfers'));
-const chainPipeline = require('../lib/chain_pipeline');
+const v2Engine = require('../lib/fuel/v2_helpers');
 const { validate, z } = require('../middleware/validate');
 const transferCreateValidation = validate({ body: z.object({ sourceTankId: z.string().trim().min(1).nullable().optional(), fromTankId: z.string().trim().min(1).nullable().optional(), destTankId: z.string().trim().min(1).nullable().optional(), toTankId: z.string().trim().min(1).nullable().optional(), targetTankId: z.string().trim().min(1).nullable().optional(), requestedLitres: z.coerce.number().positive().nullable().optional(), litres: z.coerce.number().positive().nullable().optional(), requestedDate: z.string().date().nullable().optional() }).passthrough() });
-const fuelScope = clientName === 'sqlite' ? require('../lib/fuel/scope') : fuelRepo;
-const ceypetcoSync = legacy(() => require('../lib/fuel/ceypetco_sync'));
-const fuelReprice = legacy(() => require('../lib/fuel/reprice'));
-const audit = legacy(() => require('../lib/audit'));
 const emitter = require('../lib/emitter');
 const { attachVehicleLabels, resolveVehicleIdentity } = require('../lib/vehicle_label');
 
@@ -833,7 +825,7 @@ router.get(
       scopedProjectId: scope.scoped ? scope.projectId : null,
       limit: 1000,
     }));
-    const buf = await transportRequests.buildCrossCheckWorkbook(report);
+    const buf = await repo.transportRequests.buildCrossCheckWorkbook(report);
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
     res.setHeader('Content-Disposition', 'attachment; filename="transport-fuel-crosscheck.xlsx"');
     res.send(Buffer.from(buf));
@@ -858,7 +850,7 @@ router.get(
       scopedProjectId: scope.scoped ? scope.projectId : null,
       limit: 1000,
     }));
-    const html = transportRequests.buildCrossCheckPrintHtml(report, req.query || {});
+    const html = repo.transportRequests.buildCrossCheckPrintHtml(report, req.query || {});
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     res.send(html);
   })
@@ -1414,12 +1406,12 @@ router.post(
 
     (await repo.run(`
       INSERT INTO site_fuel_budgets (project_id, year, month, budget_litres, budget_amount_cents, note, created_by, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'))
+      VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
       ON CONFLICT(project_id, year, month) DO UPDATE SET
         budget_litres = excluded.budget_litres,
         budget_amount_cents = excluded.budget_amount_cents,
         note = excluded.note,
-        updated_at = datetime('now')
+        updated_at = CURRENT_TIMESTAMP
     `, Number(projectId), Number(year), Number(month), litres, cents, note || null, actorId));
 
     res.json({ ok: true, projectId, year, month, budgetLitres: litres });
@@ -1466,12 +1458,12 @@ router.post(
           const cents = Math.round(litres * activeDieselCents);
           (await repo.run(`
             INSERT INTO site_fuel_budgets (project_id, year, month, budget_litres, budget_amount_cents, note, created_by, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'))
+            VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
             ON CONFLICT(project_id, year, month) DO UPDATE SET
               budget_litres = excluded.budget_litres,
               budget_amount_cents = excluded.budget_amount_cents,
               note = excluded.note,
-              updated_at = datetime('now')
+              updated_at = CURRENT_TIMESTAMP
           `, r.project_id, yr, mo, litres, cents, r.note || `Copied from ${body.copyFromMonth}`, actorId));
           savedCount += 1;
         }
@@ -1502,12 +1494,12 @@ router.post(
           const cents = Math.round(litres * activeDieselCents);
           (await repo.run(`
             INSERT INTO site_fuel_budgets (project_id, year, month, budget_litres, budget_amount_cents, note, created_by, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'))
+            VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
             ON CONFLICT(project_id, year, month) DO UPDATE SET
               budget_litres = excluded.budget_litres,
               budget_amount_cents = excluded.budget_amount_cents,
               note = excluded.note,
-              updated_at = datetime('now')
+              updated_at = CURRENT_TIMESTAMP
           `, pid, yr, mo, litres, cents, it.note || null, actorId));
           savedCount += 1;
         }
@@ -1649,28 +1641,15 @@ router.get(
   fuelRepo.read(async (req, res, repo) => {
     const { status, q, search, projectId, month } = req.query;
     const siteName = projectId
-      ? ((await repo.get(repo.client === 'postgres' ? 'SELECT name FROM core.projects WHERE id = ?' : 'SELECT name FROM projects WHERE id = ?', projectId))?.name || '')
+      ? ((await repo.get('SELECT name FROM core.projects WHERE id = ?', projectId))?.name || '')
       : '';
-    let plan;
-    if (repo.client === 'postgres') {
-      const filtersPg = require('../db/repos/filtersPostgres');
-      plan = await filtersPg.servicePlan(req.user, {
-        month,
-        include_ok: '1',
-        include_long_overdue: '1',
-        site: siteName,
-        search: q || search || '',
-      });
-    } else {
-      const servicePlanEngine = require('../lib/service_plan_engine');
-      plan = servicePlanEngine.buildAdvancedServicePlan({
-        month,
-        includeOk: true,
-        includeLongOverdue: true,
-        site: siteName,
-        search: q || search || '',
-      });
-    }
+    const plan = await filtersPg.servicePlan(req.user, {
+      month,
+      include_ok: '1',
+      include_long_overdue: '1',
+      site: siteName,
+      search: q || search || '',
+    });
 
     const allRows = [
       ...(plan.breakdown_opportunities || []),
@@ -1763,7 +1742,7 @@ router.post('/service-planner/quick-log', requireAuth, requireCap('services.crea
     INSERT INTO service_jobs (
       vehicle_label, asset_id, service_date, service_type, meter_reading, next_service_meter,
       job_no, grand_total, repair_details, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
   `, asset.code || asset.ec_code, asset.id, serviceDate, serviceType || (meterType === 'KM' ? '5000KM Service' : '500HR Service'),
      meterVal || null, nextDue, jobNo || null, costLkr ? Number(costLkr) : 0, note || null));
 
@@ -1911,18 +1890,7 @@ router.post(
       includeManual = false,
       projectId = null,
     } = req.body || {};
-    if (clientName === 'postgres') {
-      const preview = await require('../lib/fuel/async_reprice').previewFuelRepricePg({
-        fromDate,
-        toDate,
-        fuelType,
-        includeManual: Boolean(includeManual),
-        projectId,
-      });
-      const { _eligible, ...clean } = preview;
-      return res.json(clean);
-    }
-    const preview = fuelReprice.previewFuelReprice({
+    const preview = await previewFuelRepricePg({
       fromDate,
       toDate,
       fuelType,
@@ -1949,20 +1917,7 @@ router.post(
       reason = null,
     } = req.body || {};
     const actorId = req.user ? req.user.id : null;
-    if (clientName === 'postgres') {
-      const result = await require('../lib/fuel/async_reprice').applyFuelRepricePg({
-        fromDate,
-        toDate,
-        fuelType,
-        includeManual: Boolean(includeManual),
-        projectId,
-        refreshDraftBills: refreshDraftBills !== false,
-        actorId,
-        reason,
-      });
-      return res.json({ success: true, ...result });
-    }
-    const result = fuelReprice.applyFuelReprice({
+    const result = await applyFuelRepricePg({
       fromDate,
       toDate,
       fuelType,
@@ -2148,7 +2103,6 @@ router.get(
 // ---------------------------------------------------------------------------
 
 const workingFleetCore = require('../lib/fuel/working_fleet_report_core');
-const workingFleetSqlite = require('../lib/fuel/working_fleet_report');
 const workingFleetPg = require('../db/repos/workingFleetFuelReportPostgres');
 const workingFleetExport = require('../lib/fuel/working_fleet_report_export');
 
@@ -2159,10 +2113,7 @@ const workingFleetAccess = fuelRepo.requireFuelAccess({
 });
 
 async function loadWorkingFleetDataset(req, repo) {
-  if (repo.client === 'postgres') {
-    return workingFleetPg.buildWorkingFleetReportPg(repo, req.user, req.query);
-  }
-  return workingFleetSqlite.buildWorkingFleetReportSqlite(req.user, req.query);
+  return workingFleetPg.buildWorkingFleetReportPg(repo, req.user, req.query);
 }
 
 router.get(
@@ -2421,14 +2372,12 @@ router.get(
 
     // Alert 2: Tank Dip Discrepancies (> threshold variance, excluding reconciled & opening stock)
     const dipThreshold = (await repo.fuelStock.getDipVarianceThreshold());
-    const dipCols = repo.client === 'postgres' ? ['reconciled', 'dip_type'] : (await repo.all('PRAGMA table_info("fuel_tank_dips")')).map((c) => c.name);
-    const hasReconcileCols = dipCols.includes('reconciled') && dipCols.includes('dip_type');
     const highVarDips = (await repo.all(`
       SELECT td.*, t.code AS tank_code, t.name AS tank_name
         FROM fuel_tank_dips td
         JOIN fuel_tanks t ON t.id = td.tank_id
        WHERE ABS(td.variance_litres) > ?
-         ${hasReconcileCols ? "AND COALESCE(td.reconciled, 0) = 0 AND COALESCE(td.dip_type, 'PHYSICAL_DIP') <> 'OPENING_STOCK'" : ''}
+         AND COALESCE(td.reconciled, 0) = 0 AND COALESCE(td.dip_type, 'PHYSICAL_DIP') <> 'OPENING_STOCK'
        ORDER BY td.dip_date DESC LIMIT 10
     `, dipThreshold));
     for (const d of highVarDips) {
@@ -2491,7 +2440,7 @@ router.get(
                 FROM fuel_issues fi2
                WHERE fi2.is_voided = FALSE AND COALESCE(fi2.meter_faulty, 0) = 1
                  AND UPPER(COALESCE(NULLIF(TRIM(fi2.asset_code),''), fi2.vehicle_ref)) = UPPER(COALESCE(NULLIF(TRIM(fi.asset_code),''), fi.vehicle_ref))
-               ORDER BY fi2.issue_date DESC, fi2.${repo.client === 'postgres' ? 'created_at' : 'rowid'} DESC LIMIT 1) AS latest_reason
+               ORDER BY fi2.issue_date DESC, fi2.created_at DESC LIMIT 1) AS latest_reason
         FROM fuel_issues fi
        WHERE fi.is_voided = FALSE
          AND COALESCE(fi.meter_faulty, 0) = 1
@@ -2504,7 +2453,7 @@ router.get(
                 (fi.asset_id IS NOT NULL AND ok.asset_id = fi.asset_id)
                 OR UPPER(COALESCE(NULLIF(TRIM(ok.asset_code),''), ok.vehicle_ref)) = UPPER(COALESCE(NULLIF(TRIM(fi.asset_code),''), fi.vehicle_ref))
               )
-              AND (ok.issue_date > fi.issue_date OR (ok.issue_date = fi.issue_date AND ok.${repo.client === 'postgres' ? 'created_at' : 'rowid'} > fi.${repo.client === 'postgres' ? 'created_at' : 'rowid'}))
+              AND (ok.issue_date > fi.issue_date OR (ok.issue_date = fi.issue_date AND ok.created_at > fi.created_at))
          )
        GROUP BY asset_key, fi.asset_code, fi.vehicle_ref
        ORDER BY last_fault_date DESC
@@ -2633,8 +2582,7 @@ router.get(
          LIMIT 500
       `, targetMonth)).map((r) => r.asset_id);
       if (fueledIds.length) {
-        const vdocs = require('../lib/vehicle_documents');
-        const compMap = vdocs.getAssetComplianceMap({ assetIds: fueledIds });
+        const compMap = await vehicleDocsPg.getAssetComplianceMap({ assetIds: fueledIds });
         for (const entry of Object.values(compMap.by_asset_id || {})) {
           if (entry.insurance_expired || entry.rl_expired) {
             const expNames = (entry.expired_docs || [])
@@ -2652,7 +2600,9 @@ router.get(
           }
         }
       }
-    } catch (_) {}
+    } catch (err) {
+      rethrowIfPgSqlError(err);
+    }
 
     // Alert 8: Bulk Tank-to-Tank Transfer Transit Variance (shortage / overage >= 25 L or >= 2%)
     try {

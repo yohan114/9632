@@ -7,7 +7,6 @@ const { toDbTime } = require('./authRepo');
 const NUMERIC_TYPES = new Set([20, 21, 23, 700, 701, 1700]);
 
 async function readAll(db, sql, params = []) {
-  if (db.client === 'sqlite') return db.all(sql, params);
   const { rows, fields } = await db.query(sql, params);
   return rows.map((row) => Object.fromEntries(fields.map(({ name, dataTypeID }) => {
     const value = row[name];
@@ -22,7 +21,6 @@ async function readAll(db, sql, params = []) {
 }
 
 async function readOne(db, sql, params) {
-  if (db.client === 'sqlite') return db.get(sql, params);
   return (await readAll(db, sql, params))[0];
 }
 
@@ -82,17 +80,10 @@ async function linkAlias(id, assetId, db, ws) {
     const norm = existing.raw_norm;
     const statements = [
       [`UPDATE ${ws.table('service_jobs')} SET asset_id = ? WHERE asset_id IS NULL AND (vehicle_label = ? OR vehicle_label = ?)`, [assetId, raw, norm]],
-      // The PostgreSQL baseline has no legacy vehicle label on daily-work rows.
-      ...(db.client === 'sqlite' ? [[`UPDATE ${ws.table('job_daily_work')} SET asset_id = ? WHERE asset_id IS NULL AND (vehicle = ? OR vehicle = ?)`, [assetId, raw, norm]]] : []),
       [`UPDATE ${ws.table('issues')} SET asset_id = ? WHERE asset_id IS NULL AND (purpose = ? OR purpose LIKE ?)`, [assetId, raw, `%${raw}%`]],
       [`UPDATE ${ws.table('job_requests')} SET asset_id = ? WHERE asset_id IS NULL AND (description LIKE ? OR description LIKE ?)`, [assetId, `%${raw}%`, `%${norm}%`]],
     ];
-    try {
-      for (const [sql, params] of statements) await db.run(sql, params);
-    } catch (error) {
-      // Partial SQLite schemas historically treated these backfills as best effort.
-      if (db.client !== 'sqlite') throw error;
-    }
+    for (const [sql, params] of statements) await db.run(sql, params);
   }
   return readOne(db, 'SELECT * FROM core.asset_aliases WHERE id = ?', [id]);
 }
@@ -123,7 +114,7 @@ async function queryAliasQueue({ resolved, source, q, limit = 500 } = {}) {
   if (resolved != null && resolved !== '') { clauses.push('al.resolved = ?'); params.push(Number(resolved) ? 1 : 0); }
   if (source && String(source).trim()) { clauses.push('al.source = ?'); params.push(String(source).trim()); }
   if (q && String(q).trim()) {
-    clauses.push(`al.raw_text ${db.client === 'postgres' ? 'ILIKE' : 'LIKE'} ?`);
+    clauses.push('al.raw_text ILIKE ?');
     params.push(`%${String(q).trim()}%`);
   }
   const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';

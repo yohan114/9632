@@ -1,9 +1,14 @@
 'use strict';
 
+const fs = require('node:fs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const eng = require('../../src/hydraulic/services/pricingEngine');
 const imp = require('../../src/hydraulic/services/pricingImport');
+
+const skipLocalData = fs.existsSync(imp.DEFAULT_WORKBOOK_PATH)
+  ? false
+  : 'Local gitignored src/hydraulic/data pricing fixtures not present';
 
 // ---- normalisation ----
 test('normSize strips inch marks and whitespace', () => {
@@ -65,8 +70,8 @@ test('priceStatus classifies against cost + market mid', () => {
   assert.equal(eng.priceStatus({ cost: 850, rate: 850, marketMid: 1000 }), eng.STATUS.AT_COST_FLOOR);
 });
 
-// ---- end-to-end against the committed master JSON ----
-test('getPricingForItem prices crimping per end (default 2 ends)', () => {
+// ---- end-to-end against the local pricing master JSON ----
+test('getPricingForItem prices crimping per end (default 2 ends)', { skip: skipLocalData }, () => {
   const r = eng.getPricingForItem({ type: 'crimping', hoseSize: '5/8"', ends: 2 });
   assert.equal(r.source, 'crimping-charges');
   assert.equal(r.suggestedUnit, 680);  // 850 x 0.80
@@ -75,7 +80,7 @@ test('getPricingForItem prices crimping per end (default 2 ends)', () => {
   assert.equal(r.rule, 'marketMinus20');
 });
 
-test('getPricingForItem prices a fitting by spec code (outside benchmark wins)', () => {
+test('getPricingForItem prices a fitting by spec code (outside benchmark wins)', { skip: skipLocalData }, () => {
   const r = eng.getPricingForItem({ type: 'fitting', specCode: '22611-04-04', qty: 3 });
   assert.equal(r.source, 'unit-prices');
   assert.equal(r.marketSource, 'outside-benchmark');
@@ -86,7 +91,7 @@ test('getPricingForItem prices a fitting by spec code (outside benchmark wins)',
   assert.equal(r.rule, 'marketMinus20');
 });
 
-test('getPricingForItem applies the ferrule floor for a ferrule spec code', () => {
+test('getPricingForItem applies the ferrule floor for a ferrule spec code', { skip: skipLocalData }, () => {
   const r = eng.getPricingForItem({ type: 'fitting', specCode: '00210-10', qty: 1 });
   assert.equal(r.source, 'unit-prices');
   // 80% of 1054 = 843.2; cost×1.25 = 823.34 -> market still wins here
@@ -94,7 +99,7 @@ test('getPricingForItem applies the ferrule floor for a ferrule spec code', () =
   assert.equal(r.rule, 'marketMinus20');
 });
 
-test('getPricingForItem prices hose per metre (outside benchmark wins)', () => {
+test('getPricingForItem prices hose per metre (outside benchmark wins)', { skip: skipLocalData }, () => {
   const r = eng.getPricingForItem({ type: 'hose', description: 'R2 hydraulic hose 1/2"', length: 4 });
   assert.equal(r.source, 'hose-cost-market');
   assert.equal(r.marketSource, 'outside-benchmark');
@@ -111,18 +116,18 @@ test('getPricingForItem returns a manual warning when nothing matches', () => {
 });
 
 // ---- outside-company benchmark = priority-1 market source ----
-test('outsideMarketForItem matches a union spec code from the benchmark list', () => {
+test('outsideMarketForItem matches a union spec code from the benchmark list', { skip: skipLocalData }, () => {
   const r = eng.outsideMarketForItem({ specCode: '22611-04-04' });
   assert.equal(r.source, 'outside-benchmark');
   assert.equal(r.price, 300); // competitor counter price (datasheet mid was 620)
 });
 
-test('outsideMarketForItem matches hose by grade + size (2SN = R2)', () => {
+test('outsideMarketForItem matches hose by grade + size (2SN = R2)', { skip: skipLocalData }, () => {
   const r = eng.outsideMarketForItem({ hoseGrade: 'R2', hoseSize: '1/2"' });
   assert.equal(r.price, 2400); // outside per-metre (datasheet mid was 1900)
 });
 
-test('resolveMarket prefers the outside benchmark over the datasheet fallback', () => {
+test('resolveMarket prefers the outside benchmark over the datasheet fallback', { skip: skipLocalData }, () => {
   const r = eng.resolveMarket({ specCode: '22611-04-04', fallbackMarket: 620 });
   assert.equal(r.marketPrice, 300);
   assert.equal(r.marketSource, 'outside-benchmark');
@@ -134,7 +139,7 @@ test('resolveMarket falls back to the datasheet when no outside match', () => {
   assert.equal(r.marketSource, 'datasheet-mid');
 });
 
-test('getPricingForItem uses the outside benchmark and suggests 80% of it', () => {
+test('getPricingForItem uses the outside benchmark and suggests 80% of it', { skip: skipLocalData }, () => {
   const r = eng.getPricingForItem({ type: 'fitting', specCode: '22611-04-04', qty: 1 });
   assert.equal(r.marketSource, 'outside-benchmark');
   assert.equal(r.marketUnit, 300);
@@ -153,7 +158,7 @@ test('wireTypeOf maps grades and literal wire strings', () => {
   assert.equal(eng.wireTypeOf('2-wire'), '2-wire');
 });
 
-test('getCrimpingPricing uses the 2-wire shop rate by default', () => {
+test('getCrimpingPricing uses the 2-wire shop rate by default', { skip: skipLocalData }, () => {
   const r = eng.getCrimpingPricing({ hoseSize: '1/2"', hoseWireType: '2-wire', ends: 2 });
   assert.equal(r.internalCostPerEnd, 336.33);
   assert.equal(r.marketPerEnd, 600);   // 2-wire 1/2"
@@ -164,7 +169,7 @@ test('getCrimpingPricing uses the 2-wire shop rate by default', () => {
   assert.equal(r.warning, null);
 });
 
-test('getCrimpingPricing uses the 4-wire shop rate when selected', () => {
+test('getCrimpingPricing uses the 4-wire shop rate when selected', { skip: skipLocalData }, () => {
   const r = eng.getCrimpingPricing({ hoseSize: '1/2"', hoseWireType: '4-wire', ends: 2 });
   assert.equal(r.marketPerEnd, 800);   // 4-wire 1/2" (2-wire was 600)
   assert.equal(r.billedTotal, 1600);
@@ -176,14 +181,14 @@ test('getCrimpingPricing warns when a 4-wire size is undefined', () => {
   assert.match(r.warning, /No 4-wire shop rate/);
 });
 
-test('getCrimpingPricing flags a manual billed rate below internal cost', () => {
+test('getCrimpingPricing flags a manual billed rate below internal cost', { skip: skipLocalData }, () => {
   const r = eng.getCrimpingPricing({ hoseSize: '1', hoseWireType: '2-wire', ends: 2, billedPerEnd: 400 });
   assert.equal(r.internalCostPerEnd, 453);
   assert.match(r.warning, /below internal cost/);
 });
 
 // ---- welding extra: wire-type optional labour charge ----
-test('getWeldingExtraPricing returns the 2-wire welding-extra rate (flat per job)', () => {
+test('getWeldingExtraPricing returns the 2-wire welding-extra rate (flat per job)', { skip: skipLocalData }, () => {
   const r = eng.getWeldingExtraPricing({ hoseWireType: '2-wire', hoseSize: '1/2"', weldedEnds: 2 });
   assert.equal(r.hoseWireType, '2-wire');
   assert.equal(r.assemblyRate, 1200);
@@ -194,14 +199,14 @@ test('getWeldingExtraPricing returns the 2-wire welding-extra rate (flat per job
   assert.equal(r.note, null);
 });
 
-test('getWeldingExtraPricing uses the 4-wire table when selected', () => {
+test('getWeldingExtraPricing uses the 4-wire table when selected', { skip: skipLocalData }, () => {
   const r = eng.getWeldingExtraPricing({ hoseWireType: '4SH', hoseSize: '3/4"' });
   assert.equal(r.hoseWireType, '4-wire');
   assert.equal(r.assemblyRate, 2000);
   assert.equal(r.weldingExtraRate, 1000);
 });
 
-test('getWeldingExtraPricing 4-wire 1-1/4" = 2000 (photo, not the 1800 typo)', () => {
+test('getWeldingExtraPricing 4-wire 1-1/4" = 2000 (photo, not the 1800 typo)', { skip: skipLocalData }, () => {
   const r = eng.getWeldingExtraPricing({ hoseWireType: '4-wire', hoseSize: '1-1/4"' });
   assert.equal(r.weldingExtraRate, 2000);
 });
@@ -213,7 +218,7 @@ test('getWeldingExtraPricing notes an undefined size', () => {
 });
 
 // ---- import parses the bundled workbook ----
-test('importWorkbook parses the datasheet into keyed maps', () => {
+test('importWorkbook parses the datasheet into keyed maps', { skip: skipLocalData }, () => {
   const parsed = imp.parseWorkbook(imp.DEFAULT_WORKBOOK_PATH);
   assert.equal(parsed.hose.length, 15);
   assert.equal(parsed.fittings.length, 68);

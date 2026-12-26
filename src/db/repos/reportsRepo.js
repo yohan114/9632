@@ -1,11 +1,10 @@
 'use strict';
 
-const { clientName } = require('../adapter');
 const { runtimeDb, coreDb, workshopDb } = require('../runtime');
 const config = require('../../config');
 const { rethrowIfPgSqlError } = require('./pgErrorGuard');
 
-const isPg = () => clientName === 'postgres';
+const isPg = () => true;
 const round = (n) => Math.round((Number(n) || 0) * 100) / 100;
 const daysAgoISO = (n) => new Date(Date.now() - n * 86400 * 1000).toISOString().slice(0, 10);
 

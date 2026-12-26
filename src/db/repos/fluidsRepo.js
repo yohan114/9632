@@ -1,7 +1,6 @@
 'use strict';
 
 const { createHash } = require('node:crypto');
-const { clientName } = require('../adapter');
 const { workshopDb } = require('../runtime');
 const { readOne, readAll } = require('./assetsRepo');
 const { chainKey } = require('../../lib/idempotency');
@@ -19,13 +18,12 @@ const shared = new Set(`assets asset_aliases asset_moves users workshops project
   running_chart_entries running_chart_imports running_chart_monthly_summaries`.split(/\s+/));
 
 function repository(db, module, inTransaction = false) {
-  const pg = db.client === 'postgres';
   const schema = db.schema;
-  const qualify = (sql) => pg ? sql.replace(
+  const qualify = (sql) => sql.replace(
     /'(?:''|[^'])*'|\b(FROM|JOIN|INTO|UPDATE|REFERENCES)\s+([a-z_][a-z_\d]*)(?![.\w(])/gi,
     (match, clause, name) => !name || /^(set|of|select|lateral|excluded)$/i.test(name) ? match
       : `${clause} ${db.withSchema(name === 'idempotency_keys' ? 'public' : shared.has(name) ? 'core' : schema).table(name)}`,
-  ) : sql;
+  );
   const repo = {
     client: db.client,
     now: () => db.now(),
@@ -54,7 +52,6 @@ class FailedMutation extends Error {
 
 function handlers(module, extend = (repo) => repo) {
   async function forUser(user) {
-    if (clientName === 'sqlite') require('..');
     return repository(await workshopDb(user), module);
   }
 
@@ -71,7 +68,7 @@ function handlers(module, extend = (repo) => repo) {
         result = await db.tx(async (tx) => {
           // Oil and Stores both append to the lubricant ledger. Use the same lock as Stores.
           const lock = module === 'oil' ? 'workshopone:stores' : 'workshopone:fuel';
-          if (tx.client === 'postgres') await tx.get('SELECT pg_advisory_xact_lock(hashtext(?))', lock);
+          await tx.get('SELECT pg_advisory_xact_lock(hashtext(?))', lock);
           const key = chainKey(req);
           const fingerprint = module + ':' + createHash('sha256').update(JSON.stringify([
             req.user.id, req.user.activeWorkshopId || req.user.workshop_id, action, req.params, req.body,
@@ -98,7 +95,7 @@ function handlers(module, extend = (repo) => repo) {
           await work(req, response, extend(tx), tx.afterCommit);
           if (reply.status >= 400) throw new FailedMutation(reply);
           if (key) await tx.run(`UPDATE idempotency_keys SET status = 'completed', response_code = ?,
-            response_body = ?, updated_at = datetime('now') WHERE key = ?`, reply.status, JSON.stringify(reply.body), key);
+            response_body = ?, updated_at = CURRENT_TIMESTAMP WHERE key = ?`, reply.status, JSON.stringify(reply.body), key);
           return reply;
         });
       } catch (error) {

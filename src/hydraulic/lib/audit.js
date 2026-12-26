@@ -1,28 +1,16 @@
 'use strict';
 
 /**
- * Audit trail middleware.
+ * Audit trail middleware (PostgreSQL `hydraulic` schema).
  *
  * Records one row per state-changing API call (POST/PUT/PATCH/DELETE) once the
- * response status is known, so a rejected write is logged as a rejected write
- * rather than silently dropped.
- *
- * Design rules:
- *  - Reads are never logged. They would bury the writes and the table would grow
- *    without telling anyone anything.
- *  - Auditing must never break a request. Every failure here is swallowed; a
- *    broken audit table must not stop the shop invoicing.
- *  - Secrets never reach the log. Password fields are stripped from the body.
- *  - A route can enrich its own entry via `res.locals.audit = { entity, entityId,
- *    action, before, after }` — for example the invoice router naming the
- *    invoice it finalized.
+ * response status is known. Auditing never breaks a request.
  */
 
 const SENSITIVE = /password|token|secret|hash/i;
 const MUTATING = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 const MAX_JSON = 4000;
 
-/** Deep-copy a payload with secret-looking fields blanked. */
 function redact(value) {
   if (value == null || typeof value !== 'object') return value;
   if (Array.isArray(value)) return value.map(redact);
@@ -33,7 +21,6 @@ function redact(value) {
   return out;
 }
 
-/** JSON for the log column, capped so one bulk import cannot bloat the table. */
 function toJson(value) {
   if (value === undefined || value === null) return null;
   try {
@@ -44,40 +31,20 @@ function toJson(value) {
   }
 }
 
-/**
- * Guess the entity and id from the route, e.g. /api/inventory/12 -> inventory/12.
- * A router that knows better overrides this via res.locals.audit.
- */
 function entityFromPath(p) {
-  const parts = String(p || '').split('/').filter(Boolean); // ['api','inventory','12']
+  const parts = String(p || '').split('/').filter(Boolean);
   if (parts[0] !== 'api' || parts.length < 2) return { entity: null, entityId: null };
   const entity = parts[1];
   const maybeId = parts[2];
   return { entity, entityId: maybeId && /^\d+$/.test(maybeId) ? maybeId : null };
 }
 
-/**
- * @param {{_db: import('better-sqlite3').Database}} connection
- * @param {object} [opts]
- * @param {Function} [opts.userOf] req -> { username, role }
- * @returns {Function} express middleware
- */
-function auditMiddleware(connection, opts = {}) {
+function auditMiddleware(_connection, opts = {}) {
   const userOf = opts.userOf || ((req) => req.user || {});
-  let insert = null;
-
-  function stmt() {
-    if (insert) return insert;
-    insert = connection._db.prepare(`INSERT INTO AuditLog
-      (At, Username, Role, Method, Path, Entity, EntityID, Action, Status, Before, After, IP)
-      VALUES (@At, @Username, @Role, @Method, @Path, @Entity, @EntityID, @Action, @Status, @Before, @After, @IP)`);
-    return insert;
-  }
 
   return function audit(req, res, next) {
     if (!MUTATING.has(req.method) || !req.path.startsWith('/api/')) return next();
 
-    // Capture the body now: a router is free to mutate req.body as it works.
     const requestBody = toJson(req.body);
 
     res.on('finish', () => {
@@ -99,11 +66,7 @@ function auditMiddleware(connection, opts = {}) {
           After: extra.after !== undefined ? toJson(extra.after) : requestBody,
           IP: req.ip || (req.socket && req.socket.remoteAddress) || null,
         };
-        if (connection.client === 'postgres' || !connection._db) {
-          require('../../db/repos/hydraulicRepo').recordAudit(entry).catch(() => {});
-        } else {
-          stmt().run(entry);
-        }
+        require('../../db/repos/hydraulicRepo').recordAudit(entry).catch(() => {});
       } catch (_) {
         // Never let auditing break a request.
       }

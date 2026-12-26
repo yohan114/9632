@@ -21,19 +21,11 @@ async function transact(db, req, operation, work) {
     const key = batteryKey(req);
     if (!key) return work(tx);
 
-    const table = tx.client === 'postgres' ? tx.withSchema('public').table('idempotency_keys') : 'idempotency_keys';
-    let workshop = tx.client === 'postgres' ? tx.schema : null;
-    if (tx.client === 'sqlite' && await tx.get("SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = 'ws_meta'")) {
-      const meta = await tx.get('SELECT workshop_id FROM main.ws_meta LIMIT 1');
-      workshop = meta?.workshop_id;
-    }
+    const table = tx.withSchema('public').table('idempotency_keys');
+    const workshop = tx.schema || null;
     const action = fingerprint(workshop ? `${workshop}:${operation}` : operation, req);
-    const expired = tx.client === 'postgres'
-      ? `${tx.now()} - INTERVAL '7 days'`
-      : "datetime('now', '-7 days')";
-    const stale = tx.client === 'postgres'
-      ? `${tx.now()} - INTERVAL '60 seconds'`
-      : "datetime('now', '-60 seconds')";
+    const expired = `${tx.now()} - INTERVAL '7 days'`;
+    const stale = `${tx.now()} - INTERVAL '60 seconds'`;
     await tx.run(`DELETE FROM ${table} WHERE key = ? AND (created_at < ${expired}
       OR (status IN ('pending', 'in_flight') AND created_at < ${stale}))`, [key]);
     const claim = await tx.run(`INSERT INTO ${table} (key, user_id, action, status)

@@ -1,7 +1,6 @@
 'use strict';
 
-// Portable persistence for the access-control screen. The synchronous workflow helpers keep
-// serving legacy SQLite callers; these helpers use the same catalogues and rule semantics.
+// Portable PostgreSQL 16+ persistence for the access-control screen.
 const repo = require('../db/repos/authRepo');
 const capabilities = require('./capabilities');
 const permissions = require('./permissions');
@@ -110,14 +109,14 @@ function assertNotSelf(actor, targetId) {
 
 function assertCanGrantCaps(actor, caps) {
   if (isAdmin(actor)) return;
-  const held = Array.isArray(actor?.caps) ? actor.caps : (coreDb().client === 'sqlite' ? capabilities.effectiveCaps(actor) : []);
+  const held = Array.isArray(actor?.caps) ? actor.caps : [];
   const missing = caps.filter((cap) => !held.includes(cap));
   if (missing.length) bad(403, `You can only give permissions you hold yourself. Not yours: ${missing.map((cap) => capabilities.get(cap)?.label || cap).join('; ')}`);
 }
 
 function assertCanSetLevel(actor, module, level) {
   if (isAdmin(actor)) return;
-  const mine = actor?.permissions ? (actor.permissions[module] || 'none') : (coreDb().client === 'sqlite' ? permissions.effectiveLevel(actor, module) : 'none');
+  const mine = actor?.permissions ? (actor.permissions[module] || 'none') : 'none';
   if (permissions.rank(level) > permissions.rank(mine)) bad(403, `You can only set ${module} as high as your own clearance (${mine}).`);
 }
 

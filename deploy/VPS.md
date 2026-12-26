@@ -1,4 +1,6 @@
-# WorkshopOne on the VPS — storesdb.ec-workshops.online
+# WorkshopOne on the VPS — PostgreSQL 16+ Deployment Guide
+
+> **PostgreSQL 16+ Only:** WorkshopOne runs exclusively on **PostgreSQL 16+** (`DATABASE_URL` is mandatory; `sqlite3` / `better-sqlite3` are no longer used in production). For zero-downtime historical SQLite cutover, see [`docs/POSTGRES_CUTOVER_RUNBOOK.md`](../docs/POSTGRES_CUTOVER_RUNBOOK.md) and [`deploy/pg-cutover.sh`](./pg-cutover.sh).
 
 The existing `DEPLOY.md` describes a mini-PC on the workshop LAN. This is the other case: one
 server on the open internet, reached by name over HTTPS.
@@ -62,14 +64,12 @@ A    storesdb    20.204.51.43    Proxied (orange cloud)
 
 ```bash
 sudo apt update && sudo apt upgrade -y
-# no certbot — Cloudflare issues the origin certificate.
-# sqlite3 is the command-line client, separate from the database itself: the app carries its own
-# copy through better-sqlite3, but steps 6b and 9 check the data by hand and need this.
-sudo apt install -y nginx git curl ufw sqlite3
+# PostgreSQL 16+ server & client tools (pg_dump / pg_restore / psql)
+sudo apt install -y nginx git curl ufw postgresql-16 postgresql-client-16
 
-# Node 20+ — better-sqlite3 is compiled, so the build tools are not optional
+# Node 20+ LTS (no native SQLite compilation needed for production `npm ci --omit=dev`)
 curl -fsSL https://deb.nodesource.com/setup_20.x | sudo -E bash -
-sudo apt install -y nodejs build-essential python3
+sudo apt install -y nodejs
 
 sudo adduser --system --group --home /opt/workshopone workshopone
 ```

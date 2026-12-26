@@ -2,7 +2,6 @@
 
 const express = require('express');
 const { coreDb, runtimeDb, workshopDb } = require('../db/runtime');
-const { clientName } = require('../db/adapter');
 const { requireCap } = require('../middleware/asyncAuth');
 const { asyncHandler, require_, toInt } = require('../lib/http');
 const { auditAsync } = require('../db/repos/authRepo');
@@ -10,8 +9,8 @@ const repo = require('../db/repos/assetsRepo');
 const aliases = require('../lib/aliases');
 
 const router = express.Router();
-const aliasLinkGuard = require('../lib/chain_pipeline').idempotencyGuard('asset_alias_link', {
-  adapterFactory: () => clientName === 'postgres' ? runtimeDb() : coreDb(),
+const aliasLinkGuard = require('../lib/idempotency').idempotencyGuard('asset_alias_link', {
+  adapterFactory: () => runtimeDb(),
 });
 
 function bigrams(str) {

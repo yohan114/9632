@@ -11,8 +11,8 @@ const config = require('./config');
 // Fail fast before opening any sockets or routes if PostgreSQL 16+ DATABASE_URL is missing/invalid.
 config.assertPostgresConfig();
 
-const { migrate } = require('./db');
-const { coreDb, workshopDb } = require('./db/runtime');
+const { migratePostgres } = require('./db/postgres_migrate');
+const { coreDb, workshopDb, runtimeDb } = require('./db/runtime');
 const authRepo = require('./db/repos/authRepo');
 const { liveSessionAsync } = require('./middleware/asyncAuth');
 const { authenticateAsync, enforcePasswordChange, enforceMfaSetup, requireAuth, hasCap, COOKIE } = require('./lib/auth');
@@ -23,7 +23,7 @@ const emitter = require('./lib/emitter');
 const hydraulic = config.hydraulicEnabled ? require('./hydraulic') : null;
 
 // Apply PostgreSQL 16+ schema & versioned migrations on boot (idempotent under advisory lock).
-const bootReady = Promise.resolve().then(() => migrate());
+const bootReady = Promise.resolve().then(() => migratePostgres(runtimeDb()));
 
 const app = express();
 // WHO IS ALLOWED TO TELL US THE VISITOR'S ADDRESS.

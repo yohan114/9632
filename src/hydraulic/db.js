@@ -226,7 +226,6 @@ const pgConn = {
     });
   },
   close: () => {},
-  _db: null,
 };
 
 module.exports = pgConn;

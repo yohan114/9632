@@ -369,8 +369,8 @@ router.get('/api/job-profit/excel', async (req, res) => {
     xlsx.utils.book_append_sheet(wb, buildProfitSheet(model, periodLabel(opts)), 'Profit Analysis');
     const buffer = xlsx.write(wb, { type: 'buffer', bookType: 'xlsx' });
 
-    // Record Security Audit log (AUD-02, T27 — works on both SQLite and PostgreSQL)
-    auditLog.recordSecurityAudit(connection._db, {
+    // Record Security Audit log (AUD-02, T27 — PostgreSQL)
+    await auditLog.recordSecurityAuditAsync({
       actorId: (req.user && (req.user.sub || req.user.username)) || 'anonymous',
       actorRole: req.user && req.user.role,
       action: 'export_download',

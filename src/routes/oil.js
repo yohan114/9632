@@ -264,7 +264,7 @@ router.post('/ledger', requireCap('oil.ledger.post'),
          ON CONFLICT(asset_id, year, month) DO UPDATE SET
            oil_cost = oil_cost + excluded.oil_cost,
            total_cost = total_cost + excluded.oil_cost,
-           updated_at = datetime('now')`,
+           updated_at = CURRENT_TIMESTAMP`,
         assetId, yr, mo, lineCost, lineCost
       ));
     }

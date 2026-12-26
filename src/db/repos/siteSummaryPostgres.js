@@ -15,14 +15,12 @@
 
 const { coreDb: rawCoreDb } = require('../runtime');
 const { rethrowIfPgSqlError } = require('./pgErrorGuard');
-const siteSummaryLib = require('../../lib/billing/site_summary');
-const calc = require('../../lib/billing/calc');
-
 const {
   coherentMeterDelta,
   mergeDateIntervals,
   subtractDateIntervals,
-} = siteSummaryLib;
+} = require('../../lib/billing/date_intervals');
+const calc = require('../../lib/billing/calc');
 
 const NON_MACHINE_CODE_RE = /^(TRANSFER|CORRECTION|LABORATORY|LAB|PUMP[-_ ]?ADJ|STOCK[-_ ]?ADJ)[-_ ]|^SITE[-_]|^(OTH-CEP03E|DATABASE CHANGING ERROR|ERROR CORRECTION|FIRE DRILL|GENERAL\s*\/\s*CLEANING)$/i;
 const NON_MACHINE_TEXT_RE = /\b(not a machine|transferred out|pump correction|stock adjustment|laboratory work)\b/i;

@@ -12,9 +12,7 @@
 //      granted = 0 -> explicitly revoked from this user
 // ===========================================================================
 
-const get = (...args) => require('../db').get(...args);
-const all = (...args) => require('../db').all(...args);
-const run = (...args) => require('../db').run(...args);
+// Pure capability catalog & evaluators (PostgreSQL 16+ persistence lives in src/lib/access_async.js).
 
 const C = (key, module, label, legacy = [], needs = null, section = null, actvt = '02', domain = 'Operations', dualAuth = false) => ({
   key, module, label, legacy: Array.isArray(legacy) ? legacy : [], needs, section: section || module, actvt, domain, dualAuth: !!dualAuth
@@ -639,94 +637,21 @@ const isCapability = (k) => BY_KEY.has(k);
 const RESERVED_ROLE_NAMES = new Set(['admin', ...CAPABILITIES.flatMap((c) => c.legacy),
   ...Object.keys(require('./permissions').DEFAULT_MATRIX)]);
 
-function seedCapabilities() {
-  let seeded = 0;
-  for (const c of CAPABILITIES) {
-    for (const role of c.legacy) {
-      seeded += run('INSERT OR IGNORE INTO role_capabilities (role, capability, granted) VALUES (?, ?, 1)', role, c.key).changes;
-    }
-  }
-  // Enforce SoD compliance by cleaning legacy toxic combinations on baseline role templates
-  run("DELETE FROM role_capabilities WHERE role IN ('storekeeper', 'main_storekeeper') AND capability = 'stores.items.price'");
-  run("DELETE FROM role_capabilities WHERE role = 'manager' AND capability IN ('stores.stock.count', 'stores.count', 'purchasing.po.create')");
-  // Clean Fuel SoD toxic combinations & remove fuel caps from non-fuel roles (fuel = none)
-  run("DELETE FROM role_capabilities WHERE role IN ('purchase_head_office', 'purchase_local', 'fabrication_officer') AND capability LIKE 'fuel.%'");
-  run("DELETE FROM role_capabilities WHERE role IN ('storekeeper', 'site_storekeeper', 'workshop', 'operational_manager', 'manager') AND capability = 'fuel.issue'");
-  run("DELETE FROM role_capabilities WHERE role = 'fuel_officer' AND capability IN ('fuel.request', 'fuel.transport.request', 'fuel.approve_request', 'fuel.correct', 'fuel.approve_correction')");
-  run("DELETE FROM role_capabilities WHERE role IN ('operational_manager', 'manager') AND capability IN ('fuel.correct', 'fuel.approve_correction')");
-  return { seeded };
-}
-
-/** Every capability a set of roles holds. Admin holds all. */
+/** Baseline capabilities for a set of roles from the catalog definition. Admin holds all. */
 function capsForRoles(roles) {
   if (!roles || !roles.length) return [];
   if (roles.includes('admin')) return CAP_KEYS.slice();
-  const marks = roles.map(() => '?').join(',');
-  return all(`SELECT DISTINCT capability FROM role_capabilities WHERE granted = 1 AND role IN (${marks})`, ...roles)
-    .map((r) => r.capability)
-    .filter(isCapability)
-    .sort();
+  const roleSet = new Set(roles);
+  return CAPABILITIES.filter((c) => c.legacy.some((r) => roleSet.has(r))).map((c) => c.key).sort();
 }
 
-/** Every capability a specific USER holds (incorporates user_capabilities overrides on top of role template). */
+/** Effective capabilities for a hydrated user object (admin holds all). */
 function effectiveCaps(user) {
   if (!user) return [];
   const roles = user.roles || [];
   if (roles.includes('admin')) return CAP_KEYS.slice();
-
-  // Temporary access / elevation check
-  let expiredElevationOnly = false;
-  if (user.access_until) {
-    const until = new Date(user.access_until);
-    if (!isNaN(until.getTime()) && until < new Date()) {
-      let hasPositiveElevation = false;
-      if (user.id) {
-        try {
-          const posCap = get('SELECT 1 FROM user_capabilities WHERE user_id = ? AND granted = 1 LIMIT 1', user.id);
-          if (posCap) {
-            hasPositiveElevation = true;
-          } else {
-            const permissions = require('./permissions');
-            const permRows = all('SELECT section, level FROM user_permissions WHERE user_id = ?', user.id);
-            hasPositiveElevation = permRows.some((r) => permissions.rank(r.level) > permissions.rank(permissions.levelForRoles(roles, r.section)));
-          }
-        } catch (_) {}
-      }
-      if (!hasPositiveElevation) return [];
-      expiredElevationOnly = true;
-    }
-  }
-
-  // Start with role capabilities (baseline template)
-  const set = new Set(capsForRoles(roles));
-
-  // Apply user-level capability overrides:
-  // If elevation expired, drop positive grants (granted = 1) while still enforcing revocations (granted = 0).
-  if (user.id) {
-    const userCaps = all('SELECT capability, granted FROM user_capabilities WHERE user_id = ?', user.id);
-    for (const uc of userCaps) {
-      if (isCapability(uc.capability)) {
-        if (uc.granted) {
-          if (!expiredElevationOnly) set.add(uc.capability);
-        } else {
-          set.delete(uc.capability);
-        }
-      }
-    }
-
-    // Step 3b: stand-in delegated approval capabilities (plan §4.2, skipped if expired)
-    if (!expiredElevationOnly && !user.skipDelegations) {
-      try {
-        const standIn = require('./stand_in');
-        const dCaps = standIn.delegatedCapsFor(user.id);
-        for (const dc of dCaps) set.add(dc);
-      } catch {
-        // Safe fallback before stand_in table is initialized
-      }
-    }
-  }
-
-  return Array.from(set).sort();
+  if (Array.isArray(user.caps)) return user.caps.slice();
+  return capsForRoles(roles);
 }
 
 function needsFor(caps) {
@@ -739,32 +664,8 @@ function capsForRole(role) {
   return capsForRoles([role]);
 }
 
-function setCapability(role, capability, granted) {
-  if (role === 'admin') { const e = new Error('Admin always holds every permission and cannot be changed'); e.status = 400; throw e; }
-  if (!isCapability(capability)) { const e = new Error(`Unknown permission: ${capability}`); e.status = 400; throw e; }
-  run(`INSERT INTO role_capabilities (role, capability, granted, updated_at) VALUES (?, ?, ?, datetime('now'))
-       ON CONFLICT(role, capability) DO UPDATE SET granted = excluded.granted, updated_at = excluded.updated_at`,
-    role, capability, granted ? 1 : 0);
-}
-
-function setUserCapability(userId, capability, granted) {
-  if (!isCapability(capability)) { const e = new Error(`Unknown permission: ${capability}`); e.status = 400; throw e; }
-  run(`INSERT INTO user_capabilities (user_id, capability, granted, updated_at) VALUES (?, ?, ?, datetime('now'))
-       ON CONFLICT(user_id, capability) DO UPDATE SET granted = excluded.granted, updated_at = excluded.updated_at`,
-    userId, capability, granted ? 1 : 0);
-}
-
-function removeUserCapability(userId, capability) {
-  run('DELETE FROM user_capabilities WHERE user_id = ? AND capability = ?', userId, capability);
-}
-
-function clearUserCapabilities(userId) {
-  run('DELETE FROM user_capabilities WHERE user_id = ?', userId);
-}
-
 module.exports = {
   CAPABILITIES, CAP_KEYS, RESERVED_ROLE_NAMES,
-  isCapability, seedCapabilities, capsForRoles, effectiveCaps, capsForRole, setCapability,
-  setUserCapability, removeUserCapability, clearUserCapabilities, needsFor,
+  isCapability, capsForRoles, effectiveCaps, capsForRole, needsFor,
   get: (k) => BY_KEY.get(k),
 };

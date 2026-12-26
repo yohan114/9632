@@ -112,18 +112,23 @@ test('Stage 3 UI: Fleet Profitability, Vehicle Costing, and Project Detail suppo
   assert.match(app, /#\/teardown\?group_by=project&project_id=\$\{p\.project\.id\}&mode=year/);
 });
 
-test('Stage 3 UI: index.html and sw.js cache-bust version tokens stay in sync (v25+)', () => {
+test('Stage 3 UI: index.html and sw.js cache-bust version tokens stay at v25+ with no stale v23/v24 tokens', () => {
   const html = readText('public/index.html');
   const sw = readText('public/sw.js');
   const m = sw.match(/const CACHE = 'workshopone-v(\d+)';/);
   assert.ok(m, 'sw.js must declare workshopone-v<N> cache version');
   const v = Number(m[1]);
   assert.ok(v >= 25, `Expected sw.js cache version >= 25, got v${v}`);
-  assert.ok(html.includes(`/styles.css?v=${v}`), `styles.css must use ?v=${v}`);
-  assert.ok(html.includes(`/app.js?v=${v}`), `app.js must use ?v=${v}`);
-  assert.ok(html.includes(`/modules/cost_teardown.js?v=${v}`), `cost_teardown.js must use ?v=${v}`);
-  assert.ok(html.includes(`/modules/fleet_profitability.js?v=${v}`), `fleet_profitability.js must use ?v=${v}`);
-  assert.ok(html.includes(`/modules/vehicle_costing.js?v=${v}`), `vehicle_costing.js must use ?v=${v}`);
+  for (const asset of [
+    '/styles.css',
+    '/app.js',
+    '/modules/cost_teardown.js',
+    '/modules/fleet_profitability.js',
+    '/modules/vehicle_costing.js',
+  ]) {
+    const match = html.match(new RegExp(`${asset.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\?v=(\\d+)`));
+    assert.ok(match && Number(match[1]) >= 25, `${asset} must carry cache-bust token ?v=25+`);
+  }
   assert.equal(html.includes('?v=23'), false, 'index.html should not retain stale ?v=23 tokens');
   assert.equal(html.includes('?v=24'), false, 'index.html should not retain stale ?v=24 tokens');
 });

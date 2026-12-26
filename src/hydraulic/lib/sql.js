@@ -1,16 +1,15 @@
 'use strict';
 
 /**
- * SQL literal helpers for SQLite (better-sqlite3).
+ * SQL literal helpers for PostgreSQL (`hydraulic` schema).
  *
- * The app builds SQL by interpolating values into statements, so these helpers
- * make that safe (single-quote doubling is the correct/complete string escape
- * for SQLite, which has no backslash escaping):
+ * Legacy Hydraulic routes build some queries by interpolating literals, so these
+ * helpers keep that safe (single-quote doubling with standard_conforming_strings):
  *   - `q()` single-quote-escapes and wraps strings (or emits NULL),
  *   - `n()` forces a value to a finite number and THROWS on anything else, so a
  *     malformed/injected numeric field fails the request instead of reaching
  *     the database,
- *   - `dbDate()` renders a date as a SQLite `'yyyy-mm-dd 00:00:00'` literal.
+ *   - `dbDate()` renders a date as a `'yyyy-mm-dd 00:00:00'` literal.
  */
 
 /** Escape a string for use inside single quotes. */
@@ -51,7 +50,7 @@ function numFinite(value) {
 }
 
 /**
- * Render a date as a SQLite date-time string literal `'yyyy-mm-dd 00:00:00'`,
+ * Render a date as a date-time string literal `'yyyy-mm-dd 00:00:00'`,
  * or NULL. A plain `YYYY-MM-DD` input (what the date picker sends) is used
  * verbatim so there is no UTC-parsing drift across timezones.
  * @param {Date|string} value

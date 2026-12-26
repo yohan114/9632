@@ -3,14 +3,13 @@
 const express = require('express');
 const jobstate = require('../lib/jobstate');
 const { coreDb, workshopDb, runtimeDb } = require('../db/runtime');
-const { clientName } = require('../db/adapter');
 const { readOne, readAll, syncAssetCanonicalAliases } = require('../db/repos/assetsRepo');
 const { auditAsync } = require('../db/repos/authRepo');
 const emitter = require('../lib/emitter');
 const { requireCap } = require('../lib/auth');
 const { asyncHandler, require_, toInt } = require('../lib/http');
 const aliases = require('../lib/aliases');
-const assetMerge = require('../lib/asset_merge');
+const assetMerge = require('../lib/asset_merge_pg');
 const idempotency = require('../lib/idempotency');
 const assetPlaces = require('../lib/asset_places');
 const { sendXlsx } = require('../lib/export');
@@ -21,7 +20,7 @@ const notifyAsset = (action, id, actorId) => {
   try { emitter.notify('asset', action, { id, actor_id: actorId, reason: null }); } catch { /* advisory */ }
 };
 const assetCreateGuard = idempotency.middleware('asset_create', idempotency.chainKey, {
-  adapterFactory: () => clientName === 'postgres' ? runtimeDb() : coreDb(),
+  adapterFactory: () => runtimeDb(),
 });
 
 const MUTABLE = [
@@ -43,7 +42,7 @@ const cleanValue = (col, v) => {
 
 async function listAssets(query = {}, user = null) {
   const db = await workshopDb(user);
-  const likeOperator = db.client === 'postgres' ? 'ILIKE' : 'LIKE';
+  const likeOperator = 'ILIKE';
   const clauses = [];
   const params = [];
   if (query.q) {
@@ -155,7 +154,7 @@ router.get('/search', asyncHandler(async (req, res) => {
   const q = String(req.query.q || '').trim();
   const qNorm = aliases.normalize(q);
   const user = req.user;
-  const likeOperator = db.client === 'postgres' ? 'ILIKE' : 'LIKE';
+  const likeOperator = 'ILIKE';
   const includeInactive = req.query.include_inactive === '1' || req.query.include_inactive === 'true';
   const clauses = ["TRIM(COALESCE(a.code, '')) <> ''"];
   const params = [];
@@ -239,32 +238,20 @@ router.get('/duplicate-candidates', requireCap('assets.view'), asyncHandler(asyn
 
 router.post('/merge-preview', requireCap('assets.repoint'), asyncHandler(async (req, res) => {
   const b = req.body || {};
-  if (clientName === 'postgres') {
-    return res.json(await assetMerge.previewMergeAsync(toInt(b.source_id), toInt(b.target_id)));
-  }
-  res.json(assetMerge.previewMerge(toInt(b.source_id), toInt(b.target_id)));
+  res.json(await assetMerge.previewMergeAsync(toInt(b.source_id), toInt(b.target_id)));
 }));
 
 router.post('/merge', requireCap('assets.repoint'), asyncHandler(async (req, res) => {
   const b = req.body || {};
   try {
-    const result = clientName === 'postgres'
-      ? await assetMerge.executeMergeAsync({
-          sourceId: toInt(b.source_id),
-          targetId: toInt(b.target_id),
-          user: req.user,
-          reason: b.reason,
-          keepAlias: b.keep_alias !== false,
-          confirmRegistered: Boolean(b.confirm_registered),
-        })
-      : assetMerge.executeMerge({
-          sourceId: toInt(b.source_id),
-          targetId: toInt(b.target_id),
-          user: req.user,
-          reason: b.reason,
-          keepAlias: b.keep_alias !== false,
-          confirmRegistered: Boolean(b.confirm_registered),
-        });
+    const result = await assetMerge.executeMergeAsync({
+      sourceId: toInt(b.source_id),
+      targetId: toInt(b.target_id),
+      user: req.user,
+      reason: b.reason,
+      keepAlias: b.keep_alias !== false,
+      confirmRegistered: Boolean(b.confirm_registered),
+    });
     res.json(result);
   } catch (err) {
     if (err && err.status && err.extra) {
@@ -378,95 +365,70 @@ router.get('/:id', requireCap('assets.view'), asyncHandler(async (req, res) => {
   }
   let fuel_summary = null;
   try {
-    const hasFuel = db.client === 'postgres' || await readOne(db, "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'fuel_issues'");
-    if (hasFuel) {
-      const hasBulkTanks = db.client === 'postgres' || await readOne(db, "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bulk_tanks'");
-      const tankNameExpr = hasBulkTanks
-        ? "COALESCE(ft.name, bt.name, fi.station_name, 'Bowser')"
-        : "COALESCE(ft.name, fi.station_name, 'Bowser')";
-      const bulkJoin = hasBulkTanks
-        ? `LEFT JOIN ${coreTable('bulk_tanks')} bt ON CAST(bt.id AS TEXT) = CAST(fi.bulk_tank_id AS TEXT)`
-        : '';
-      const costExpr = `CASE
-        WHEN COALESCE(fi.total_cost_cents, 0) > 0 THEN ROUND(fi.total_cost_cents / 100.0, 2)
-        WHEN COALESCE(fi.cost_cents, 0) > 0 THEN ROUND(fi.cost_cents / 100.0, 2)
-        WHEN COALESCE(fi.total_price, 0) > 0 THEN fi.total_price
-        ELSE ROUND(COALESCE(fi.litres, 0) * COALESCE(NULLIF(fi.fuel_price_cents, 0), NULLIF(fi.price_per_litre_cents, 0), 0) / 100.0, 2)
-      END`;
-      const unitExpr = `CASE
-        WHEN COALESCE(fi.fuel_price_cents, 0) > 0 THEN ROUND(fi.fuel_price_cents / 100.0, 2)
-        WHEN COALESCE(fi.price_per_litre_cents, 0) > 0 THEN ROUND(fi.price_per_litre_cents / 100.0, 2)
-        ELSE COALESCE(fi.unit_price, 0)
-      END`;
-      const notVoided = db.client === 'postgres' ? 'NOT COALESCE(fi.is_voided, fi.voided, FALSE)' : 'COALESCE(fi.is_voided, fi.voided, 0) = 0';
-      const curMonth = new Date().toISOString().slice(0, 7);
-      const life = await readOne(db,
-        `SELECT COUNT(*) AS cnt,
-                ROUND(COALESCE(SUM(COALESCE(fi.litres, 0)), 0), 2) AS litres,
-                ROUND(COALESCE(SUM(${costExpr}), 0), 2) AS cost
-           FROM ${coreTable('fuel_issues')} fi
-          WHERE fi.asset_id = ? AND ${notVoided}`, [id]) || { cnt: 0, litres: 0, cost: 0 };
-      const mon = await readOne(db,
-        `SELECT COUNT(*) AS cnt,
-                ROUND(COALESCE(SUM(COALESCE(fi.litres, 0)), 0), 2) AS litres,
-                ROUND(COALESCE(SUM(${costExpr}), 0), 2) AS cost
-           FROM ${coreTable('fuel_issues')} fi
-          WHERE fi.asset_id = ? AND ${notVoided}
-            AND substr(CAST(fi.issue_date AS TEXT), 1, 7) = ?`, [id, curMonth]) || { cnt: 0, litres: 0, cost: 0 };
-      const recent = await readAll(db,
-        `SELECT fi.id, fi.issue_no, substr(CAST(fi.issue_date AS TEXT), 1, 10) AS issue_date,
-                COALESCE(fi.fuel_type, fi.fuel_kind, 'AUTO_DIESEL') AS fuel_kind,
-                ROUND(COALESCE(fi.litres, 0), 2) AS litres,
-                ${unitExpr} AS unit_price,
-                ${costExpr} AS total_price,
-                fi.meter_reading,
-                COALESCE(fi.driver_name, fi.recipient_name, '') AS recipient_name,
-                ${tankNameExpr} AS tank_name
-           FROM ${coreTable('fuel_issues')} fi
-           LEFT JOIN ${coreTable('fuel_tanks')} ft ON CAST(ft.id AS TEXT) = CAST(COALESCE(fi.source_tank_id, fi.bulk_tank_id) AS TEXT)
-           ${bulkJoin}
-          WHERE fi.asset_id = ? AND ${notVoided}
-          ORDER BY fi.issue_date DESC, fi.id DESC
-          LIMIT 10`, [id]);
-      fuel_summary = {
-        lifetime_count: Number(life.cnt || 0),
-        lifetime_litres: Number(life.litres || 0),
-        lifetime_cost: Number(life.cost || 0),
-        month_key: curMonth,
-        month_count: Number(mon.cnt || 0),
-        month_litres: Number(mon.litres || 0),
-        month_cost: Number(mon.cost || 0),
-        recent_issues: recent,
-      };
-      for (const f of recent) {
-        timeline.push({
-          date: f.issue_date,
-          kind: 'fuel',
-          ref: f.issue_no || `Fuel #${f.id}`,
-          description: `${f.litres} L ${f.fuel_kind} from ${f.tank_name} — Rs. ${Number(f.total_price || 0).toLocaleString('en-LK', { minimumFractionDigits: 2 })}`,
-        });
-      }
+    const tankNameExpr = "COALESCE(ft.name, bt.name, fi.station_name, 'Bowser')";
+    const bulkJoin = `LEFT JOIN ${coreTable('bulk_tanks')} bt ON CAST(bt.id AS TEXT) = CAST(fi.bulk_tank_id AS TEXT)`;
+    const costExpr = `CASE
+      WHEN COALESCE(fi.total_cost_cents, 0) > 0 THEN ROUND(fi.total_cost_cents / 100.0, 2)
+      WHEN COALESCE(fi.cost_cents, 0) > 0 THEN ROUND(fi.cost_cents / 100.0, 2)
+      WHEN COALESCE(fi.total_price, 0) > 0 THEN fi.total_price
+      ELSE ROUND(COALESCE(fi.litres, 0) * COALESCE(NULLIF(fi.fuel_price_cents, 0), NULLIF(fi.price_per_litre_cents, 0), 0) / 100.0, 2)
+    END`;
+    const unitExpr = `CASE
+      WHEN COALESCE(fi.fuel_price_cents, 0) > 0 THEN ROUND(fi.fuel_price_cents / 100.0, 2)
+      WHEN COALESCE(fi.price_per_litre_cents, 0) > 0 THEN ROUND(fi.price_per_litre_cents / 100.0, 2)
+      ELSE COALESCE(fi.unit_price, 0)
+    END`;
+    const notVoided = 'NOT COALESCE(fi.is_voided, fi.voided, FALSE)';
+    const curMonth = new Date().toISOString().slice(0, 7);
+    const life = await readOne(db,
+      `SELECT COUNT(*) AS cnt,
+              ROUND(COALESCE(SUM(COALESCE(fi.litres, 0)), 0), 2) AS litres,
+              ROUND(COALESCE(SUM(${costExpr}), 0), 2) AS cost
+         FROM ${coreTable('fuel_issues')} fi
+        WHERE fi.asset_id = ? AND ${notVoided}`, [id]) || { cnt: 0, litres: 0, cost: 0 };
+    const mon = await readOne(db,
+      `SELECT COUNT(*) AS cnt,
+              ROUND(COALESCE(SUM(COALESCE(fi.litres, 0)), 0), 2) AS litres,
+              ROUND(COALESCE(SUM(${costExpr}), 0), 2) AS cost
+         FROM ${coreTable('fuel_issues')} fi
+        WHERE fi.asset_id = ? AND ${notVoided}
+          AND substr(CAST(fi.issue_date AS TEXT), 1, 7) = ?`, [id, curMonth]) || { cnt: 0, litres: 0, cost: 0 };
+    const recent = await readAll(db,
+      `SELECT fi.id, fi.issue_no, substr(CAST(fi.issue_date AS TEXT), 1, 10) AS issue_date,
+              COALESCE(fi.fuel_type, fi.fuel_kind, 'AUTO_DIESEL') AS fuel_kind,
+              ROUND(COALESCE(fi.litres, 0), 2) AS litres,
+              ${unitExpr} AS unit_price,
+              ${costExpr} AS total_price,
+              fi.meter_reading,
+              COALESCE(fi.driver_name, fi.recipient_name, '') AS recipient_name,
+              ${tankNameExpr} AS tank_name
+         FROM ${coreTable('fuel_issues')} fi
+         LEFT JOIN ${coreTable('fuel_tanks')} ft ON CAST(ft.id AS TEXT) = CAST(COALESCE(fi.source_tank_id, fi.bulk_tank_id) AS TEXT)
+         ${bulkJoin}
+        WHERE fi.asset_id = ? AND ${notVoided}
+        ORDER BY fi.issue_date DESC, fi.id DESC
+        LIMIT 10`, [id]);
+    fuel_summary = {
+      lifetime_count: Number(life.cnt || 0),
+      lifetime_litres: Number(life.litres || 0),
+      lifetime_cost: Number(life.cost || 0),
+      month_key: curMonth,
+      month_count: Number(mon.cnt || 0),
+      month_litres: Number(mon.litres || 0),
+      month_cost: Number(mon.cost || 0),
+      recent_issues: recent,
+    };
+    for (const f of recent) {
+      timeline.push({
+        date: f.issue_date,
+        kind: 'fuel',
+        ref: f.issue_no || `Fuel #${f.id}`,
+        description: `${f.litres} L ${f.fuel_kind} from ${f.tank_name} — Rs. ${Number(f.total_price || 0).toLocaleString('en-LK', { minimumFractionDigits: 2 })}`,
+      });
     }
   } catch (_) {}
 
-  let hydraulic_hose_history = null;
-  try {
-    const config = require('../config');
-    const { hasCap } = require('../lib/auth');
-    const isAdm = req.user && Array.isArray(req.user.roles) && req.user.roles.includes('admin');
-    if (db.client === 'sqlite' && config.hydraulicEnabled && (isAdm || hasCap(req.user, 'hydraulic.invoice.read') || hasCap(req.user, 'hydraulic.view'))) {
-      const hydBridge = require('../hydraulic/assetBridge');
-      hydraulic_hose_history = hydBridge.getInternalCostsForAsset(id);
-      for (const inv of (hydraulic_hose_history.invoices || []).slice(0, 50)) {
-        timeline.push({
-          date: inv.InvoiceDate,
-          kind: 'hydraulic',
-          ref: inv.InvoiceNo,
-          description: `Hydraulic Hose Repair (${inv.LineCount} line${inv.LineCount === 1 ? '' : 's'}) — Rs. ${Number(inv.GrandTotal || 0).toLocaleString('en-LK', { minimumFractionDigits: 2 })}`,
-        });
-      }
-    }
-  } catch (_) {}
+  const hydraulic_hose_history = null;
   timeline.sort((a, b) => String(b.date).localeCompare(String(a.date)));
 
   // Stage 7: where the machine stands (a site of its project, if one is set) and every move.
@@ -519,7 +481,7 @@ router.post('/', requireCap('assets.create'), assetCreateGuard, asyncHandler(asy
       return asset;
     });
   } catch (err) {
-    if (db.client === 'sqlite' && err.code === 'SQLITE_CONSTRAINT_UNIQUE' && /assets\.code\b/.test(err.message)) {
+    if (err && err.code === '23505') {
       return res.status(409).json({ error: 'Asset code already exists' });
     }
     throw err;
@@ -528,8 +490,8 @@ router.post('/', requireCap('assets.create'), assetCreateGuard, asyncHandler(asy
   notifyAsset('create', created.id, req.user.id);
   try {
     const config = require('../config');
-    if (db.client === 'sqlite' && config.hydraulicEnabled) {
-      require('../hydraulic/assetBridge').autoSyncMachineLinks({ actor: (req.user && req.user.username) || 'asset-create' });
+    if (config.hydraulicEnabled) {
+      await require('../hydraulic/assetBridge').autoSyncMachineLinksPg({ actor: (req.user && req.user.username) || 'asset-create' });
     }
   } catch (_) {}
   res.status(201).json(created);
@@ -550,7 +512,7 @@ router.patch('/:id', requireCap('assets.edit'), asyncHandler(async (req, res) =>
     }
   }
   const after = await db.withTransaction(async (tx) => {
-    const lock = tx.client === 'postgres' && sets.length ? ' FOR UPDATE' : '';
+    const lock = sets.length ? ' FOR UPDATE' : '';
     const assetSql = `SELECT * FROM ${coreTable('assets')} WHERE id = ?`;
     const before = await readOne(tx, assetSql + lock, [id]);
     if (!before || !sets.length) return before;
@@ -576,7 +538,7 @@ router.get('/:id/documents', requireCap('vehicle_docs.view'), asyncHandler(async
   const asset = await readOne(db, `SELECT id FROM ${coreTable('assets')} WHERE id = ?`, [id]);
   if (!asset) return res.status(404).json({ error: 'Asset not found' });
   const today = req.query.today ? String(req.query.today).trim() : undefined;
-  const docs = await require('../lib/vehicle_documents').getVehicleDocumentsAsync(id, { today }, db);
+  const docs = await require('../db/repos/vehicleDocumentsPostgres').getVehicleDocumentsAsync(id, { today }, db);
   res.json(docs);
 }));
 
@@ -586,7 +548,7 @@ router.get('/:id/erl-checklist', requireCap('vehicle_docs.view'), asyncHandler(a
   const asset = await readOne(db, `SELECT id FROM ${coreTable('assets')} WHERE id = ?`, [id]);
   if (!asset) return res.status(404).json({ error: 'Asset not found' });
   const targetDate = req.query.targetDate || req.query.target_date;
-  const evaluation = await require('../lib/vehicle_documents').evaluateErlChecklistAsync(id, { targetDate }, db);
+  const evaluation = await require('../db/repos/vehicleDocumentsPostgres').evaluateErlChecklistAsync(id, { targetDate }, db);
   res.json(evaluation);
 }));
 
@@ -670,24 +632,20 @@ router.delete('/:id', requireCap('assets.delete'), asyncHandler(async (req, res)
     return res.json({ ok: true, deactivated: true, message: 'Asset has historical records; decommissioned and archived instead of purged' });
   };
   // Identity is shared; a purge must not leave another workshop's job cards orphaned.
-  if (db.client === 'postgres') {
-    for (const schema of ['cw', 'mtr']) {
-      const table = (name) => runtimeDb().table(schema, name);
-      const linked = await db.get(`SELECT 1 AS linked WHERE
-        EXISTS (SELECT 1 FROM ${table('job_cards')} WHERE asset_id = ?) OR
-        EXISTS (SELECT 1 FROM ${table('batteries')} WHERE current_asset_id = ?) OR
-        EXISTS (SELECT 1 FROM ${table('battery_events')} WHERE from_asset_id = ? OR to_asset_id = ?)`, [id, id, id, id]);
-      if (linked) return deactivate();
-    }
-  } else if (await db.get(`SELECT 1 FROM ${db.table('job_cards')} WHERE asset_id = ? LIMIT 1`, [id])) {
-    return deactivate();
+  for (const schema of ['cw', 'mtr']) {
+    const table = (name) => runtimeDb().table(schema, name);
+    const linked = await db.get(`SELECT 1 AS linked WHERE
+      EXISTS (SELECT 1 FROM ${table('job_cards')} WHERE asset_id = ?) OR
+      EXISTS (SELECT 1 FROM ${table('batteries')} WHERE current_asset_id = ?) OR
+      EXISTS (SELECT 1 FROM ${table('battery_events')} WHERE from_asset_id = ? OR to_asset_id = ?)`, [id, id, id, id]);
+    if (linked) return deactivate();
   }
   if (await db.get(`SELECT 1 FROM ${coreTable('vehicle_documents')} WHERE asset_id = ? LIMIT 1`, [id])) return deactivate();
 
   try {
     await db.run(`DELETE FROM ${coreTable('assets')} WHERE id = ?`, [id]);
   } catch (err) {
-    if (db.client === 'postgres' && err.code === '23503') return deactivate();
+    if (err && err.code === '23503') return deactivate();
     throw err;
   }
   await auditAsync({ userId: req.user.id, entity: 'asset', entityId: id, action: 'delete', before: asset });

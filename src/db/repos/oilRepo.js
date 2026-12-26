@@ -17,10 +17,9 @@ module.exports = handlers('oil', (repo) => {
     'SELECT balance_after FROM stock_ledger WHERE product_id = ? ORDER BY id DESC LIMIT 1', productId,
   ))?.balance_after ?? 0;
   const allBalances = async () => {
-    const sql = repo.client === 'postgres'
-      ? 'SELECT DISTINCT ON (product_id) product_id, balance_after::double precision AS balance_after FROM stock_ledger ORDER BY product_id, id DESC'
-      : 'SELECT product_id, balance_after FROM stock_ledger WHERE id IN (SELECT MAX(id) FROM stock_ledger GROUP BY product_id)';
-    const rows = await all(sql);
+    const rows = await all(
+      'SELECT DISTINCT ON (product_id) product_id, balance_after::double precision AS balance_after FROM stock_ledger ORDER BY product_id, id DESC'
+    );
     return new Map(rows.map((r) => [Number(r.product_id), Number(r.balance_after) || 0]));
   };
   const multiStore = async () => (await get('SELECT COUNT(*) AS n FROM workshops WHERE own_store = TRUE AND active = TRUE')).n > 1;
@@ -33,7 +32,6 @@ module.exports = handlers('oil', (repo) => {
     return workshop?.uses_store || (await get('SELECT id FROM workshops WHERE is_default = TRUE ORDER BY id LIMIT 1'))?.id || 1;
   }
   async function ownStore(user) {
-    if (repo.client === 'sqlite') return require('../../lib/scope').ownStore(user);
     if (!user || user.isAllSitesMode || user.roles?.includes('admin')) return null;
     return await multiStore() ? entryStore(user, null, new Date().toISOString().slice(0, 10)) : null;
   }
@@ -51,7 +49,7 @@ module.exports = handlers('oil', (repo) => {
   async function onOwnShelf(user, rows) {
     const store = await ownStore(user);
     if (!store) {
-      if (repo.client === 'postgres' && rows.length) {
+      if (rows.length) {
         const balMap = await allBalances();
         for (const row of rows) {
           row.stock_qty = balMap.get(Number(row.id)) ?? 0;
@@ -116,7 +114,6 @@ module.exports = handlers('oil', (repo) => {
     Number(!cutoff || row.txn_date >= cutoff));
   }
   async function siteAtDate(assetId, date, { explicitProjectId, jobCardId }) {
-    if (repo.client === 'sqlite') return require('../../lib/site_attribution').resolveSiteAtDate(assetId, date, { explicitProjectId, jobCardId });
     if (explicitProjectId > 0) return { project_id: explicitProjectId, project_id_source: 'explicit' };
     const job = jobCardId ? await get('SELECT project_id FROM job_cards WHERE id = ?', jobCardId) : null;
     if (job?.project_id) return { project_id: job.project_id, project_id_source: 'parent_jc' };
@@ -134,7 +131,7 @@ module.exports = handlers('oil', (repo) => {
     notLubricantAliases: (limit) => all('SELECT * FROM lubricant_aliases WHERE resolved = 1 AND product_id IS NULL ORDER BY hit_count DESC, raw_text LIMIT ?', limit),
     async setAlias(id, productId, username, { reset }) {
       await run(`UPDATE lubricant_aliases SET product_id = ?, resolved = ?, source = COALESCE(?, source),
-        updated_at = datetime('now') WHERE id = ?`, reset ? null : productId, reset ? 0 : 1,
+        updated_at = CURRENT_TIMESTAMP WHERE id = ?`, reset ? null : productId, reset ? 0 : 1,
       username ? `${reset ? 'reopened' : 'resolved'}:${username}` : null, id);
       return get('SELECT * FROM lubricant_aliases WHERE id = ?', id);
     },

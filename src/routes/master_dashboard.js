@@ -1,382 +1,135 @@
 'use strict';
 
 /**
- * Consolidated Master Dashboard API Routes (Plan V2)
+ * Consolidated Master Dashboard API Routes (PostgreSQL 16+).
  *
  * Mounts at /api/master-dashboard
- * Provides unified executive KPIs spanning Operations, Fuel, Hire Billing, and Stores.
  */
 
 const express = require('express');
-const path = require('path');
 const router = express.Router();
 
-const { get, all } = require('../db');
-const { clientName } = require('../db/adapter');
 const dashboardPg = require('../db/repos/dashboardPostgres');
+const batchAPg = require('../db/repos/batchAPostgres');
+const { coreDb, workshopDb } = require('../db/runtime');
 const { requireAuth, requireCap } = require('../lib/auth');
 const { asyncHandler, toInt } = require('../lib/http');
 const { sendXlsx } = require('../lib/export');
-const jobstate = require('../lib/jobstate');
 const audit = require('../lib/audit');
-const backup = require('../lib/backup');
+const secPg = require('../lib/security_audit_pg');
 const config = require('../config');
 
 router.get('/summary', requireAuth, requireCap('master_dashboard.view'), asyncHandler(async (req, res) => {
-  if (clientName === 'postgres') return res.json(await dashboardPg.getMasterSummary(req.user));
-  const today = new Date().toISOString().slice(0, 10);
-  const monthStart = today.slice(0, 7) + '-01';
-  const y = new Date().getFullYear();
-  const m = new Date().getMonth() + 1;
-
-  // 1. Fleet count
-  const assetCounts = get(`
-    SELECT COUNT(*) AS total_assets,
-           SUM(CASE WHEN in_register = 1 THEN 1 ELSE 0 END) AS registered_assets,
-           SUM(CASE WHEN UPPER(status) = 'ACTIVE' OR status IS NULL THEN 1 ELSE 0 END) AS active_assets
-      FROM assets
-  `) || { total_assets: 0, registered_assets: 0, active_assets: 0 };
-
-  // 2. Open job cards
-  let openJobs = 0;
-  try {
-    // The one definition of an open card (src/lib/jobstate.js): a partly closed card has released
-    // the vehicle and is not open, as on every other dashboard.
-    const jobRow = get(`SELECT COUNT(*) AS count FROM job_cards WHERE ${jobstate.openSql()}`);
-    openJobs = jobRow ? jobRow.count : 0;
-  } catch (e) { console.warn('[master_dashboard] openJobs check failed:', e.message); }
-
-  // 3. Fuel issues today and this month
-  const todayFuel = get(`
-    SELECT COUNT(*) AS count, COALESCE(SUM(litres), 0) AS litres, COALESCE(SUM(total_cost_cents), 0) AS cost_cents
-      FROM fuel_issues
-     WHERE is_voided = 0 AND issue_date >= ?
-  `, today) || { count: 0, litres: 0, cost_cents: 0 };
-
-  const monthFuel = get(`
-    SELECT COUNT(*) AS count, COALESCE(SUM(litres), 0) AS litres, COALESCE(SUM(total_cost_cents), 0) AS cost_cents
-      FROM fuel_issues
-     WHERE is_voided = 0 AND issue_date >= ?
-  `, monthStart) || { count: 0, litres: 0, cost_cents: 0 };
-
-  // 4. Finalised / active rental revenue this month
-  const monthBilling = get(`
-    SELECT COUNT(*) AS bills_count,
-           COALESCE(SUM(rental_amount_cents), 0) AS rental_revenue_cents,
-           COALESCE(SUM(fuel_cost_cents), 0) AS fuel_recharge_revenue_cents,
-           COALESCE(SUM(grand_total_cents), 0) AS grand_total_cents
-      FROM fleet_bills
-     WHERE year = ? AND month = ? AND status != 'VOID'
-  `, y, m) || { bills_count: 0, rental_revenue_cents: 0, fuel_recharge_revenue_cents: 0, grand_total_cents: 0 };
-
-  // 5. Bulk tanks alert (low stock < 20% capacity)
-  const lowTanks = all(`
-    SELECT id, code, name, capacity_litres, current_litres,
-           ROUND((current_litres / MAX(1, capacity_litres)) * 100, 1) AS pct_full
-      FROM fuel_tanks
-     WHERE active = 1 AND capacity_litres > 0 AND (current_litres / capacity_litres) < 0.20
-     ORDER BY pct_full ASC
-  `);
-
-  // 6. Pending approvals count
-  let pendingCorrections = 0;
-  try {
-    const pRow = get("SELECT COUNT(*) AS count FROM fuel_corrections WHERE status = 'PENDING'");
-    pendingCorrections = pRow ? pRow.count : 0;
-  } catch (e) { console.warn('[master_dashboard] pendingCorrections check failed:', e.message); }
-
-  // 7. Data completeness & hygiene indicators
-  const dataHealth = {
-    unpricedStoreIssues: 0,
-    overdueOpenMrns: 0,
-    unresolvedAssetAliases: 0,
-    latestFuelTariffDate: null,
-    staleFuelTariffDays: null,
-    missingVehicleDocVersions: 0,
-  };
-  try {
-    const r = get("SELECT COUNT(*) AS c FROM issues WHERE (unit_price IS NULL OR unit_price <= 0) AND COALESCE(voided, 0) = 0");
-    dataHealth.unpricedStoreIssues = r ? Number(r.c) || 0 : 0;
-  } catch (_) {}
-  try {
-    const r = get("SELECT COUNT(*) AS c FROM mrn WHERE status IN ('open','pending','approved','ordered') AND req_date < date('now', '-30 days')");
-    dataHealth.overdueOpenMrns = r ? Number(r.c) || 0 : 0;
-  } catch (_) {}
-  try {
-    const r = get("SELECT COUNT(*) AS c FROM asset_aliases WHERE resolved = 0");
-    dataHealth.unresolvedAssetAliases = r ? Number(r.c) || 0 : 0;
-  } catch (_) {}
-  try {
-    const r = get("SELECT MAX(effective_date) AS d FROM fuel_prices");
-    const d = r && r.d ? String(r.d).slice(0, 10) : null;
-    dataHealth.latestFuelTariffDate = d;
-    if (d && /^\d{4}-\d{2}-\d{2}$/.test(d)) {
-      const diffMs = Date.parse(today + 'T00:00:00Z') - Date.parse(d + 'T00:00:00Z');
-      dataHealth.staleFuelTariffDays = Math.max(0, Math.round(diffMs / 86400000));
-    }
-  } catch (_) {}
-  try {
-    const r = get("SELECT COUNT(*) AS c FROM vehicle_documents WHERE is_required = 1 AND is_exempt = 0 AND current_version_id IS NULL");
-    dataHealth.missingVehicleDocVersions = r ? Number(r.c) || 0 : 0;
-  } catch (_) {}
-
-  const grossRev = (Number(monthBilling.rental_revenue_cents) || 0) + (Number(monthBilling.fuel_recharge_revenue_cents) || 0);
-  const fuelCost = Number(monthFuel.cost_cents) || 0;
-  const contribution = grossRev - fuelCost;
-
-  // 8. Integrated Hydraulic Hose Shop executive KPIs (server-side RBAC gated)
-  let hydraulicSummary = null;
-  try {
-    if (config.hydraulicEnabled) {
-      const { hasCap } = require('../lib/auth');
-      const permissions = require('../lib/permissions');
-      const isAdm = req.user && Array.isArray(req.user.roles) && req.user.roles.includes('admin');
-      const canHyd = isAdm || permissions.reaches(req.user, 'hydraulic', 'view') || hasCap(req.user, 'hydraulic.view') || hasCap(req.user, 'hydraulic.report.operational');
-      if (canHyd) {
-        const hydBridge = require('../hydraulic/assetBridge');
-        hydraulicSummary = hydBridge.getExecutiveSummary({ month: `${y}-${String(m).padStart(2, '0')}` });
-      }
-    }
-  } catch (e) { console.warn('[master_dashboard] hydraulic summary skipped:', e.message); }
-
-  res.json({
-    date: today,
-    monthKey: `${y}-${String(m).padStart(2, '0')}`,
-    fleet: {
-      total: assetCounts.total_assets,
-      active: assetCounts.active_assets,
-      openJobCards: openJobs,
-    },
-    fuel: {
-      todayLitres: todayFuel.litres,
-      todayCostCents: todayFuel.cost_cents,
-      todayIssuesCount: todayFuel.count,
-      monthLitres: monthFuel.litres,
-      monthCostCents: monthFuel.cost_cents,
-      monthIssuesCount: monthFuel.count,
-      lowStockTanks: lowTanks,
-      pendingCorrections,
-    },
-    billing: {
-      finalBillsCount: monthBilling.bills_count,
-      rentalRevenueCents: monthBilling.rental_revenue_cents,
-      fuelRechargeRevenueCents: monthBilling.fuel_recharge_revenue_cents,
-      grandTotalCents: monthBilling.grand_total_cents,
-      operatingContributionCents: contribution,
-    },
-    hydraulic: hydraulicSummary,
-    dataHealth,
-  });
+  res.json(await dashboardPg.getMasterSummary(req.user));
 }));
 
 router.get('/cutover-status', requireAuth, asyncHandler(async (req, res) => {
   if (!req.user || !req.user.roles || !req.user.roles.includes('admin')) {
-    return res.status(403).json({ error: 'Only System Administrators can inspect legacy cutover parity' });
+    return res.status(403).json({ error: 'Only System Administrators can inspect database parity' });
   }
-  if (clientName === 'postgres') {
-    const { coreDb, workshopDb } = require('../db/runtime');
-    const core = coreDb();
-    const ws = await workshopDb(req.user);
-    const [schemaRows, counts] = await Promise.all([
-      core.all(`
-        SELECT table_schema, COUNT(*)::int AS tables
-          FROM information_schema.tables
-         WHERE table_type = 'BASE TABLE'
-           AND table_schema NOT IN ('pg_catalog', 'information_schema')
-         GROUP BY table_schema
-         ORDER BY table_schema
-      `),
-      core.get(`
-        SELECT (SELECT COUNT(*)::int FROM core.users) AS users,
-               (SELECT COUNT(*)::int FROM core.assets) AS assets,
-               (SELECT COUNT(*)::int FROM core.workshops) AS workshops,
-               (SELECT COUNT(*)::int FROM "${ws.schema}".job_cards) AS job_cards
-      `).catch(() => ({})),
-    ]);
-    return res.json({
-      mode: 'postgres',
-      legacy_cutover_required: false,
-      parity_status: 'postgresql_primary',
-      schemas: schemaRows,
-      counts: counts || {},
-      checked_at: new Date().toISOString(),
-    });
-  }
-  const { getCutoverParityReport } = require('../../scripts/sync_all_live_data');
-  const report = getCutoverParityReport({ mergedPath: config.dbPath });
-  res.json(report);
+  const core = coreDb();
+  const ws = await workshopDb(req.user);
+  const [schemaRows, counts] = await Promise.all([
+    core.all(`
+      SELECT table_schema, COUNT(*)::int AS tables
+        FROM information_schema.tables
+       WHERE table_type = 'BASE TABLE'
+         AND table_schema NOT IN ('pg_catalog', 'information_schema')
+       GROUP BY table_schema
+       ORDER BY table_schema
+    `),
+    core.get(`
+      SELECT (SELECT COUNT(*)::int FROM core.users) AS users,
+             (SELECT COUNT(*)::int FROM core.assets) AS assets,
+             (SELECT COUNT(*)::int FROM core.workshops) AS workshops,
+             (SELECT COUNT(*)::int FROM "${ws.schema}".job_cards) AS job_cards
+    `).catch(() => ({})),
+  ]);
+  res.json({
+    mode: 'postgres',
+    legacy_cutover_required: false,
+    parity_status: 'postgresql_primary',
+    schemas: schemaRows,
+    counts: counts || {},
+    checked_at: new Date().toISOString(),
+  });
 }));
 
 router.post('/sync-live', requireAuth, asyncHandler(async (req, res) => {
   if (!req.user || !req.user.roles || !req.user.roles.includes('admin')) {
-    return res.status(403).json({ error: 'Only System Administrators can trigger a live database delta sync' });
+    return res.status(403).json({ error: 'Only System Administrators can trigger a live database sync' });
   }
-  if (clientName === 'postgres') {
-    if (req.body && req.body.dryRun) {
-      return res.json({
-        ok: true,
-        dryRun: true,
-        mode: 'postgres',
-        message: 'WorkshopOne is running natively on PostgreSQL; legacy SQLite live delta sync is not needed.',
-      });
-    }
-    return res.status(409).json({
-      error: 'Legacy SQLite live delta sync is disabled in PostgreSQL mode. PostgreSQL is the primary database.',
+  if (req.body && req.body.dryRun) {
+    return res.json({
+      ok: true,
+      dryRun: true,
       mode: 'postgres',
+      message: 'WorkshopOne is running natively on PostgreSQL; legacy delta sync is not needed.',
     });
   }
-  const { runLiveDeltaSync, getCutoverParityReport } = require('../../scripts/sync_all_live_data');
-  if (req.body && req.body.dryRun) {
-    return res.json({ ok: true, dryRun: true, parity: getCutoverParityReport({ mergedPath: config.dbPath }) });
-  }
-
-  let preSyncBackup = null;
-  try {
-    const snapPath = await backup.snapshot();
-    preSyncBackup = snapPath ? path.basename(String(snapPath)) : null;
-  } catch (err) {
-    return res.status(500).json({ error: `Pre-sync safety backup failed; sync aborted: ${err.message}` });
-  }
-
-  const stats = runLiveDeltaSync({ quiet: true, mergedPath: config.dbPath });
-  audit.record({
-    userId: req.user.id,
-    entity: 'system_sync',
-    action: 'live_delta_sync',
-    after: { stats, preSyncBackup },
+  return res.status(409).json({
+    error: 'Legacy delta sync is retired. PostgreSQL 16+ is the sole primary database.',
+    mode: 'postgres',
   });
-  try {
-    const emitter = require('../lib/emitter');
-    emitter.emit('data_changed', { type: 'live_sync', stats });
-  } catch (_) {}
-  res.json({ ok: true, stats, preSyncBackup, syncedAt: new Date().toISOString() });
 }));
 
 router.get('/data-hygiene.xlsx', requireAuth, requireCap('master_dashboard.view'), asyncHandler(async (req, res) => {
   const today = new Date().toISOString().slice(0, 10);
+  const core = coreDb();
+  const ws = await workshopDb(req.user);
+  const s = ws.schema;
 
-  let unpricedIssues = [];
-  let overdueMrns = [];
-  let unresolvedAliases = [];
-  let missingDocs = [];
-
-  if (clientName === 'postgres') {
-    const { coreDb, workshopDb } = require('../db/runtime');
-    const core = coreDb();
-    const ws = await workshopDb(req.user);
-    const s = ws.schema;
-    [unpricedIssues, overdueMrns, unresolvedAliases, missingDocs] = await Promise.all([
-      ws.all(`
-        SELECT i.id, CAST(i.issue_date AS TEXT) AS issue_date, i.min_no,
-               COALESCE(a.code, '') AS asset_code,
-               COALESCE(j.job_no, '') AS job_no,
-               i.description, i.qty::double precision AS qty, i.unit, i.category, i.issued_by
-          FROM ${s}.issues i
-          LEFT JOIN core.assets a ON a.id = i.asset_id
-          LEFT JOIN ${s}.job_cards j ON j.id = i.job_id
-         WHERE (i.unit_price IS NULL OR i.unit_price <= 0)
-           AND COALESCE(i.voided, FALSE) = FALSE
-         ORDER BY i.issue_date DESC, i.id DESC
-         LIMIT 5000
-      `),
-      ws.all(`
-        SELECT m.id, m.mrn_no, CAST(m.req_date AS TEXT) AS req_date, m.status,
-               (CURRENT_DATE - CAST(m.req_date AS DATE))::int AS age_days,
-               COALESCE(a.code, '') AS asset_code,
-               m.purpose, m.requested_by,
-               (SELECT COUNT(*)::int FROM ${s}.mrn_lines ml WHERE ml.mrn_id = m.id) AS line_count,
-               (SELECT ROUND(COALESCE(SUM(ml.qty), 0)::numeric, 2)::double precision FROM ${s}.mrn_lines ml WHERE ml.mrn_id = m.id AND COALESCE(ml.is_cancelled, FALSE) = FALSE) AS qty_req,
-               (SELECT ROUND(COALESCE(SUM(ml.qty_received), 0)::numeric, 2)::double precision FROM ${s}.mrn_lines ml WHERE ml.mrn_id = m.id AND COALESCE(ml.is_cancelled, FALSE) = FALSE) AS qty_recd
-          FROM ${s}.mrn m
-          LEFT JOIN core.assets a ON a.id = m.asset_id
-         WHERE LOWER(COALESCE(m.status, '')) IN ('open', 'pending', 'approved', 'ordered')
-           AND m.req_date IS NOT NULL
-           AND CAST(m.req_date AS DATE) < CURRENT_DATE - INTERVAL '30 days'
-         ORDER BY m.req_date ASC, m.id ASC
-      `),
-      core.all(`
-        SELECT id, raw_text, COALESCE(source, 'general') AS source, hit_count, CAST(updated_at AS TEXT) AS updated_at
-          FROM core.asset_aliases
-         WHERE COALESCE(resolved, 0) = 0
-         ORDER BY hit_count DESC, updated_at DESC
-      `),
-      core.all(`
-        SELECT a.code AS asset_code,
-               COALESCE(a.registration, '') AS registration,
-               COALESCE(a.type, '') AS asset_type,
-               COUNT(vd.id)::int AS missing_count,
-               STRING_AGG(vdt.name, ', ' ORDER BY vdt.name) AS missing_types
-          FROM core.vehicle_documents vd
-          JOIN core.assets a ON a.id = vd.asset_id
-          JOIN core.vehicle_doc_types vdt ON vdt.id = vd.doc_type_id
-         WHERE COALESCE(vd.is_required, FALSE) = TRUE
-           AND COALESCE(vd.is_exempt, FALSE) = FALSE
-           AND vd.current_version_id IS NULL
-         GROUP BY a.id, a.code, a.registration, a.type
-         ORDER BY missing_count DESC, a.code ASC
-      `),
-    ]);
-  } else {
-    try {
-      unpricedIssues = all(`
-        SELECT i.id, i.issue_date, i.min_no,
-               COALESCE(a.code, '') AS asset_code,
-               COALESCE(j.job_no, '') AS job_no,
-               i.description, i.qty, i.unit, i.category, i.issued_by
-          FROM issues i
-          LEFT JOIN assets a ON a.id = i.asset_id
-          LEFT JOIN job_cards j ON j.id = i.job_id
-         WHERE (i.unit_price IS NULL OR i.unit_price <= 0)
-           AND COALESCE(i.voided, 0) = 0
-         ORDER BY i.issue_date DESC, i.id DESC
-         LIMIT 5000
-      `);
-    } catch (_) {}
-
-    try {
-      overdueMrns = all(`
-        SELECT m.id, m.mrn_no, m.req_date, m.status,
-               CAST(julianday('now') - julianday(m.req_date) AS INTEGER) AS age_days,
-               COALESCE(a.code, '') AS asset_code,
-               m.purpose, m.requested_by,
-               (SELECT COUNT(*) FROM mrn_lines ml WHERE ml.mrn_id = m.id) AS line_count,
-               (SELECT ROUND(COALESCE(SUM(ml.qty), 0), 2) FROM mrn_lines ml WHERE ml.mrn_id = m.id AND COALESCE(ml.is_cancelled, 0) = 0) AS qty_req,
-               (SELECT ROUND(COALESCE(SUM(ml.qty_received), 0), 2) FROM mrn_lines ml WHERE ml.mrn_id = m.id AND COALESCE(ml.is_cancelled, 0) = 0) AS qty_recd
-          FROM mrn m
-          LEFT JOIN assets a ON a.id = m.asset_id
-         WHERE m.status IN ('open', 'pending', 'approved', 'ordered')
-           AND m.req_date < date('now', '-30 days')
-         ORDER BY m.req_date ASC, m.id ASC
-      `);
-    } catch (_) {}
-
-    try {
-      unresolvedAliases = all(`
-        SELECT id, raw_text, COALESCE(source, 'general') AS source, hit_count, updated_at
-          FROM asset_aliases
-         WHERE resolved = 0
-         ORDER BY hit_count DESC, updated_at DESC
-      `);
-    } catch (_) {}
-
-    try {
-      missingDocs = all(`
-        SELECT a.code AS asset_code,
-               COALESCE(a.registration, '') AS registration,
-               COALESCE(a.type, '') AS asset_type,
-               COUNT(vd.id) AS missing_count,
-               GROUP_CONCAT(vdt.name, ', ') AS missing_types
-          FROM vehicle_documents vd
-          JOIN assets a ON a.id = vd.asset_id
-          JOIN vehicle_doc_types vdt ON vdt.id = vd.doc_type_id
-         WHERE vd.is_required = 1
-           AND vd.is_exempt = 0
-           AND vd.current_version_id IS NULL
-         GROUP BY a.id
-         ORDER BY missing_count DESC, a.code ASC
-      `);
-    } catch (_) {}
-  }
+  const [unpricedIssues, overdueMrns, unresolvedAliases, missingDocs] = await Promise.all([
+    ws.all(`
+      SELECT i.id, CAST(i.issue_date AS TEXT) AS issue_date, i.min_no,
+             COALESCE(a.code, '') AS asset_code,
+             COALESCE(j.job_no, '') AS job_no,
+             i.description, i.qty::double precision AS qty, i.unit, i.category, i.issued_by
+        FROM ${s}.issues i
+        LEFT JOIN core.assets a ON a.id = i.asset_id
+        LEFT JOIN ${s}.job_cards j ON j.id = i.job_id
+       WHERE (i.unit_price IS NULL OR i.unit_price <= 0)
+         AND COALESCE(i.voided, FALSE) = FALSE
+       ORDER BY i.issue_date DESC, i.id DESC
+       LIMIT 5000
+    `),
+    ws.all(`
+      SELECT m.id, m.mrn_no, CAST(m.req_date AS TEXT) AS req_date, m.status,
+             (CURRENT_DATE - CAST(m.req_date AS DATE))::int AS age_days,
+             COALESCE(a.code, '') AS asset_code,
+             m.purpose, m.requested_by,
+             (SELECT COUNT(*)::int FROM ${s}.mrn_lines ml WHERE ml.mrn_id = m.id) AS line_count,
+             (SELECT ROUND(COALESCE(SUM(ml.qty), 0)::numeric, 2)::double precision FROM ${s}.mrn_lines ml WHERE ml.mrn_id = m.id AND COALESCE(ml.is_cancelled, FALSE) = FALSE) AS qty_req,
+             (SELECT ROUND(COALESCE(SUM(ml.qty_received), 0)::numeric, 2)::double precision FROM ${s}.mrn_lines ml WHERE ml.mrn_id = m.id AND COALESCE(ml.is_cancelled, FALSE) = FALSE) AS qty_recd
+        FROM ${s}.mrn m
+        LEFT JOIN core.assets a ON a.id = m.asset_id
+       WHERE LOWER(COALESCE(m.status, '')) IN ('open', 'pending', 'approved', 'ordered')
+         AND m.req_date IS NOT NULL
+         AND CAST(m.req_date AS DATE) < CURRENT_DATE - INTERVAL '30 days'
+       ORDER BY m.req_date ASC, m.id ASC
+    `),
+    core.all(`
+      SELECT id, raw_text, COALESCE(source, 'general') AS source, hit_count, CAST(updated_at AS TEXT) AS updated_at
+        FROM core.asset_aliases
+       WHERE COALESCE(resolved, 0) = 0
+       ORDER BY hit_count DESC, updated_at DESC
+    `),
+    core.all(`
+      SELECT a.code AS asset_code,
+             COALESCE(a.registration, '') AS registration,
+             COALESCE(a.type, '') AS asset_type,
+             COUNT(vd.id)::int AS missing_count,
+             STRING_AGG(vdt.name, ', ' ORDER BY vdt.name) AS missing_types
+        FROM core.vehicle_documents vd
+        JOIN core.assets a ON a.id = vd.asset_id
+        JOIN core.vehicle_doc_types vdt ON vdt.id = vd.doc_type_id
+       WHERE COALESCE(vd.is_required, FALSE) = TRUE
+         AND COALESCE(vd.is_exempt, FALSE) = FALSE
+         AND vd.current_version_id IS NULL
+       GROUP BY a.id, a.code, a.registration, a.type
+       ORDER BY missing_count DESC, a.code ASC
+    `),
+  ]);
 
   await sendXlsx(res, `data-hygiene-worklist-${today}.xlsx`, [
     {
@@ -442,46 +195,10 @@ router.get('/export-3system.xlsx', requireAuth, requireCap('master_dashboard.vie
   const y = Number(req.query.year) || now.getFullYear();
   const m = Number(req.query.month) || (now.getMonth() + 1);
   const periodKey = `${y}-${String(m).padStart(2, '0')}`;
-  const monthStart = `${periodKey}-01`;
-  const monthEnd = `${periodKey}-${String(new Date(y, m, 0).getDate()).padStart(2, '0')}`;
   const toRs = (cents) => Math.round(Number(cents || 0)) / 100;
 
-  // 1. Fleet P&L (Workshop + Fuel + Hire + Verified Hydraulic Hose)
-  const batchAPg = require('../db/repos/batchAPostgres');
-  let pl;
-  let hy = null;
-  let recon = { summary: {}, items: [] };
-  let openJobsRow;
-  let assetRow;
-  let fuelMonth;
-  if (batchAPg.isPg()) {
-    const pgData = await batchAPg.getExport3SystemDataPg(req.user, y, m);
-    pl = pgData.pl;
-    hy = pgData.hy;
-    recon = pgData.recon;
-    openJobsRow = pgData.openJobsRow;
-    assetRow = pgData.assetRow;
-    fuelMonth = pgData.fuelMonth;
-  } else {
-    const fleetFinance = require('./fleet_finance');
-    pl = fleetFinance.computeVehicleProfitability({ year: y, month: m });
-
-    // 2. Hydraulic Shop Executive Summary & Reconciliation Audit Trail
-    try {
-      if (config.hydraulicEnabled) {
-        const hydBridge = require('../hydraulic/assetBridge');
-        hy = hydBridge.getExecutiveSummary({ month: periodKey });
-        recon = hydBridge.getW1VehicleCostReconciliation({});
-      }
-    } catch (_) {}
-
-    openJobsRow = get(`SELECT COUNT(*) AS c FROM job_cards WHERE ${jobstate.openSql()}`) || { c: 0 };
-    assetRow = get('SELECT COUNT(*) AS total, SUM(CASE WHEN in_register = 1 THEN 1 ELSE 0 END) AS reg FROM assets') || { total: 0, reg: 0 };
-    fuelMonth = get(
-      'SELECT COUNT(*) AS cnt, COALESCE(SUM(litres),0) AS litres, COALESCE(SUM(total_cost_cents),0) AS cents FROM fuel_issues WHERE COALESCE(is_voided,0) = 0 AND issue_date >= ? AND issue_date <= ?',
-      monthStart, monthEnd + ' 23:59:59'
-    ) || { cnt: 0, litres: 0, cents: 0 };
-  }
+  const pgData = await batchAPg.getExport3SystemDataPg(req.user, y, m);
+  const { pl, hy, recon, openJobsRow, assetRow, fuelMonth } = pgData;
   const s = pl.summary || {};
 
   const execRows = [
@@ -521,8 +238,8 @@ router.get('/export-3system.xlsx', requireAuth, requireCap('master_dashboard.vie
       hydraulic_hose: toRs(r.hydraulicHoseCostCents || 0),
       tb_cost: toRs(r.tyreBatteryCostCents || 0),
       driver_cost: toRs(r.driverOtherCostCents || 0),
-      total_direct: toRs(r.totalDirectCostCents || 0),
-      net_contrib: toRs(r.operatingContributionCents || 0),
+      total_direct: toRs(r.totalDirectCostCents),
+      net_contrib: toRs(r.operatingContributionCents),
       margin_pct: r.marginPct,
     }));
 
@@ -596,23 +313,19 @@ router.get('/backups', requireAuth, asyncHandler((req, res) => {
   if (!req.user || !req.user.roles || !req.user.roles.includes('admin')) {
     return res.status(403).json({ error: 'Only System Administrators can inspect system backups' });
   }
-  if (clientName === 'postgres') {
-    const secPg = require('../lib/security_audit_pg');
-    const summary = secPg.buildPgBackupSummary(config.backupDir);
-    const listed = secPg.listPgBackupFiles(config.backupDir);
-    return res.json({
-      mode: 'postgres',
-      dir: listed.dir,
-      count: listed.files.length,
-      backups: listed.files.map((f) => ({
-        name: f.name,
-        bytes: f.bytes,
-        mtime: f.mtime,
-      })),
-      ...summary,
-    });
-  }
-  res.json(backup.listBackups(config.backupDir));
+  const summary = secPg.buildPgBackupSummary(config.backupDir);
+  const listed = secPg.listPgBackupFiles(config.backupDir);
+  res.json({
+    mode: 'postgres',
+    dir: listed.dir,
+    count: listed.files.length,
+    backups: listed.files.map((f) => ({
+      name: f.name,
+      bytes: f.bytes,
+      mtime: f.mtime,
+    })),
+    ...summary,
+  });
 }));
 
 router.post('/backups/prune', requireAuth, asyncHandler(async (req, res) => {
@@ -621,25 +334,14 @@ router.post('/backups/prune', requireAuth, asyncHandler(async (req, res) => {
   }
   const requested = req.body && req.body.keep !== undefined ? toInt(req.body.keep) : null;
   const keep = requested ? Math.max(3, requested) : Math.max(3, config.backupRetention || 10);
-  if (clientName === 'postgres') {
-    const secPg = require('../lib/security_audit_pg');
-    const result = secPg.prunePgBackups(config.backupDir, keep);
-    await audit.recordAsync({
-      userId: req.user.id,
-      entity: 'system_backup',
-      action: 'prune',
-      after: result,
-    });
-    return res.json({ ok: true, ...result, summary: secPg.buildPgBackupSummary(config.backupDir) });
-  }
-  const result = backup.prune(config.backupDir, keep);
+  const result = secPg.prunePgBackups(config.backupDir, keep);
   await audit.recordAsync({
     userId: req.user.id,
     entity: 'system_backup',
     action: 'prune',
     after: result,
   });
-  res.json({ ok: true, ...result, summary: backup.listBackups(config.backupDir) });
+  res.json({ ok: true, ...result, summary: secPg.buildPgBackupSummary(config.backupDir) });
 }));
 
 module.exports = router;
