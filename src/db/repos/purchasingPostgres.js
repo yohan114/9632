@@ -46,12 +46,12 @@ async function monitor(user) {
     }
     if (!r.purchase_source) unassigned++;
     else if (r.purchase_source === 'head_office') to_buy_ho++;
-    else if (r.purchase_source === 'local') to_buy_local++;
+    else if (r.purchase_source === 'local_purchase' || r.purchase_source === 'local') to_buy_local++;
 
-    const p = String(r.buying_priority || '').toUpperCase();
-    if (p === 'P1' || p === 'CRITICAL') p1_critical++;
-    else if (p === 'P2' || p === 'URGENT') p2_urgent++;
-    else if (p === 'P4' || p === 'LOW') p4_low++;
+    const p = String(r.buying_priority || '').trim().toUpperCase();
+    if (p === 'P1_CRITICAL' || p === 'P1' || p === 'CRITICAL') p1_critical++;
+    else if (p === 'P2_URGENT' || p === 'P2' || p === 'URGENT') p2_urgent++;
+    else if (p === 'P4_LOW' || p === 'P4' || p === 'LOW') p4_low++;
     else p3_routine++;
   }
 
@@ -95,7 +95,7 @@ async function lines(user, query = {}) {
   if (tab === 'to_buy') {
     conds.push(NOT_FULLY_RECEIVED, 'l.purchased_at IS NULL');
   } else if (tab === 'urgent') {
-    conds.push(NOT_FULLY_RECEIVED, 'l.purchased_at IS NULL', "UPPER(COALESCE(l.buying_priority,'')) IN ('P1','P2','CRITICAL','URGENT')");
+    conds.push(NOT_FULLY_RECEIVED, 'l.purchased_at IS NULL', "UPPER(COALESCE(l.buying_priority,'')) IN ('P1_CRITICAL','P2_URGENT','P1','P2','CRITICAL','URGENT')");
   } else if (tab === 'unassigned') {
     conds.push(NOT_FULLY_RECEIVED, 'l.purchased_at IS NULL', "(l.purchase_source IS NULL OR l.purchase_source = '')");
   } else if (tab === 'bought') {
@@ -170,17 +170,35 @@ async function markSeen(user) {
 async function setLineSource(user, id, body = {}) {
   const ws = await workshopDb(user);
   const s = ws.schema;
+  const raw = String(body.purchase_source || body.source || '').trim().toLowerCase();
+  const normalized = raw === 'local' ? 'local_purchase' : (raw || null);
   await ws.run(
     `UPDATE ${s}.mrn_lines SET purchase_source = ?, source_changed_at = CURRENT_TIMESTAMP, source_changed_by = ?, source_changed_reason = ? WHERE id = ?`,
-    [body.purchase_source || body.source || null, user.fullName || user.username, body.reason || null, Number(id)]
+    [normalized, user.fullName || user.username, body.reason || null, Number(id)]
   );
-  return { ok: true, id: Number(id) };
+  return { ok: true, id: Number(id), purchase_source: normalized };
 }
+
+const PRIORITY_ALIASES = {
+  P1: 'P1_CRITICAL',
+  CRITICAL: 'P1_CRITICAL',
+  P1_CRITICAL: 'P1_CRITICAL',
+  P2: 'P2_URGENT',
+  URGENT: 'P2_URGENT',
+  P2_URGENT: 'P2_URGENT',
+  P3: 'P3_ROUTINE',
+  ROUTINE: 'P3_ROUTINE',
+  P3_ROUTINE: 'P3_ROUTINE',
+  P4: 'P4_LOW',
+  LOW: 'P4_LOW',
+  P4_LOW: 'P4_LOW',
+};
 
 async function setLinePriority(user, id, body = {}) {
   const ws = await workshopDb(user);
   const s = ws.schema;
-  const priority = String(body.buying_priority || body.priority || 'P3').toUpperCase();
+  const raw = String(body.buying_priority || body.priority || 'P3_ROUTINE').trim().toUpperCase();
+  const priority = PRIORITY_ALIASES[raw] || (flow.PRIORITIES.includes(raw) ? raw : 'P3_ROUTINE');
   await ws.run(
     `UPDATE ${s}.mrn_lines SET buying_priority = ?, priority_note = ?, priority_updated_at = CURRENT_TIMESTAMP, priority_updated_by = ? WHERE id = ?`,
     [priority, body.note || null, user.fullName || user.username, Number(id)]
@@ -213,9 +231,28 @@ async function markLinePurchased(user, id, body = {}) {
 async function clearLinePurchase(user, id) {
   const ws = await workshopDb(user);
   const s = ws.schema;
+  const lineId = Number(id) || 0;
+  const line = await ws.get(`SELECT id, qty_received FROM ${s}.mrn_lines WHERE id = ?`, [lineId]);
+  if (!line) throw Object.assign(new Error('MRN line not found'), { status: 404 });
+  if (num(line.qty_received) > 0) {
+    throw Object.assign(
+      new Error(`Cannot clear purchase details: ${num(line.qty_received)} unit(s) have already been received against this MRN line.`),
+      { status: 409 }
+    );
+  }
+  const activeGrn = await ws.get(
+    `SELECT id FROM ${s}.grn WHERE mrn_line_id = ? AND COALESCE(status, 'pending_approval') <> 'rejected' LIMIT 1`,
+    [lineId]
+  );
+  if (activeGrn) {
+    throw Object.assign(
+      new Error('Cannot clear purchase details while an active GRN exists for this MRN line.'),
+      { status: 409 }
+    );
+  }
   await ws.run(
     `UPDATE ${s}.mrn_lines SET purchased_at = NULL, purchased_by = NULL, supplier = NULL, invoice_no = NULL, invoice_date = NULL, purchase_amount = NULL WHERE id = ?`,
-    [Number(id)]
+    [lineId]
   );
   return { ok: true, message: 'Purchase cleared' };
 }

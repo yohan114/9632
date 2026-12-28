@@ -81,8 +81,8 @@ async function issues(user, query = {}) {
   const q = String(query.q || '').trim();
   if (q) {
     const like = `%${q.toLowerCase()}%`;
-    conds.push("(LOWER(COALESCE(i.description,'')) LIKE ? OR LOWER(COALESCE(i.category,'')) LIKE ? OR LOWER(COALESCE(a.code,'')) LIKE ? OR LOWER(COALESCE(a.registration,'')) LIKE ?)");
-    params.push(like, like, like, like);
+    conds.push("(LOWER(COALESCE(i.category,'')) LIKE ? OR LOWER(COALESCE(i.serial_no,'')) LIKE ? OR LOWER(COALESCE(i.min_number,'')) LIKE ? OR LOWER(COALESCE(i.vehicle,'')) LIKE ? OR LOWER(COALESCE(a.code,'')) LIKE ? OR LOWER(COALESCE(a.registration,'')) LIKE ?)");
+    params.push(like, like, like, like, like, like);
   }
   if (own.sql) { conds.push(own.sql.replace(/^ AND /, '')); params.push(...own.params); }
   const where = conds.length ? `WHERE ${conds.join(' AND ')}` : '';
@@ -118,41 +118,118 @@ async function requests(user, query = {}) {
   const ws = await workshopDb(user);
   const s = ws.schema;
   const own = await scope.filterAsync(user, 'm.workshop_id');
-  const conds = [];
+  const conds = ['m.tb_kind IS NOT NULL'];
   const params = [];
   if (own.sql) { conds.push(own.sql); params.push(...own.params); }
   if (KINDS.includes(String(query.kind || ''))) {
-    conds.push('t.kind = ?');
+    conds.push('m.tb_kind = ?');
     params.push(String(query.kind));
   }
-  const where = conds.length ? `WHERE ${conds.join(' AND ')}` : '';
+  if (query.status && String(query.status).trim()) {
+    conds.push('m.approval_status = ?');
+    params.push(String(query.status).trim());
+  }
+  if (query.awaiting_purchase === '1' || query.awaiting_purchase === 'true') {
+    conds.push("m.approval_status = 'approved'", 'm.purchase_requested_at IS NULL');
+  }
+  const where = `WHERE ${conds.join(' AND ')}`;
   const rows = await safeAll(ws, `
-    SELECT t.*, m.mrn_no, m.req_date, m.status AS mrn_status, m.workshop_id,
-           a.code AS asset_code, a.registration AS asset_reg
-      FROM ${s}.tb_request_lines t
-      LEFT JOIN ${s}.mrn_lines ml ON ml.id = t.mrn_line_id
-      LEFT JOIN ${s}.mrn m ON m.id = ml.mrn_id
-      LEFT JOIN core.assets a ON a.id = COALESCE(t.asset_id, m.asset_id)
+    SELECT m.id, m.mrn_no, m.req_date, m.status, m.status AS mrn_status, m.approval_status,
+           m.tb_kind, m.tb_kind AS kind, m.purpose, m.requested_by, m.workshop_id,
+           m.asset_id, m.job_id, m.purchase_requested_at, m.purchase_requested_by,
+           m.purchase_ref, m.purchase_source,
+           a.code AS asset_code, a.registration, a.registration AS asset_reg,
+           j.job_no,
+           COUNT(l.id)::int AS lines,
+           COALESCE(SUM(l.qty), 0)::double precision AS qty,
+           COALESCE(SUM(CASE
+             WHEN COALESCE((SELECT SUM(tbi.qty) FROM ${s}.tyre_battery_issues tbi WHERE tbi.mrn_line_id = l.id), 0) >= COALESCE(l.qty, 0) - 0.001
+                  AND COALESCE(l.qty, 0) > 0
+             THEN 1 ELSE 0 END), 0)::int AS issued_lines
+      FROM ${s}.mrn m
+      LEFT JOIN ${s}.mrn_lines l ON l.mrn_id = m.id AND COALESCE(l.is_cancelled, FALSE) IS NOT TRUE
+      LEFT JOIN core.assets a ON a.id = m.asset_id
+      LEFT JOIN ${s}.job_cards j ON j.id = m.job_id
       ${where}
-     ORDER BY t.id DESC
+     GROUP BY m.id, a.code, a.registration, j.job_no
+     ORDER BY m.id DESC
      LIMIT 300
   `, params);
-  return { requests: rows, rows, count: rows.length };
+  const normalized = rows.map((r) => ({
+    ...r,
+    id: num(r.id),
+    lines: num(r.lines),
+    qty: num(r.qty),
+    issued_lines: num(r.issued_lines),
+  }));
+  return { requests: normalized, rows: normalized, count: normalized.length };
 }
 
 async function requestById(user, id) {
   const ws = await workshopDb(user);
   const s = ws.schema;
-  return safeGet(ws, `
-    SELECT t.*, m.mrn_no, m.req_date, m.status AS mrn_status, m.workshop_id,
-           a.code AS asset_code, a.registration AS asset_reg
-      FROM ${s}.tb_request_lines t
-      LEFT JOIN ${s}.mrn_lines ml ON ml.id = t.mrn_line_id
-      LEFT JOIN ${s}.mrn m ON m.id = ml.mrn_id
-      LEFT JOIN core.assets a ON a.id = COALESCE(t.asset_id, m.asset_id)
-     WHERE t.id = ? OR t.mrn_line_id = ?
+  const own = await scope.filterAsync(user, 'm.workshop_id');
+  const ownAnd = own.sql ? ` AND ${own.sql}` : '';
+  const targetId = Number(id) || 0;
+  let mrn = await safeGet(ws, `
+    SELECT m.*, a.code AS asset_code, a.registration, a.registration AS asset_reg, j.job_no
+      FROM ${s}.mrn m
+      LEFT JOIN core.assets a ON a.id = m.asset_id
+      LEFT JOIN ${s}.job_cards j ON j.id = m.job_id
+     WHERE m.id = ? AND m.tb_kind IS NOT NULL${ownAnd}
      LIMIT 1
-  `, [Number(id) || 0, Number(id) || 0]);
+  `, [targetId, ...own.params]);
+  if (!mrn) {
+    const link = await safeGet(ws, `
+      SELECT l.mrn_id
+        FROM ${s}.tb_request_lines t
+        JOIN ${s}.mrn_lines l ON l.id = t.mrn_line_id
+       WHERE t.id = ? OR t.mrn_line_id = ?
+       LIMIT 1
+    `, [targetId, targetId]);
+    if (link && link.mrn_id) {
+      mrn = await safeGet(ws, `
+        SELECT m.*, a.code AS asset_code, a.registration, a.registration AS asset_reg, j.job_no
+          FROM ${s}.mrn m
+          LEFT JOIN core.assets a ON a.id = m.asset_id
+          LEFT JOIN ${s}.job_cards j ON j.id = m.job_id
+         WHERE m.id = ? AND m.tb_kind IS NOT NULL${ownAnd}
+         LIMIT 1
+      `, [Number(link.mrn_id), ...own.params]);
+    }
+  }
+  if (!mrn) return null;
+  const [rawLines, approvals] = await Promise.all([
+    safeAll(ws, `
+      SELECT l.id AS mrn_line_id, l.mrn_id, l.description, l.qty, l.unit, l.qty_received, l.qty_issued, l.category,
+             t.id AS tb_request_line_id, t.kind, t.spec_id, t.asset_id, t.site, t.position,
+             t.km_reading, t.km_remark, t.reason, t.priority, t.old_serial, t.notes,
+             sp.label AS spec_label, sp.unit_price,
+             COALESCE((SELECT SUM(tbi.qty) FROM ${s}.tyre_battery_issues tbi WHERE tbi.mrn_line_id = l.id), 0)::double precision AS issued
+        FROM ${s}.mrn_lines l
+        LEFT JOIN ${s}.tb_request_lines t ON t.mrn_line_id = l.id
+        LEFT JOIN core.tb_specs sp ON sp.id = t.spec_id
+       WHERE l.mrn_id = ? AND COALESCE(l.is_cancelled, FALSE) IS NOT TRUE
+       ORDER BY l.id ASC
+    `, [Number(mrn.id)]),
+    safeAll(ws, `
+      SELECT a.*, u.username
+        FROM ${s}.mrn_approvals a
+        LEFT JOIN core.users u ON u.id = a.approver_id
+       WHERE a.mrn_id = ?
+       ORDER BY a.id ASC
+    `, [Number(mrn.id)]),
+  ]);
+  const lines = rawLines.map((l) => ({
+    ...l,
+    mrn_line_id: num(l.mrn_line_id),
+    qty: num(l.qty),
+    qty_received: num(l.qty_received),
+    qty_issued: num(l.qty_issued),
+    issued: num(l.issued),
+    unit_price: l.unit_price == null ? null : num(l.unit_price),
+  }));
+  return { ...mrn, id: num(mrn.id), kind: mrn.tb_kind, lines, approvals };
 }
 
 async function vehicleUnits(user, assetId) {

@@ -429,7 +429,7 @@ async function generalStockItem(user, id) {
   const db = await workshopDb(user);
   const item = await safeGet(db, 'SELECT * FROM store_items WHERE id = ?', Number(id));
   if (!item) return null;
-  const txns = await safeAll(db, 'SELECT * FROM general_item_txns WHERE item_id = ? ORDER BY id DESC LIMIT 100', Number(id));
+  const txns = await safeAll(db, 'SELECT * FROM general_item_txns WHERE store_item_id = ? ORDER BY id DESC LIMIT 100', Number(id));
   return { ...item, transactions: txns };
 }
 
@@ -1135,9 +1135,13 @@ async function getFabricationCosting(user, jobId) {
   const jid = Number(jobId);
   const job = await safeGet(db, "SELECT * FROM job_cards WHERE id = ? AND type = 'fabrication'", jid);
   if (!job) return null;
-  const adjustments = await safeAll(db, 'SELECT * FROM fabrication_cost_adjustments WHERE job_id = ? ORDER BY id DESC', jid);
+  const [sheet, adjustments] = await Promise.all([
+    safeGet(db, 'SELECT * FROM fabrication_costing_sheets WHERE job_id = ? LIMIT 1', jid),
+    safeAll(db, 'SELECT * FROM fabrication_costing_adjustments WHERE job_id = ? ORDER BY id DESC', jid),
+  ]);
   return {
     job,
+    sheet: sheet || null,
     adjustments,
     totals: {
       labour: r2(job.labour_cost),

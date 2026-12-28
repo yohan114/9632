@@ -170,7 +170,7 @@ router.get('/requests', requireAuth, readsTB, asyncHandler(async (req, res) => {
 router.get('/requests/:id', requireAuth, readsTB, asyncHandler(async (req, res) => {
   const r = await tbPg.requestById(req.user, toInt(req.params.id));
   if (!r) return res.status(404).json({ error: 'No such request' });
-  res.json({ ...r, lines: [], approvals: [] });
+  res.json({ ...r, lines: Array.isArray(r.lines) ? r.lines : [], approvals: Array.isArray(r.approvals) ? r.approvals : [] });
 }));
 
 // ---------------------------------------------------------------------------
@@ -319,7 +319,7 @@ router.post('/issue', requireModule('tb_issue'), asyncHandler(async (req, res) =
         createdIds.push(issId);
       }
     }
-    await txDb.run(`UPDATE ${s}.mrn_lines SET qty_received = COALESCE(qty_received, 0) + ? WHERE id = ?`, [qty, line.id]);
+    await txDb.run(`UPDATE ${s}.mrn_lines SET qty_issued = COALESCE(qty_issued, 0) + ? WHERE id = ?`, [qty, line.id]);
     return createdIds;
   });
   await authRepo.auditAsync({
