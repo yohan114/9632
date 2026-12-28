@@ -18,6 +18,7 @@
  */
 
 const config = require('../config');
+const { formatDateOnly, normalizeSchemaCode } = require('../db/adapter');
 const { coreDb, workshopDb } = require('../db/runtime');
 const access = require('./access_async');
 const emitter = require('./emitter');
@@ -159,13 +160,14 @@ async function syncCeypetcoPricesPg({ actorId = null, trigger = 'auto', fetchImp
           [item.code, effDate]
         );
         const latest = await tx.get(
-          `SELECT id, price_per_litre_cents, effective_date, source
+          `SELECT id, price_per_litre_cents, CAST(effective_date AS TEXT) AS effective_date, source
              FROM core.fuel_prices
             WHERE UPPER(COALESCE(fuel_type, fuel_kind)) = ?
             ORDER BY effective_date DESC, id DESC
             LIMIT 1`,
           [item.code]
         );
+        const latestEffDate = latest ? formatDateOnly(latest.effective_date) : null;
 
         if (exact) {
           const prevCents = Number(exact.price_per_litre_cents);
@@ -188,10 +190,11 @@ async function syncCeypetcoPricesPg({ actorId = null, trigger = 'auto', fetchImp
           }
         } else if (
           latest &&
-          String(latest.effective_date || '').slice(0, 10) > effDate &&
+          latestEffDate &&
+          latestEffDate > effDate &&
           Number(latest.price_per_litre_cents) === Number(item.priceCents)
         ) {
-          unchanged.push({ code: item.code, label: item.label, priceCents: item.priceCents, effectiveDate: String(latest.effective_date).slice(0, 10) });
+          unchanged.push({ code: item.code, label: item.label, priceCents: item.priceCents, effectiveDate: latestEffDate });
         } else {
           await tx.run(
             `INSERT INTO core.fuel_prices (
@@ -290,7 +293,9 @@ async function runVehicleDocReminderCheckPg(db = coreDb(), { today = getColomboT
     // Ensure we don't downgrade a newer current version
     if (row.current_version_id) {
       const cur = await db.get('SELECT valid_from FROM core.vehicle_doc_versions WHERE id = ?', [Number(row.current_version_id)]);
-      if (cur && cur.valid_from && String(cur.valid_from).slice(0, 10) > String(row.valid_from).slice(0, 10)) {
+      const curFrom = cur ? formatDateOnly(cur.valid_from) : null;
+      const rowFrom = formatDateOnly(row.valid_from);
+      if (curFrom && rowFrom && curFrom > rowFrom) {
         continue;
       }
     }
@@ -328,10 +333,11 @@ async function runVehicleDocReminderCheckPg(db = coreDb(), { today = getColomboT
   );
 
   let remindersLogged = 0;
+  let reminderErrors = 0;
   const remindersByStage = {};
 
   for (const d of docs) {
-    const validUntil = String(d.valid_until).slice(0, 10);
+    const validUntil = formatDateOnly(d.valid_until) || '';
     const days = daysBetween(today, validUntil);
     if (days === null) continue;
     const stages = [];
@@ -349,13 +355,23 @@ async function runVehicleDocReminderCheckPg(db = coreDb(), { today = getColomboT
 
     for (const stg of stages) {
       for (const uid of targets) {
-        const res = await db.run(
-          `INSERT INTO core.vehicle_doc_reminders
-             (version_id, reminder_stage, recipient_user_id, channel, status, sent_at)
-           VALUES (?, ?, ?, 'in_app', 'sent', CURRENT_TIMESTAMP)
-           ON CONFLICT DO NOTHING`,
-          [Number(d.version_id), stg, uid]
-        ).catch(() => ({ changes: 0 }));
+        let res = null;
+        try {
+          res = await db.run(
+            `INSERT INTO core.vehicle_doc_reminders
+               (version_id, stage, recipient_id, channel, sent_at)
+             VALUES (?, ?, ?, 'in_app', CURRENT_TIMESTAMP)
+             ON CONFLICT (version_id, stage, recipient_id) DO NOTHING`,
+            [Number(d.version_id), stg, uid]
+          );
+        } catch (err) {
+          reminderErrors++;
+          console.error(
+            `[pg-scheduler:vehicle_documents] failed to log reminder (version=${d.version_id}, stage=${stg}, recipient=${uid}):`,
+            err && err.message ? err.message : err
+          );
+          continue;
+        }
         if (res && Number(res.changes) > 0) {
           remindersLogged++;
           remindersByStage[stg] = (remindersByStage[stg] || 0) + 1;
@@ -373,25 +389,37 @@ async function runVehicleDocReminderCheckPg(db = coreDb(), { today = getColomboT
     }
   }
 
-  return { today, promoted_count: promoted.length, promoted_ids: promoted, reminders_logged: remindersLogged, reminders_by_stage: remindersByStage };
+  return {
+    today,
+    promoted_count: promoted.length,
+    promoted_ids: promoted,
+    reminders_logged: remindersLogged,
+    reminder_errors: reminderErrors,
+    reminders_by_stage: remindersByStage,
+  };
 }
 
 // ---------------------------------------------------------------------------
 // 4. Async PG Daily Report Snapshots Generator
 // ---------------------------------------------------------------------------
 
-async function runDailyReportSnapshotsPg({ asOf = getColomboToday(), core = coreDb() } = {}) {
-  const workshops = await core.all('SELECT id, code, name FROM core.workshops WHERE active IS TRUE ORDER BY id ASC');
+async function runDailyReportSnapshotsPg({ asOf = getColomboToday(), core = coreDb(), workshopDbFn = workshopDb } = {}) {
+  const workshops = await core.all('SELECT id, code, name, is_default FROM core.workshops WHERE active IS TRUE ORDER BY id ASC');
   const saved = [];
 
   for (const ws of workshops) {
+    const wsId = Number(ws.id);
     let wdb;
     try {
-      wdb = await workshopDb({ activeWorkshopId: Number(ws.id), workshop_id: Number(ws.id) });
+      wdb = await workshopDbFn({ activeWorkshopId: wsId, workshop_id: wsId });
     } catch (_) {
       continue;
     }
     const s = wdb.schema;
+    const wsCode = normalizeSchemaCode(ws.code);
+    const ownsSchema = (wsCode && wsCode === s) || Boolean(ws.is_default) || workshops.length === 1;
+    const mrnWsClause = ownsSchema ? 'AND (m.workshop_id = ? OR m.workshop_id IS NULL)' : 'AND m.workshop_id = ?';
+    const jobWsClause = ownsSchema ? 'AND (j.workshop_id = ? OR j.workshop_id IS NULL)' : 'AND j.workshop_id = ?';
 
     // 4a. Pending parts summary snapshot
     const pendingPartsRows = await wdb.all(
@@ -406,10 +434,14 @@ async function runDailyReportSnapshotsPg({ asOf = getColomboToday(), core = core
         WHERE COALESCE(ml.qty_received, 0) < COALESCE(ml.qty, 0)
           AND COALESCE(ml.is_cancelled, FALSE) IS NOT TRUE
           AND CAST(m.req_date AS TEXT) <= ?
+          ${mrnWsClause}
         ORDER BY m.req_date ASC, ml.id ASC
         LIMIT 500`,
-      [asOf]
-    ).catch(() => []);
+      [asOf, wsId]
+    ).catch((err) => {
+      console.error(`[pg-scheduler:daily_reports] pending_parts query failed (schema=${s}, workshop=${wsId}):`, err && err.message ? err.message : err);
+      return [];
+    });
 
     // 4b. Open / active job summary snapshot
     const openJobsRows = await wdb.all(
@@ -419,13 +451,18 @@ async function runDailyReportSnapshotsPg({ asOf = getColomboToday(), core = core
          FROM ${s}.job_cards j
          LEFT JOIN core.assets a ON a.id = j.asset_id
         WHERE LOWER(COALESCE(j.status, '')) NOT IN ('closed', 'completed', 'cancelled')
+          ${jobWsClause}
         ORDER BY j.id DESC
-        LIMIT 500`
-    ).catch(() => []);
+        LIMIT 500`,
+      [wsId]
+    ).catch((err) => {
+      console.error(`[pg-scheduler:daily_reports] job_summary query failed (schema=${s}, workshop=${wsId}):`, err && err.message ? err.message : err);
+      return [];
+    });
 
     const payloads = [
-      { kind: 'pending_parts', data: { as_of: asOf, workshop_id: Number(ws.id), workshop_name: ws.name, count: pendingPartsRows.length, rows: pendingPartsRows } },
-      { kind: 'job_summary', data: { as_of: asOf, workshop_id: Number(ws.id), workshop_name: ws.name, count: openJobsRows.length, rows: openJobsRows } },
+      { kind: 'pending_parts', data: { as_of: asOf, workshop_id: wsId, workshop_name: ws.name, count: pendingPartsRows.length, rows: pendingPartsRows } },
+      { kind: 'job_summary', data: { as_of: asOf, workshop_id: wsId, workshop_name: ws.name, count: openJobsRows.length, rows: openJobsRows } },
     ];
 
     for (const p of payloads) {
@@ -436,16 +473,16 @@ async function runDailyReportSnapshotsPg({ asOf = getColomboToday(), core = core
         `UPDATE ${s}.daily_report_snapshots
             SET payload = ?, row_count = ?, generated_at = ?
           WHERE report_date = ? AND kind = ? AND COALESCE(workshop_id, 0) = ?`,
-        [json, rowCount, generatedAt, asOf, p.kind, Number(ws.id)]
+        [json, rowCount, generatedAt, asOf, p.kind, wsId]
       );
       if (!updated || !updated.changes) {
         await wdb.run(
           `INSERT INTO ${s}.daily_report_snapshots (kind, report_date, workshop_id, generated_at, generated_by, row_count, payload)
            VALUES (?, ?, ?, ?, NULL, ?, ?)`,
-          [p.kind, asOf, Number(ws.id), generatedAt, rowCount, json]
+          [p.kind, asOf, wsId, generatedAt, rowCount, json]
         );
       }
-      saved.push({ schema: s, workshopId: Number(ws.id), kind: p.kind, count: rowCount });
+      saved.push({ schema: s, workshopId: wsId, kind: p.kind, count: rowCount });
     }
   }
 

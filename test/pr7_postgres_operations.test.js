@@ -41,11 +41,13 @@ function makeFakePgDumpExec() {
     '101; 0 16401 TABLE DATA hydraulic Invoices postgres',
   ].join('\n');
 
-  const execFileImpl = async (bin, args) => {
-    calls.push({ bin, args });
+  const execFileImpl = async (bin, args, opts = {}) => {
+    calls.push({ bin, args, opts });
     if (bin === 'pg_dump') {
       const fileArg = args.find((a) => a.startsWith('--file='));
       assert.ok(fileArg, 'pg_dump must receive --file=<path>');
+      assert.equal(args.some((a) => /postgres(?:ql)?:\/\//i.test(a)), false, 'pg_dump argv must not contain connection URL/credentials');
+      assert.ok(opts && opts.env && opts.env.PGDATABASE, 'pg_dump must receive PGDATABASE via env');
       const outFile = fileArg.slice('--file='.length);
       fs.writeFileSync(outFile, Buffer.concat([Buffer.from('PGDMP\x01\x0e\x00\x04\x08'), Buffer.from('mock-custom-pg-archive-payload')]));
       return { stdout: '', stderr: '' };
@@ -54,6 +56,8 @@ function makeFakePgDumpExec() {
       return { stdout: fakeToc, stderr: '' };
     }
     if (bin === 'pg_restore') {
+      assert.equal(args.some((a) => /postgres(?:ql)?:\/\//i.test(a)), false, 'pg_restore argv must not contain connection URL/credentials');
+      assert.ok(opts && opts.env && opts.env.PGDATABASE, 'pg_restore must receive PGDATABASE via env');
       return { stdout: 'restored', stderr: '' };
     }
     throw new Error(`Unexpected binary: ${bin}`);
@@ -134,6 +138,8 @@ test('snapshotPg + verifyPgBackup + restorePgBackup enforce checksums, TOC, mirr
     assert.equal(restored.ok, true);
     const restoreCall = calls.find((c) => c.bin === 'pg_restore' && c.args.includes('--single-transaction'));
     assert.ok(restoreCall, 'pg_restore must use --single-transaction');
+    assert.ok(restoreCall.args.includes('--dbname=target'), 'pg_restore must pass bare db name in --dbname');
+    assert.equal(restoreCall.opts.env.PGPASSWORD, 'p', 'pg_restore must pass password via PGPASSWORD env');
 
     // 1f. Tampering with dump bytes fails SHA-256 verification and records verify.ok=false
     fs.appendFileSync(snap.dumpPath, 'CORRUPT');
@@ -307,7 +313,10 @@ test('reconcilePendingAliasesPg, syncCeypetcoPricesPg, and runVehicleDocReminder
     async get() { return { valid_from: '2025-12-20' }; },
     async run(sql, params) {
       if (sql.includes('UPDATE core.vehicle_documents')) promotedUpdates.push(params);
-      if (sql.includes('INSERT INTO core.vehicle_doc_reminders')) loggedReminders.push(params);
+      if (sql.includes('INSERT INTO core.vehicle_doc_reminders')) {
+        assert.match(sql, /\(version_id,\s*stage,\s*recipient_id,\s*channel,\s*sent_at\)/i);
+        loggedReminders.push(params);
+      }
       return { changes: 1 };
     },
   };

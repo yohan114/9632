@@ -1,6 +1,7 @@
 'use strict';
 
 const router = require('express').Router();
+const { formatDateOnly } = require('../db/adapter');
 const storesRepo = require('../db/repos/storesRepo');
 const { rethrowIfPgSqlError } = require('../db/repos/pgErrorGuard');
 const { asyncHandler, require_, toInt } = require('../lib/http');
@@ -2304,7 +2305,7 @@ router.post('/issues/:id/return', requireCap('stores.issue_return'), write('issu
   const left = Math.round((Number(issue.qty) - back) * 100) / 100;
   if (qty > left + 0.001) fail(400, `Only ${left} of this issue can come back.`);
   const date = /^\d{4}-\d{2}-\d{2}$/.test(String(req.body?.return_date || '')) ? req.body.return_date : day();
-  const issueDateStr = String(issue.issue_date instanceof Date ? issue.issue_date.toISOString().slice(0, 10) : issue.issue_date || '').slice(0, 10);
+  const issueDateStr = formatDateOnly(issue.issue_date) || '';
   if (issueDateStr && date < issueDateStr) fail(400, 'A return cannot be dated before the issue.');
   const loc = await storeFor(repo, req, access, issue.physical_store_id || askedStore(req), 'receive');
   const rid = await repo.insert(

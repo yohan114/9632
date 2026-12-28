@@ -1,6 +1,7 @@
 'use strict';
 
 const { createHash } = require('node:crypto');
+const { formatDateOnly } = require('../db/adapter');
 const { hasCap } = require('./auth');
 const { isAdmin } = require('./access_rules');
 const { getUserAccess, rolesForUser } = require('../db/repos/authRepo');
@@ -266,7 +267,7 @@ async function refreshCosts(repo, jobs, issues) {
   const buckets = new Map();
   for (const { asset_id, issue_date } of issues) {
     if (!asset_id || !issue_date) continue;
-    const dateStr = issue_date instanceof Date ? issue_date.toISOString().slice(0, 10) : String(issue_date).slice(0, 10);
+    const dateStr = formatDateOnly(issue_date) || '';
     const [year, month] = dateStr.split('-').map(Number);
     if (year && month) buckets.set(`${asset_id}:${year}:${month}`, [asset_id, year, month]);
   }

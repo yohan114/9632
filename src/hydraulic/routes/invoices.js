@@ -97,7 +97,7 @@ router.get('/api/invoices', async (req, res) => {
         const conds = [];
         if (search && String(search).trim()) {
             const s = sql.esc(String(search).trim());
-            conds.push(`(InvoiceNo LIKE '%${s}%' OR BilledToName LIKE '%${s}%' OR COALESCE(OriginalInvoiceNo, '') LIKE '%${s}%')`);
+            conds.push(`(InvoiceNo ILIKE '%${s}%' OR BilledToName ILIKE '%${s}%' OR COALESCE(OriginalInvoiceNo, '') ILIKE '%${s}%')`);
         }
         if (type && String(type).trim().toLowerCase() === 'warranty') {
             conds.push('COALESCE(IsWarranty, 0) = 1');

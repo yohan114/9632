@@ -1,6 +1,7 @@
 'use strict';
 
 const { createHash } = require('node:crypto');
+const { formatDateOnly } = require('../adapter');
 const { workshopDb } = require('../runtime');
 const { chainKey } = require('../../lib/idempotency');
 
@@ -25,7 +26,7 @@ function repository(db, schema) {
       const value = row[name];
       if (value != null && NUMERIC.has(dataTypeID)) return [name, Number(value)];
       if (value instanceof Date) return [name, dataTypeID === 1082
-        ? value.toISOString().slice(0, 10) : value.toISOString().replace('T', ' ').slice(0, 19)];
+        ? formatDateOnly(value) : value.toISOString().replace('T', ' ').slice(0, 19)];
       return [name, value];
     })));
   }

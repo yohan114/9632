@@ -584,7 +584,7 @@ router.get(
       const raw = String(req.query.q).trim();
       const esc = (t) => t.replace(/[\\%_]/g, (c) => '\\' + c);
       const like = '%' + esc(raw) + '%';
-      clauses.push(`(j.job_no LIKE ? ESCAPE '\\' OR j.description LIKE ? ESCAPE '\\' OR a.code LIKE ? ESCAPE '\\' OR a.registration LIKE ? ESCAPE '\\' OR a.ec_code LIKE ? ESCAPE '\\')`);
+      clauses.push(`(j.job_no ILIKE ? ESCAPE '\\' OR j.description ILIKE ? ESCAPE '\\' OR a.code ILIKE ? ESCAPE '\\' OR a.registration ILIKE ? ESCAPE '\\' OR a.ec_code ILIKE ? ESCAPE '\\')`);
       params.push(like, like, like, like, like);
     }
     const where = clauses.length ? 'WHERE ' + clauses.join(' AND ') : '';
@@ -1349,10 +1349,10 @@ router.get('/unassigned/daily-work', requireAuth, asyncHandler(async (req, res) 
     const esc = (t) => t.replace(/[\\%_]/g, (c) => '\\' + c);
     const like = '%' + esc(raw) + '%';
     const ors = [
-      `d.description LIKE ? ESCAPE '\\'`,
-      `d.mechanic LIKE ? ESCAPE '\\'`,
-      `a.code LIKE ? ESCAPE '\\'`,
-      `a.registration LIKE ? ESCAPE '\\'`,
+      `d.description ILIKE ? ESCAPE '\\'`,
+      `d.mechanic ILIKE ? ESCAPE '\\'`,
+      `a.code ILIKE ? ESCAPE '\\'`,
+      `a.registration ILIKE ? ESCAPE '\\'`,
     ];
     params.push(like, like, like, like);
     const norm = raw.toUpperCase().replace(/[^A-Z0-9]/g, '');

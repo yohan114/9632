@@ -8,6 +8,49 @@ const config = require('../config');
 
 const RESERVED_SCHEMAS = new Set(['information_schema', 'pg_catalog', 'pg_toast', 'pg_temp']);
 const SCHEMA_IDENT_RE = /^[a-z][a-z0-9_]{0,62}$/;
+const PG_DATE_OID = 1082;
+
+/**
+ * Configure node-postgres type parsers so PostgreSQL DATE (OID 1082) columns are
+ * returned verbatim as canonical 'YYYY-MM-DD' strings instead of local-midnight JS Date
+ * instances (which shift backwards by 1 day if formatted with .toISOString() under +05:30).
+ * @param {{ types?: { setTypeParser?: (oid:number, fn:(val:string)=>string)=>void } }} [pgMod]
+ */
+function configurePgTypeParsers(pgMod) {
+  const mod = pgMod || require('pg');
+  if (mod && mod.types && typeof mod.types.setTypeParser === 'function') {
+    mod.types.setTypeParser(PG_DATE_OID, (val) => val);
+  }
+}
+
+try {
+  configurePgTypeParsers();
+} catch (_) {
+  // Deferred until createPostgres() if pg is not yet installed.
+}
+
+/**
+ * Format a date-only value as 'YYYY-MM-DD' using local calendar components for JS Date
+ * objects so non-UTC timezones (e.g. Asia/Colombo) never shift a midnight Date by -1 day.
+ * @param {unknown} value
+ * @returns {string|null}
+ */
+function formatDateOnly(value) {
+  if (value == null || value === '') return null;
+  if (value instanceof Date) {
+    if (Number.isNaN(value.getTime())) return null;
+    return `${value.getFullYear()}-${String(value.getMonth() + 1).padStart(2, '0')}-${String(value.getDate()).padStart(2, '0')}`;
+  }
+  const s = String(value).trim();
+  if (!s) return null;
+  const iso = /^(\d{4}-\d{2}-\d{2})/.exec(s);
+  if (iso) return iso[1];
+  const parsed = new Date(s);
+  if (!Number.isNaN(parsed.getTime())) {
+    return `${parsed.getFullYear()}-${String(parsed.getMonth() + 1).padStart(2, '0')}-${String(parsed.getDate()).padStart(2, '0')}`;
+  }
+  return s.slice(0, 10);
+}
 
 // WorkshopOne is PostgreSQL 16+ only. Reject an explicit non-postgres DB_CLIENT immediately.
 const rawEnvClient = process.env.DB_CLIENT != null ? String(process.env.DB_CLIENT).trim().toLowerCase() : '';
@@ -249,7 +292,9 @@ function createPgTxAdapter(client) {
 
 /** @param {string} databaseUrl */
 function createPostgres(databaseUrl) {
-  const { Pool } = require('pg');
+  const pgMod = require('pg');
+  configurePgTypeParsers(pgMod);
+  const { Pool } = pgMod;
   const statementTimeout = envPositiveInt('PG_STATEMENT_TIMEOUT_MS', 30000);
   const poolConfig = {
     connectionString: databaseUrl,
@@ -322,9 +367,12 @@ function createAdapter(overrideUrl) {
 module.exports = {
   createAdapter,
   createPgTxAdapter,
+  configurePgTypeParsers,
+  formatDateOnly,
   extractReturnedId,
   translatePlaceholders,
   validateSchema,
   normalizeSchemaCode,
   clientName,
+  PG_DATE_OID,
 };

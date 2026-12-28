@@ -7,8 +7,8 @@
 // the restore check printed its verdict to a terminal nobody was watching. This file is where each
 // job writes how it went, so /api/health can tell an admin at a glance.
 //
-// Supports both single-database snapshots (workshopone-*.db) and coordinated multi-database
-// snapshot bundles (workshopone-*/ containing core.db and workshops/*.db).
+// Tracks the last result of each PostgreSQL backup / verify job in backup-status.json
+// so /api/health can report backup freshness and restore verification status.
 
 const fs = require('fs');
 const path = require('path');
@@ -33,17 +33,27 @@ function write(key, value, dir = config.backupDir) {
   }
 }
 
+const PG_DUMP_EXTS = ['.dump', '.backup', '.pgdump'];
+
 /** Newest snapshot on disk, by name (names are ISO timestamps). */
 function newestSnapshot(prefix = 'workshopone-', dir = config.backupDir) {
   try {
     if (!fs.existsSync(dir)) return null;
     const entries = fs.readdirSync(dir, { withFileTypes: true });
-    const candidates = entries
-      .filter((e) => e.name.startsWith(prefix) && !e.name.endsWith('.manifest.json') && !e.name.endsWith('.tmp') && e.name !== 'backup-status.json')
+    const allCandidates = entries
+      .filter((e) => (
+        e.name.startsWith(prefix) &&
+        !e.name.endsWith('.manifest.json') &&
+        !e.name.endsWith('.sha256') &&
+        !e.name.endsWith('.tmp') &&
+        e.name !== 'backup-status.json'
+      ))
       .map((e) => e.name)
       .sort();
 
-    if (!candidates.length) return null;
+    if (!allCandidates.length) return null;
+    const pgDumpCandidates = allCandidates.filter((n) => PG_DUMP_EXTS.some((ext) => n.toLowerCase().endsWith(ext)));
+    const candidates = pgDumpCandidates.length ? pgDumpCandidates : allCandidates;
     const name = candidates[candidates.length - 1];
     const fullPath = path.join(dir, name);
     const st = fs.statSync(fullPath);
@@ -64,8 +74,12 @@ function newestSnapshot(prefix = 'workshopone-', dir = config.backupDir) {
         } catch (_) {}
       }
     } else {
-      const manifestPath = path.join(dir, name.replace(/\.db$/, '.manifest.json'));
-      if (fs.existsSync(manifestPath)) {
+      const sidecarManifest = path.join(dir, `${name}.manifest.json`);
+      const legacyManifest = name.endsWith('.db') ? path.join(dir, name.replace(/\.db$/, '.manifest.json')) : null;
+      const manifestPath = fs.existsSync(sidecarManifest)
+        ? sidecarManifest
+        : (legacyManifest && fs.existsSync(legacyManifest) ? legacyManifest : null);
+      if (manifestPath) {
         try {
           manifestData = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
           hasUsers = !!manifestData.has_users;
