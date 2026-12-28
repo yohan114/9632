@@ -19,11 +19,39 @@ const SOD_RULES = [
     description: 'A user cannot both initiate a material request (MRN) and approve it for procurement/issuance without an authorized governance exception.'
   },
   {
+    code: 'SOD-MRN-02',
+    title: 'Requisition Certification & Requisition Approval',
+    caps: ['stores.mrn.certify', 'stores.mrn.approve'],
+    severity: 'CRITICAL',
+    description: 'A workshop certifier cannot also hold final operational approval authority on the same requisition flow without an authorized governance exception.'
+  },
+  {
     code: 'SOD-GRN-01',
     title: 'Goods Receipt & Master Item Pricing',
     caps: ['stores.grn.receive', 'stores.items.price'],
     severity: 'CRITICAL',
     description: 'A physical storekeeper receiving items cannot determine, overwrite, or assign unit prices on stock items.'
+  },
+  {
+    code: 'SOD-GRN-02',
+    title: 'Goods Receipt & GRN Posting Approval',
+    caps: ['stores.grn.receive', 'stores.grn.approve'],
+    severity: 'CRITICAL',
+    description: 'A storekeeper receiving goods cannot unilaterally approve their own GRN posting without an authorized governance exception.'
+  },
+  {
+    code: 'SOD-MIN-01',
+    title: 'Material Issue & MIN Approval',
+    caps: ['stores.issue', 'stores.min.approve'],
+    severity: 'CRITICAL',
+    description: 'A storekeeper issuing materials cannot unilaterally approve Material Issue Notes without an authorized governance exception.'
+  },
+  {
+    code: 'SOD-MTN-01',
+    title: 'Transfer Creation & Transfer Approval',
+    caps: ['stores.mtn.edit', 'stores.mtn.approve'],
+    severity: 'CRITICAL',
+    description: 'A storekeeper creating Material Transfer Notes cannot unilaterally approve stock transfers without an authorized governance exception.'
   },
   {
     code: 'SOD-COUNT-01',
@@ -41,15 +69,15 @@ const SOD_RULES = [
   },
   {
     code: 'SOD-JOB-01',
-    title: 'Job Card Execution & Final Engineering Sign-off',
-    caps: ['jobs.create', 'jobs.signoff'],
+    title: 'Job Card Execution & Final Financial Closure',
+    caps: ['jobs.create', 'jobs.close'],
     severity: 'HIGH',
-    description: 'A technician opening work cards cannot perform final QA gatekeeper sign-off.'
+    description: 'A technician opening work cards cannot unilaterally close and seal financial postings without an authorized governance exception.'
   },
   {
     code: 'SOD-DISP-01',
     title: 'Disposal Recommendation & Final Scrap Authorization',
-    caps: ['stores.disposal.request', 'stores.disposal.approve'],
+    caps: ['stores.disposal.edit', 'stores.disposal.approve'],
     severity: 'CRITICAL',
     description: 'A person proposing asset scrapping or disposal cannot approve write-off disposals.'
   },

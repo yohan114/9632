@@ -328,6 +328,7 @@ test('Purchasing router.param(id) enforces workshop isolation in PostgreSQL mode
     },
     '../src/lib/auth': {
       requireAuth: (req, _res, next) => next(),
+      requireCap: () => (_req, _res, next) => next(),
       hasCap: () => true,
     },
     '../src/db/repos/purchasingPostgres': {

@@ -304,11 +304,26 @@ router.get('/api/inventory/export', async (req, res) => {
 router.post('/api/inventory/import', upload.single('file'), async (req, res) => {
     if (!req.file) return res.status(400).send('No file uploaded');
 
+    const allowPricing = canEditPricing(req);
+
     try {
         const workbook = xlsx.readFile(req.file.path);
         const sheetName = workbook.SheetNames[0];
         const sheet = workbook.Sheets[sheetName];
         const data = xlsx.utils.sheet_to_json(sheet);
+
+        if (!allowPricing) {
+            const hasPricingColumns = data.some((row) =>
+                (row.Price !== undefined && row.Price !== null && String(row.Price).trim() !== '') ||
+                (row.Cost !== undefined && row.Cost !== null && String(row.Cost).trim() !== '') ||
+                (row.MarketMid !== undefined && row.MarketMid !== null && String(row.MarketMid).trim() !== '')
+            );
+            if (hasPricingColumns) {
+                return res.status(403).json({
+                    error: 'Permission denied: only administrators or users with hydraulic.pricing.manage may import Cost, Price, or MarketMid values.',
+                });
+            }
+        }
 
         let processed = 0;
 
@@ -322,18 +337,21 @@ router.post('/api/inventory/import', upload.single('file'), async (req, res) => 
 
             const length = money.num(row.Length);
             const qty = money.num(row.Qty);
-            const price = money.num(row.Price);
-            const cost = money.num(row.Cost);
+            const price = allowPricing ? money.num(row.Price) : 0;
+            const cost = allowPricing ? money.num(row.Cost) : 0;
             // MarketMid is optional in the sheet: only write it when the column is
             // present, so importing an older file never zeroes an existing benchmark.
-            const hasMarketMid = row.MarketMid != null && row.MarketMid !== '';
-            const marketMid = money.num(row.MarketMid);
+            const hasMarketMid = allowPricing && row.MarketMid != null && row.MarketMid !== '';
+            const marketMid = hasMarketMid ? money.num(row.MarketMid) : 0;
 
             const existing = await connection.query(`SELECT InventoryID FROM Inventory WHERE UniqueID = ${sql.q(uniqueId)}`);
             if (existing.length > 0) {
+                const priceClause = allowPricing
+                    ? `, Price = ${price}, Cost = ${cost}${hasMarketMid ? `, MarketMid = ${marketMid}` : ''}`
+                    : '';
                 await connection.execute(`UPDATE Inventory SET
                     ProductName = ${sql.q(row.ProductName)}, SpecificationCode = ${sql.q(row.SpecificationCode)}, [Size] = ${sql.q(row.Size)}, Description = ${sql.q(row.Description)},
-                    [Length] = ${length}, Qty = ${qty}, Unit = ${sql.q(row.Unit || 'Nos')}, Price = ${price}, Cost = ${cost}${hasMarketMid ? `, MarketMid = ${marketMid}` : ''}, UpdatedAt = Now()
+                    [Length] = ${length}, Qty = ${qty}, Unit = ${sql.q(row.Unit || 'Nos')}${priceClause}, UpdatedAt = Now()
                     WHERE UniqueID = ${sql.q(uniqueId)}`);
             } else {
                 await connection.execute(`INSERT INTO Inventory (UniqueID, ProductName, SpecificationCode, [Size], Description, [Length], Qty, Unit, Price, Cost, MarketMid, CreatedAt, UpdatedAt)
@@ -342,11 +360,13 @@ router.post('/api/inventory/import', upload.single('file'), async (req, res) => 
             processed++;
         }
 
-        fs.unlinkSync(req.file.path);
         res.json({ success: true, processed });
     } catch (err) {
-        if (req.file && fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path);
         res.status(500).send(err.message);
+    } finally {
+        if (req.file && fs.existsSync(req.file.path)) {
+            try { fs.unlinkSync(req.file.path); } catch (_) {}
+        }
     }
 });
 

@@ -7,6 +7,7 @@ const { isAdmin } = require('./access_rules');
 const { getUserAccess, rolesForUser } = require('../db/repos/authRepo');
 const { resolveAsset } = require('../db/repos/assetsRepo');
 const { refreshJobTotalsAsync, recalcVehicleMonthAsync } = require('./costing');
+const approvalLimits = require('./approval_limits');
 
 const fail = (status, message, data) => { throw Object.assign(new Error(message), { status, data }); };
 const clean = (value) => value == null ? null : String(value).trim() || null;
@@ -15,7 +16,7 @@ const marks = (values) => values.map(() => '?').join(', ');
 const idOf = (value) => Number.isSafeInteger(Number(value)) && Number(value) > 0 ? Number(value) : null;
 
 async function storeScope(repo, user) {
-  const assigned = await repo.all(`SELECT l.*, a.can_view, a.can_request, a.can_receive, a.can_issue, a.can_dispatch
+  const assigned = await repo.all(`SELECT a.*, l.*, a.can_view, a.can_request, a.can_receive, a.can_issue, a.can_dispatch
     FROM store_location_access a JOIN store_locations l ON l.id = a.store_location_id
     WHERE a.user_id = ? ORDER BY l.id`, user.id);
   const global = isAdmin(user) || hasCap(user, 'stores.all', 'workshops.all') ||
@@ -27,7 +28,7 @@ async function storeScope(repo, user) {
   // Explicit assignments take precedence, including revoked action grants and inactive locations.
   if (!assigned.length) {
     const home = primary ? await location(repo, primary) : await workshopStore(repo, user.workshop_id);
-    if (home) locations.set(Number(home.id), { ...home, can_view: 1, can_request: 1, can_receive: 1, can_issue: 1, can_dispatch: 1 });
+    if (home) locations.set(Number(home.id), { ...home, can_view: 1, can_request: 1, can_receive: 1, can_issue: 1, can_dispatch: 1, can_count: 1 });
   } else {
     // Co-located Central Workshop stores (1 = MAIN-STORES, 2 = MAIN-WORKSHOP):
     // Central staff assigned to either central store (and not locked to a remote site store)
@@ -42,7 +43,7 @@ async function storeScope(repo, user) {
         if (!explicitIds.has(sid)) {
           const extra = await location(repo, sid);
           if (extra && CENTRAL_TYPES.has(String(extra.store_type || '').toUpperCase())) {
-            locations.set(Number(extra.id), { ...extra, can_view: 1, can_request: 1, can_receive: 1, can_issue: 1, can_dispatch: 1 });
+            locations.set(Number(extra.id), { ...extra, can_view: 1, can_request: 1, can_receive: 1, can_issue: 1, can_dispatch: 1, can_count: 1 });
           }
         }
       }
@@ -177,19 +178,23 @@ async function mrnSeal(repo, id) {
 
 async function approvalLimit(repo, user, signer, mrnId) {
   if (isAdmin(user)) return;
-  const roles = signer.actingFor?.roles || user.roles;
-  if (!roles.length || roles.includes('admin')) return;
-  const limits = await repo.all(`SELECT l.max_amount FROM role_capabilities c JOIN roles r ON r.name = c.role AND r.active = TRUE
-    LEFT JOIN approval_limits l ON l.role = c.role AND l.kind = 'mrn_approve'
-    WHERE c.role IN (${marks(roles)}) AND c.capability = 'stores.mrn.approve' AND c.granted = TRUE`, ...roles);
-  if (!limits.length || limits.some((r) => r.max_amount == null)) return;
-  const limit = Math.max(...limits.map((r) => r.max_amount));
-  const { value } = await repo.get(`SELECT ROUND(COALESCE(SUM(l.qty * COALESCE(
-    (SELECT g.unit_price FROM grn g WHERE g.unit_price > 0 AND (g.mrn_line_id = l.id OR g.store_item_id = l.store_item_id
-      OR LOWER(TRIM(g.description)) = LOWER(TRIM(l.description))) ORDER BY (g.mrn_line_id = l.id) DESC NULLS LAST, g.id DESC LIMIT 1),
-    i.unit_cost, 0)), 0), 2) AS value FROM mrn_lines l LEFT JOIN store_items i ON i.id = l.store_item_id
-    WHERE l.mrn_id = ? AND NOT COALESCE(l.is_cancelled, FALSE)`, mrnId);
-  if (value > limit) fail(403, `This MRN is worth about Rs ${value}. Your limit is Rs ${limit}.`, { over_limit: true, kind: 'mrn_approve', value, limit });
+  const effectiveUser = signer?.actingFor
+    ? { id: signer.actingFor.id, roles: signer.actingFor.roles || [], skipDelegations: true }
+    : { id: user?.id, roles: user?.roles || [], approval_limit: user?.approval_limit, skipDelegations: false };
+  if ((effectiveUser.roles || []).includes('admin')) return;
+  const { value } = await repo.get(`SELECT ROUND(COALESCE(SUM(line_value), 0), 2) AS value FROM (
+    SELECT l.qty * COALESCE(
+      (SELECT g.unit_price FROM grn g WHERE g.unit_price > 0 AND g.mrn_line_id = l.id ORDER BY g.id DESC LIMIT 1),
+      (SELECT g.unit_price FROM grn g WHERE g.unit_price > 0 AND (g.store_item_id = l.store_item_id
+        OR LOWER(TRIM(g.description)) = LOWER(TRIM(l.description))) ORDER BY g.id DESC LIMIT 1),
+      i.unit_cost, 0) AS line_value
+      FROM mrn_lines l LEFT JOIN store_items i ON i.id = l.store_item_id
+     WHERE l.mrn_id = ? AND NOT COALESCE(l.is_cancelled, FALSE)
+  ) sub`, mrnId);
+  const check = await approvalLimits.checkAsync(repo, effectiveUser, 'mrn_approve', Number(value || 0));
+  if (!check.ok) {
+    fail(403, approvalLimits.refusalText(check, 'This MRN is worth about'), approvalLimits.refusal(check, 'This MRN is worth about'));
+  }
 }
 
 function sectionOf(category) {

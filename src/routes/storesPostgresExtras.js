@@ -53,7 +53,7 @@ const n2 = (v) => Math.round((Number(v) || 0) * 100) / 100;
 const n3 = (v) => Math.round((Number(v) || 0) * 1000) / 1000;
 
 function registerStoresPostgresExtras(router, helpers) {
-  const { read, write, ok, created, limitOf, document, fail, clean, day, idOf, workshopId, nextNo } = helpers;
+  const { read, write, ok, created, limitOf, document, fail, clean, day, idOf, workshopId, nextNo, signer, noSelf } = helpers;
 
   const mayApproveCounts = (user) => Boolean(user && (isAdmin(user) || hasCap(user, 'stores.count.approve')));
   const mayApproveDisposals = (user) => Boolean(user && (isAdmin(user) || hasCap(user, 'stores.disposal.approve')));
@@ -474,12 +474,15 @@ function registerStoresPostgresExtras(router, helpers) {
     return { ...session, lines };
   }
 
-  router.post('/stock/:section/count', requireCap('stores.stock.count'), write('stock_quick_count', async (repo, req) => {
+  router.post('/stock/:section/count', requireCap('stores.stock.count'), write('stock_quick_count', async (repo, req, access) => {
     const section = String(req.params.section || '').toLowerCase();
     if (!SECTIONS.includes(section)) fail(400, 'Invalid inventory section');
     const b = req.body || {};
     const itemKey = clean(b.item_key);
     if (!itemKey) fail(400, 'item_key is required');
+
+    const targetPhys = idOf(b.physical_store_id);
+    if (targetPhys) access.assert(targetPhys, 'count');
 
     const containers = b.containers != null && b.containers !== '' ? Number(b.containers) : null;
     const containerSize = b.container_size != null && b.container_size !== '' ? Number(b.container_size) : null;
@@ -497,11 +500,19 @@ function registerStoresPostgresExtras(router, helpers) {
     const mv = await repo.get('SELECT item_name, unit_price FROM stock_moves WHERE section = ? AND item_key = ? ORDER BY id DESC LIMIT 1', section, itemKey);
     const itemName = clean(b.item_name) || mv?.item_name || itemKey;
 
-    if (mayApproveCounts(req.user)) {
+    const countedByUserId = idOf(b.counted_by_user_id || b.counted_by);
+    const canIndependentAutoApprove = isAdmin(req.user) || (
+      mayApproveCounts(req.user) && countedByUserId && countedByUserId !== Number(req.user.id)
+    );
+    if (canIndependentAutoApprove) {
+      if (!isAdmin(req.user)) {
+        const actor = await signer(repo, req.user, 'stores.count.approve', b.stand_in_for);
+        noSelf(req.user, countedByUserId, actor, 'approve');
+      }
       const scId = await repo.insert(`
         INSERT INTO store_counts (store_id, section, item_key, item_name, count_date, book_qty, counted_qty, delta, note, counted_by)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `, storeId, section, itemKey, itemName, countDate, book, counted, delta, note, req.user.id);
+      `, storeId, section, itemKey, itemName, countDate, book, counted, delta, note, countedByUserId || req.user.id);
       if (Math.abs(delta) > 0.0005) {
         await repo.run(`
           INSERT INTO stock_moves (section, item_key, item_name, kind, qty, unit_price, txn_date, source_table, source_id, counts, store_id, note)
@@ -661,11 +672,21 @@ function registerStoresPostgresExtras(router, helpers) {
     const session = await repo.get('SELECT * FROM count_sessions WHERE id = ?', sid);
     if (!session) fail(404, 'Count session not found');
     if (session.status !== 'submitted') fail(409, `Only submitted count sessions can be approved (current: ${session.status})`);
-    if (!isAdmin(req.user) && session.submitted_by && Number(session.submitted_by) === Number(req.user.id)) {
-      fail(403, 'Segregation of duties: you cannot approve a stock count you submitted.');
-    }
-
     const lines = await repo.all('SELECT * FROM count_lines WHERE session_id = ? AND counted_qty IS NOT NULL', sid);
+    const participants = new Set([
+      idOf(session.submitted_by),
+      idOf(session.started_by),
+      ...lines.map((l) => idOf(l.counted_by)),
+    ].filter(Boolean));
+    for (const pid of participants) {
+      noSelf(req.user, pid, { actingFor: null }, 'approve');
+    }
+    if (!isAdmin(req.user) && (req.body?.stand_in_for || typeof repo.coreDb === 'function')) {
+      const actor = await signer(repo, req.user, 'stores.count.approve', req.body?.stand_in_for);
+      for (const pid of participants) {
+        noSelf(req.user, pid, actor, 'approve');
+      }
+    }
     for (const l of lines) {
       const book = l.book_at_count != null ? Number(l.book_at_count) : Number(l.book_start || 0);
       const counted = Number(l.counted_qty);
@@ -815,11 +836,22 @@ function registerStoresPostgresExtras(router, helpers) {
     return ok(await loadDisposalDetail(repo, id));
   }));
 
-  router.post('/disposals/:id/approve', requireCap('stores.disposal.approve'), write('disposal_approve', async (repo, req) => {
+  router.post('/disposals/:id/approve', requireCap('stores.disposal.approve'), write('disposal_approve', async (repo, req, access) => {
     const id = idOf(req.params.id);
     const note = await repo.get('SELECT * FROM disposals WHERE id = ?', id);
     if (!note) fail(404, 'Disposal note not found');
     if (note.status !== 'open') fail(409, `Disposal note is already ${note.status}`);
+    if (note.store_id && !access.global) {
+      const userWs = idOf(req.user.activeWorkshopId || req.user.workshop_id);
+      const canStore = access.can(Number(note.store_id), 'view') || (userWs && Number(note.store_id) === userWs);
+      if (!canStore) fail(403, 'Tenancy boundary violation: disposal note belongs to another store');
+    }
+    const createdBy = idOf(note.created_by);
+    noSelf(req.user, createdBy, { actingFor: null }, 'approve');
+    if (!isAdmin(req.user) && (req.body?.stand_in_for || typeof repo.coreDb === 'function')) {
+      const actor = await signer(repo, req.user, 'stores.disposal.approve', req.body?.stand_in_for);
+      noSelf(req.user, createdBy, actor, 'approve');
+    }
     const b = req.body || {};
     const lines = await repo.all('SELECT * FROM disposal_lines WHERE disposal_id = ?', id);
     for (const l of lines) {

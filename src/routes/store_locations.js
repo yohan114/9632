@@ -5,11 +5,12 @@
  */
 
 const express = require('express');
-const { requireCap } = require('../lib/auth');
+const { requireAuth, requireCap } = require('../lib/auth');
 const { asyncHandler, toInt } = require('../lib/http');
 const pgRepo = require('../db/repos/storeLocationsPostgres');
 
 const router = express.Router();
+router.use(requireAuth);
 
 router.get('/', requireCap('stores.locations.view'), asyncHandler(async (req, res) => {
   const activeOnly = req.query.active_only === 'true' || req.query.activeOnly === 'true';
@@ -18,11 +19,11 @@ router.get('/', requireCap('stores.locations.view'), asyncHandler(async (req, re
   const siteId = req.query.site_id ? toInt(req.query.site_id) : undefined;
   const workshopId = req.query.workshop_id ? toInt(req.query.workshop_id) : undefined;
 
-  res.json(await pgRepo.listStoreLocations({ activeOnly, type, parentStoreId, siteId, workshopId }));
+  res.json(await pgRepo.listStoreLocations({ activeOnly, type, parentStoreId, siteId, workshopId }, req.user));
 }));
 
-router.get('/tree', requireCap('stores.locations.view'), asyncHandler(async (_req, res) => {
-  res.json(await pgRepo.getStoreHierarchyTree());
+router.get('/tree', requireCap('stores.locations.view'), asyncHandler(async (req, res) => {
+  res.json(await pgRepo.getStoreHierarchyTree(req.user));
 }));
 
 router.get('/reconciliation', requireCap('stores.locations.view'), asyncHandler(async (req, res) => {
@@ -36,7 +37,7 @@ router.get('/in-transit', requireCap('stores.locations.view'), asyncHandler(asyn
 
 router.get('/:id', requireCap('stores.locations.view'), asyncHandler(async (req, res) => {
   const id = toInt(req.params.id);
-  const store = await pgRepo.getStoreLocationById(id);
+  const store = await pgRepo.getStoreLocationById(id, req.user);
   if (!store) return res.status(404).json({ error: `Store location with ID ${id} not found.` });
   res.json(store);
 }));
@@ -48,14 +49,14 @@ router.get('/:id/stock', requireCap('stores.locations.view'), asyncHandler(async
   res.json(result);
 }));
 
-router.post('/:id/quick-adjust', requireCap('stores.stock.count', 'stores.locations.manage', 'stores.stock.levels', 'stores.items.txn'), asyncHandler(async (req, res) => {
+router.post('/:id/quick-adjust', requireCap('stores.count.approve'), asyncHandler(async (req, res) => {
   const id = toInt(req.params.id);
   try {
     const out = await pgRepo.quickAdjust(req.user, id, req.body || {});
     if (!out) return res.status(404).json({ error: `Store location ID ${id} not found.` });
     return res.json(out);
   } catch (err) {
-    return res.status(err.status || 400).json({ error: err.message });
+    return res.status(err.status || 400).json({ error: err.message, ...(err.data || {}) });
   }
 }));
 
