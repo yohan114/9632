@@ -33,10 +33,63 @@ function defaultExecFile(bin, args, opts = {}) {
 }
 
 function sha256File(filePath) {
-  const hash = crypto.createHash('sha256');
-  const data = fs.readFileSync(filePath);
-  hash.update(data);
-  return hash.digest('hex');
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash('sha256');
+    const stream = fs.createReadStream(filePath);
+    stream.on('data', (chunk) => hash.update(chunk));
+    stream.on('error', reject);
+    stream.on('end', () => resolve(hash.digest('hex')));
+  });
+}
+
+/**
+ * Parse a PostgreSQL connection URL into child-process PG* environment variables so
+ * credentials (PGPASSWORD) are never passed on pg_dump / pg_restore CLI argv.
+ */
+function buildPgExecEnv(databaseUrl, baseEnv = process.env) {
+  let u;
+  try {
+    u = new URL(String(databaseUrl || ''));
+  } catch {
+    throw new Error('Invalid DATABASE_URL for PostgreSQL backup/restore');
+  }
+  if (!/^postgres(?:ql)?:$/i.test(u.protocol)) {
+    throw new Error('Invalid DATABASE_URL protocol for PostgreSQL backup/restore');
+  }
+  const env = { ...baseEnv };
+  for (const key of [
+    'PGHOST', 'PGPORT', 'PGUSER', 'PGPASSWORD', 'PGDATABASE',
+    'PGSSLMODE', 'PGSSLROOTCERT', 'PGSSLCERT', 'PGSSLKEY',
+    'PGAPPNAME', 'PGCONNECT_TIMEOUT',
+  ]) {
+    delete env[key];
+  }
+
+  const dbName = decodeURIComponent(u.pathname.replace(/^\/+/, ''));
+  if (!dbName) throw new Error('DATABASE_URL must specify a database name');
+  env.PGDATABASE = dbName;
+
+  const hostParam = u.searchParams.get('host');
+  if (hostParam) env.PGHOST = hostParam;
+  else if (u.hostname) env.PGHOST = u.hostname.replace(/^\[|\]$/g, '');
+  if (u.port) env.PGPORT = u.port;
+  if (u.username) env.PGUSER = decodeURIComponent(u.username);
+  if (u.password) env.PGPASSWORD = decodeURIComponent(u.password);
+
+  const paramMap = [
+    ['sslmode', 'PGSSLMODE'],
+    ['sslrootcert', 'PGSSLROOTCERT'],
+    ['sslcert', 'PGSSLCERT'],
+    ['sslkey', 'PGSSLKEY'],
+    ['application_name', 'PGAPPNAME'],
+    ['connect_timeout', 'PGCONNECT_TIMEOUT'],
+  ];
+  for (const [param, envKey] of paramMap) {
+    const val = u.searchParams.get(param);
+    if (val) env[envKey] = val;
+  }
+
+  return { dbName, env };
 }
 
 function countFilesRecursive(dir) {
@@ -100,7 +153,10 @@ function parseDumpDate(entry) {
  * Never removes manually named non-prefix dump files.
  */
 function prunePgTiered(dir = config.backupDir, opts = {}) {
-  const maxRecent = Math.max(1, Number(opts.maxKeep ?? config.backupRetention ?? 10));
+  const envKeepRecent = process.env.PG_BACKUP_KEEP_RECENT !== undefined && String(process.env.PG_BACKUP_KEEP_RECENT).trim() !== ''
+    ? process.env.PG_BACKUP_KEEP_RECENT
+    : undefined;
+  const maxRecent = Math.max(1, Number(opts.maxKeep ?? envKeepRecent ?? config.backupRetention ?? 10));
   const keepDaily = Math.max(0, Number(opts.keepDaily ?? process.env.PG_BACKUP_KEEP_DAILY ?? 7));
   const keepWeekly = Math.max(0, Number(opts.keepWeekly ?? process.env.PG_BACKUP_KEEP_WEEKLY ?? 4));
   const keepMonthly = Math.max(0, Number(opts.keepMonthly ?? process.env.PG_BACKUP_KEEP_MONTHLY ?? 6));
@@ -200,14 +256,14 @@ async function snapshotPg(opts = {}) {
   const manifestPath = `${dumpPath}.manifest.json`;
 
   try {
+    const { env: pgEnv } = buildPgExecEnv(databaseUrl);
     await execFileImpl('pg_dump', [
       '--format=custom',
       '--compress=6',
       '--no-owner',
       '--no-privileges',
       `--file=${dumpPath}`,
-      databaseUrl,
-    ]);
+    ], { env: pgEnv });
 
     if (!fs.existsSync(dumpPath) || fs.statSync(dumpPath).size === 0) {
       throw new Error('pg_dump completed without producing a non-empty dump file');
@@ -220,7 +276,7 @@ async function snapshotPg(opts = {}) {
     }
 
     const bytes = fs.statSync(dumpPath).size;
-    const sha256 = sha256File(dumpPath);
+    const sha256 = await sha256File(dumpPath);
     fs.writeFileSync(shaPath, `${sha256}  ${fileName}\n`, 'utf8');
 
     const attachmentCount = countFilesRecursive(opts.uploadDir || config.uploadDir);
@@ -324,7 +380,7 @@ async function verifyPgBackup(opts = {}) {
 
     // 1. Checksum check (when .sha256 sidecar exists)
     const shaPath = `${dumpPath}.sha256`;
-    const actualSha = sha256File(dumpPath);
+    const actualSha = await sha256File(dumpPath);
     let checksumVerified = false;
     if (fs.existsSync(shaPath)) {
       const expected = fs.readFileSync(shaPath, 'utf8').trim().split(/\s+/)[0];
@@ -357,15 +413,16 @@ async function verifyPgBackup(opts = {}) {
       if (scratchUrl === (opts.databaseUrl || config.databaseUrl || process.env.DATABASE_URL)) {
         throw new Error('Refusing restore rehearsal: PG_VERIFY_DATABASE_URL must not equal live DATABASE_URL');
       }
+      const { dbName: scratchDbName, env: scratchEnv } = buildPgExecEnv(scratchUrl);
       await execFileImpl('pg_restore', [
         '--clean',
         '--if-exists',
         '--no-owner',
         '--no-privileges',
         '--exit-on-error',
-        `--dbname=${scratchUrl}`,
+        `--dbname=${scratchDbName}`,
         dumpPath,
-      ]);
+      ], { env: scratchEnv });
       const { Pool } = require('pg');
       const pool = new Pool({ connectionString: scratchUrl, max: 2 });
       try {
@@ -428,6 +485,7 @@ async function restorePgBackup(opts = {}) {
     execFileImpl,
   });
 
+  const { dbName, env: pgEnv } = buildPgExecEnv(databaseUrl);
   await execFileImpl('pg_restore', [
     '--clean',
     '--if-exists',
@@ -435,9 +493,9 @@ async function restorePgBackup(opts = {}) {
     '--no-privileges',
     '--single-transaction',
     '--exit-on-error',
-    `--dbname=${databaseUrl}`,
+    `--dbname=${dbName}`,
     dumpPath,
-  ]);
+  ], { env: pgEnv });
 
   return {
     ok: true,
@@ -455,5 +513,6 @@ module.exports = {
   verifyPgBackup,
   restorePgBackup,
   sha256File,
+  buildPgExecEnv,
   keyFilePresence,
 };

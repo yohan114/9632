@@ -2,6 +2,7 @@
 
 // Portable PostgreSQL 16+ persistence for the access-control screen.
 const repo = require('../db/repos/authRepo');
+const { formatDateOnly } = require('../db/adapter');
 const capabilities = require('./capabilities');
 const permissions = require('./permissions');
 
@@ -256,7 +257,7 @@ async function setApprovalLimit(db, actor, role, kind, amount) {
 
 // Preserve the delegation payload (including numeric `active` and date-only strings).
 function delegationView(row) {
-  const date = (v) => v instanceof Date ? v.toISOString().slice(0, 10) : v;
+  const date = (v) => (v instanceof Date ? formatDateOnly(v) : v);
   return { ...row, id: Number(row.id), granter_id: Number(row.granter_id), stand_in_id: Number(row.stand_in_id),
     created_by: Number(row.created_by), revoked_by: row.revoked_by == null ? null : Number(row.revoked_by),
     active: Number(row.active), start_date: date(row.start_date), end_date: date(row.end_date) };

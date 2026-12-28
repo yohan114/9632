@@ -122,7 +122,7 @@ async function billComparison(opts = {}) {
   if (opts.to) conds.push(`i.InvoiceDate <= ${sql.dbDate(opts.to)}`);
   if (opts.search && String(opts.search).trim()) {
     const s = sql.esc(String(opts.search).trim());
-    conds.push(`(i.InvoiceNo LIKE '%${s}%' OR ii.ItemDescription LIKE '%${s}%' OR inv.ProductName LIKE '%${s}%')`);
+    conds.push(`(i.InvoiceNo ILIKE '%${s}%' OR ii.ItemDescription ILIKE '%${s}%' OR inv.ProductName ILIKE '%${s}%')`);
   }
 
   const raw = await connection.query(`

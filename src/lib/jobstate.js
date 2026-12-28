@@ -4,6 +4,8 @@
 // Job Card lifecycle state machine & async PostgreSQL 16+ guards.
 // ===========================================================================
 
+const { formatDateOnly } = require('../db/adapter');
+
 const STATES = [
   'REQUESTED',
   'APPROVED_TRANSPORT',
@@ -117,7 +119,7 @@ const PARTIAL_RULES = {
 
 const partialDay = (job) => {
   const value = job && job.partial_closed_at;
-  return value ? (value instanceof Date ? value.toISOString() : String(value)).slice(0, 10) : null;
+  return value ? formatDateOnly(value) : null;
 };
 
 function partialRefusal(job, rule, given, day, next) {

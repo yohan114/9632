@@ -2,6 +2,7 @@
 
 // PostgreSQL 16+ async cross-system synchronization for committed Running Chart entries.
 const assetMeters = require('./asset_meters');
+const { formatDateOnly } = require('../db/adapter');
 
 function safeJsonParse(raw, fallback) {
   if (!raw) return fallback;
@@ -19,7 +20,7 @@ function round2(n) {
 
 function d10(v) {
   if (!v) return '';
-  return v instanceof Date ? v.toISOString().slice(0, 10) : String(v).slice(0, 10);
+  return formatDateOnly(v) || '';
 }
 
 function hasEntryMeterError(entry) {

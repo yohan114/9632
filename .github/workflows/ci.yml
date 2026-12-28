@@ -33,8 +33,13 @@ jobs:
       - name: TypeScript typecheck
         run: npm run typecheck
 
-      - name: Run syntax, PG unit, and lock-in suites
+      - name: Run syntax, PG unit, and lock-in suites (UTC)
         run: npm run test:unit
+
+      - name: Run timezone-sensitive regression suites (Asia/Colombo)
+        env:
+          TZ: Asia/Colombo
+        run: node --test test/pg_date_tz_and_hardening.test.js test/pr7_postgres_operations.test.js test/daily_progress_pg.test.js test/billing_calc_edges.test.js
 
   hydraulic-frontend:
     name: Hydraulic Frontend Typecheck & Build
@@ -108,5 +113,10 @@ jobs:
       - name: Verify idempotent PostgreSQL 16 schema migration
         run: node --test --test-concurrency=1 test/postgres_migrate.test.js
 
-      - name: Run PostgreSQL 16 adapter, repo, operational, and lock-in suites
+      - name: Run PostgreSQL 16 adapter, repo, operational, and lock-in suites (UTC)
         run: npm run test:pg
+
+      - name: Run PostgreSQL 16 date/timezone & operations regression suites (Asia/Colombo)
+        env:
+          TZ: Asia/Colombo
+        run: node --test --test-concurrency=1 test/db_adapter_postgres.test.js test/pg_date_tz_and_hardening.test.js test/pr7_postgres_operations.test.js test/job_cards_postgres.test.js test/stores_postgres.test.js test/oil_fuel_postgres.test.js
