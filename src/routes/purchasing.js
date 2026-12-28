@@ -5,7 +5,7 @@
 const express = require('express');
 const purchasingPg = require('../db/repos/purchasingPostgres');
 const { workshopDb } = require('../db/runtime');
-const { requireAuth } = require('../lib/auth');
+const { requireAuth, requireCap } = require('../lib/auth');
 const { asyncHandler, toInt } = require('../lib/http');
 const emitter = require('../lib/emitter');
 const flow = require('../lib/purchasing_flow');
@@ -70,19 +70,19 @@ router.post('/lines/:id/source', requireAuth, editsLine, asyncHandler(async (req
   res.json(out);
 }));
 
-router.post('/lines/:id/priority', requireAuth, asyncHandler(async (req, res) => {
+router.post('/lines/:id/priority', requireAuth, requireCap('purchasing.priority_edit'), asyncHandler(async (req, res) => {
   const id = toInt(req.params.id);
   const out = await purchasingPg.setLinePriority(req.user, id, req.body);
   emitter.emit('data_changed', { what: 'purchasing' });
   res.json(out);
 }));
 
-router.get('/lines/:id/priority-history', requireAuth, asyncHandler(async (req, res) => {
+router.get('/lines/:id/priority-history', requireAuth, requireCap('purchasing.view', 'purchasing.priority_edit', 'stores.view', 'jobs.view'), asyncHandler(async (req, res) => {
   const id = toInt(req.params.id);
   res.json({ rows: await purchasingPg.priorityHistory(req.user, id) });
 }));
 
-router.post('/lines/:id/delivery-location', requireAuth, asyncHandler(async (req, res) => {
+router.post('/lines/:id/delivery-location', requireAuth, requireCap('purchasing.priority_edit', 'purchasing.head_office', 'purchasing.local', 'purchasing.all_channels', 'stores.mrn.edit', 'stores.mrn.approve'), asyncHandler(async (req, res) => {
   const id = toInt(req.params.id);
   const out = await purchasingPg.setLineDeliveryLocation(req.user, id, req.body);
   emitter.emit('data_changed', { what: 'purchasing' });
@@ -96,7 +96,7 @@ router.post('/lines/:id/purchase', requireAuth, editsLine, asyncHandler(async (r
   res.json(out);
 }));
 
-router.delete('/lines/:id/purchase', requireAuth, asyncHandler(async (req, res) => {
+router.delete('/lines/:id/purchase', requireAuth, editsLine, asyncHandler(async (req, res) => {
   const id = toInt(req.params.id);
   const out = await purchasingPg.clearLinePurchase(req.user, id);
   emitter.emit('data_changed', { what: 'purchasing' });

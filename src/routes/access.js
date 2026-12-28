@@ -671,7 +671,22 @@ router.post('/capabilities', requireCap('access.manage'), asyncHandler(async (re
   if (!role) bad(404, 'Role not found');
   const granted = !!req.body.granted;
   if (granted) access.assertCanGrantCaps(req.user, [req.body.capability]);
-  const before = (await access.capsForRoles([role.name], db)).includes(req.body.capability);
+  const prevCaps = await access.capsForRoles([role.name], db);
+  const before = prevCaps.includes(req.body.capability);
+  if (granted && role.name !== 'admin') {
+    const prospective = new Set(prevCaps);
+    prospective.add(req.body.capability);
+    const sodResult = sod.assertNoSodConflicts(Array.from(prospective), req.body.override_reason || req.body.reason);
+    if (sodResult && sodResult.allowedWithException) {
+      await access.recordAudit({
+        userId: req.user.id,
+        entity: 'sod_governance_exception',
+        entityId: role.id,
+        action: 'role_capability_exception_approved',
+        after: { role: role.name, capability: req.body.capability, conflicts: sodResult.conflicts, reason: sodResult.reason },
+      }, db);
+    }
+  }
   await access.setCapability(db, role.name, req.body.capability, granted);
   await access.recordAudit({ userId: req.user.id, entity: 'role_capability', entityId: role.id, action: granted ? 'grant' : 'revoke',
     before: { role: role.name, capability: req.body.capability, granted: before },
@@ -697,6 +712,26 @@ router.post('/section-save', requireCap('access.manage'), asyncHandler(async (re
   const toGrant = Object.entries(capUpdates).filter(([, v]) => !!v).map(([k]) => k);
   if (toGrant.length) {
     access.assertCanGrantCaps(req.user, toGrant);
+  }
+
+  // Enforce SoD rules across the role's resulting capability set
+  if (Object.keys(capUpdates).length) {
+    const currentCaps = await access.capsForRoles([roleName], db);
+    const prospective = new Set(currentCaps);
+    for (const [capKey, granted] of Object.entries(capUpdates)) {
+      if (granted) prospective.add(capKey);
+      else prospective.delete(capKey);
+    }
+    const sodResult = sod.assertNoSodConflicts(Array.from(prospective), req.body.override_reason || req.body.reason);
+    if (sodResult && sodResult.allowedWithException) {
+      await access.recordAudit({
+        userId: req.user.id,
+        entity: 'sod_governance_exception',
+        entityId: role.id,
+        action: 'section_save_exception_approved',
+        after: { role: roleName, conflicts: sodResult.conflicts, reason: sodResult.reason },
+      }, db);
+    }
   }
 
   await db.withTransaction(async (tx) => {
@@ -1359,6 +1394,41 @@ router.post('/people/bulk-save', requireCap('access.manage'), asyncHandler(async
     await access.assertCanManageUser(req.user, uid, db);
   }
 
+  // Enforce SoD rules before applying bulk role additions across any target user
+  const sodExceptions = [];
+  if (addRole) {
+    for (const uid of ids) {
+      const target = await db.get('SELECT id, username FROM core.users WHERE id = ?', [uid]);
+      if (!target) continue;
+      const curRoles = await repo.rolesForUser(uid, db);
+      const nextRoleSet = new Set(curRoles);
+      if (String(addRole) !== 'admin' || access.isAdmin(req.user)) nextRoleSet.add(String(addRole));
+      if (removeRole && removeRole !== 'admin') nextRoleSet.delete(String(removeRole));
+      const nextRoles = Array.from(nextRoleSet);
+      if (nextRoles.includes('admin')) continue;
+      const baseCaps = await access.capsForRoles(nextRoles, db);
+      const prospective = new Set(baseCaps);
+      const existingOverrides = await db.all('SELECT capability, granted FROM core.user_capabilities WHERE user_id = ?', [uid]);
+      for (const eo of existingOverrides) {
+        if (toBool(eo.granted)) prospective.add(eo.capability);
+        else prospective.delete(eo.capability);
+      }
+      const sodResult = sod.assertNoSodConflicts(Array.from(prospective), req.body.override_reason || req.body.reason);
+      if (sodResult && sodResult.allowedWithException) {
+        sodExceptions.push({ uid, username: target.username, conflicts: sodResult.conflicts, reason: sodResult.reason });
+      }
+    }
+    for (const ex of sodExceptions) {
+      await access.recordAudit({
+        userId: req.user.id,
+        entity: 'sod_governance_exception',
+        entityId: ex.uid,
+        action: 'bulk_save_exception_approved',
+        after: { username: ex.username, addRole, conflicts: ex.conflicts, reason: ex.reason },
+      }, db);
+    }
+  }
+
   let updated = 0;
   await db.withTransaction(async (tx) => {
     for (const uid of ids) {
@@ -1481,6 +1551,27 @@ router.post('/people/:id/copy-from', requireCap('access.manage'), asyncHandler(a
   const grantedCaps = sourceCaps.filter((sc) => toBool(sc.granted)).map((sc) => sc.capability);
   if (grantedCaps.length > 0) {
     access.assertCanGrantCaps(req.user, grantedCaps);
+  }
+
+  // Enforce SoD rules on target user's resulting effective capabilities after copy
+  const targetRoles = await repo.rolesForUser(targetId, db);
+  if (!targetRoles.includes('admin')) {
+    const baseCaps = await access.capsForRoles(targetRoles, db);
+    const prospective = new Set(baseCaps);
+    for (const sc of sourceCaps) {
+      if (toBool(sc.granted)) prospective.add(sc.capability);
+      else prospective.delete(sc.capability);
+    }
+    const sodResult = sod.assertNoSodConflicts(Array.from(prospective), (req.body && (req.body.override_reason || req.body.reason)) || null);
+    if (sodResult && sodResult.allowedWithException) {
+      await access.recordAudit({
+        userId: req.user.id,
+        entity: 'sod_governance_exception',
+        entityId: targetId,
+        action: 'copy_from_exception_approved',
+        after: { username: targetUser.username, source_user_id: sourceId, conflicts: sodResult.conflicts, reason: sodResult.reason },
+      }, db);
+    }
   }
 
   await db.withTransaction(async (tx) => {

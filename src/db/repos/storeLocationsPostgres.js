@@ -2,6 +2,9 @@
 
 const { coreDb: rawCoreDb, workshopDb: rawWorkshopDb } = require('../runtime');
 const { rethrowIfPgSqlError } = require('./pgErrorGuard');
+const { hasCap } = require('../../lib/auth');
+const { isAdmin } = require('../../lib/access_rules');
+const { storeScope, signer, noSelf, idOf, quantitySql } = require('../../lib/storesAsync');
 
 function wrapDb(raw, inTx = false) {
   const sp = raw.schema === 'core' ? 'core, public' : `${raw.schema}, core, public`;
@@ -13,6 +16,8 @@ function wrapDb(raw, inTx = false) {
     });
   };
   return {
+    client: raw.client,
+    coreDb: () => rawCoreDb(),
     get: (sql, ...params) => runScoped('get', sql, params),
     all: (sql, ...params) => runScoped('all', sql, params),
     run: (sql, ...params) => runScoped('run', sql, params),
@@ -30,11 +35,31 @@ function isPg() {
 }
 
 const SECTIONS = ['spare', 'oil', 'filter', 'general', 'tools', 'tyre_battery'];
+const ADJUST_SECTIONS = new Set([...SECTIONS, 'tyre', 'battery']);
+const SIGNED_QTY_SM = quantitySql.replace(/\b(counts|kind|qty)\b/g, 'sm.$1');
 
-async function listStoreLocations(filters = {}) {
+async function resolveAccess(user) {
+  if (!user) return { global: true, ids: [], can: () => true, assert() {} };
+  return storeScope(coreDb(), user);
+}
+
+function canViewAllLocations(user, access) {
+  return Boolean(access.global || hasCap(user, 'stores.locations.manage', 'stores.locations.access'));
+}
+
+async function listStoreLocations(filters = {}, user = null) {
   const db = coreDb();
   const where = [];
   const params = [];
+
+  if (user) {
+    const access = await resolveAccess(user);
+    if (!canViewAllLocations(user, access)) {
+      if (!access.ids.length) return [];
+      where.push(`sl.id IN (${access.ids.map(() => '?').join(', ')})`);
+      params.push(...access.ids);
+    }
+  }
 
   if (filters.activeOnly) {
     where.push('sl.active = TRUE');
@@ -76,7 +101,13 @@ async function listStoreLocations(filters = {}) {
   return db.all(sql, ...params);
 }
 
-async function getStoreLocationById(id) {
+async function getStoreLocationById(id, user = null) {
+  if (user) {
+    const access = await resolveAccess(user);
+    if (!canViewAllLocations(user, access)) {
+      access.assert(Number(id), 'view');
+    }
+  }
   const db = coreDb();
   return db.get(`
     SELECT sl.*,
@@ -96,8 +127,8 @@ async function getStoreLocationById(id) {
   `, Number(id));
 }
 
-async function getStoreHierarchyTree() {
-  const rows = await listStoreLocations({ activeOnly: false });
+async function getStoreHierarchyTree(user = null) {
+  const rows = await listStoreLocations({ activeOnly: false }, user);
   const byId = new Map();
   for (const r of rows) {
     byId.set(Number(r.id), { ...r, id: Number(r.id), children: [], site_stores: [] });
@@ -120,17 +151,40 @@ async function getStoreHierarchyTree() {
 }
 
 async function reconcileLegacyAndPhysicalStores(user) {
+  const access = await resolveAccess(user);
   const db = await workshopDb(user);
+  const where = [];
+  const params = [];
+  if (!access.global) {
+    if (!access.ids.length) {
+      const now = new Date().toISOString();
+      return {
+        ok: true,
+        in_sync: true,
+        timestamp: now,
+        checked_at: now,
+        main_stores_total_balance: 0,
+        total_delta: 0,
+        sections: { general: { delta: 0 }, oil: { delta: 0 }, filter: { delta: 0 }, tyre: { delta: 0 }, battery: { delta: 0 } },
+        summary: 'All store balances reconciled in sync.',
+        rows: [],
+        mismatches: [],
+      };
+    }
+    where.push(`sm.physical_store_id IN (${access.ids.map(() => '?').join(', ')})`);
+    params.push(...access.ids);
+  }
   const rows = await db.all(`
     SELECT sm.section,
            sm.store_id,
            sm.physical_store_id,
            COUNT(*) AS move_count,
-           ROUND(COALESCE(SUM(sm.qty), 0)::numeric, 2) AS net_qty
+           ROUND(COALESCE(SUM(${SIGNED_QTY_SM}), 0)::numeric, 2) AS net_qty
       FROM stock_moves sm
+     ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
      GROUP BY sm.section, sm.store_id, sm.physical_store_id
      ORDER BY sm.section, sm.store_id, sm.physical_store_id
-  `);
+  `, ...params);
   const now = new Date().toISOString();
   const sections = { general: { delta: 0 }, oil: { delta: 0 }, filter: { delta: 0 }, tyre: { delta: 0 }, battery: { delta: 0 } };
   let totalBal = 0;
@@ -154,6 +208,7 @@ async function reconcileLegacyAndPhysicalStores(user) {
 }
 
 async function inTransit(user, section = null, locationId = null) {
+  const access = await resolveAccess(user);
   const db = await workshopDb(user);
   const where = ["t.status IN ('dispatched', 'received')", 'COALESCE(l.qty, 0) > 0'];
   const params = [];
@@ -162,8 +217,14 @@ async function inTransit(user, section = null, locationId = null) {
     params.push(String(section), String(section));
   }
   if (locationId) {
+    access.assert(Number(locationId), 'view');
     where.push('(COALESCE(l.from_store_location_id, t.from_store_location_id) = ? OR COALESCE(l.to_store_location_id, t.to_store_location_id) = ?)');
     params.push(Number(locationId), Number(locationId));
+  } else if (!access.global) {
+    if (!access.ids.length) return [];
+    const ph = access.ids.map(() => '?').join(', ');
+    where.push(`(COALESCE(l.from_store_location_id, t.from_store_location_id) IN (${ph}) OR COALESCE(l.to_store_location_id, t.to_store_location_id) IN (${ph}))`);
+    params.push(...access.ids, ...access.ids);
   }
   try {
     return await db.all(`
@@ -190,6 +251,8 @@ async function inTransit(user, section = null, locationId = null) {
 }
 
 async function getStoreLocationStock(user, id, query = {}) {
+  const access = await resolveAccess(user);
+  access.assert(Number(id), 'view');
   const store = await getStoreLocationById(id);
   if (!store) return null;
   const db = await workshopDb(user);
@@ -197,8 +260,8 @@ async function getStoreLocationStock(user, id, query = {}) {
   const aggRows = await db.all(`
     SELECT section,
            COUNT(DISTINCT item_key) AS item_count,
-           ROUND(COALESCE(SUM(qty), 0)::numeric, 2) AS total_qty,
-           ROUND(COALESCE(SUM(qty * COALESCE(unit_price, 0)), 0)::numeric, 2) AS total_value
+           ROUND(COALESCE(SUM(${quantitySql}), 0)::numeric, 2) AS total_qty,
+           ROUND(COALESCE(SUM((${quantitySql}) * COALESCE(unit_price, 0)), 0)::numeric, 2) AS total_value
       FROM stock_moves
      WHERE physical_store_id = ?
      GROUP BY section
@@ -218,11 +281,11 @@ async function getStoreLocationStock(user, id, query = {}) {
 
   let items = null;
   const reqSec = String(query.section || '').trim();
-  const includeItems = reqSec === 'all' || query.include_items === '1' || query.include_items === 'true' || (reqSec && SECTIONS.includes(reqSec));
+  const includeItems = reqSec === 'all' || query.include_items === '1' || query.include_items === 'true' || (reqSec && ADJUST_SECTIONS.has(reqSec));
   if (includeItems) {
     const where = ['sm.physical_store_id = ?'];
     const params = [Number(id)];
-    if (reqSec && reqSec !== 'all' && SECTIONS.includes(reqSec)) {
+    if (reqSec && reqSec !== 'all' && ADJUST_SECTIONS.has(reqSec)) {
       where.push('sm.section = ?');
       params.push(reqSec);
     }
@@ -235,7 +298,7 @@ async function getStoreLocationStock(user, id, query = {}) {
       SELECT sm.section,
              sm.item_key,
              MAX(sm.item_name) AS item_name,
-             ROUND(COALESCE(SUM(sm.qty), 0)::numeric, 2) AS qty,
+             ROUND(COALESCE(SUM(${SIGNED_QTY_SM}), 0)::numeric, 2) AS qty,
              ROUND(COALESCE(AVG(NULLIF(sm.unit_price, 0)), 0)::numeric, 2) AS unit_price,
              MAX(sm.txn_date) AS last_txn_date
         FROM stock_moves sm
@@ -268,11 +331,13 @@ async function getStoreLocationStock(user, id, query = {}) {
 }
 
 async function quickAdjust(user, id, body = {}) {
+  const access = await resolveAccess(user);
+  access.assert(Number(id), 'count');
   const store = await getStoreLocationById(id);
   if (!store) return null;
   const db = await workshopDb(user);
   const section = String(body.section || 'general').trim();
-  if (!SECTIONS.includes(section)) {
+  if (!ADJUST_SECTIONS.has(section)) {
     const err = new Error(`Invalid section '${section}'.`);
     err.status = 400;
     throw err;
@@ -285,6 +350,35 @@ async function quickAdjust(user, id, body = {}) {
     throw err;
   }
 
+  const hasCountedQty = body.counted_qty !== undefined && body.counted_qty !== null && body.counted_qty !== '';
+  const countedByUserId = idOf(body.counted_by_user_id || body.counted_by);
+  if (hasCountedQty && !isAdmin(user)) {
+    const actor = body.stand_in_for
+      ? await signer(coreDb(), user, 'stores.count.approve', body.stand_in_for)
+      : { actingFor: null, name: user?.fullName || user?.full_name || user?.username || null };
+    if (countedByUserId) {
+      noSelf(user, countedByUserId, actor, 'approve');
+    } else {
+      const counterLabel = String(body.counted_by || '').trim();
+      const selfLabels = [
+        user?.username,
+        user?.fullName,
+        user?.full_name,
+        actor?.name,
+        actor?.actingFor?.username,
+        actor?.actingFor?.full_name,
+      ]
+        .filter(Boolean)
+        .map((v) => String(v).trim().toLowerCase());
+      if (!counterLabel || selfLabels.includes(counterLabel.toLowerCase())) {
+        const err = new Error('Segregation of duties: someone other than the person who counted physical stock must approve the quick adjustment.');
+        err.status = 403;
+        err.data = { own_request: true };
+        throw err;
+      }
+    }
+  }
+
   const legacyStoreId = Number(store.workshop_id || 1);
   const today = new Date().toISOString().slice(0, 10);
   const note = String(body.note || 'Site store quick stock adjustment').trim();
@@ -292,7 +386,8 @@ async function quickAdjust(user, id, body = {}) {
   let reorderResult = null;
 
   await db.tx(async (txDb) => {
-    if (body.counted_qty !== undefined && body.counted_qty !== null && body.counted_qty !== '') {
+    await txDb.get("SELECT pg_advisory_xact_lock(hashtext('workshopone:stores'))");
+    if (hasCountedQty) {
       const countedQty = Number(body.counted_qty);
       if (!Number.isFinite(countedQty) || countedQty < 0) {
         const err = new Error('Counted / opening balance quantity must be 0 or greater.');
@@ -300,22 +395,22 @@ async function quickAdjust(user, id, body = {}) {
         throw err;
       }
       const balRow = await txDb.get(
-        'SELECT COALESCE(SUM(qty), 0) AS bal FROM stock_moves WHERE physical_store_id = ? AND section = ? AND item_key = ?',
+        `SELECT COALESCE(SUM(${quantitySql}), 0) AS bal FROM stock_moves WHERE physical_store_id = ? AND section = ? AND item_key = ?`,
         Number(id), section, itemKey
       );
-      const bookQty = Number((balRow && balRow.bal) || 0);
+      const bookQty = Math.round(Number((balRow && balRow.bal) || 0) * 100) / 100;
       const delta = Math.round((countedQty - bookQty) * 100) / 100;
 
       const ins = await txDb.get(`
         INSERT INTO store_counts (store_id, physical_store_id, section, item_key, item_name, count_date, book_qty, counted_qty, delta, note, counted_by)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         RETURNING id
-      `, legacyStoreId, Number(id), section, itemKey, itemName || itemKey, today, bookQty, countedQty, delta, note, user ? user.id : null);
+      `, legacyStoreId, Number(id), section, itemKey, itemName || itemKey, today, bookQty, countedQty, delta, note, countedByUserId || (user ? user.id : null));
 
       if (delta !== 0) {
         await txDb.run(`
-          INSERT INTO stock_moves (store_id, physical_store_id, section, kind, item_key, item_name, qty, txn_date, ref, note, source_table, source_id)
-          VALUES (?, ?, ?, 'count', ?, ?, ?, ?, ?, ?, 'store_counts', ?)
+          INSERT INTO stock_moves (store_id, physical_store_id, section, kind, item_key, item_name, qty, txn_date, ref, note, source_table, source_id, counts)
+          VALUES (?, ?, ?, 'adjust', ?, ?, ?, ?, ?, ?, 'store_counts', ?, 1)
         `, legacyStoreId, Number(id), section, itemKey, itemName || itemKey, delta, today, `COUNT-${ins.id}`, note, ins.id);
       }
       countResult = { book_qty: bookQty, counted_qty: countedQty, delta };

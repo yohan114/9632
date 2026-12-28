@@ -5,6 +5,7 @@ const { workshopDb } = require('../db/runtime');
 const authRepo = require('../db/repos/authRepo');
 const b2Pg = require('../db/repos/batchB2Postgres');
 const { requireAuth, requireCap } = require('../lib/auth');
+const { isAdmin } = require('../lib/access_rules');
 const { asyncHandler, require_, toInt } = require('../lib/http');
 
 const router = express.Router();
@@ -216,6 +217,13 @@ router.post('/scrap-requests/:id/approve', requireCap('tools.scrap.approve'), as
   if (!sr) return res.status(404).json({ error: 'Scrap request not found' });
   if (sr.status === 'approved') return res.status(409).json({ error: 'This scrap request has already been approved' });
   const b = req.body || {};
+  const standInId = toInt(b.stand_in_for);
+  if (!isAdmin(req.user) && sr.reported_by != null && [Number(req.user.id), standInId].filter(Boolean).includes(Number(sr.reported_by))) {
+    return res.status(403).json({
+      error: 'Segregation of duties: someone other than the person who reported the damaged tool must approve the scrap request.',
+      own_request: true,
+    });
+  }
   const decision = clean(b.decision) === 'send_for_repair' ? 'send_for_repair' : 'approved';
   const remarks = clean(b.remarks, 255) || (decision === 'send_for_repair' ? 'Assigned for workshop repair' : 'Approved for scrap disposal');
   const scrapBin = clean(b.scrap_bin_ref, 80) || 'Workshop Metal Scrap Bin';

@@ -100,6 +100,36 @@ async function jobFor(repo, req, id, kind) {
   return job;
 }
 
+function assertNotSelfLabel(user, actor, label, action) {
+  if (!label || isAdmin(user)) return;
+  const norm = String(label).trim().toLowerCase();
+  if (!norm) return;
+  const selfNames = [
+    user?.username,
+    user?.fullName,
+    user?.full_name,
+    actor?.name,
+    actor?.actingFor?.username,
+    actor?.actingFor?.full_name,
+  ]
+    .filter(Boolean)
+    .map((v) => String(v).trim().toLowerCase());
+  if (selfNames.includes(norm)) {
+    fail(403, `Someone other than the person who raised this request must ${action} it.`, { own_request: true });
+  }
+}
+
+async function assertMinStoreAccess(repo, access, note) {
+  if (access.global) return;
+  const rows = await repo.all(
+    'SELECT DISTINCT physical_store_id FROM issues WHERE (min_id = ? OR min_no = ?) AND physical_store_id IS NOT NULL',
+    note.id, note.min_no || ''
+  );
+  if (!rows.length) return;
+  const allowed = rows.every((r) => access.can(Number(r.physical_store_id), 'view'));
+  if (!allowed) fail(403, 'Tenancy boundary violation: document belongs to another store');
+}
+
 async function nextNo(repo, table, column, prefix) {
   const { number } = await repo.get(`SELECT COALESCE(MAX(CAST(SUBSTRING(${column}, CAST(? AS integer)) AS bigint)), 0) + 1 AS number
     FROM ${table} WHERE ${column} ~ ?`, prefix.length + 1, `^${prefix}[0-9]{1,12}$`);
@@ -1895,22 +1925,7 @@ router.delete('/mrn/line/:id', requireCap('stores.mrn.edit'), write('mrn_line_de
   return ok({ ok: true, recertification_required: false });
 }));
 
-router.post(['/mrn-lines/:id/cancel', '/mrn/line/:id/cancel'], write('mrn_line_cancel', async (repo, req, access) => {
-  const lineId = idOf(req.params.id);
-  const line = await repo.get('SELECT * FROM mrn_lines WHERE id = ?', lineId);
-  if (!line) fail(404, 'MRN line not found');
-  await document(repo, 'mrn', line.mrn_id, access);
-  const reason = clean(req.body?.reason) || 'Cancelled';
-  await repo.run(
-    `UPDATE mrn_lines SET is_cancelled = TRUE, cancelled_at = NOW(), cancellation_reason = ?, cancelled_by = ? WHERE id = ?`,
-    reason, req.user.id, lineId
-  );
-  const updated = await repo.get('SELECT * FROM mrn_lines WHERE id = ?', lineId);
-  await repo.audit(req.user, 'mrn_line', lineId, 'cancel', { is_cancelled: true }, reason);
-  return { ...ok({ ok: true, line: updated }), event: 'request_updated', eventData: { mrn_id: line.mrn_id, action: 'line_cancel' } };
-}));
-
-router.post('/mrn/:id/close', write('mrn_close', async (repo, req, access) => {
+router.post('/mrn/:id/close', requireCap('stores.mrn.edit', 'stores.mrn.approve'), write('mrn_close', async (repo, req, access) => {
   const mrn = await document(repo, 'mrn', req.params.id, access);
   const notes = clean(req.body?.notes) || 'Closed';
   await repo.run(`UPDATE mrn SET status = 'closed', closed_at = NOW(), closed_by = ?, closure_notes = ? WHERE id = ?`,
@@ -1920,7 +1935,7 @@ router.post('/mrn/:id/close', write('mrn_close', async (repo, req, access) => {
   return { ...ok({ ok: true, mrn: updated }), event: 'request_updated', eventData: { mrn_id: mrn.id, action: 'close' } };
 }));
 
-router.post('/mrn/:id/reopen', write('mrn_reopen', async (repo, req, access) => {
+router.post('/mrn/:id/reopen', requireCap('stores.mrn.approve', 'stores.mrn.amend_settled'), write('mrn_reopen', async (repo, req, access) => {
   const mrn = await document(repo, 'mrn', req.params.id, access);
   const reason = clean(req.body?.reason) || 'Reopened';
   await repo.run(`UPDATE mrn SET status = 'open', closed_at = NULL, closed_by = NULL, closure_notes = NULL WHERE id = ?`, mrn.id);
@@ -2083,11 +2098,12 @@ router.post('/grn', requireCap('stores.grn.receive'), write('grn_receive', async
   const description = clean(b.description) || line?.description || item?.name;
   if (!description) fail(400, 'A receipt needs a description');
   const date = b.delivery_date || b.received_date || day();
+  const preparedBy = clean(b.prepared_by) || req.user?.fullName || req.user?.username || null;
   const id = await repo.insert(`INSERT INTO grn (status, grn_no, grn_date, mrn_id, mrn_line_id, store_item_id, description, qty,
-    unit_price, supplier, invoice_no, invoice_date, delivery_date, purchase_source, purchase_source_norm, chain_no, store_id, physical_store_id, unit)
-    VALUES ('pending_approval', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, clean(b.grn_no), b.grn_date || null,
+    unit_price, supplier, invoice_no, invoice_date, delivery_date, purchase_source, purchase_source_norm, prepared_by, chain_no, store_id, physical_store_id, unit)
+    VALUES ('pending_approval', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, clean(b.grn_no), b.grn_date || null,
   mrn?.id || null, line?.id || null, item?.id || null, description, qty, amount, clean(b.supplier), clean(b.invoice_no),
-  b.invoice_date || null, date, source, source, clean(b.chain_no) || mrn?.chain_no || null, await legacyStore(repo, loc), loc.id, clean(b.unit) || line?.unit || item?.unit || 'nos');
+  b.invoice_date || null, date, source, source, preparedBy, clean(b.chain_no) || mrn?.chain_no || null, await legacyStore(repo, loc), loc.id, clean(b.unit) || line?.unit || item?.unit || 'nos');
   if (line) {
     await repo.run('UPDATE mrn_lines SET qty_received = qty_received + ? WHERE id = ?', qty, line.id);
     await repo.run(`UPDATE mrn SET status = CASE WHEN EXISTS (SELECT 1 FROM mrn_lines WHERE mrn_id = ?
@@ -3076,8 +3092,12 @@ function unlinkIfUnreferenced(filePath) {
 }
 
 router.get(['/mrn-lines/:id/photos', '/mrn/line/:id/photos'], read((repo, req) => listEvidencePhotos(repo, 'mrn_line', req.params.id)));
-router.post(['/mrn-lines/:id/photos', '/mrn/line/:id/photos'], write('mrn_line_photo', async (repo, req) => {
-  const photo = await addEvidencePhoto(repo, req, 'mrn_line', idOf(req.params.id));
+router.post(['/mrn-lines/:id/photos', '/mrn/line/:id/photos'], requireCap('stores.mrn.create', 'stores.mrn.edit', 'stores.mrn.approve', 'stores.grn.receive'), write('mrn_line_photo', async (repo, req, access) => {
+  const lineId = idOf(req.params.id);
+  const line = await repo.get('SELECT id, mrn_id FROM mrn_lines WHERE id = ?', lineId);
+  if (!line) fail(404, 'MRN line not found');
+  await document(repo, 'mrn', line.mrn_id, access);
+  const photo = await addEvidencePhoto(repo, req, 'mrn_line', line.id);
   return created(photo);
 }));
 router.delete(['/mrn-lines/:id/photos/:photoId', '/mrn/line/:id/photos/:photoId'], write('mrn_line_photo_del', async (repo, req) => {
@@ -3761,11 +3781,28 @@ router.post('/min', requireCap('stores.issue'), write('min_create', async (repo,
   };
 }));
 
-router.post('/min/:id/approve', requireCap('stores.min.approve'), write('min_approve', async (repo, req) => {
+router.post('/min/:id/approve', requireCap('stores.min.approve'), write('min_approve', async (repo, req, access) => {
   const raw = String(req.params.id || '');
   const n = await repo.get('SELECT * FROM min_notes WHERE id = ? OR min_no = ? LIMIT 1', idOf(raw) || -1, raw);
   if (!n) fail(404, 'Material Issue Note not found');
+  await assertMinStoreAccess(repo, access, n);
   const actor = await signer(repo, req.user, 'stores.min.approve', req.body?.stand_in_for);
+  let creatorId = null;
+  try {
+    const reqApproval = await repo.get("SELECT approver_id FROM min_approvals WHERE min_id = ? AND stage = 'request' ORDER BY id ASC LIMIT 1", n.id);
+    if (reqApproval?.approver_id) creatorId = Number(reqApproval.approver_id);
+  } catch (err) {
+    if (repo.client === 'postgres' || !/no such table/i.test(String(err?.message))) throw err;
+  }
+  if (!creatorId) {
+    const auditRow = await repo.get(
+      "SELECT user_id FROM audit_log WHERE entity IN ('min_notes', 'stock_issue') AND entity_id = ? AND action = 'create' ORDER BY id ASC LIMIT 1",
+      n.id
+    );
+    if (auditRow?.user_id) creatorId = Number(auditRow.user_id);
+  }
+  if (creatorId) noSelf(req.user, creatorId, actor, 'approve');
+  else assertNotSelfLabel(req.user, actor, n.requested_by, 'approve');
   const sig = clean(req.body?.signature) || actor.signature;
   const desig = clean(req.body?.approved_designation) || 'Workshop Foreman';
   await repo.run(`UPDATE min_notes SET status = 'approved', approved_by = ?, approved_sig = ?, approved_at = NOW(), approved_designation = ? WHERE id = ?`,
@@ -3776,10 +3813,11 @@ router.post('/min/:id/approve', requireCap('stores.min.approve'), write('min_app
   return { ...ok(await repo.get('SELECT * FROM min_notes WHERE id = ?', n.id)), event: 'stock_updated', eventData: { min_id: n.id, action: 'approve' } };
 }));
 
-router.post('/min/:id/receive', write('min_receive', async (repo, req) => {
+router.post('/min/:id/receive', requireCap('stores.issue', 'stores.stock_issue', 'stores.min.approve', 'jobs.parts'), write('min_receive', async (repo, req, access) => {
   const raw = String(req.params.id || '');
   const n = await repo.get('SELECT * FROM min_notes WHERE id = ? OR min_no = ? LIMIT 1', idOf(raw) || -1, raw);
   if (!n) fail(404, 'Material Issue Note not found');
+  await assertMinStoreAccess(repo, access, n);
   const actor = await signer(repo, req.user);
   const recName = clean(req.body?.received_by) || actor.name || 'Recipient Mechanic';
   const sig = clean(req.body?.signature) || actor.signature;
@@ -3807,16 +3845,18 @@ router.post('/min/:id/reject', requireCap('stores.min.reject'), write('min_rejec
   return { ...ok(await repo.get('SELECT * FROM min_notes WHERE id = ?', n.id)), event: 'stock_updated', eventData: { min_id: n.id, action: 'reject' } };
 }));
 
-router.post('/min/:id/sign', requireCap('stores.issue'), write('min_sign', async (repo, req) => {
+router.post('/min/:id/sign', requireCap('stores.issue'), write('min_sign', async (repo, req, access) => {
   const id = idOf(req.params.id);
   const note = await repo.get('SELECT * FROM min_notes WHERE id = ?', id);
   if (!note) fail(404, 'MIN note not found');
+  await assertMinStoreAccess(repo, access, note);
+  if (req.body?.approved_by !== undefined || req.body?.approved_sig !== undefined) {
+    fail(403, 'Approval signatures cannot be overwritten via /sign — use the MIN approve workflow.');
+  }
   const sets = [];
   const params = [];
   if (req.body?.requested_by !== undefined) { sets.push('requested_by = ?'); params.push(clean(req.body.requested_by)); }
   if (req.body?.requested_sig !== undefined) { sets.push('requested_sig = ?', 'requested_at = NOW()'); params.push(clean(req.body.requested_sig)); }
-  if (req.body?.approved_by !== undefined) { sets.push('approved_by = ?'); params.push(clean(req.body.approved_by)); }
-  if (req.body?.approved_sig !== undefined) { sets.push('approved_sig = ?', 'approved_at = NOW()'); params.push(clean(req.body.approved_sig)); }
   if (req.body?.received_by !== undefined) { sets.push('received_by = ?'); params.push(clean(req.body.received_by)); }
   if (req.body?.received_sig !== undefined) { sets.push('received_sig = ?', 'received_at = NOW()'); params.push(clean(req.body.received_sig)); }
   if (sets.length) {
@@ -3991,12 +4031,24 @@ router.post('/grn-vouchers', requireCap('stores.grn.receive'), write('grn_vouche
   return { ...created({ ...voucher, id: voucherId, grn_no: grnNo, created_grn_ids: createdIds }), event: 'stock_updated', eventData: { voucher_id: voucherId, action: 'grn_voucher' } };
 }));
 
-router.post('/grn-vouchers/:id/approve', requireCap('stores.grn.approve'), write('grn_voucher_approve', async (repo, req) => {
+router.post('/grn-vouchers/:id/approve', requireCap('stores.grn.approve'), write('grn_voucher_approve', async (repo, req, access) => {
   const raw = String(req.params.id || '');
   const id = idOf(raw) || -1;
   const v = await repo.get('SELECT * FROM grn_vouchers WHERE id = ? OR grn_no = ? LIMIT 1', id, raw);
   if (!v) fail(404, 'GRN voucher not found');
+  if (v.physical_store_id && !access.global && !access.can(Number(v.physical_store_id), 'view')) {
+    fail(403, 'Tenancy boundary violation: document belongs to another store');
+  }
   if (v.status === 'approved') fail(409, 'Already approved');
+  const actor = await signer(repo, req.user, 'stores.grn.approve', req.body?.stand_in_for);
+  const prepRow = await repo.get("SELECT approver_id FROM grn_approvals WHERE voucher_id = ? AND stage = 'prepare' ORDER BY id ASC LIMIT 1", v.id);
+  let preparerId = prepRow?.approver_id ? Number(prepRow.approver_id) : null;
+  if (!preparerId) {
+    const auditRow = await repo.get("SELECT user_id FROM audit_log WHERE entity = 'grn_voucher' AND entity_id = ? AND action = 'create' ORDER BY id ASC LIMIT 1", v.id);
+    if (auditRow?.user_id) preparerId = Number(auditRow.user_id);
+  }
+  if (preparerId) noSelf(req.user, preparerId, actor, 'approve');
+  else assertNotSelfLabel(req.user, actor, v.prepared_by, 'approve');
   const vLines = await repo.all('SELECT id FROM grn WHERE voucher_id = ? OR (grn_no IS NOT NULL AND grn_no <> \'\' AND grn_no = ?)', v.id, v.grn_no || '');
   const vGrnIds = vLines.map((l) => Number(l.id)).filter(Boolean);
   if (Array.isArray(req.body?.attachments) && req.body.attachments.length && vGrnIds.length) {
@@ -4011,7 +4063,6 @@ router.post('/grn-vouchers/:id/approve', requireCap('stores.grn.approve'), write
       after: { grn_no: v.grn_no, voucher_id: v.id },
     });
   }
-  const actor = await signer(repo, req.user, 'stores.grn.approve', req.body?.stand_in_for);
   const sig = clean(req.body?.signature) || actor.signature;
   const desig = clean(req.body?.approved_designation) || 'Store In-Charge';
   await repo.run(`UPDATE grn_vouchers SET status = 'approved', approved_by = ?, approved_sig = ?, approved_at = NOW(), approved_designation = ? WHERE id = ?`,
@@ -4040,16 +4091,20 @@ router.post('/grn-vouchers/:id/reject', requireCap('stores.grn.reject', 'stores.
   return { ...ok(await repo.get('SELECT * FROM grn_vouchers WHERE id = ?', v.id)), event: 'stock_updated', eventData: { voucher_id: v.id, action: 'reject' } };
 }));
 
-router.post('/grn-vouchers/:id/sign', requireCap('stores.grn.receive', 'stores.grn.approve'), write('grn_voucher_sign', async (repo, req) => {
+router.post('/grn-vouchers/:id/sign', requireCap('stores.grn.receive', 'stores.grn.approve'), write('grn_voucher_sign', async (repo, req, access) => {
   const id = idOf(req.params.id);
   const v = await repo.get('SELECT * FROM grn_vouchers WHERE id = ?', id);
   if (!v) fail(404, 'GRN voucher not found');
+  if (v.physical_store_id && !access.global && !access.can(Number(v.physical_store_id), 'view')) {
+    fail(403, 'Tenancy boundary violation: document belongs to another store');
+  }
+  if (req.body?.approved_by !== undefined || req.body?.approved_sig !== undefined) {
+    fail(403, 'Approval signatures cannot be overwritten via /sign — use the GRN voucher approve workflow.');
+  }
   const sets = [];
   const params = [];
   if (req.body?.prepared_by !== undefined) { sets.push('prepared_by = ?'); params.push(clean(req.body.prepared_by)); }
   if (req.body?.prepared_sig !== undefined) { sets.push('prepared_sig = ?', 'prepared_at = ?'); params.push(clean(req.body.prepared_sig), new Date().toISOString()); }
-  if (req.body?.approved_by !== undefined) { sets.push('approved_by = ?'); params.push(clean(req.body.approved_by)); }
-  if (req.body?.approved_sig !== undefined) { sets.push('approved_sig = ?', 'approved_at = NOW()'); params.push(clean(req.body.approved_sig)); }
   if (sets.length) {
     params.push(v.id);
     await repo.run(`UPDATE grn_vouchers SET ${sets.join(', ')} WHERE id = ?`, ...params);
@@ -4059,6 +4114,18 @@ router.post('/grn-vouchers/:id/sign', requireCap('stores.grn.receive', 'stores.g
 
 router.post('/grn/:id/approve', requireCap('stores.grn.approve'), write('grn_approve', async (repo, req, access) => {
   const g = await document(repo, 'grn', req.params.id, access);
+  const actor = await signer(repo, req.user, 'stores.grn.approve', req.body?.stand_in_for);
+  let preparerId = null;
+  if (g.voucher_id) {
+    const prepRow = await repo.get("SELECT approver_id FROM grn_approvals WHERE voucher_id = ? AND stage = 'prepare' ORDER BY id ASC LIMIT 1", g.voucher_id);
+    if (prepRow?.approver_id) preparerId = Number(prepRow.approver_id);
+  }
+  if (!preparerId) {
+    const auditRow = await repo.get("SELECT user_id FROM audit_log WHERE entity = 'grn' AND entity_id = ? AND action = 'create' ORDER BY id ASC LIMIT 1", g.id);
+    if (auditRow?.user_id) preparerId = Number(auditRow.user_id);
+  }
+  if (preparerId) noSelf(req.user, preparerId, actor, 'approve');
+  else assertNotSelfLabel(req.user, actor, g.prepared_by, 'approve');
   if (Array.isArray(req.body?.attachments) && req.body.attachments.length) {
     await saveBatchGrnAttachmentsPg(repo, req, [g.id], req.body.attachments, 'invoice');
   }
@@ -4069,7 +4136,6 @@ router.post('/grn/:id/approve', requireCap('stores.grn.approve'), write('grn_app
     verb: 'approving',
     after: { grn_no: g.grn_no, id: g.id },
   });
-  const actor = await signer(repo, req.user, 'stores.grn.approve', req.body?.stand_in_for);
   const sig = clean(req.body?.signature) || actor.signature;
   await repo.run(`UPDATE grn SET status = 'approved', approved_by = ?, approved_sig = ?, approved_at = NOW() WHERE id = ?`, actor.name, sig, g.id);
   if (g.voucher_id) {
@@ -4200,14 +4266,15 @@ router.post('/grn/bulk-receive', requireCap('stores.grn.receive'), write('grn_bu
     const grnDate = /^\d{4}-\d{2}-\d{2}$/.test(String(r.grn_date || b.grn_date || '')) ? String(r.grn_date || b.grn_date) : date;
     const grnNo = clean(r.grn_no || b.grn_no) || await nextNo(repo, 'grn', 'grn_no', 'GRN-');
     const receivedPart = clean(r.received_part_no);
+    const preparedBy = clean(r.prepared_by || b.prepared_by) || req.user?.fullName || req.user?.username || null;
     const gid = await repo.insert(`
       INSERT INTO grn (status, grn_no, grn_date, mrn_id, mrn_line_id, store_item_id, description, received_part_no, qty, unit,
                        unit_price, supplier, invoice_no, invoice_date, delivery_date, purchase_source, purchase_source_norm,
-                       chain_no, store_id, physical_store_id)
-      VALUES ('pending_approval', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                       prepared_by, chain_no, store_id, physical_store_id)
+      VALUES ('pending_approval', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `, grnNo, grnDate, mrn.id, line.id, item?.id || null, desc, receivedPart, qty, clean(r.unit) || line.unit || item?.unit || 'nos',
       unitPrice, clean(r.supplier || b.supplier), clean(r.invoice_no || b.invoice_no), r.invoice_date || b.invoice_date || null,
-      date, source, source, mrn.chain_no || null, rowLeg, rowLoc.id);
+      date, source, source, preparedBy, mrn.chain_no || null, rowLeg, rowLoc.id);
     createdIds.push(gid);
     mrnIds.add(Number(mrn.id));
 
@@ -4695,16 +4762,15 @@ router.delete('/mtn/line/:id', requireCap('stores.mtn.edit'), write('mtn_line_de
 router.post('/mtn/:id/sign', requireCap('stores.mtn.edit', 'stores.mtn.approve'), write('mtn_sign', async (repo, req, access) => {
   const mtn = await document(repo, 'mtn', req.params.id, access);
   const b = req.body || {};
+  if (b.approved_by !== undefined || b.approved_sig !== undefined || b.accepted_by !== undefined || b.accepted_sig !== undefined) {
+    fail(403, 'Approval and acceptance signatures cannot be overwritten via /sign — use the MTN approve/accept workflow.');
+  }
   const sets = [];
   const params = [];
   if (b.prepared_by !== undefined) { sets.push('prepared_by = ?'); params.push(clean(b.prepared_by)); }
   if (b.prepared_sig !== undefined) { sets.push('prepared_sig = ?', 'prepared_at = ?'); params.push(clean(b.prepared_sig), new Date().toISOString()); }
-  if (b.approved_by !== undefined) { sets.push('approved_by = ?'); params.push(clean(b.approved_by)); }
-  if (b.approved_sig !== undefined) { sets.push('approved_sig = ?', 'approved_at = NOW()'); params.push(clean(b.approved_sig)); }
   if (b.received_by !== undefined) { sets.push('received_by = ?'); params.push(clean(b.received_by)); }
   if (b.received_sig !== undefined) { sets.push('received_sig = ?', 'received_at = NOW()'); params.push(clean(b.received_sig)); }
-  if (b.accepted_by !== undefined) { sets.push('accepted_by = ?'); params.push(clean(b.accepted_by)); }
-  if (b.accepted_sig !== undefined) { sets.push('accepted_sig = ?', 'accepted_at = ?'); params.push(clean(b.accepted_sig), new Date().toISOString()); }
   if (sets.length) {
     params.push(mtn.id);
     await repo.run(`UPDATE mtn SET ${sets.join(', ')} WHERE id = ?`, ...params);
@@ -4839,10 +4905,11 @@ router.patch('/mrn/line/:id/route', requireCap('stores.mrn.edit', 'stores.mrn.ap
   return ok(await repo.get('SELECT * FROM mrn_lines WHERE id = ?', line.id));
 }));
 
-const cancelMrnLineHandler = write('mrn_line_cancel', async (repo, req) => {
+const cancelMrnLineHandler = write('mrn_line_cancel', async (repo, req, access) => {
   const lineId = idOf(req.params.id);
   const line = await repo.get('SELECT * FROM mrn_lines WHERE id = ?', lineId);
   if (!line) fail(404, 'MRN line not found');
+  await document(repo, 'mrn', line.mrn_id, access);
   const reason = clean(req.body?.reason || req.body?.cancellation_reason) || 'Cancelled';
   const actor = req.user?.fullName || req.user?.username || 'User';
   await repo.run(`
@@ -4850,24 +4917,54 @@ const cancelMrnLineHandler = write('mrn_line_cancel', async (repo, req) => {
        SET is_cancelled = TRUE, cancellation_reason = ?, cancelled_by = ?, cancelled_at = NOW()
      WHERE id = ?
   `, reason, actor, line.id);
-  await repo.audit(req.user, 'mrn_line', line.id, 'cancel', { reason });
-  return ok(await repo.get('SELECT * FROM mrn_lines WHERE id = ?', line.id));
+  const updated = await repo.get('SELECT * FROM mrn_lines WHERE id = ?', line.id);
+  await repo.audit(req.user, 'mrn_line', line.id, 'cancel', { is_cancelled: true, reason }, reason);
+  return { ...ok({ ...updated, ok: true, line: updated }), event: 'request_updated', eventData: { mrn_id: line.mrn_id, action: 'line_cancel' } };
 });
 router.post('/mrn/line/:id/cancel', requireCap('stores.mrn.edit', 'stores.mrn.approve'), cancelMrnLineHandler);
 router.post('/mrn-lines/:id/cancel', requireCap('stores.mrn.edit', 'stores.mrn.approve'), cancelMrnLineHandler);
 
-router.post('/mrn/:id/site-authority-review', requireCap('stores.mrn.approve', 'stores.mrn.certify'), write('mrn_site_review', async (repo, req, access) => {
+router.post('/mrn/:id/site-authority-review', requireCap('stores.mrn.site_authority'), write('mrn_site_review', async (repo, req, access) => {
   const mrn = await document(repo, 'mrn', req.params.id, access);
-  const decision = String(req.body?.decision || 'approved').toLowerCase();
+  if (mrn.approval_status === 'approved' || mrn.approval_status === 'rejected') {
+    fail(409, `MRN approval workflow is already finalized (${mrn.approval_status})`);
+  }
+  const decisionRaw = String(req.body?.decision || '').trim().toLowerCase();
+  const decision = decisionRaw || 'approved';
+  if (!['approved', 'rejected'].includes(decision)) {
+    fail(400, "Decision must be 'approved' or 'rejected'");
+  }
+  const actor = await signer(repo, req.user, 'stores.mrn.site_authority', req.body?.stand_in_for);
+  noSelf(req.user, mrn.raised_by_user, actor, 'review');
   const reason = clean(req.body?.reason || req.body?.note);
-  const nextStatus = decision === 'rejected' ? 'rejected' : 'approved';
-  await repo.run('UPDATE mrn SET approval_status = ?, status = CASE WHEN ? = \'rejected\' THEN \'rejected\' ELSE status END WHERE id = ?', nextStatus, nextStatus, mrn.id);
-  await repo.audit(req.user, 'mrn', mrn.id, 'site_authority_review', { decision: nextStatus }, reason);
-  return ok(await document(repo, 'mrn', mrn.id, access));
+  const signature = clean(req.body?.signature) || actor.signature;
+  await repo.run(
+    `UPDATE mrn
+        SET site_authority_status = ?,
+            site_authority_user_id = ?,
+            site_authority_at = ?,
+            site_authority_notes = ?
+      WHERE id = ?`,
+    decision, req.user.id, new Date().toISOString(), reason, mrn.id
+  );
+  await repo.run(
+    `INSERT INTO mrn_approvals (mrn_id, stage, role, approver_id, signed_name, signature, decision, reason)
+     VALUES (?, 'site_authority', ?, ?, ?, ?, ?, ?)`,
+    mrn.id, actor.actingFor ? 'stand_in' : 'site_authority', req.user.id, actor.name, signature, decision, reason
+  );
+  await repo.audit(req.user, 'mrn', mrn.id, 'site_authority_review', {
+    site_authority_status: decision,
+    stand_in_for: actor.actingFor?.id || null,
+  }, reason);
+  return {
+    ...ok(await document(repo, 'mrn', mrn.id, access)),
+    event: 'request_updated',
+    eventData: { mrn_id: mrn.id, action: 'site_authority_review', site_authority_status: decision },
+  };
 }));
 
 require('./storesPostgresExtras').registerStoresPostgresExtras(router, {
-  read, write, ok, created, limitOf, document, fail, clean, day, idOf, workshopId, nextNo,
+  read, write, ok, created, limitOf, document, fail, clean, day, idOf, workshopId, nextNo, signer, noSelf,
 });
 
 module.exports = router;

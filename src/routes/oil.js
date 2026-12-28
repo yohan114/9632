@@ -2,7 +2,8 @@
 
 const express = require('express');
 const oilRepo = require('../db/repos/oilRepo');
-const { requireCap } = require('../lib/auth');
+const { requireCap, hasCap } = require('../lib/auth');
+const { isAdmin } = require('../lib/access_rules');
 const { require_, toInt, toNum } = require('../lib/http');
 const costing = require('../lib/costing');
 const emitter = require('../lib/emitter');
@@ -370,6 +371,30 @@ router.post('/counts', requireCap('oil.count'),
   // Stage 4: posting the count sets the whole company's figure — not with several stores.
   if (b.post_adjustment && (await repo.wholeCountRefusal())) return res.status(409).json({ error: (await repo.wholeCountRefusal()) });
   const productId = toInt(b.product_id);
+  if (b.post_adjustment) {
+    if (!isAdmin(req.user) && !hasCap(req.user, 'stores.count.approve')) {
+      return res.status(403).json({ error: 'Posting a stock count adjustment requires stores.count.approve.' });
+    }
+    if (!isAdmin(req.user)) {
+      const existing = await repo.get('SELECT counted_by FROM stock_counts WHERE product_id = ? AND period = ?', productId, b.period);
+      const countedByUserId = toInt(b.counted_by_user_id);
+      const standInId = toInt(b.stand_in_for);
+      const selfIds = [Number(req.user.id), standInId].filter(Boolean);
+      const counterLabel = String(b.counted_by || existing?.counted_by || '').trim();
+      const selfLabels = [req.user.username, req.user.fullName, req.user.full_name]
+        .filter(Boolean)
+        .map((v) => String(v).trim().toLowerCase());
+      const isSelfById = Boolean(countedByUserId && selfIds.includes(countedByUserId));
+      const isSelfByLabel = Boolean(counterLabel && selfLabels.includes(counterLabel.toLowerCase()));
+      const missingIndependentCounter = !countedByUserId && !counterLabel;
+      if (isSelfById || isSelfByLabel || missingIndependentCounter) {
+        return res.status(403).json({
+          error: 'Segregation of duties: someone other than the person who recorded the oil stock count must approve and post the adjustment.',
+          own_request: true,
+        });
+      }
+    }
+  }
   const counted = toNum(b.counted_qty, 0);
   const book = (await repo.currentBalance(productId));
   const variance = counted - book;

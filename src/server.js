@@ -384,9 +384,14 @@ const storesGate = (req, res, next) =>
   ))
     ? next()
     : requireModule('stores')(req, res, next);
+const STORE_LOC_QUICK_ADJUST_PATH = /^\/\d+\/quick-adjust$/;
+const storeLocationsGate = (req, res, next) =>
+  (req.method === 'POST' && STORE_LOC_QUICK_ADJUST_PATH.test(req.path))
+    ? requireModule('stores', 'view')(req, res, next)
+    : requireModule('stores')(req, res, next);
 app.use('/api/stores', storesGate, require('./routes/stores'));
-app.use('/api/store-locations', require('./routes/store_locations'));
-app.use('/api/stores/locations', require('./routes/store_locations'));
+app.use('/api/store-locations', storeLocationsGate, require('./routes/store_locations'));
+app.use('/api/stores/locations', storeLocationsGate, require('./routes/store_locations'));
 app.use('/api/general-stock', requireModule('stores'), require('./routes/general_stock'));
 const requireServicePlanModule = requireModule('service_plan');
 const requireServicesModule = requireModule('services');
