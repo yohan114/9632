@@ -145,7 +145,7 @@
                 { scroll: true }
               )}
             </div>` : ''}
-          <div style="font-weight:700;font-size:13px;margin-bottom:6px">📜 Immutable Stock Transaction Ledger (${d.total_transactions})</div>
+          <div style="font-weight:700;font-size:13px;margin-bottom:6px">📜 Immutable Stock Transaction Ledger (${d.total_transactions ?? (d.transactions ? d.transactions.length : 0)})</div>
           ${d.transactions && d.transactions.length
             ? tableWrap(
                 [{ label: 'Date / Txn' }, { label: 'Type' }, { label: 'Ref / Job' }, { label: 'Recipient' }, { label: 'Qty Δ', num: true }, { label: 'Before → After', num: true }, { label: 'Unit Cost', num: true }, { label: 'Notes' }],
@@ -234,13 +234,13 @@
         }
         try {
           const chk = await api(`/stores/stock-master/check-part-number?part_number=${encodeURIComponent(v)}&exclude_id=${encodeURIComponent(item.stock_item_id || item.id)}`);
-          if (!chk.valid || !chk.available) {
+          if (chk.valid === false || !chk.available) {
             isDupBlocked = true;
-            statusEl.innerHTML = `<span style="color:var(--danger,#dc2626);font-weight:600">✕ ${esc(chk.error)}</span>`;
+            statusEl.innerHTML = `<span style="color:var(--danger,#dc2626);font-weight:600">✕ ${esc(chk.error || 'Part Number is already assigned or invalid')}</span>`;
             saveBtn.disabled = true;
           } else {
             isDupBlocked = false;
-            statusEl.innerHTML = `<span style="color:#047857;font-weight:600">✓ Unique &amp; available (${esc(chk.display)})</span>`;
+            statusEl.innerHTML = `<span style="color:#047857;font-weight:600">✓ Unique &amp; available (${esc(chk.display || v.toUpperCase())})</span>`;
             saveBtn.disabled = false;
           }
         } catch (e) {
@@ -430,13 +430,13 @@
         if (!v) { dup = false; stEl.innerHTML = ''; btn.disabled = false; return; }
         try {
           const chk = await api(`/stores/stock-master/check-part-number?part_number=${encodeURIComponent(v)}`);
-          if (!chk.valid || !chk.available) {
+          if (chk.valid === false || !chk.available) {
             dup = true;
-            stEl.innerHTML = `<span style="color:var(--danger,#dc2626);font-weight:600">✕ ${esc(chk.error)}</span>`;
+            stEl.innerHTML = `<span style="color:var(--danger,#dc2626);font-weight:600">✕ ${esc(chk.error || 'Part Number is already assigned or invalid')}</span>`;
             btn.disabled = true;
           } else {
             dup = false;
-            stEl.innerHTML = `<span style="color:#047857">✓ Unique (${esc(chk.display)})</span>`;
+            stEl.innerHTML = `<span style="color:#047857">✓ Unique (${esc(chk.display || v.toUpperCase())})</span>`;
             btn.disabled = false;
           }
         } catch (_) {}

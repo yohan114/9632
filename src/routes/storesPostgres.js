@@ -980,10 +980,79 @@ router.get('/categories/options', read(async (repo) => {
 }));
 
 router.get('/counts', read(async (repo, req) => {
-  const status = String(req.query.status || '').trim();
-  const where = status ? 'WHERE status = ?' : '';
-  const args = status ? [status] : [];
-  return repo.all(`SELECT * FROM count_sessions ${where} ORDER BY id DESC LIMIT ?`, ...args, limitOf(req));
+  const status = String(req.query.status || '').trim().toLowerCase();
+  let where = '';
+  const args = [];
+  if (status === 'open') {
+    where = "WHERE cs.status IN ('counting', 'submitted')";
+  } else if (status && status !== 'all') {
+    where = 'WHERE cs.status = ?';
+    args.push(status);
+  }
+  const sessions = await repo.all(`
+    SELECT cs.*, w.name AS store_name, w.code AS store_code,
+           COALESCE(u1.full_name, u1.username) AS started_by_name,
+           COALESCE(u2.full_name, u2.username) AS submitted_by_name,
+           COALESCE(u3.full_name, u3.username) AS decided_by_name
+      FROM count_sessions cs
+      LEFT JOIN core.workshops w ON w.id = cs.store_id
+      LEFT JOIN core.users u1 ON u1.id = cs.started_by
+      LEFT JOIN core.users u2 ON u2.id = cs.submitted_by
+      LEFT JOIN core.users u3 ON u3.id = cs.decided_by
+      ${where}
+     ORDER BY cs.id DESC
+     LIMIT ?
+  `, ...args, limitOf(req));
+  if (!sessions.length) return [];
+  const sids = sessions.map((s) => Number(s.id)).filter(Boolean);
+  const allLines = await repo.all(
+    `SELECT session_id, item_name, book_start, book_at_count, counted_qty, unit_price
+       FROM count_lines
+      WHERE session_id IN (${marks(sids)})
+      ORDER BY id ASC`,
+    ...sids
+  );
+  const bySid = new Map();
+  for (const l of allLines) {
+    const k = Number(l.session_id);
+    if (!bySid.has(k)) bySid.set(k, []);
+    bySid.get(k).push(l);
+  }
+  return sessions.map((s) => {
+    const ls = bySid.get(Number(s.id)) || [];
+    let counted = 0, differ = 0, unpriced = 0, overVal = 0, shortVal = 0;
+    for (const l of ls) {
+      if (l.counted_qty == null) continue;
+      counted++;
+      const book = l.book_at_count != null ? Number(l.book_at_count) : Number(l.book_start || 0);
+      const diff = Math.round((Number(l.counted_qty) - book) * 1000) / 1000;
+      if (Math.abs(diff) > 0.0005) {
+        differ++;
+        if (l.unit_price == null) {
+          unpriced++;
+        } else {
+          const val = Math.round(diff * Number(l.unit_price) * 100) / 100;
+          if (val > 0) overVal += val;
+          else shortVal += val;
+        }
+      }
+    }
+    overVal = Math.round(overVal * 100) / 100;
+    shortVal = Math.round(shortVal * 100) / 100;
+    return {
+      ...s,
+      item_name: ls[0]?.item_name || null,
+      totals: {
+        lines: ls.length,
+        counted,
+        differ,
+        unpriced,
+        over_value: overVal,
+        short_value: shortVal,
+        net_value: Math.round((overVal + shortVal) * 100) / 100,
+      },
+    };
+  });
 }));
 
 router.get('/discrepancies', read(async (repo, req) => {
@@ -994,7 +1063,24 @@ router.get('/discrepancies', read(async (repo, req) => {
 }));
 
 router.get('/disposals', read(async (repo, req) => {
-  return repo.all('SELECT * FROM disposals ORDER BY id DESC LIMIT ?', limitOf(req));
+  const status = String(req.query.status || '').trim().toLowerCase();
+  const where = status && status !== 'all' ? 'WHERE d.status = ?' : '';
+  const args = status && status !== 'all' ? [status] : [];
+  return repo.all(`
+    SELECT d.*,
+           w.name AS store_name,
+           COALESCE(u1.full_name, u1.username) AS created_by_name,
+           COALESCE(u2.full_name, u2.username) AS decided_by_name,
+           COALESCE((SELECT COUNT(*)::int FROM disposal_lines dl WHERE dl.disposal_id = d.id), 0) AS lines,
+           COALESCE((SELECT SUM(CASE WHEN dl.kind = 'waste_oil' THEN dl.qty ELSE 0 END)::double precision FROM disposal_lines dl WHERE dl.disposal_id = d.id), 0) AS waste_oil_litres
+      FROM disposals d
+      LEFT JOIN core.workshops w ON w.id = d.store_id
+      LEFT JOIN core.users u1 ON u1.id = d.created_by
+      LEFT JOIN core.users u2 ON u2.id = d.decided_by
+      ${where}
+     ORDER BY d.id DESC
+     LIMIT ?
+  `, ...args, limitOf(req));
 }));
 
 router.get('/disposals/scrap', read(async (repo) => {
@@ -3542,13 +3628,24 @@ router.post('/stock-issue', requireCap('stores.stock_issue', 'stores.issue'), wr
     const nonStockReason = isNonStock ? (clean(ln.non_stock_reason) || clean(mrnLine?.non_stock_reason) || 'Direct / Non-Stock') : null;
     const shelf = identity(item || (stockItem ? { id: null, name: stockItem.name, part_number: stockItem.part_number, category: cat.category } : null), description, cat.category);
 
-    if (!b.allow_negative_override && !isNonStock) {
-      try {
-        await checkStock(repo, req, shelf, loc, qty, { always: isFab, counted: true });
-      } catch (e) {
-        if (isFab) throw e;
-        warnings.push(e.message);
+    if (b.allow_negative_override) {
+      if (isFab) fail(403, 'Negative stock override is not permitted on fabrication jobs.');
+      if (!hasCap(req.user, 'stores.stock.override_negative')) {
+        fail(403, 'Negative stock override requires stores.stock.override_negative capability.');
       }
+      const overrideReason = clean(b.override_reason || b.reason);
+      if (!overrideReason || overrideReason.length < 5) {
+        fail(400, 'Override reason (at least 5 characters) is required.');
+      }
+      req.body.override_reason = overrideReason;
+    }
+
+    if (!isNonStock) {
+      const rule = await repo.get('SELECT mode, cutover FROM stock_opening WHERE section = ?', shelf.section);
+      await checkStock(repo, req, shelf, loc, qty, {
+        always: isFab,
+        counted: !(rule?.mode === 'cutover' && issueDate < rule.cutover),
+      });
     }
 
     const issueId = await repo.insert(`
@@ -3706,7 +3803,7 @@ router.post('/min', requireCap('stores.issue'), write('min_create', async (repo,
     if (!assetId && job.asset_id) assetId = Number(job.asset_id);
   }
   const isFab = job && job.type === 'fabrication';
-  const firstGrnId = lines.map((ln) => idOf(ln.grn_id)).find(Boolean);
+  const firstGrnId = itemsList.map((ln) => idOf(ln.grn_id)).find(Boolean);
   const firstGrn = firstGrnId ? await repo.get('SELECT physical_store_id FROM grn WHERE id = ?', firstGrnId) : null;
   const loc = await storeFor(repo, req, access, isFab
     ? (job.issue_store_location_id || 1)
@@ -3739,23 +3836,27 @@ router.post('/min', requireCap('stores.issue'), write('min_create', async (repo,
   let sumCost = 0;
   for (const it of itemsList) {
     const qty = positiveQty(it.qty ?? 1);
-    const item = await itemById(repo, it.store_item_id || it.stock_item_id);
-    const desc = clean(it.description) || item?.name;
+    const item = await itemById(repo, it.store_item_id);
+    const stockItem = !item && idOf(it.stock_item_id)
+      ? await repo.get('SELECT id, name, part_number, section, unit, unit_price FROM core.stock_items WHERE id = ?', idOf(it.stock_item_id))
+      : null;
+    const desc = clean(it.description) || item?.name || stockItem?.name;
     if (!desc) fail(400, 'Every item needs a description');
-    const unit = clean(it.unit) || item?.unit || 'nos';
-    const unitPrice = price(it.unit_price !== '' && it.unit_price != null ? it.unit_price : item?.unit_cost);
+    const unit = clean(it.unit) || item?.unit || stockItem?.unit || 'nos';
+    const unitPrice = price(it.unit_price !== '' && it.unit_price != null ? it.unit_price : (item?.unit_cost ?? stockItem?.unit_price));
     const cat = await category(repo, it, item);
-    const shelf = identity(item, desc, cat.category);
+    const shelf = identity(item || (stockItem ? { id: null, name: stockItem.name, part_number: stockItem.part_number, category: cat.category || stockItem.section } : null), desc, cat.category);
     if (isFab) await checkStock(repo, req, shelf, loc, qty, { always: true });
 
     const lineTotal = unitPrice != null ? Math.round(qty * Number(unitPrice) * 100) / 100 : null;
     sumCost += lineTotal || 0;
 
     const issueId = await repo.insert(`
-      INSERT INTO issues (asset_id, project_id, job_id, store_item_id, description, qty, unit, unit_price, line_total,
+      INSERT INTO issues (asset_id, project_id, job_id, store_item_id, stock_item_id, part_number, description, qty, unit, unit_price, line_total,
                           issue_date, issued_by, category, category_id, min_id, min_no, purpose, chain_no, physical_store_id, store_id)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `, assetId || null, idOf(it.project_id) || projectId, jobId || null, item?.id || null, desc, qty, unit, unitPrice, lineTotal,
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `, assetId || null, idOf(it.project_id) || projectId, jobId || null, item?.id || null, stockItem?.id || null,
+      stockItem?.part_number || item?.part_number || null, desc, qty, unit, unitPrice, lineTotal,
       issueDate, reqBy, cat.category, cat.category_id, minId, minNo, clean(it.purpose) || purpose, chainNo, loc.id, legStore);
 
     if (jobId) {
@@ -3831,17 +3932,75 @@ router.post('/min/:id/receive', requireCap('stores.issue', 'stores.stock_issue',
   return { ...ok(await repo.get('SELECT * FROM min_notes WHERE id = ?', n.id)), event: 'stock_updated', eventData: { min_id: n.id, action: 'receive' } };
 }));
 
-router.post('/min/:id/reject', requireCap('stores.min.reject'), write('min_reject', async (repo, req) => {
+router.post('/min/:id/reject', requireCap('stores.min.reject'), write('min_reject', async (repo, req, access) => {
   const raw = String(req.params.id || '');
   const n = await repo.get('SELECT * FROM min_notes WHERE id = ? OR min_no = ? LIMIT 1', idOf(raw) || -1, raw);
   if (!n) fail(404, 'Material Issue Note not found');
+  await assertMinStoreAccess(repo, access, n);
+  if (n.status === 'rejected') fail(409, 'Material Issue Note is already rejected');
   const reason = clean(req.body?.reason);
   if (!reason) fail(400, 'A reason is required to reject');
   const actor = await signer(repo, req.user);
+
+  const activeIssues = await repo.all(
+    "SELECT * FROM issues WHERE (min_id = ? OR (min_no IS NOT NULL AND min_no <> '' AND min_no = ?)) AND NOT COALESCE(voided, FALSE) ORDER BY id",
+    n.id, n.min_no || ''
+  );
+  for (const iss of activeIssues) {
+    const retRow = await repo.get('SELECT COALESCE(SUM(qty), 0)::double precision AS v FROM issue_returns WHERE issue_id = ?', iss.id);
+    if (Number(retRow?.v || 0) > 0.0001) {
+      fail(409, 'Cannot reject a Material Issue Note that already has recorded issue returns; return the remaining quantity instead.');
+    }
+  }
+
+  const todayStr = day();
+  const nowIso = new Date().toISOString();
+  const affectedJobIds = new Set();
+  for (const iss of activeIssues) {
+    await repo.run('UPDATE issues SET voided = TRUE, voided_reason = ? WHERE id = ?', reason, iss.id);
+    const origMoves = await repo.all(
+      "SELECT * FROM stock_moves WHERE source_table = 'issues' AND source_id = ? AND kind = 'out' ORDER BY id",
+      iss.id
+    );
+    for (const m of origMoves) {
+      const revQty = Math.abs(Number(m.qty || 0));
+      if (!(revQty > 0)) continue;
+      await repo.run(`
+        INSERT INTO stock_moves (section, item_key, item_name, store_item_id, kind, qty, unit_price,
+                                 txn_date, source_table, source_id, counts, store_id, physical_store_id,
+                                 ref, note, asset_id, job_id, mrn_line_id, grn_id)
+        VALUES (?, ?, ?, ?, 'adjust', ?, ?, ?, 'min_reject', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `, m.section, m.item_key, m.item_name, m.store_item_id || null, revQty, m.unit_price ?? null,
+        todayStr, iss.id, m.counts != null ? m.counts : 1, m.store_id || null, m.physical_store_id || null,
+        `REJECT ${n.min_no || n.id}`, reason, m.asset_id || null, m.job_id || null, m.mrn_line_id || null, m.grn_id || null);
+    }
+    if (iss.mrn_line_id) {
+      await repo.run(
+        'UPDATE mrn_lines SET qty_issued = GREATEST(0, COALESCE(qty_issued, 0) - ?) WHERE id = ?',
+        Number(iss.qty || 0), iss.mrn_line_id
+      );
+    }
+    if (iss.stock_item_id && !iss.grn_id && iss.mapping_status !== 'NON_STOCK') {
+      await repo.run(
+        'UPDATE core.stock_items SET on_hand_qty = COALESCE(on_hand_qty, 0) + ?, updated_at = ? WHERE id = ?',
+        Number(iss.qty || 0), nowIso, iss.stock_item_id
+      );
+    }
+    const delParts = await repo.all(
+      "DELETE FROM job_parts WHERE source_type = 'issue' AND source_id = ? RETURNING job_id",
+      iss.id
+    );
+    for (const dp of delParts) if (dp.job_id) affectedJobIds.add(Number(dp.job_id));
+    if (iss.job_id) affectedJobIds.add(Number(iss.job_id));
+  }
+
   await repo.run(`UPDATE min_notes SET status = 'rejected', rejection_reason = ? WHERE id = ?`, reason, n.id);
   await repo.run(`INSERT INTO min_approvals (min_id, stage, role, approver_id, signed_name, signature, decision, reason)
     VALUES (?, 'approve', 'manager', ?, ?, ?, 'rejected', ?)`, n.id, req.user.id, actor.name, clean(req.body?.signature) || actor.signature, reason);
-  await repo.audit(req.user, 'min_notes', n.id, 'reject', { status: 'rejected' }, reason);
+  if (affectedJobIds.size || activeIssues.some((i) => i.asset_id)) {
+    await refreshCosts(repo, [...affectedJobIds], activeIssues);
+  }
+  await repo.audit(req.user, 'min_notes', n.id, 'reject', { status: 'rejected', reversed_issues: activeIssues.length }, reason);
   return { ...ok(await repo.get('SELECT * FROM min_notes WHERE id = ?', n.id)), event: 'stock_updated', eventData: { min_id: n.id, action: 'reject' } };
 }));
 
@@ -4075,19 +4234,102 @@ router.post('/grn-vouchers/:id/approve', requireCap('stores.grn.approve'), write
   return { ...ok(await repo.get('SELECT * FROM grn_vouchers WHERE id = ?', v.id)), event: 'stock_updated', eventData: { voucher_id: v.id, action: 'approve' } };
 }));
 
-router.post('/grn-vouchers/:id/reject', requireCap('stores.grn.reject', 'stores.grn.approve'), write('grn_voucher_reject', async (repo, req) => {
+async function reverseGrnLinesOnReject(repo, grnRows, reason) {
+  const active = grnRows.filter((g) => g && g.status !== 'rejected');
+  if (!active.length) fail(409, 'GRN is already rejected');
+
+  for (const g of active) {
+    const issRow = await repo.get(`
+      SELECT COALESCE(SUM(i.qty), 0)::double precision AS issued_qty,
+             COALESCE((
+               SELECT SUM(r.qty) FROM issue_returns r
+                 JOIN issues ir ON ir.id = r.issue_id
+                WHERE ir.grn_id = ? AND NOT COALESCE(ir.voided, FALSE)
+             ), 0)::double precision AS returned_qty
+        FROM issues i
+       WHERE i.grn_id = ? AND NOT COALESCE(i.voided, FALSE)
+    `, g.id, g.id);
+    const netIssued = Number(issRow?.issued_qty || 0) - Number(issRow?.returned_qty || 0);
+    if (netIssued > 0.0001) {
+      fail(409, `Cannot reject GRN #${g.grn_no || g.id}: ${netIssued} unit(s) have already been issued; return or reject the MIN first.`);
+    }
+  }
+
+  const todayStr = day();
+  const touchedMrnIds = new Set();
+  const affectedJobIds = new Set();
+  for (const g of active) {
+    await repo.run("UPDATE grn SET status = 'rejected', rejection_reason = ? WHERE id = ?", reason, g.id);
+    const origMoves = await repo.all(
+      "SELECT * FROM stock_moves WHERE source_table = 'grn' AND source_id = ? AND kind = 'in' ORDER BY id",
+      g.id
+    );
+    for (const m of origMoves) {
+      const revQty = Math.abs(Number(m.qty || 0));
+      if (!(revQty > 0)) continue;
+      await repo.run(`
+        INSERT INTO stock_moves (section, item_key, item_name, store_item_id, kind, qty, unit_price,
+                                 txn_date, source_table, source_id, counts, store_id, physical_store_id,
+                                 ref, note, asset_id, job_id, mrn_line_id, grn_id)
+        VALUES (?, ?, ?, ?, 'adjust', ?, ?, ?, 'grn_reject', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `, m.section, m.item_key, m.item_name, m.store_item_id || null, -revQty, m.unit_price ?? null,
+        todayStr, g.id, m.counts != null ? m.counts : 1, m.store_id || null, m.physical_store_id || null,
+        `REJECT ${g.grn_no || g.id}`, reason, m.asset_id || null, m.job_id || null, m.mrn_line_id || null, g.id);
+    }
+    if (g.mrn_line_id) {
+      await repo.run(
+        'UPDATE mrn_lines SET qty_received = GREATEST(0, COALESCE(qty_received, 0) - ?) WHERE id = ?',
+        Number(g.qty || 0), g.mrn_line_id
+      );
+    }
+    if (g.mrn_id) touchedMrnIds.add(Number(g.mrn_id));
+    const delParts = await repo.all(
+      "DELETE FROM job_parts WHERE source_type = 'grn' AND source_id = ? RETURNING job_id",
+      g.id
+    );
+    for (const dp of delParts) if (dp.job_id) affectedJobIds.add(Number(dp.job_id));
+  }
+
+  for (const mrnId of touchedMrnIds) {
+    await repo.run(`
+      UPDATE mrn
+         SET status = CASE
+           WHEN NOT EXISTS (
+             SELECT 1 FROM mrn_lines WHERE mrn_id = ? AND COALESCE(qty_received, 0) > 0 AND NOT COALESCE(is_cancelled, FALSE)
+           ) THEN 'open'
+           WHEN EXISTS (
+             SELECT 1 FROM mrn_lines WHERE mrn_id = ? AND COALESCE(qty_received, 0) < qty AND NOT COALESCE(is_cancelled, FALSE)
+           ) THEN 'partially_received'
+           ELSE 'received'
+         END
+       WHERE id = ? AND status <> 'closed'
+    `, mrnId, mrnId, mrnId);
+  }
+  if (affectedJobIds.size) await refreshCosts(repo, [...affectedJobIds], []);
+  return active.length;
+}
+
+router.post('/grn-vouchers/:id/reject', requireCap('stores.grn.reject', 'stores.grn.approve'), write('grn_voucher_reject', async (repo, req, access) => {
   const raw = String(req.params.id || '');
   const id = idOf(raw) || -1;
   const v = await repo.get('SELECT * FROM grn_vouchers WHERE id = ? OR grn_no = ? LIMIT 1', id, raw);
   if (!v) fail(404, 'GRN voucher not found');
+  if (v.physical_store_id && !access.global && !access.can(Number(v.physical_store_id), 'view')) {
+    fail(403, 'Tenancy boundary violation: document belongs to another store');
+  }
+  if (v.status === 'rejected') fail(409, 'GRN voucher is already rejected');
   const reason = clean(req.body?.reason);
   if (!reason) fail(400, 'A reason is required to reject');
   const actor = await signer(repo, req.user);
+  const vLines = await repo.all(
+    "SELECT * FROM grn WHERE voucher_id = ? OR (grn_no IS NOT NULL AND grn_no <> '' AND grn_no = ?) ORDER BY id",
+    v.id, v.grn_no || ''
+  );
+  const reversedCount = vLines.length ? await reverseGrnLinesOnReject(repo, vLines, reason) : 0;
   await repo.run(`UPDATE grn_vouchers SET status = 'rejected', rejection_reason = ? WHERE id = ?`, reason, v.id);
-  await repo.run(`UPDATE grn SET status = 'rejected', rejection_reason = ? WHERE voucher_id = ? OR (grn_no IS NOT NULL AND grn_no <> '' AND grn_no = ?)`, reason, v.id, v.grn_no || '');
   await repo.run(`INSERT INTO grn_approvals (voucher_id, stage, role, approver_id, signed_name, signature, decision, reason)
     VALUES (?, 'approve', 'manager', ?, ?, ?, 'rejected', ?)`, v.id, req.user.id, actor.name, clean(req.body?.signature) || actor.signature, reason);
-  await repo.audit(req.user, 'grn_voucher', v.id, 'reject', { reason });
+  await repo.audit(req.user, 'grn_voucher', v.id, 'reject', { reason, reversed_lines: reversedCount });
   return { ...ok(await repo.get('SELECT * FROM grn_vouchers WHERE id = ?', v.id)), event: 'stock_updated', eventData: { voucher_id: v.id, action: 'reject' } };
 }));
 
@@ -4149,16 +4391,23 @@ router.post('/grn/:id/approve', requireCap('stores.grn.approve'), write('grn_app
 
 router.post('/grn/:id/reject', requireCap('stores.grn.reject', 'stores.grn.approve'), write('grn_reject', async (repo, req, access) => {
   const g = await document(repo, 'grn', req.params.id, access);
+  if (g.status === 'rejected') fail(409, 'GRN is already rejected');
   const reason = clean(req.body?.reason);
   if (!reason) fail(400, 'A reason is required to reject');
   const actor = await signer(repo, req.user);
-  await repo.run(`UPDATE grn SET status = 'rejected', rejection_reason = ? WHERE id = ?`, reason, g.id);
+  await reverseGrnLinesOnReject(repo, [g], reason);
   if (g.voucher_id) {
-    await repo.run(`UPDATE grn_vouchers SET status = 'rejected', rejection_reason = ? WHERE id = ?`, reason, g.voucher_id);
-    await repo.run(`INSERT INTO grn_approvals (voucher_id, stage, role, approver_id, signed_name, signature, decision, reason)
-      VALUES (?, 'approve', 'manager', ?, ?, ?, 'rejected', ?)`, g.voucher_id, req.user.id, actor.name, clean(req.body?.signature) || actor.signature, reason);
+    const remaining = await repo.get(
+      "SELECT COUNT(*)::int AS c FROM grn WHERE voucher_id = ? AND COALESCE(status, 'pending_approval') <> 'rejected'",
+      g.voucher_id
+    );
+    if (Number(remaining?.c || 0) === 0) {
+      await repo.run(`UPDATE grn_vouchers SET status = 'rejected', rejection_reason = ? WHERE id = ?`, reason, g.voucher_id);
+      await repo.run(`INSERT INTO grn_approvals (voucher_id, stage, role, approver_id, signed_name, signature, decision, reason)
+        VALUES (?, 'approve', 'manager', ?, ?, ?, 'rejected', ?)`, g.voucher_id, req.user.id, actor.name, clean(req.body?.signature) || actor.signature, reason);
+    }
   }
-  await repo.audit(req.user, 'grn', g.id, 'reject', { reason });
+  await repo.audit(req.user, 'grn', g.id, 'reject', { reason, qty_reversed: Number(g.qty || 0) });
   return { ...ok(await document(repo, 'grn', g.id, access)), event: 'stock_updated', eventData: { grn_id: g.id, action: 'reject' } };
 }));
 
@@ -4398,19 +4647,71 @@ router.post('/items/:id/txn', requireCap('stores.items.txn', 'stores.items.edit'
   const b = req.body || {};
   require_(b, ['txn_type', 'qty']);
   const loc = await storeFor(repo, req, access, idOf(b.physical_store_id || b.store_location_id), 'receive');
-  const qtyMag = Math.abs(Number(b.qty || 0));
-  if (!Number.isFinite(qtyMag) || qtyMag < 0) fail(400, 'Invalid qty');
+  const txnType = String(b.txn_type).trim().toLowerCase();
+  const kindMap = {
+    receipt: 'in',
+    in: 'in',
+    issue: 'out',
+    out: 'out',
+    opening: 'opening',
+    adjust: 'adjust',
+    adjustment: 'adjust',
+  };
+  const kind = kindMap[txnType];
+  if (!kind) fail(400, 'txn_type must be receipt, issue, opening, or adjust');
+  const gitTypeMap = { in: 'receipt', out: 'issue', opening: 'opening', adjust: 'adjustment' };
+
+  const rawQty = Number(b.qty);
+  if (!Number.isFinite(rawQty)) fail(400, 'Invalid qty');
+  let moveQty;
+  if (kind === 'in' || kind === 'out') {
+    moveQty = positiveQty(rawQty);
+  } else if (kind === 'opening') {
+    if (rawQty < 0) fail(400, 'Opening quantity cannot be negative');
+    moveQty = rawQty;
+  } else {
+    if (Math.abs(rawQty) < 0.000001) fail(400, 'Adjustment quantity cannot be zero');
+    moveQty = rawQty;
+  }
+
   const shelf = identity(item);
-  const txnType = String(b.txn_type).toLowerCase();
-  const kind = txnType === 'receipt' ? 'in' : txnType === 'issue' ? 'out' : txnType === 'opening' ? 'opening' : 'adjust';
   const unitPrice = price(b.unit_price != null && b.unit_price !== '' ? b.unit_price : item.unit_cost);
   const date = /^\d{4}-\d{2}-\d{2}$/.test(String(b.txn_date || '')) ? String(b.txn_date) : day();
+  if (kind === 'out') {
+    const rule = await repo.get('SELECT mode, cutover FROM stock_opening WHERE section = ?', shelf.section);
+    await checkStock(repo, req, shelf, loc, moveQty, { always: false, counted: !(rule?.mode === 'cutover' && date < rule.cutover) });
+  }
+
+  const prevBal = Number(await balance(repo, shelf, loc.id) || 0);
+  const signedDelta = kind === 'out' ? -moveQty : moveQty;
+  const balanceAfter = Math.round((prevBal + signedDelta) * 1000) / 1000;
+  const legStore = await legacyStore(repo, loc);
+  const ref = clean(b.ref) || clean(b.reference) || txnType.toUpperCase();
+  const note = clean(b.note) || clean(b.reason) || null;
+  const txnId = await repo.insert(`
+    INSERT INTO general_item_txns (store_item_id, txn_type, qty, balance_after, unit_price, ref, txn_date, source, store_id, physical_store_id)
+    VALUES (?, ?, ?, ?, ?, ?, ?, 'item_txn', ?, ?)
+  `, item.id, gitTypeMap[kind], signedDelta, balanceAfter, unitPrice, ref, date, legStore, loc.id);
+
   await move(repo, shelf, loc, {
-    kind, qty: qtyMag, price: unitPrice, date, source: 'store_items', id: item.id,
-    ref: clean(b.ref) || clean(b.reference) || txnType.toUpperCase(), note: clean(b.note) || clean(b.reason) || null,
+    kind, qty: moveQty, price: unitPrice, date, source: 'general_item_txns', id: txnId, ref, note,
   });
-  await repo.audit(req.user, 'store_item', item.id, `txn_${txnType}`, { qty: qtyMag, physical_store_id: loc.id });
-  return { ...created({ ok: true, item_id: item.id, txn_type: txnType, qty: qtyMag }), event: 'stock_updated', eventData: { store_item_id: item.id, action: txnType } };
+  await repo.run(`
+    UPDATE store_items
+       SET balance = COALESCE((
+         SELECT SUM(CASE WHEN sm.kind IN ('in','opening','adjust') THEN COALESCE(sm.qty, 0) ELSE -COALESCE(sm.qty, 0) END)
+           FROM stock_moves sm
+          WHERE sm.store_item_id = store_items.id AND COALESCE(sm.counts, 1) = 1
+       ), ?)
+     WHERE id = ?
+  `, balanceAfter, item.id);
+
+  await repo.audit(req.user, 'store_item', item.id, `txn_${txnType}`, { txn_id: txnId, qty: moveQty, signed_delta: signedDelta, balance_after: balanceAfter, physical_store_id: loc.id });
+  return {
+    ...created({ ok: true, id: txnId, txn_id: txnId, item_id: item.id, txn_type: txnType, kind, qty: moveQty, balance_after: balanceAfter }),
+    event: 'stock_updated',
+    eventData: { store_item_id: item.id, action: txnType },
+  };
 }));
 
 async function nextCorePartNumber(repo, prefixRaw) {
@@ -4522,16 +4823,44 @@ router.post('/stock-master/opening-baseline', requireCap('stores.items.edit', 's
   if (!items.length) fail(400, 'No items supplied for opening baseline');
   const loc = await storeFor(repo, req, access, idOf(b.store_id || b.physical_store_id), 'count');
   const baseDate = /^\d{4}-\d{2}-\d{2}$/.test(String(b.baseline_date || '')) ? String(b.baseline_date) : day();
+  const notes = clean(b.notes || b.note) || 'Opening Stock Baseline';
+  const actorName = req.user?.fullName || req.user?.username || 'User';
   const nowIso = new Date().toISOString();
   let count = 0;
 
   for (const it of items) {
     const id = idOf(it.stock_item_id || it.id);
-    const qty = Number(it.qty ?? it.on_hand_qty ?? it.opening_qty);
+    const rawQty = it.counted_qty ?? it.qty ?? it.on_hand_qty ?? it.opening_qty;
+    const qty = rawQty === '' || rawQty == null ? NaN : Number(rawQty);
     if (!id || !Number.isFinite(qty) || qty < 0) continue;
-    const stockRow = await repo.get('SELECT id, name, part_number, section, unit_price FROM core.stock_items WHERE id = ?', id);
+    const stockRow = await repo.get('SELECT id, name, part_number, section, unit_price, on_hand_qty FROM core.stock_items WHERE id = ?', id);
     if (!stockRow) continue;
-    const uPrice = it.unit_price != null && it.unit_price !== '' ? price(it.unit_price) : stockRow.unit_price;
+    const rawPrice = it.unit_cost !== undefined && it.unit_cost !== '' && it.unit_cost !== null
+      ? it.unit_cost
+      : (it.unit_price !== undefined && it.unit_price !== '' && it.unit_price !== null ? it.unit_price : null);
+    const uPrice = rawPrice != null ? price(rawPrice) : stockRow.unit_price;
+    const prevBalRow = await repo.get(
+      'SELECT on_hand_qty FROM core.stock_item_balances WHERE stock_item_id = ? AND store_id = ?',
+      id, loc.id
+    );
+    const prevOnHand = prevBalRow ? Number(prevBalRow.on_hand_qty || 0) : Number(stockRow.on_hand_qty || 0);
+    const qtyDelta = Math.round((qty - prevOnHand) * 1000) / 1000;
+
+    await repo.run(`
+      INSERT INTO core.stock_item_balances (stock_item_id, store_id, on_hand_qty, reserved_qty, baseline_date, updated_at)
+      VALUES (?, ?, ?, 0, ?, ?)
+      ON CONFLICT (stock_item_id, store_id) DO UPDATE
+         SET on_hand_qty = EXCLUDED.on_hand_qty,
+             baseline_date = EXCLUDED.baseline_date,
+             updated_at = EXCLUDED.updated_at
+    `, id, loc.id, qty, baseDate, nowIso);
+
+    const aggRow = await repo.get(
+      'SELECT COALESCE(SUM(on_hand_qty), 0)::double precision AS total FROM core.stock_item_balances WHERE stock_item_id = ?',
+      id
+    );
+    const totalOnHand = aggRow ? Number(aggRow.total || 0) : qty;
+
     await repo.run(
       `UPDATE core.stock_items
           SET on_hand_qty = ?,
@@ -4539,11 +4868,36 @@ router.post('/stock-master/opening-baseline', requireCap('stores.items.edit', 's
               baseline_at = ?,
               updated_at = ?
         WHERE id = ?`,
-      qty, uPrice, baseDate, nowIso, id
+      totalOnHand, uPrice, baseDate, nowIso, id
     );
-    if (qty > 0) {
-      await move(repo, identity({ id: null, name: stockRow.name, part_number: stockRow.part_number, category: stockRow.section }), loc, {
-        kind: 'opening', qty, source: 'opening_baseline', id, date: baseDate, price: uPrice,
+
+    const txnNo = `OB-${baseDate.replace(/-/g, '')}-${id}-${Date.now().toString(36)}-${count + 1}`;
+    const totalVal = uPrice != null ? Math.round(qty * Number(uPrice) * 100) / 100 : null;
+    const stxId = await repo.insert(`
+      INSERT INTO core.stock_transactions
+        (txn_no, stock_item_id, part_number, store_id, txn_type, qty_delta, balance_before, balance_after,
+         unit_cost, total_value, ref_type, ref_id, ref_no, notes, created_by, created_by_name)
+      VALUES (?, ?, ?, ?, 'OPENING_BALANCE', ?, ?, ?, ?, ?, 'opening_baseline', ?, ?, ?, ?, ?)
+    `, txnNo, id, stockRow.part_number || `ITEM-${id}`, loc.id, qtyDelta, prevOnHand, qty,
+      uPrice ?? null, totalVal, id, txnNo, notes, req.user.id, actorName);
+
+    const shelf = identity({ id: null, name: stockRow.name, part_number: stockRow.part_number, category: stockRow.section });
+    const priorMoveRow = await repo.get(`
+      SELECT COUNT(*)::int AS cnt,
+             COALESCE(SUM(CASE WHEN counts = 1 THEN CASE WHEN kind IN ('in','opening','adjust') THEN qty ELSE -qty END ELSE 0 END), 0)::double precision AS bal
+        FROM stock_moves
+       WHERE section = ? AND item_key = ? AND physical_store_id = ?
+    `, shelf.section, shelf.key, loc.id);
+    const hasPrior = Number(priorMoveRow?.cnt || 0) > 0;
+    const curMoveBal = Number(priorMoveRow?.bal || 0);
+    const moveDelta = Math.round((qty - curMoveBal) * 1000) / 1000;
+    if (!hasPrior && qty > 0) {
+      await move(repo, shelf, loc, {
+        kind: 'opening', qty, source: 'stock_transactions', id: stxId, date: baseDate, price: uPrice, ref: txnNo, note: notes,
+      });
+    } else if (hasPrior && Math.abs(moveDelta) > 0.0005) {
+      await move(repo, shelf, loc, {
+        kind: 'adjust', qty: moveDelta, source: 'stock_transactions', id: stxId, date: baseDate, price: uPrice, ref: txnNo, note: notes,
       });
     }
     count++;
@@ -4620,28 +4974,164 @@ router.get('/stock-master/next-part-number', read(async (repo, req) => {
 
 router.get('/stock-master/check-part-number', read(async (repo, req) => {
   const pn = clean(req.query.part_number || req.query.q);
-  if (!pn) return { exists: false, available: true };
+  if (!pn) return { valid: true, exists: false, available: true, display: '', error: null, item: null };
+  const norm = normPn(pn);
+  if (!norm) {
+    return { valid: false, exists: false, available: false, display: '', error: 'Part Number must contain letters or numbers', item: null };
+  }
+  const display = pn.toUpperCase();
   const excl = idOf(req.query.exclude_id);
   const row = excl
-    ? await repo.get('SELECT id, name, part_number FROM core.stock_items WHERE (part_number_norm = ? OR LOWER(TRIM(COALESCE(part_number, \'\'))) = LOWER(TRIM(?))) AND id <> ? LIMIT 1', normPn(pn), pn, excl)
-    : await repo.get('SELECT id, name, part_number FROM core.stock_items WHERE part_number_norm = ? OR LOWER(TRIM(COALESCE(part_number, \'\'))) = LOWER(TRIM(?)) LIMIT 1', normPn(pn), pn);
-  return { exists: Boolean(row), available: !row, item: row || null };
+    ? await repo.get('SELECT id, name, part_number FROM core.stock_items WHERE (part_number_norm = ? OR LOWER(TRIM(COALESCE(part_number, \'\'))) = LOWER(TRIM(?))) AND id <> ? LIMIT 1', norm, pn, excl)
+    : await repo.get('SELECT id, name, part_number FROM core.stock_items WHERE part_number_norm = ? OR LOWER(TRIM(COALESCE(part_number, \'\'))) = LOWER(TRIM(?)) LIMIT 1', norm, pn);
+  return {
+    valid: true,
+    exists: Boolean(row),
+    available: !row,
+    display,
+    error: row ? `Part Number "${display}" is already assigned to "${row.name}"` : null,
+    item: row || null,
+  };
 }));
 
 router.get('/stock-master/:id/bin-card', read(async (repo, req, access) => {
   const id = idOf(req.params.id);
-  const item = await itemById(repo, id);
-  if (!item) fail(404, 'Stock item not found');
-  const filter = storeFilter(access, req.query.store_id === 'all' ? null : askedStore(req), 'physical_store_id');
-  const shelf = identity(item);
-  const moves = await repo.all(`
-    SELECT * FROM stock_moves
-     WHERE (store_item_id = ? OR (section = ? AND item_key = ?))
-       AND ${filter.sql}
-     ORDER BY txn_date DESC, id DESC
+  if (!id) fail(404, 'Stock item not found');
+  const stockRow = await repo.get(`
+    SELECT si.*, ic.name AS category_name
+      FROM core.stock_items si
+      LEFT JOIN core.item_categories ic ON ic.id = si.category_id
+     WHERE si.id = ?
+  `, id);
+  if (!stockRow) fail(404, 'Stock item not found');
+
+  const reqStoreId = req.query.store_id && req.query.store_id !== 'all' ? idOf(req.query.store_id) : null;
+  if (reqStoreId) access.assert(reqStoreId, 'view');
+
+  const storeFilterLoc = storeFilter(access, null, 'sl.id');
+  const storeBalances = await repo.all(`
+    SELECT sl.id AS store_id, sl.code AS store_code, sl.name AS store_name,
+           COALESCE(sb.on_hand_qty, 0)::double precision AS on_hand_qty,
+           COALESCE(sb.reserved_qty, 0)::double precision AS reserved_qty,
+           sb.baseline_date
+      FROM core.store_locations sl
+      LEFT JOIN core.stock_item_balances sb ON sb.store_id = sl.id AND sb.stock_item_id = ?
+     WHERE COALESCE(sl.active, TRUE) = TRUE AND ${storeFilterLoc.sql}
+     ORDER BY sl.is_default DESC, sl.id ASC
+  `, id, ...storeFilterLoc.args);
+
+  const selectedBal = reqStoreId ? storeBalances.find((s) => Number(s.store_id) === reqStoreId) : null;
+  const onHand = selectedBal ? Number(selectedBal.on_hand_qty || 0) : Number(stockRow.on_hand_qty || 0);
+  const reserved = selectedBal ? Number(selectedBal.reserved_qty || 0) : Number(stockRow.reserved_qty || 0);
+  const item = {
+    ...stockRow,
+    id: Number(stockRow.id),
+    stock_item_id: Number(stockRow.id),
+    on_hand_qty: onHand,
+    reserved_qty: reserved,
+    available_qty: Math.max(0, Math.round((onHand - reserved) * 1000) / 1000),
+    unit_price: stockRow.unit_price != null ? Number(stockRow.unit_price) : null,
+    min_stock: Number(stockRow.min_stock || 0),
+    baseline_at: selectedBal?.baseline_date || stockRow.baseline_at || null,
+  };
+
+  const activeReservations = await repo.all(`
+    SELECT ml.id AS mrn_line_id, ml.mrn_id, m.mrn_no, CAST(m.req_date AS TEXT) AS req_date,
+           a.code AS asset_code, j.job_no,
+           COALESCE(ml.qty, 0)::double precision AS qty,
+           COALESCE(NULLIF(ml.qty_approved, 0), ml.qty, 0)::double precision AS qty_approved,
+           COALESCE(ml.qty_issued, 0)::double precision AS qty_issued,
+           GREATEST(0, COALESCE(NULLIF(ml.qty_approved, 0), ml.qty, 0) - COALESCE(ml.qty_issued, 0))::double precision AS reserved_qty
+      FROM mrn_lines ml
+      JOIN mrn m ON m.id = ml.mrn_id
+      LEFT JOIN core.assets a ON a.id = m.asset_id
+      LEFT JOIN job_cards j ON j.id = m.job_id
+     WHERE ml.stock_item_id = ?
+       AND COALESCE(ml.is_cancelled, FALSE) IS NOT TRUE
+       AND m.approval_status = 'approved'
+       AND COALESCE(m.status, '') NOT IN ('closed', 'cancelled', 'void')
+       AND GREATEST(0, COALESCE(NULLIF(ml.qty_approved, 0), ml.qty, 0) - COALESCE(ml.qty_issued, 0)) > 0.001
+     ORDER BY m.req_date DESC, ml.id DESC
+     LIMIT 50
+  `, id);
+
+  const stxFilter = storeFilter(access, reqStoreId, 'stx.store_id');
+  const stxRows = await repo.all(`
+    SELECT stx.*, sl.name AS store_name, a.code AS asset_code, j.job_no
+      FROM core.stock_transactions stx
+      LEFT JOIN core.store_locations sl ON sl.id = stx.store_id
+      LEFT JOIN core.assets a ON a.id = stx.asset_id
+      LEFT JOIN job_cards j ON j.id = stx.job_id
+     WHERE stx.stock_item_id = ? AND ${stxFilter.sql}
+     ORDER BY stx.created_at DESC, stx.id DESC
      LIMIT ?
-  `, id, shelf.section, shelf.key, ...filter.args, limitOf(req, 100));
-  return { item, moves, transactions: moves };
+  `, id, ...stxFilter.args, limitOf(req, 100));
+
+  const shelf = identity({ id: null, name: stockRow.name, part_number: stockRow.part_number, category: stockRow.section });
+  const moveFilter = storeFilter(access, reqStoreId, 'sm.physical_store_id');
+  const linkedStoreItemId = stockRow.source_table === 'store_items' ? idOf(stockRow.source_id) : null;
+  const moves = linkedStoreItemId
+    ? await repo.all(`
+        SELECT sm.*, sl.name AS store_name, a.code AS asset_code, j.job_no
+          FROM stock_moves sm
+          LEFT JOIN core.store_locations sl ON sl.id = sm.physical_store_id
+          LEFT JOIN core.assets a ON a.id = sm.asset_id
+          LEFT JOIN job_cards j ON j.id = sm.job_id
+         WHERE (sm.store_item_id = ? OR (sm.section = ? AND sm.item_key = ?))
+           AND ${moveFilter.sql}
+         ORDER BY sm.txn_date DESC, sm.id DESC
+         LIMIT ?
+      `, linkedStoreItemId, shelf.section, shelf.key, ...moveFilter.args, limitOf(req, 100))
+    : await repo.all(`
+        SELECT sm.*, sl.name AS store_name, a.code AS asset_code, j.job_no
+          FROM stock_moves sm
+          LEFT JOIN core.store_locations sl ON sl.id = sm.physical_store_id
+          LEFT JOIN core.assets a ON a.id = sm.asset_id
+          LEFT JOIN job_cards j ON j.id = sm.job_id
+         WHERE sm.section = ? AND sm.item_key = ?
+           AND ${moveFilter.sql}
+         ORDER BY sm.txn_date DESC, sm.id DESC
+         LIMIT ?
+      `, shelf.section, shelf.key, ...moveFilter.args, limitOf(req, 100));
+
+  const kindToTxnType = { opening: 'OPENING_BALANCE', in: 'GRN_IN', out: 'ISSUE_OUT', adjust: 'ADJUSTMENT' };
+  const transactions = stxRows.length
+    ? stxRows.map((t) => ({
+        ...t,
+        qty_delta: Number(t.qty_delta || 0),
+        balance_before: Number(t.balance_before || 0),
+        balance_after: Number(t.balance_after || 0),
+        unit_cost: t.unit_cost != null ? Number(t.unit_cost) : null,
+      }))
+    : moves.map((m) => {
+        const delta = m.kind === 'out' ? -Number(m.qty || 0) : Number(m.qty || 0);
+        return {
+          id: m.id,
+          txn_no: `MV-${m.id}`,
+          txn_type: kindToTxnType[m.kind] || 'ADJUSTMENT',
+          qty_delta: delta,
+          balance_before: 0,
+          balance_after: delta,
+          unit_cost: m.unit_price != null ? Number(m.unit_price) : null,
+          ref_no: m.ref || `${m.source_table}#${m.source_id}`,
+          job_no: m.job_no || null,
+          asset_code: m.asset_code || null,
+          recipient_name: null,
+          created_by_name: null,
+          store_name: m.store_name || '',
+          notes: m.note || '',
+          created_at: m.txn_date ? `${formatDateOnly(m.txn_date)}T00:00:00Z` : (m.created_at || ''),
+        };
+      });
+
+  return {
+    item,
+    store_balances: storeBalances,
+    active_reservations: activeReservations,
+    transactions,
+    moves,
+    total_transactions: transactions.length,
+  };
 }));
 
 // ===========================================================================

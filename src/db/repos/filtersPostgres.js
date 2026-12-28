@@ -157,7 +157,7 @@ async function stockContext(user) {
   const db = await workshopDb(user);
   const [stores, counts, oilProducts, oilBalances, oilTypes, oilList] = await Promise.all([
     safeAll(db, 'SELECT id, code, name, store_type, workshop_id FROM store_locations WHERE COALESCE(active, TRUE) = TRUE ORDER BY is_default DESC, name ASC'),
-    safeGet(db, "SELECT COUNT(DISTINCT item_key) AS items, ROUND(COALESCE(SUM(qty), 0)::numeric, 2) AS total_qty FROM stock_moves WHERE section = 'filter'"),
+    safeGet(db, "SELECT COUNT(DISTINCT item_key) AS items, ROUND(COALESCE(SUM(CASE WHEN COALESCE(counts, 1) = 1 THEN CASE WHEN kind IN ('in','opening','adjust') THEN COALESCE(qty, 0) ELSE -COALESCE(qty, 0) END ELSE 0 END), 0)::numeric, 2) AS total_qty FROM stock_moves WHERE section = 'filter'"),
     safeAll(db, "SELECT id, code, name, unit FROM core.products WHERE COALESCE(category, '') <> 'fuel'"),
     safeAll(db, `
       SELECT DISTINCT ON (product_id) product_id, COALESCE(balance_after, 0)::double precision AS bal
@@ -206,7 +206,7 @@ async function stockSearch(user, query = {}) {
   return safeAll(db, `
     SELECT item_key,
            MAX(item_name) AS item_name,
-           ROUND(COALESCE(SUM(qty), 0)::numeric, 2) AS balance,
+           ROUND(COALESCE(SUM(CASE WHEN COALESCE(counts, 1) = 1 THEN CASE WHEN kind IN ('in','opening','adjust') THEN COALESCE(qty, 0) ELSE -COALESCE(qty, 0) END ELSE 0 END), 0)::numeric, 2) AS balance,
            ROUND(COALESCE(AVG(NULLIF(unit_price, 0)), 0)::numeric, 2) AS unit_price
       FROM stock_moves
      WHERE ${where.join(' AND ')}
@@ -724,13 +724,19 @@ async function loadServicePlanPgSnapshot(db, { month, assetId = null } = {}) {
     safeAll(db, 'SELECT id, oem_pn, hifi_pn FROM core.filter_catalogue'),
     safeAll(db, 'SELECT catalogue_id, brand, part_number, part_number_norm FROM core.filter_xrefs'),
   ]);
-  const mappedBreakdowns = breakdowns.map((b) => ({
-    ...b,
-    status: (b.status === 'CLOSED' || b.working_at) ? 'RESOLVED' : 'OPEN',
-    is_open: !(b.status === 'CLOSED' || b.working_at),
-    start_date: b.reported_at ? String(b.reported_at).slice(0, 10) : null,
-    end_date: b.working_at ? String(b.working_at).slice(0, 10) : (b.closed_at ? String(b.closed_at).slice(0, 10) : null),
-  }));
+  const mappedBreakdowns = breakdowns.map((b) => {
+    const startDay = b.reported_at ? String(b.reported_at).slice(0, 10) : null;
+    const endDay = b.working_at ? String(b.working_at).slice(0, 10) : (b.closed_at ? String(b.closed_at).slice(0, 10) : null);
+    return {
+      ...b,
+      status: (b.status === 'CLOSED' || b.working_at) ? 'RESOLVED' : 'OPEN',
+      is_open: !(b.status === 'CLOSED' || b.working_at),
+      start_date: startDay,
+      end_date: endDay,
+      breakdown_start: startDay,
+      breakdown_end: endDay,
+    };
+  });
   return {
     assets, assetAliases, identityMappings, rateCards,
     serviceIntervals, serviceIntervalOverrides, serviceSpecs, assignments,

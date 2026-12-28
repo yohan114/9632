@@ -439,7 +439,7 @@ function registerStoresPostgresExtras(router, helpers) {
     return n3(r?.bal || 0);
   }
 
-  async function loadCountDetail(repo, id) {
+  async function loadCountDetail(repo, id, user = null) {
     const session = await repo.get(`
       SELECT cs.*, w.name AS store_name, w.code AS store_code,
              COALESCE(u1.full_name, u1.username) AS started_by_name,
@@ -454,24 +454,70 @@ function registerStoresPostgresExtras(router, helpers) {
     `, id);
     if (!session) fail(404, 'Count session not found');
 
-    const rawLines = await repo.all('SELECT * FROM count_lines WHERE session_id = ? ORDER BY section ASC, item_name ASC, id ASC', session.id);
+    const rawLines = await repo.all(`
+      SELECT cl.*, COALESCE(uc.full_name, uc.username) AS counted_by_name
+        FROM count_lines cl
+        LEFT JOIN core.users uc ON uc.id = cl.counted_by
+       WHERE cl.session_id = ?
+       ORDER BY cl.section ASC, cl.item_name ASC, cl.id ASC
+    `, session.id);
+
+    let counted = 0, differ = 0, unpriced = 0, overVal = 0, shortVal = 0;
     const lines = rawLines.map((l) => {
       const bookStart = Number(l.book_start || 0);
       const bookAt = l.book_at_count != null ? Number(l.book_at_count) : bookStart;
-      const counted = l.counted_qty != null ? Number(l.counted_qty) : null;
-      const diff = counted != null ? n3(counted - bookAt) : null;
-      const unitPrice = l.unit_price != null ? Number(l.unit_price) : 0;
+      const countedQty = l.counted_qty != null ? Number(l.counted_qty) : null;
+      const isCounted = countedQty != null;
+      const diff = isCounted ? n3(countedQty - bookAt) : null;
+      const hasPrice = l.unit_price != null && l.unit_price !== '';
+      const unitPrice = hasPrice ? Number(l.unit_price) : null;
+      const diffValue = diff != null && unitPrice != null ? n2(diff * unitPrice) : null;
+      if (isCounted) {
+        counted++;
+        if (Math.abs(diff) > 0.0005) {
+          differ++;
+          if (unitPrice == null) unpriced++;
+          else if (diffValue > 0) overVal += diffValue;
+          else shortVal += diffValue;
+        }
+      }
       return {
         ...l,
         book_start: bookStart,
         book_at_count: bookAt,
         moved_during: n3(bookAt - bookStart),
-        counted_qty: counted,
+        counted: isCounted,
+        counted_qty: countedQty,
         diff,
-        diff_value: diff != null ? n2(diff * unitPrice) : 0,
+        diff_value: diffValue != null ? diffValue : 0,
       };
     });
-    return { ...session, lines };
+    const totals = {
+      lines: lines.length,
+      counted,
+      differ,
+      unpriced,
+      over_value: n2(overVal),
+      short_value: n2(shortVal),
+      net_value: n2(overVal + shortVal),
+    };
+    const canCountCap = Boolean(user && (isAdmin(user) || hasCap(user, 'stores.stock.count')));
+    const canApproveCap = mayApproveCounts(user);
+    const uid = user ? idOf(user.id) : null;
+    const participants = new Set([
+      idOf(session.started_by),
+      idOf(session.submitted_by),
+      ...rawLines.map((l) => idOf(l.counted_by)),
+    ].filter(Boolean));
+    const isParticipant = Boolean(uid && !isAdmin(user) && participants.has(uid));
+    const can = {
+      count: session.status === 'counting' && canCountCap,
+      submit: session.status === 'counting' && canCountCap && totals.counted > 0,
+      approve: session.status === 'submitted' && canApproveCap && !isParticipant,
+      send_back: session.status === 'submitted' && canApproveCap,
+      cancel: ['counting', 'submitted'].includes(session.status) && (canCountCap || canApproveCap),
+    };
+    return { ...session, lines, totals, can };
   }
 
   router.post('/stock/:section/count', requireCap('stores.stock.count'), write('stock_quick_count', async (repo, req, access) => {
@@ -533,7 +579,7 @@ function registerStoresPostgresExtras(router, helpers) {
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `, sid, section, itemKey, itemName, mv?.unit_price || null, book, book, counted, containers, containerSize, loose || null, note, req.user.id, countDate, new Date().toISOString());
     await repo.audit(req.user, 'count_session', sid, 'quick_count_submitted', { count_no: countNo, section, item_key: itemKey, counted });
-    return created(await loadCountDetail(repo, sid));
+    return created(await loadCountDetail(repo, sid, req.user));
   }));
 
   router.post('/counts', requireCap('stores.stock.count'), write('count_start', async (repo, req, access) => {
@@ -570,10 +616,10 @@ function registerStoresPostgresExtras(router, helpers) {
       `, sid, r.section, r.item_key, r.item_name || r.item_key, r.section === 'oil' ? 'L' : 'nos', r.unit_price || null, n3(r.bal || 0));
     }
     await repo.audit(req.user, 'count_session', sid, 'start', { count_no: countNo, store_id: storeId, kind, lines: shelfRows.length });
-    return created(await loadCountDetail(repo, sid));
+    return created(await loadCountDetail(repo, sid, req.user));
   }));
 
-  router.get('/counts/:id', read((repo, req) => loadCountDetail(repo, idOf(req.params.id))));
+  router.get('/counts/:id', read((repo, req) => loadCountDetail(repo, idOf(req.params.id), req.user)));
 
   router.put('/counts/:id/lines/:line', requireCap('stores.stock.count'), write('count_line_update', async (repo, req) => {
     const sid = idOf(req.params.id);
@@ -601,7 +647,9 @@ function registerStoresPostgresExtras(router, helpers) {
              note = ?, counted_by = ?, counted_on = ?, counted_at = ?
        WHERE id = ?
     `, bookAt, counted, containers, containerSize, loose || null, clean(b.note) || null, req.user.id, day(), new Date().toISOString(), line.id);
-    return ok(await loadCountDetail(repo, sid));
+    const detail = await loadCountDetail(repo, sid, req.user);
+    const updatedLine = detail.lines.find((l) => Number(l.id) === Number(line.id));
+    return ok(updatedLine ? { ...updatedLine, totals: detail.totals, can: detail.can } : detail);
   }));
 
   router.post('/counts/:id/lines', requireCap('stores.stock.count'), write('count_line_add', async (repo, req) => {
@@ -623,7 +671,7 @@ function registerStoresPostgresExtras(router, helpers) {
       INSERT INTO count_lines (session_id, section, item_key, item_name, unit, unit_price, book_start, added)
       VALUES (?, ?, ?, ?, ?, ?, ?, 1)
     `, sid, section, itemKey, itemName, section === 'oil' ? 'L' : 'nos', mv?.unit_price || null, book);
-    return created({ id: lineId, session: await loadCountDetail(repo, sid) });
+    return created({ id: lineId, session: await loadCountDetail(repo, sid, req.user) });
   }));
 
   router.get('/counts/:id/find', read(async (repo, req) => {
@@ -664,7 +712,7 @@ function registerStoresPostgresExtras(router, helpers) {
       req.user.id, new Date().toISOString(), sid
     );
     await repo.audit(req.user, 'count_session', sid, 'submit', { count_no: session.count_no });
-    return ok(await loadCountDetail(repo, sid));
+    return ok(await loadCountDetail(repo, sid, req.user));
   }));
 
   router.post('/counts/:id/approve', requireCap('stores.count.approve'), write('count_approve', async (repo, req) => {
@@ -708,7 +756,7 @@ function registerStoresPostgresExtras(router, helpers) {
       req.user.id, new Date().toISOString(), clean(req.body && req.body.note) || null, sid
     );
     await repo.audit(req.user, 'count_session', sid, 'approve', { count_no: session.count_no, posted_lines: lines.length });
-    return ok(await loadCountDetail(repo, sid));
+    return ok(await loadCountDetail(repo, sid, req.user));
   }));
 
   router.post('/counts/:id/send-back', requireCap('stores.count.approve'), write('count_send_back', async (repo, req) => {
@@ -722,7 +770,7 @@ function registerStoresPostgresExtras(router, helpers) {
       req.user.id, new Date().toISOString(), reason, sid
     );
     await repo.audit(req.user, 'count_session', sid, 'send_back', { count_no: session.count_no }, reason);
-    return ok(await loadCountDetail(repo, sid));
+    return ok(await loadCountDetail(repo, sid, req.user));
   }));
 
   router.post('/counts/:id/cancel', countCancelGuard, write('count_cancel', async (repo, req) => {
@@ -736,7 +784,7 @@ function registerStoresPostgresExtras(router, helpers) {
       req.user.id, new Date().toISOString(), reason, sid
     );
     await repo.audit(req.user, 'count_session', sid, 'cancel', { count_no: session.count_no }, reason);
-    return ok(await loadCountDetail(repo, sid));
+    return ok(await loadCountDetail(repo, sid, req.user));
   }));
 
   router.get('/counts/:id/export.xlsx', asyncHandler(async (req, res) => {
@@ -767,7 +815,7 @@ function registerStoresPostgresExtras(router, helpers) {
   // -------------------------------------------------------------------------
   // 6. DISPOSALS WORKFLOW (5 ROUTES)
   // -------------------------------------------------------------------------
-  async function loadDisposalDetail(repo, id) {
+  async function loadDisposalDetail(repo, id, user = null) {
     const note = await repo.get(`
       SELECT d.*, w.name AS store_name,
              COALESCE(u1.full_name, u1.username) AS created_by_name,
@@ -780,7 +828,16 @@ function registerStoresPostgresExtras(router, helpers) {
     `, id);
     if (!note) fail(404, 'Disposal note not found');
     const lines = await repo.all('SELECT * FROM disposal_lines WHERE disposal_id = ? ORDER BY id ASC', note.id);
-    return { ...note, lines };
+    const canEditCap = Boolean(user && (isAdmin(user) || hasCap(user, 'stores.disposal.edit')));
+    const canApproveCap = mayApproveDisposals(user);
+    const uid = user ? idOf(user.id) : null;
+    const isCreator = Boolean(uid && !isAdmin(user) && note.created_by != null && Number(note.created_by) === uid);
+    const can = {
+      edit: note.status === 'open' && canEditCap,
+      approve: note.status === 'open' && canApproveCap && !isCreator,
+      cancel: note.status === 'open' && (canEditCap || canApproveCap),
+    };
+    return { ...note, lines, can };
   }
 
   const VALID_DISP_KINDS = new Set(['tyre', 'battery', 'part', 'waste_oil']);
@@ -806,10 +863,10 @@ function registerStoresPostgresExtras(router, helpers) {
       `, id, l.kind, idOf(l.tyre_id) || null, idOf(l.battery_id) || null, clean(l.description) || null, Number(l.qty) || 1, clean(l.unit) || (l.kind === 'waste_oil' ? 'L' : 'nos'));
     }
     await repo.audit(req.user, 'disposal', id, 'create', { disposal_no: dispNo, lines: lines.length });
-    return created(await loadDisposalDetail(repo, id));
+    return created(await loadDisposalDetail(repo, id, req.user));
   }));
 
-  router.get('/disposals/:id', read((repo, req) => loadDisposalDetail(repo, idOf(req.params.id))));
+  router.get('/disposals/:id', read((repo, req) => loadDisposalDetail(repo, idOf(req.params.id), req.user)));
 
   router.put('/disposals/:id', requireCap('stores.disposal.edit'), write('disposal_update', async (repo, req) => {
     const id = idOf(req.params.id);
@@ -833,7 +890,7 @@ function registerStoresPostgresExtras(router, helpers) {
       }
     }
     await repo.audit(req.user, 'disposal', id, 'update', { buyer: b.buyer, amount: b.amount });
-    return ok(await loadDisposalDetail(repo, id));
+    return ok(await loadDisposalDetail(repo, id, req.user));
   }));
 
   router.post('/disposals/:id/approve', requireCap('stores.disposal.approve'), write('disposal_approve', async (repo, req, access) => {
@@ -873,7 +930,7 @@ function registerStoresPostgresExtras(router, helpers) {
        WHERE id = ?
     `, clean(b.buyer) || null, b.amount != null && b.amount !== '' ? Number(b.amount) : null, clean(b.sale_date) || null, req.user.id, new Date().toISOString(), clean(b.note || b.decision_note) || null, id);
     await repo.audit(req.user, 'disposal', id, 'approve', { disposal_no: note.disposal_no, lines: lines.length });
-    return ok(await loadDisposalDetail(repo, id));
+    return ok(await loadDisposalDetail(repo, id, req.user));
   }));
 
   router.post('/disposals/:id/cancel', disposalCancelGuard, write('disposal_cancel', async (repo, req) => {
@@ -887,7 +944,7 @@ function registerStoresPostgresExtras(router, helpers) {
       req.user.id, new Date().toISOString(), reason, id
     );
     await repo.audit(req.user, 'disposal', id, 'cancel', { disposal_no: note.disposal_no }, reason);
-    return ok(await loadDisposalDetail(repo, id));
+    return ok(await loadDisposalDetail(repo, id, req.user));
   }));
 
   // -------------------------------------------------------------------------

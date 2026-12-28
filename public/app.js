@@ -28113,6 +28113,8 @@ function disposalNewModal(multi, wd) {
 async function disposalDetail(body, id) {
   let d;
   try { d = await api('/stores/disposals/' + encodeURIComponent(id)); } catch (e) { body.innerHTML = `<div class="card err">${esc(e.message)}</div>`; return; }
+  const can = d.can || {};
+  const lines = Array.isArray(d.lines) ? d.lines : [];
   const reload = () => disposalDetail(body, id);
   const today = new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 10);
   const line = (k, v) => `<div class="cost-line"><span>${k}</span><span>${v}</span></div>`;
@@ -28120,9 +28122,9 @@ async function disposalDetail(body, id) {
     <div class="toolbar" style="margin:0 0 8px"><a class="btn sm" href="#/stores?tab=disposal">← Disposal notes</a></div>
     <div class="card section">
       <div class="toolbar" style="margin:0 0 8px"><h3 style="margin:0">${esc(d.disposal_no)}</h3>${disposalBadge(d.status)}<div class="spacer"></div>
-        ${d.can.edit ? '<button class="sm" id="dn-edit">Change buyer / amount</button>' : ''}
-        ${d.can.cancel ? '<button class="sm danger" id="dn-cancel">Cancel note</button>' : ''}
-        ${d.can.approve ? '<button class="sm primary" id="dn-approve">Approve…</button>' : ''}</div>
+        ${can.edit ? '<button class="sm" id="dn-edit">Change buyer / amount</button>' : ''}
+        ${can.cancel ? '<button class="sm danger" id="dn-cancel">Cancel note</button>' : ''}
+        ${can.approve ? '<button class="sm primary" id="dn-approve">Approve…</button>' : ''}</div>
       ${line('Store', esc(d.store_name || '—'))}
       ${line('Written by', `${esc(d.created_by_name || '—')} · ${esc(String(d.created_at || '').slice(0, 10))}`)}
       ${line('Buyer', esc(d.buyer || '—'))}
@@ -28134,7 +28136,7 @@ async function disposalDetail(body, id) {
     </div>
     <div class="card"><h3 style="margin-top:0">On this note</h3>
       ${tableWrap([{ label: 'Kind' }, { label: 'What' }, { label: 'Qty', num: true }, { label: 'Unit' }],
-    d.lines.map((l) => `<tr><td>${DISPOSAL_KIND[l.kind] || esc(l.kind)}</td>
+    lines.map((l) => `<tr><td>${DISPOSAL_KIND[l.kind] || esc(l.kind)}</td>
         <td>${l.tyre_id ? `<a href="${tyreHash(l.tyre_id)}">${esc(l.description)}</a>` : l.battery_id ? `<a href="#/batteries/${l.battery_id}">${esc(l.description)}</a>` : esc(l.description)}</td>
         <td class="num">${num(l.qty)}</td><td>${esc(l.unit || '')}</td></tr>`))}</div>`;
   const moneyForm = (label) => `
@@ -28186,16 +28188,19 @@ async function countList(body, sp) {
     ${rows.length ? tableWrap(
     [{ label: 'No' }].concat(multi ? [{ label: 'Store' }] : []).concat([{ label: 'What' }, { label: 'Status' }, { label: 'Date' },
       { label: 'Counted', num: true }, { label: 'Differences', num: true }, { label: 'Value of differences', num: true }, { label: '' }]),
-    rows.map((r) => `<tr>
+    rows.map((r) => {
+      const rt = r.totals || { counted: 0, lines: 0, differ: 0, net_value: 0 };
+      return `<tr>
         <td><a href="#/stores?tab=counts&id=${r.id}">${esc(r.count_no)}</a></td>
         ${multi ? `<td>${esc(r.store_name || '')}</td>` : ''}
         <td>${esc(countWhat(r))}</td>
         <td>${countBadge(r.status)}</td>
         <td>${esc(r.count_date)}</td>
-        <td class="num">${num(r.totals.counted)} of ${num(r.totals.lines)}</td>
-        <td class="num">${num(r.totals.differ)}</td>
-        <td class="num">${r.totals.differ ? signedMoney(r.totals.net_value) : '—'}</td>
-        <td><a class="btn sm" href="#/stores?tab=counts&id=${r.id}">Open</a></td></tr>`), { scroll: true })
+        <td class="num">${num(rt.counted)} of ${num(rt.lines)}</td>
+        <td class="num">${num(rt.differ)}</td>
+        <td class="num">${rt.differ ? signedMoney(rt.net_value) : '—'}</td>
+        <td><a class="btn sm" href="#/stores?tab=counts&id=${r.id}">Open</a></td></tr>`;
+    }), { scroll: true })
     : '<div class="card"><p class="muted">No stock takes here.</p></div>'}`;
   qsa('[data-st]', body).forEach((b) => { b.onclick = () => { location.hash = '#/stores?tab=counts&status=' + b.dataset.st; }; });
   if (qs('#cnt-new', body)) qs('#cnt-new', body).onclick = () => countStartModal(multi, wd);
@@ -28225,6 +28230,9 @@ async function countDetail(body, id, sp) {
   let d;
   try { d = await api('/stores/counts/' + encodeURIComponent(id)); }
   catch (e) { body.innerHTML = `<div class="card err">${esc(e.message)}</div>`; return; }
+  d.can = d.can || {};
+  d.lines = Array.isArray(d.lines) ? d.lines : [];
+  d.totals = d.totals || { lines: d.lines.length, counted: 0, differ: 0, unpriced: 0, over_value: 0, short_value: 0, net_value: 0 };
   const VIEWS = [['sheet', '✏️ Count sheet'], ['diff', '⚖️ Differences'], ['all', 'All items']];
   const view = VIEWS.some(([k]) => k === sp.get('view')) ? sp.get('view') : (d.can.count ? 'sheet' : 'diff');
   const go = (v) => { location.hash = `#/stores?tab=counts&id=${d.id}&view=${v}`; };
