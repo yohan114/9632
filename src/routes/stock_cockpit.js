@@ -2,10 +2,12 @@
 
 const express = require('express');
 const ocPg = require('../db/repos/outsourcingCockpitPostgres');
-const { coreDb, workshopDb } = require('../db/runtime');
-const authRepo = require('../db/repos/authRepo');
+const storesRepo = require('../db/repos/storesRepo');
+const { coreDb } = require('../db/runtime');
 const { requireAuth, requireCap } = require('../lib/auth');
 const { asyncHandler, toInt, toNum } = require('../lib/http');
+const { fail, storeScope, location, workshopStore, workshopId } = require('../lib/storesAsync');
+const MrnService = require('../services/inventory/MrnService');
 const emitter = require('../lib/emitter');
 
 const router = express.Router();
@@ -23,67 +25,69 @@ router.post('/create-reorder-mrn', requireCap('stores.reorder_mrn'), asyncHandle
   const items = Array.isArray(b.items) ? b.items : [];
   if (!items.length) return res.status(400).json({ error: 'At least one item must be selected to generate a restock MRN' });
 
-  const core = coreDb();
-  const ws = await workshopDb(req.user);
-  const s = ws.schema;
-  const today = new Date().toISOString().slice(0, 10);
-  const u = await core.get('SELECT full_name, username, signature FROM core.users WHERE id = ?', [req.user.id]);
-  const reqBy = (u ? (u.full_name || u.username) : 'Storekeeper');
-  const purpose = b.purpose ? String(b.purpose).trim() : `Restock: Central Stock Cockpit (${items.length} items)`;
-  const wsRow = await core.get('SELECT id FROM core.workshops WHERE LOWER(code) = LOWER(?) LIMIT 1', [s]);
-  const wsId = wsRow ? Number(wsRow.id) : (req.user.activeWorkshopId || req.user.workshop_id || 1);
-  const defaultLoc = await core.get('SELECT id FROM core.store_locations WHERE active = TRUE ORDER BY is_default DESC, id LIMIT 1');
-  const locId = defaultLoc ? Number(defaultLoc.id) : null;
-
-  const out = await ws.withTransaction(async (txDb) => {
-    const r = await txDb.get(`SELECT MAX(CAST(mrn_no AS BIGINT)) AS m FROM ${s}.mrn WHERE mrn_no ~ '^[0-9]+$'`);
-    const mrnNo = String((r && r.m ? Number(r.m) : 167442) + 1);
-    const chainNo = `CHN-${today.slice(0, 4)}-${mrnNo}`;
-    const ins = await txDb.run(
-      `INSERT INTO ${s}.mrn (mrn_no, req_date, request_type, purpose, requested_by, requested_sig, workshop_id, raised_by_user, target_store_location_id, chain_no)
-       VALUES (?, ?, 'general', ?, ?, ?, ?, ?, ?, ?)`,
-      [mrnNo, today, purpose, reqBy, u ? u.signature : null, wsId, req.user.id, locId, chainNo],
-      { returning: 'id' }
-    );
-    const newMrnId = Number(ins.lastInsertRowid);
-    for (const it of items) {
-      const desc = String(it.name || '').trim();
-      if (!desc) continue;
-      const qty = Math.max(1, toNum(it.qty, 1));
-      const unit = String(it.unit || 'nos').trim();
-      const cat = String(it.category || 'General Items').trim();
+  const lines = items
+    .map((it) => {
+      const desc = String(it.name || it.description || '').trim();
+      if (!desc) return null;
       const rawSrc = String(it.purchase_source || 'head_office').toLowerCase().replace(/\s+/g, '_');
-      const source = ['head_office', 'local_purchase'].includes(rawSrc) ? rawSrc : 'head_office';
-      let storeItemId = toInt(it.store_item_id) || (it.section === 'general' ? toInt(it.item_id) : null);
-      if (!storeItemId) {
-        const existing = await txDb.get(`SELECT id FROM ${s}.store_items WHERE LOWER(name) = LOWER(?) LIMIT 1`, [desc]);
-        if (existing) {
-          storeItemId = Number(existing.id);
-        } else {
-          const catRow = await core.get('SELECT id FROM core.item_categories WHERE LOWER(name) = LOWER(?) LIMIT 1', [cat]);
-          const si = await txDb.run(
-            `INSERT INTO ${s}.store_items (name, category, category_id, unit, min_stock, is_general, balance)
-             VALUES (?, ?, ?, ?, ?, TRUE, 0)`,
-            [desc, cat, catRow ? Number(catRow.id) : null, unit, toNum(it.reorder_level, 0)],
-            { returning: 'id' }
-          );
-          storeItemId = Number(si.lastInsertRowid);
-        }
-      }
-      await txDb.run(
-        `INSERT INTO ${s}.mrn_lines (mrn_id, store_item_id, description, qty, unit, category, purchase_source, target_store_location_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-        [newMrnId, storeItemId, desc, qty, unit, cat, source, locId]
-      );
-    }
-    return { id: newMrnId, mrn_no: mrnNo };
+      const source = ['head_office', 'local_purchase'].includes(rawSrc) ? rawSrc : (rawSrc === 'local' ? 'local_purchase' : 'head_office');
+      return {
+        store_item_id: toInt(it.store_item_id) || (it.section === 'general' ? toInt(it.item_id) : null),
+        stock_item_id: toInt(it.stock_item_id) || null,
+        description: desc,
+        qty: Math.max(1, toNum(it.qty, 1)),
+        unit: String(it.unit || 'nos').trim(),
+        category: String(it.category || 'General Items').trim(),
+        purchase_source: source,
+        reorder_level: toNum(it.reorder_level, 0),
+      };
+    })
+    .filter(Boolean);
+  if (!lines.length) return res.status(400).json({ error: 'At least one valid item description is required' });
+
+  const purpose = b.purpose ? String(b.purpose).trim() : `Restock: Central Stock Cockpit (${lines.length} items)`;
+  const repo = await storesRepo.forUser(req.user);
+
+  const storeFor = async (tx, _req, access, id, action) => {
+    const fallbackId = access.primary
+      || (access.global && (await workshopStore(tx, await workshopId(tx, req.user)))?.id)
+      || (await coreDb().get('SELECT id FROM core.store_locations WHERE active = TRUE ORDER BY is_default DESC, id LIMIT 1'))?.id
+      || null;
+    const loc = await location(tx, id || fallbackId);
+    if (!loc && !id) fail(403, 'No store assigned — contact administrator');
+    if (!loc) fail(400, 'Unknown or inactive store location');
+    access.assert(loc.id, action);
+    return loc;
+  };
+  const document = async (tx, _type, id) => {
+    const row = await tx.get('SELECT * FROM mrn WHERE id = ?', Number(id));
+    if (!row) fail(404, 'MRN not found');
+    return row;
+  };
+
+  const result = await repo.mutation(req, 'cockpit_reorder_mrn', async (tx) => {
+    const access = await storeScope(tx, req.user);
+    const out = await MrnService.createMrn(tx, req, access, {
+      request_type: 'general',
+      purpose,
+      target_store_location_id: toInt(b.target_store_location_id || b.store_location_id) || null,
+      lines,
+    }, {
+      storeFor,
+      document,
+      autoCreateStoreItem: true,
+      auditMeta: { source: 'stock_cockpit' },
+    });
+    return {
+      status: 201,
+      body: { success: true, mrn_id: out.mrn.id, mrn_no: out.mrn.mrn_no, lines_count: out.lines.length },
+      event: 'data_changed',
+      eventData: { entity: 'mrn', action: 'create', id: out.mrn.id },
+    };
   });
-  await authRepo.auditAsync({
-    userId: req.user.id, entity: 'mrn', entityId: out.id, action: 'create',
-    after: { mrn_no: out.mrn_no, purpose, lines_count: items.length, source: 'stock_cockpit' },
-  }).catch(() => {});
-  emitter.emit('data_changed', { entity: 'mrn', action: 'create', id: out.id });
-  res.status(201).json({ success: true, mrn_id: out.id, mrn_no: out.mrn_no, lines_count: items.length });
+
+  if (!result.replayed && result.event) emitter.emit(result.event, result.eventData);
+  return storesRepo.sendResult(res, result);
 }));
 
 router.get('/negative-stock', requireAuth, requireCap('stores.view'), asyncHandler(async (req, res) => {

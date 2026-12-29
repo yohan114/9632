@@ -346,6 +346,8 @@ async function cascadePrice(repo, receipt, amount) {
   if (ids.length) {
     partWhere.push(`(source_type = 'issue' AND source_id IN (${marks(ids)}))`);
     partParams.push(...ids);
+    partWhere.push(`(source_type = 'return' AND source_id IN (SELECT id FROM issue_returns WHERE issue_id IN (${marks(ids)})))`);
+    partParams.push(...ids);
   }
   const parts = await repo.all(
     `UPDATE job_parts SET unit_price = ?
