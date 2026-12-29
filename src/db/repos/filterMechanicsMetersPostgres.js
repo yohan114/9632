@@ -3,6 +3,7 @@
 const { coreDb, workshopDb } = require('../runtime');
 const authRepo = require('./authRepo');
 const { rethrowIfPgSqlError } = require('./pgErrorGuard');
+const ServiceConsumptionService = require('../../services/inventory/ServiceConsumptionService');
 
 const num = (v) => (v == null ? 0 : Number(v) || 0);
 const statusOf = (qty, reorder) => (num(qty) <= 0 ? 'critical' : (num(qty) <= num(reorder) ? 'low' : 'ok'));
@@ -85,27 +86,7 @@ async function filterStockLedger(user, id) {
 
 async function createFilterStock(user, body = {}) {
   const ws = await workshopDb(user);
-  const s = ws.schema;
-  const opening = num(body.qty_in_stock);
-  const unitCost = num(body.unit_cost);
-  const reorder = body.reorder_level != null ? num(body.reorder_level) : 5;
-  const created = await ws.withTransaction(async (tx) => {
-    const res = await tx.run(
-      `INSERT INTO ${s}.filter_stock (filter_type, brand, part_no, unit, qty_in_stock, reorder_level, unit_cost, supplier, compatible_assets)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [body.filter_type, body.brand || null, body.part_no || null, body.unit || 'nos', opening, reorder, unitCost, body.supplier || null, body.compatible_assets || null],
-      { returning: 'id' }
-    );
-    const newId = Number(res.lastInsertRowid);
-    if (opening > 0) {
-      await tx.run(
-        `INSERT INTO ${s}.filter_stock_ledger (filter_id, kind, qty, balance_after, unit_price, note, txn_date)
-         VALUES (?, 'receipt', ?, ?, ?, 'opening balance', CURRENT_DATE)`,
-        [newId, opening, opening, unitCost || null]
-      );
-    }
-    return newId;
-  });
+  const created = await ServiceConsumptionService.createFilterStockWithLedger(ws, user, body);
   await authRepo.auditAsync({ userId: user.id, entity: 'filter_stock', entityId: created, action: 'create', after: { filter_type: body.filter_type } }).catch(() => {});
   const out = await filterStockLedger(user, created);
   return out ? out.filter : { id: created };
@@ -113,33 +94,12 @@ async function createFilterStock(user, body = {}) {
 
 async function receiveFilterStock(user, id, body = {}) {
   const ws = await workshopDb(user);
-  const s = ws.schema;
   const filterId = Number(id) || 0;
-  const f = await safeGet(ws, `SELECT id, qty_in_stock, unit_cost FROM ${s}.filter_stock WHERE id = ?`, [filterId]);
-  if (!f) return null;
-  const qty = Math.abs(num(body.qty));
-  if (!(qty > 0)) { const e = new Error('Enter a quantity greater than 0'); e.status = 400; throw e; }
-  const priceGiven = !(body.unit_cost === '' || body.unit_cost == null);
-  const unitPrice = priceGiven ? num(body.unit_cost) : (f.unit_cost || null);
-  const note = [body.supplier ? `Supplier: ${body.supplier}` : '', body.invoice_no ? `Inv: ${body.invoice_no}` : ''].filter(Boolean).join(' · ') || null;
-  const balanceAfter = num(f.qty_in_stock) + qty;
-  const txnDate = body.date || new Date().toISOString().slice(0, 10);
-  await ws.withTransaction(async (tx) => {
-    await tx.run(
-      `INSERT INTO ${s}.filter_stock_ledger (filter_id, kind, qty, balance_after, unit_price, note, txn_date)
-       VALUES (?, 'receipt', ?, ?, ?, ?, ?)`,
-      [filterId, qty, balanceAfter, unitPrice, note, txnDate]
-    );
-    await tx.run(
-      `UPDATE ${s}.filter_stock
-          SET qty_in_stock = ?, unit_cost = COALESCE(?, unit_cost), supplier = COALESCE(?, supplier), updated_at = CURRENT_TIMESTAMP
-        WHERE id = ?`,
-      [balanceAfter, priceGiven ? num(body.unit_cost) : null, body.supplier || null, filterId]
-    );
-  });
-  await authRepo.auditAsync({ userId: user.id, entity: 'filter_stock', entityId: filterId, action: 'receive', after: { qty, balance: balanceAfter } }).catch(() => {});
+  const result = await ServiceConsumptionService.receiveFilterStockWithLedger(ws, user, filterId, body);
+  if (!result) return null;
+  await authRepo.auditAsync({ userId: user.id, entity: 'filter_stock', entityId: filterId, action: 'receive', after: { qty: result.qty, balance: result.balanceAfter } }).catch(() => {});
   const out = await filterStockLedger(user, filterId);
-  return out ? out.filter : { id: filterId, qty_in_stock: balanceAfter };
+  return out ? out.filter : { id: filterId, qty_in_stock: result.balanceAfter };
 }
 
 // ===========================================================================

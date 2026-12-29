@@ -28,24 +28,27 @@ function carriedValues(original) {
   });
 }
 
-async function livePaidTotal(invoiceId) {
-  const rows = await connection.query(
+async function livePaidTotal(invoiceId, tx = null) {
+  const conn = tx || connection;
+  const rows = await conn.query(
     `SELECT COALESCE(SUM(Amount), 0) AS total_paid FROM Payments WHERE InvoiceID = ${sql.n(invoiceId)} AND VoidedAt IS NULL`
   );
   const row = rows && rows[0];
   return money.round2(money.num(row && (row.total_paid ?? row.TotalPaid ?? row.total ?? row.Total)));
 }
 
-async function originalStock(invoiceId) {
-  return connection.query(
+async function originalStock(invoiceId, tx = null) {
+  const conn = tx || connection;
+  return conn.query(
     `SELECT InventoryID, SUM(Qty) AS Qty FROM InvoiceItems
      WHERE InvoiceID = ${sql.n(invoiceId)} AND InventoryID IS NOT NULL
      GROUP BY InventoryID`
   );
 }
 
-async function originalCostBasis(invoiceId) {
-  const rows = await connection.query(
+async function originalCostBasis(invoiceId, tx = null) {
+  const conn = tx || connection;
+  const rows = await conn.query(
     `SELECT InventoryID, SUM(Qty) AS Qty, MAX(UnitCostAtBilling) AS Cost FROM InvoiceItems
      WHERE InvoiceID = ${sql.n(invoiceId)} AND InventoryID IS NOT NULL AND UnitCostAtBilling IS NOT NULL
      GROUP BY InventoryID`
@@ -57,8 +60,11 @@ async function originalCostBasis(invoiceId) {
   return byId;
 }
 
-async function loadRevisable(invoiceId) {
-  const rows = await connection.query(`SELECT * FROM Invoices WHERE InvoiceID = ${sql.n(invoiceId)}`);
+async function loadRevisable(invoiceId, tx = null, { lock = false } = {}) {
+  const conn = tx || connection;
+  const rows = await conn.query(
+    `SELECT * FROM Invoices WHERE InvoiceID = ${sql.n(invoiceId)}${lock ? ' FOR UPDATE' : ''}`
+  );
   if (rows.length === 0) throw new RevisionError('Invoice not found', 404);
   const inv = rows[0];
 
@@ -70,7 +76,7 @@ async function loadRevisable(invoiceId) {
     throw new RevisionError(`${inv.InvoiceNo} was cancelled. A cancelled invoice is not revised — raise a new one.`, 409);
   }
   if (inv.Status === 'Revised') {
-    const by = await connection.query(
+    const by = await conn.query(
       `SELECT InvoiceNo FROM Invoices WHERE InvoiceID = ${sql.n(inv.SupersededBy)}`);
     const replacement = by.length ? by[0].InvoiceNo : 'a later revision';
     throw new RevisionError(
@@ -139,13 +145,13 @@ async function reverseInvoiceJournalAsync(invoiceId, opts = {}, tx = null) {
 async function voidPaymentAsync(paymentId, opts = {}) {
   const id = sql.n(paymentId);
   return connection.withTransaction(async (tx) => {
-    const rows = await tx.query('SELECT * FROM Payments WHERE PaymentID = ?', [id]);
+    const rows = await tx.query('SELECT * FROM Payments WHERE PaymentID = ? FOR UPDATE', [id]);
     if (!rows.length) throw new RevisionError('Payment not found', 404);
     const payment = rows[0];
-    if (payment.VoidedAt) throw new RevisionError('That payment has already been voided.');
+    if (payment.VoidedAt) throw new RevisionError('That payment has already been voided.', 409);
 
     const invoiceId = money.num(payment.InvoiceID);
-    const inv = await tx.query('SELECT GrandTotal FROM Invoices WHERE InvoiceID = ?', [invoiceId]);
+    const inv = await tx.query('SELECT GrandTotal FROM Invoices WHERE InvoiceID = ? FOR UPDATE', [invoiceId]);
     const grandTotal = inv.length ? inv[0].GrandTotal : 0;
 
     if (await ledgerSvc.isPostedAsync('payment', id, tx)) {

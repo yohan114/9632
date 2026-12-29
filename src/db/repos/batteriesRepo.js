@@ -2,6 +2,7 @@
 
 const { readOne, readAll, resolveAsset } = require('./assetsRepo');
 const { auditAsync } = require('./authRepo');
+const TyreBatteryStockService = require('../../services/inventory/TyreBatteryStockService');
 const { coreDb } = require('../runtime');
 const { MAX_PHOTOS, photoError } = require('../../lib/unit_photos');
 const { require_, toInt, toNum } = require('../../lib/http');
@@ -206,7 +207,18 @@ async function create(db, req, store) {
   if (assetId && state === 'installed') {
     await insertEvent(db, { batteryId: id, type: 'install', to: assetId, reason: 'Installed on add', userId: req.user.id });
   }
-  return audited(db, req.user.id, id, 'create', { serial_no: b.serial_no }, 201, await byId(db, id));
+  const createdBattery = await byId(db, id);
+  await TyreBatteryStockService.syncBatteryTransition(db, {
+    action: 'create',
+    battery: createdBattery,
+    prevState: null,
+    nextState: state,
+    assetId,
+    storeId,
+    date: b.purchase_date || today(),
+    user: req.user,
+  });
+  return audited(db, req.user.id, id, 'create', { serial_no: b.serial_no }, 201, createdBattery);
 }
 
 async function event(db, req, store) {
@@ -234,9 +246,22 @@ async function event(db, req, store) {
     install: [to, 'installed'], transfer: [to, 'installed'], return: [null, 'in_store'],
     warranty: [battery.current_asset_id, 'handed_over'], decommission: [null, 'decommissioned'],
   };
-  await changeState(db, id, ...lifecycle[b.event_type]);
+  const [nextAsset, nextState] = lifecycle[b.event_type];
+  await changeState(db, id, nextAsset, nextState);
+  const updatedBattery = await byId(db, id);
+  await TyreBatteryStockService.syncBatteryTransition(db, {
+    action: b.event_type,
+    battery: updatedBattery,
+    prevState: battery.state,
+    nextState,
+    eventId,
+    assetId: to || from || null,
+    storeId: battery.store_id,
+    date: b.event_date || today(),
+    user: req.user,
+  });
   return audited(db, req.user.id, id, 'event', { event: b.event_type }, 201,
-    { battery: await byId(db, id), event: await eventById(db, eventId) });
+    { battery: updatedBattery, event: await eventById(db, eventId) });
 }
 
 async function link(db, req, store) {
@@ -275,8 +300,31 @@ async function swap(db, req, store) {
   const info = { reason, mtn, date, userId: req.user.id };
   const oldEvent = await insertEvent(db, { ...info, batteryId: outgoingId, type: scrap ? 'decommission' : 'return', from: assetId });
   const newEvent = await insertEvent(db, { ...info, batteryId: incomingId, type: 'install', to: assetId });
-  await changeState(db, outgoingId, null, scrap ? 'decommissioned' : 'in_store');
+  const outNextState = scrap ? 'decommissioned' : 'in_store';
+  await changeState(db, outgoingId, null, outNextState);
   await changeState(db, incomingId, assetId, 'installed');
+  await TyreBatteryStockService.syncBatteryTransition(db, {
+    action: scrap ? 'swap_scrap' : 'swap_return',
+    battery: outgoing,
+    prevState: outgoing.state,
+    nextState: outNextState,
+    eventId: oldEvent,
+    assetId,
+    storeId: outgoing.store_id,
+    date,
+    user: req.user,
+  });
+  await TyreBatteryStockService.syncBatteryTransition(db, {
+    action: 'swap_install',
+    battery: incoming,
+    prevState: incoming.state,
+    nextState: 'installed',
+    eventId: newEvent,
+    assetId,
+    storeId: incoming.store_id,
+    date,
+    user: req.user,
+  });
   return audited(db, req.user.id, incomingId, 'swap', { outgoingId, incomingId, assetId }, 201,
     { outgoing_id: outgoingId, incoming_id: incomingId, asset_id: assetId,
       outgoing_event: await eventById(db, oldEvent), incoming_event: await eventById(db, newEvent) });

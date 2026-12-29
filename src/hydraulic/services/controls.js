@@ -17,6 +17,7 @@ const ledger = require('../lib/ledger');
 const assets = require('../lib/assets');
 const costing = require('../lib/costing');
 const ledgerSvc = require('./ledger');
+const stockLedger = require('./stockLedger');
 const { ACC } = require('./glPosting');
 
 const PLANT = '1510';
@@ -216,10 +217,10 @@ async function openStockTakeAsync(p = {}) {
 async function setStockTakeCountsAsync(takeId, counts) {
   const id = Number(takeId);
   return connection.withTransaction(async (tx) => {
-    const rows = await tx.query('SELECT * FROM StockTakes WHERE StockTakeID = ?', [id]);
+    const rows = await tx.query('SELECT * FROM StockTakes WHERE StockTakeID = ? FOR UPDATE', [id]);
     const take = rows[0];
     if (!take) throw new ControlError(`Stock take ${id} not found`, 404);
-    if (take.Status === 'posted') throw new ControlError('That stock take has already been posted');
+    if (take.Status === 'posted') throw new ControlError('That stock take has already been posted', 409);
     for (const c of counts || []) {
       await tx.execute(
         'UPDATE StockTakeItems SET CountedQty = ?, Notes = ? WHERE StockTakeItemID = ? AND StockTakeID = ?',
@@ -253,14 +254,21 @@ async function stockTakeDetailAsync(takeId, tx = null) {
 async function postStockTakeAsync(takeId, opts = {}) {
   const id = Number(takeId);
   return connection.withTransaction(async (tx) => {
-    const detail = await stockTakeDetailAsync(id, tx);
-    if (detail.Status === 'posted') throw new ControlError('That stock take has already been posted');
+    // Lock StockTakes row FIRST so concurrent double-post requests serialize cleanly and fail 409
+    const takeRows = await tx.query('SELECT * FROM StockTakes WHERE StockTakeID = ? FOR UPDATE', [id]);
+    const takeHead = takeRows[0];
+    if (!takeHead) throw new ControlError(`Stock take ${id} not found`, 404);
+    if (takeHead.Status === 'posted') throw new ControlError('That stock take has already been posted', 409);
 
+    const detail = await stockTakeDetailAsync(id, tx);
     const changed = detail.lines.filter((l) => l.qtyDiff !== 0);
     if (!changed.length) {
       await tx.execute("UPDATE StockTakes SET Status = 'posted', PostedAt = NOW() WHERE StockTakeID = ?", [id]);
       return { takeId: id, adjusted: 0, totalVariance: 0, posting: null };
     }
+
+    // Lock all adjusted Inventory rows in deterministic ascending InventoryID order
+    await stockLedger.lockInventoryRows(tx, changed.map((l) => l.inventoryId));
 
     const takeDate = String(detail.TakeDate).slice(0, 10);
     const net = detail.totalVariance;
@@ -279,13 +287,15 @@ async function postStockTakeAsync(takeId, opts = {}) {
     }, tx);
 
     for (const l of changed) {
-      await tx.execute('UPDATE Inventory SET Qty = ?, UpdatedAt = NOW() WHERE InventoryID = ?', [l.countedQty, l.inventoryId]);
-      await tx.execute(
-        `INSERT INTO StockMovements
-           (InventoryID, InvoiceID, MovementType, QtyChange, PreviousQty, NewQty, MovementDate, Notes)
-         VALUES (?, NULL, 'ADJUST', ?, ?, ?, ?, ?)`,
-        [l.inventoryId, l.qtyDiff, l.systemQty, l.countedQty, takeDate, `Stock take ${detail.TakeNo}`]
-      );
+      await stockLedger.recordMovement({
+        inventoryId: l.inventoryId,
+        type: 'ADJUST',
+        qtyChange: l.qtyDiff,
+        movementDate: takeDate,
+        notes: `Stock take ${detail.TakeNo}`,
+        allowNegative: true,
+        tx,
+      });
     }
     await tx.execute(
       "UPDATE StockTakes SET Status = 'posted', PostedAt = NOW(), JournalID = ? WHERE StockTakeID = ?",

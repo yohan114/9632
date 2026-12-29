@@ -143,15 +143,23 @@ async function getTool(user, id) {
 
 async function createTool(user, body = {}) {
   const db = await workshopDb(user);
+  const ToolCustodyService = require('../../services/inventory/ToolCustodyService');
   const toolCode = String(body.tool_code || body.code || `TL-${Date.now()}`).trim();
-  return db.get(`
-    INSERT INTO workshop_tools (tool_code, name, category, type, serial_no, brand, model_no, status, location, notes)
-    VALUES (?, ?, ?, ?, ?, ?, ?, 'in_store', ?, ?)
+  const created = await db.get(`
+    INSERT INTO workshop_tools (tool_code, name, category, type, serial_no, brand, model_no, purchase_cost, replacement_cost, status, location, notes)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'in_store', ?, ?)
     RETURNING *
   `,
     toolCode, String(body.name || '').trim(), body.category || 'hand_tool', body.type || 'common',
-    body.serial_no || null, body.brand || null, body.model_no || null, body.location || null, body.notes || null
+    body.serial_no || null, body.brand || null, body.model_no || null,
+    Number(body.purchase_cost || 0) || 0, Number(body.replacement_cost || 0) || 0,
+    body.location || null, body.notes || null
   );
+  if (created && (body.track_in_stock || body.stock_item_id || body.opening_stock)) {
+    const rawWs = await rawWorkshopDb(user);
+    await ToolCustodyService.registerStockedTool(rawWs, created, body, user);
+  }
+  return created;
 }
 
 async function updateTool(user, id, body = {}) {

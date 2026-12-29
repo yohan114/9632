@@ -2,26 +2,44 @@
 
 /**
  * Procurement: Purchase Order -> Goods Receipt -> Purchase Bill -> Payment (PostgreSQL 16+).
+ *
+ * Hardened (Phase 2C):
+ *  - Single canonical Goods Receipt (GRN) posting engine (also backs `POST /api/inventory/:id/purchase`).
+ *  - `SELECT ... FOR UPDATE` on `PurchaseOrders`, `PurchaseOrderItems`, `GoodsReceipts`,
+ *    `PurchaseBills`, and ascending `Inventory` rows (`stockLedger.lockInventoryRows`).
+ *  - Over-receipt cap on PO lines (`409 OVER_RECEIPT`), cancelled-PO receipt block (`409`),
+ *    received-PO cancel block (`409`), duplicate GRN bill block (`409`), and concurrent
+ *    supplier-payment overpayment lock (`PurchaseBills FOR UPDATE`).
+ *  - Routes every `Inventory` quantity/cost mutation through `stockLedger.recordMovement(..., { tx })`.
  */
 
 const connection = require('../db');
 const money = require('../lib/money');
 const costing = require('../lib/costing');
 const ledgerSvc = require('./ledger');
+const stockLedger = require('./stockLedger');
 const { ACC } = require('./glPosting');
 
 const GRNI = '2150';
 const PPV = '5910';
 
 class ProcurementError extends Error {
-  constructor(message, status = 400) {
+  constructor(message, status = 400, code = undefined) {
     super(message);
     this.name = 'ProcurementError';
     this.httpStatus = status;
+    if (code) this.code = code;
   }
 }
 
+async function withTx(outerTx, fn) {
+  return outerTx ? fn(outerTx) : connection.withTransaction(fn);
+}
+
 async function nextDocNoAsync(tx, prefix, table, column) {
+  if (tx && tx.supportsAdvisoryLock) {
+    await tx.query('SELECT pg_advisory_xact_lock(hashtext(?))', [`hyd_seq:${table}`]);
+  }
   const year = new Date().getFullYear();
   const rows = await tx.query(
     `SELECT ${column} AS no FROM ${table} WHERE ${column} LIKE ? ORDER BY ${column} DESC LIMIT 1`,
@@ -35,13 +53,13 @@ async function nextDocNoAsync(tx, prefix, table, column) {
   return `${prefix}/${year}/${String(seq).padStart(4, '0')}`;
 }
 
-async function createPurchaseOrderAsync(po) {
+async function createPurchaseOrderAsync(po, outerTx = null) {
   const items = (po.items || []).filter((i) => money.num(i.qty) > 0);
   if (!items.length) throw new ProcurementError('A purchase order needs at least one line with a quantity');
   const orderDate = String(po.orderDate || new Date().toISOString().slice(0, 10)).slice(0, 10);
   if (!/^\d{4}-\d{2}-\d{2}$/.test(orderDate)) throw new ProcurementError('A valid order date is required');
 
-  return connection.withTransaction(async (tx) => {
+  return withTx(outerTx, async (tx) => {
     const poNo = await nextDocNoAsync(tx, 'PO', 'PurchaseOrders', 'PONo');
     const info = await tx.execute(
       `INSERT INTO PurchaseOrders
@@ -60,6 +78,33 @@ async function createPurchaseOrderAsync(po) {
   });
 }
 
+async function cancelPurchaseOrderAsync(poId, outerTx = null) {
+  const id = Number(poId);
+  if (!Number.isFinite(id) || id <= 0) throw new ProcurementError('Valid purchase order ID is required');
+  return withTx(outerTx, async (tx) => {
+    const rows = await tx.query('SELECT * FROM PurchaseOrders WHERE POID = ? FOR UPDATE', [id]);
+    const po = rows[0];
+    if (!po) throw new ProcurementError(`Purchase order ${id} not found`, 404);
+    if (po.Status === 'cancelled') {
+      throw new ProcurementError(`Purchase order ${po.PONo} is already cancelled`, 409, 'PO_ALREADY_CANCELLED');
+    }
+    const recRows = await tx.query(
+      'SELECT COALESCE(SUM(ReceivedQty), 0) AS received FROM PurchaseOrderItems WHERE POID = ?',
+      [id]
+    );
+    const received = money.num(recRows[0] ? recRows[0].received : 0);
+    if (received > 0.0001 || po.Status === 'received') {
+      throw new ProcurementError(
+        `Purchase order ${po.PONo} already has received goods (${received}) and cannot be cancelled`,
+        409,
+        'PO_HAS_RECEIPTS'
+      );
+    }
+    await tx.execute("UPDATE PurchaseOrders SET Status = 'cancelled', UpdatedAt = NOW() WHERE POID = ?", [id]);
+    return { poId: id, poNo: po.PONo, status: 'cancelled' };
+  });
+}
+
 async function syncPurchaseOrderStatusAsync(poId, tx = null) {
   if (!poId) return;
   const conn = tx || connection;
@@ -74,7 +119,7 @@ async function syncPurchaseOrderStatusAsync(poId, tx = null) {
   );
 }
 
-async function receiveGoodsAsync(grn) {
+async function receiveGoodsAsync(grn, outerTx = null) {
   const items = (grn.items || []).filter((i) => money.num(i.qty) > 0);
   if (!items.length) throw new ProcurementError('A goods receipt needs at least one line with a quantity');
   const receiptDate = String(grn.receiptDate || '').slice(0, 10);
@@ -86,7 +131,54 @@ async function receiveGoodsAsync(grn) {
     landedCosts.map((c) => ({ amount: money.num(c.amount), allocation: c.allocation }))
   );
 
-  return connection.withTransaction(async (tx) => {
+  return withTx(outerTx, async (tx) => {
+    // 1. Lock linked PO header (if any) and block receipts against cancelled POs
+    if (grn.poId) {
+      const poRows = await tx.query('SELECT POID, PONo, Status FROM PurchaseOrders WHERE POID = ? FOR UPDATE', [Number(grn.poId)]);
+      const po = poRows[0];
+      if (!po) throw new ProcurementError(`Purchase order ${grn.poId} not found`, 404);
+      if (po.Status === 'cancelled') {
+        throw new ProcurementError(`Purchase order ${po.PONo} is cancelled and cannot receive goods`, 409, 'PO_CANCELLED');
+      }
+    }
+
+    // 2. Lock linked PO lines in ascending POItemID order and enforce over-receipt cap
+    const poItemIds = [...new Set(items.map((i) => Number(i.poItemId)).filter((n) => Number.isFinite(n) && n > 0))].sort((a, b) => a - b);
+    const poItemMap = new Map();
+    for (const pid of poItemIds) {
+      const rows = await tx.query('SELECT * FROM PurchaseOrderItems WHERE POItemID = ? FOR UPDATE', [pid]);
+      if (!rows[0]) throw new ProcurementError(`Purchase order line ${pid} not found`, 404);
+      poItemMap.set(pid, rows[0]);
+    }
+    const incomingByPoLine = new Map();
+    for (const i of items) {
+      if (!i.poItemId) continue;
+      const pid = Number(i.poItemId);
+      incomingByPoLine.set(pid, money.round2((incomingByPoLine.get(pid) || 0) + money.num(i.qty)));
+    }
+    if (!grn.allowOverReceipt) {
+      for (const [pid, addQty] of incomingByPoLine.entries()) {
+        const line = poItemMap.get(pid);
+        const remaining = money.round2(money.num(line.Qty) - money.num(line.ReceivedQty));
+        if (addQty > remaining + 0.0001) {
+          throw new ProcurementError(
+            `Over-receipt on PO line #${pid}: ordered ${money.num(line.Qty)}, already received ${money.num(line.ReceivedQty)}, attempted ${addQty}`,
+            409,
+            'OVER_RECEIPT'
+          );
+        }
+      }
+    }
+
+    // 3. Lock target Inventory rows in ascending InventoryID order (deadlock-free)
+    const invIds = items.map((i) => i.inventoryId).filter((x) => x != null && x !== '');
+    const lockedInv = await stockLedger.lockInventoryRows(tx, invIds);
+    for (const i of items) {
+      if (i.inventoryId && !lockedInv.has(Number(i.inventoryId))) {
+        throw new ProcurementError(`Inventory item ${i.inventoryId} not found`, 404);
+      }
+    }
+
     const grnNo = await nextDocNoAsync(tx, 'GRN', 'GoodsReceipts', 'GRNNo');
     const head = await tx.execute(
       `INSERT INTO GoodsReceipts (GRNNo, POID, SupplierID, ReceiptDate, Status, Notes, CreatedAt)
@@ -95,6 +187,7 @@ async function receiveGoodsAsync(grn) {
     );
     const grnId = Number(head.lastInsertRowid);
 
+    const movements = [];
     for (let idx = 0; idx < items.length; idx++) {
       const i = items[idx];
       const alloc = allocation.lines[idx];
@@ -104,26 +197,43 @@ async function receiveGoodsAsync(grn) {
         [grnId, i.poItemId || null, i.inventoryId || null, i.description || null, money.num(i.qty), money.round2(i.unitPrice), alloc.landedUnitCost]
       );
       if (i.poItemId) {
-        await tx.execute('UPDATE PurchaseOrderItems SET ReceivedQty = ReceivedQty + ? WHERE POItemID = ?', [money.num(i.qty), Number(i.poItemId)]);
+        await tx.execute(
+          'UPDATE PurchaseOrderItems SET ReceivedQty = ReceivedQty + ? WHERE POItemID = ?',
+          [money.num(i.qty), Number(i.poItemId)]
+        );
       }
       if (i.inventoryId) {
-        const invRows = await tx.query('SELECT InventoryID, Qty, Cost FROM Inventory WHERE InventoryID = ?', [Number(i.inventoryId)]);
-        const inv = invRows[0];
-        if (!inv) throw new ProcurementError(`Inventory item ${i.inventoryId} not found`, 404);
+        // Re-read latest qty/cost inside tx (supports duplicate inventoryId across lines in one GRN)
+        const curRows = await tx.query('SELECT InventoryID, Qty, Cost FROM Inventory WHERE InventoryID = ?', [Number(i.inventoryId)]);
+        const cur = curRows[0];
         const avg = costing.weightedAverage({
-          onHandQty: money.num(inv.Qty), onHandCost: money.num(inv.Cost),
-          receiptQty: money.num(i.qty), receiptUnitCost: alloc.landedUnitCost,
+          onHandQty: money.num(cur.Qty),
+          onHandCost: money.num(cur.Cost),
+          receiptQty: money.num(i.qty),
+          receiptUnitCost: alloc.landedUnitCost,
         });
-        await tx.execute(
-          'UPDATE Inventory SET Qty = ?, Cost = ?, LastPurchasePrice = ?, LastPurchaseDate = ?, UpdatedAt = NOW() WHERE InventoryID = ?',
-          [avg.qty, avg.unitCost, money.round2(i.unitPrice), receiptDate, Number(i.inventoryId)]
-        );
-        await tx.execute(
-          `INSERT INTO StockMovements
-             (InventoryID, InvoiceID, MovementType, QtyChange, PreviousQty, NewQty, MovementDate, Notes)
-           VALUES (?, NULL, 'IN', ?, ?, ?, ?, ?)`,
-          [Number(i.inventoryId), money.num(i.qty), money.num(inv.Qty), avg.qty, receiptDate, `Goods receipt ${grnNo}`]
-        );
+        const mv = await stockLedger.recordMovement({
+          inventoryId: Number(i.inventoryId),
+          type: 'IN',
+          qtyChange: money.num(i.qty),
+          movementDate: receiptDate,
+          notes: `Goods receipt ${grnNo}${grn.notes ? ' — ' + grn.notes : ''}`,
+          newCost: avg.unitCost,
+          lastPurchasePrice: money.round2(i.unitPrice),
+          lastPurchaseDate: receiptDate,
+          supplierId: grn.supplierId || undefined,
+          tx,
+        });
+        movements.push({ inventoryId: Number(i.inventoryId), ...mv });
+
+        // Legacy `Purchases` shadow mirror when invoked via `/api/inventory/:id/purchase`
+        if (grn.recordLegacyPurchase) {
+          await tx.execute(
+            `INSERT INTO Purchases (InventoryID, SupplierID, Qty, UnitPrice, PurchaseDate, Notes, CreatedAt)
+             VALUES (?, ?, ?, ?, ?, ?, NOW())`,
+            [Number(i.inventoryId), grn.supplierId || null, money.num(i.qty), money.round2(i.unitPrice), receiptDate, grn.notes || `GRN ${grnNo}`]
+          );
+        }
       }
     }
 
@@ -152,11 +262,11 @@ async function receiveGoodsAsync(grn) {
     }, tx);
 
     await syncPurchaseOrderStatusAsync(grn.poId, tx);
-    return { grnId, grnNo, allocation, posting };
+    return { grnId, grnNo, allocation, posting, movements };
   });
 }
 
-async function recordBillAsync(bill) {
+async function recordBillAsync(bill, outerTx = null) {
   const items = (bill.items || []).filter((i) => money.num(i.qty) > 0);
   const billDate = String(bill.billDate || '').slice(0, 10);
   if (!/^\d{4}-\d{2}-\d{2}$/.test(billDate)) throw new ProcurementError('A valid bill date is required');
@@ -166,9 +276,21 @@ async function recordBillAsync(bill) {
   const tax = money.round2(bill.taxAmount);
   const total = money.round2(subtotal + tax);
 
-  return connection.withTransaction(async (tx) => {
+  return withTx(outerTx, async (tx) => {
     let grnValue = 0;
     if (bill.grnId) {
+      const gRows = await tx.query('SELECT GRNID, GRNNo FROM GoodsReceipts WHERE GRNID = ? FOR UPDATE', [Number(bill.grnId)]);
+      if (!gRows[0]) throw new ProcurementError(`Goods receipt ${bill.grnId} not found`, 404);
+      if (!bill.allowMultiBill) {
+        const dup = await tx.query('SELECT BillID, BillNo FROM PurchaseBills WHERE GRNID = ? LIMIT 1', [Number(bill.grnId)]);
+        if (dup[0]) {
+          throw new ProcurementError(
+            `Goods receipt ${gRows[0].GRNNo} is already billed under ${dup[0].BillNo}`,
+            409,
+            'DUPLICATE_GRN_BILL'
+          );
+        }
+      }
       const gv = await tx.query('SELECT COALESCE(SUM(Qty * UnitPrice), 0) AS v FROM GoodsReceiptItems WHERE GRNID = ?', [Number(bill.grnId)]);
       grnValue = money.round2(gv[0] ? gv[0].v : 0);
     }
@@ -188,11 +310,15 @@ async function recordBillAsync(bill) {
         [billId, i.grnItemId || null, i.inventoryId || i.itemId || null, i.description || null, money.num(i.qty), money.round2(i.unitPrice ?? i.unitCost)]
       );
       if (i.grnItemId) {
-        await tx.execute(
-          `UPDATE PurchaseOrderItems SET BilledQty = BilledQty + ?
-            WHERE POItemID = (SELECT POItemID FROM GoodsReceiptItems WHERE GRNItemID = ?)`,
-          [money.num(i.qty), Number(i.grnItemId)]
-        );
+        const grnLine = await tx.query('SELECT POItemID FROM GoodsReceiptItems WHERE GRNItemID = ?', [Number(i.grnItemId)]);
+        const poItemId = grnLine[0] && grnLine[0].POItemID ? Number(grnLine[0].POItemID) : null;
+        if (poItemId) {
+          await tx.query('SELECT POItemID FROM PurchaseOrderItems WHERE POItemID = ? FOR UPDATE', [poItemId]);
+          await tx.execute(
+            'UPDATE PurchaseOrderItems SET BilledQty = BilledQty + ? WHERE POItemID = ?',
+            [money.num(i.qty), poItemId]
+          );
+        }
       }
     }
 
@@ -218,21 +344,30 @@ async function recordBillAsync(bill) {
   });
 }
 
-async function paySupplierAsync(payment) {
+async function paySupplierAsync(payment, outerTx = null) {
   const amount = money.round2(payment.amount);
   if (!(amount > 0)) throw new ProcurementError('Payment amount must be greater than zero');
   const paymentDate = String(payment.paymentDate || '').slice(0, 10);
   if (!/^\d{4}-\d{2}-\d{2}$/.test(paymentDate)) throw new ProcurementError('A valid payment date is required');
 
-  return connection.withTransaction(async (tx) => {
+  return withTx(outerTx, async (tx) => {
     let supplierId = payment.supplierId || null;
+    let lockedBill = null;
     if (payment.billId) {
-      const billRows = await tx.query('SELECT * FROM PurchaseBills WHERE BillID = ?', [Number(payment.billId)]);
+      // Lock the supplier bill row FIRST so concurrent payments strictly serialize and cannot overpay
+      const billRows = await tx.query('SELECT * FROM PurchaseBills WHERE BillID = ? FOR UPDATE', [Number(payment.billId)]);
       const bill = billRows[0];
       if (!bill) throw new ProcurementError(`Bill ${payment.billId} not found`, 404);
-      const outstanding = money.round2(bill.Total - bill.AmountPaid);
+      lockedBill = bill;
+      const paidBeforeRows = await tx.query('SELECT COALESCE(SUM(Amount), 0) AS v FROM SupplierPayments WHERE BillID = ?', [Number(payment.billId)]);
+      const livePaid = money.round2(paidBeforeRows[0] ? paidBeforeRows[0].v : 0);
+      const outstanding = money.round2(money.num(bill.Total) - livePaid);
       if (amount > outstanding + 0.005) {
-        throw new ProcurementError(`Payment ${money.formatLKR(amount)} exceeds the outstanding ${money.formatLKR(outstanding)} on ${bill.BillNo}`);
+        throw new ProcurementError(
+          `Payment ${money.formatLKR(amount)} exceeds the outstanding ${money.formatLKR(outstanding)} on ${bill.BillNo}`,
+          409,
+          'OVERPAYMENT'
+        );
       }
       supplierId = supplierId || bill.SupplierID;
     }
@@ -247,8 +382,7 @@ async function paySupplierAsync(payment) {
     if (payment.billId) {
       const paidRows = await tx.query('SELECT COALESCE(SUM(Amount), 0) AS v FROM SupplierPayments WHERE BillID = ?', [Number(payment.billId)]);
       const paid = money.round2(paidRows[0] ? paidRows[0].v : 0);
-      const billRows = await tx.query('SELECT Total FROM PurchaseBills WHERE BillID = ?', [Number(payment.billId)]);
-      const total = money.round2(billRows[0] ? billRows[0].Total : 0);
+      const total = money.round2(lockedBill ? lockedBill.Total : 0);
       await tx.execute(
         'UPDATE PurchaseBills SET AmountPaid = ?, Status = ? WHERE BillID = ?',
         [paid, paid + 0.005 >= total ? 'paid' : 'posted', Number(payment.billId)]
@@ -328,6 +462,6 @@ async function matchReportAsync(poId = null) {
 
 module.exports = {
   ProcurementError, GRNI, PPV,
-  createPurchaseOrderAsync, receiveGoodsAsync, recordBillAsync, paySupplierAsync,
+  createPurchaseOrderAsync, cancelPurchaseOrderAsync, receiveGoodsAsync, recordBillAsync, paySupplierAsync,
   syncPurchaseOrderStatusAsync, payablesAgeingAsync, openReceiptsAsync, matchReportAsync,
 };

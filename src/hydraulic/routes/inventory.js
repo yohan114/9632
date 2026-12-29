@@ -8,6 +8,8 @@ const connection = require('../db');
 const money = require('../lib/money');
 const sql = require('../lib/sql');
 const ledger = require('../services/stockLedger');
+const proc = require('../services/procurement');
+const { runIdempotentTxAsync } = require('../lib/idempotency');
 const { invoiceMutex } = require('../lib/mutex');
 const { requireRole, roleOf } = require('../lib/requireRole');
 const { loadRateCard, getCostComparison, rateCardSet } = require('../services/ratecard');
@@ -114,37 +116,70 @@ router.post('/api/inventory', async (req, res) => {
 router.put('/api/inventory/:id', async (req, res) => {
     try {
         const id = sql.n(req.params.id);
-        const { productName, specificationCode, size, description, length, qty, unit, price, cost, supplierId, reorderLevel } = req.body;
+        const { productName, specificationCode, size, description, length, qty, unit, price, cost, supplierId, reorderLevel, notes } = req.body || {};
 
-        // A cashier may edit the product but not its pricing: keep the stored
-        // Cost/Price untouched for non-admins.
-        let priceSet, costSet;
-        if (canEditPricing(req)) {
-            priceSet = `Price = ${sql.n(price, 0)}`;
-            costSet = `Cost = ${sql.n(cost, 0)}`;
-        } else {
-            priceSet = 'Price = Price';
-            costSet = 'Cost = Cost';
-        }
-        const sqlStr = `UPDATE Inventory SET
-            ProductName = ${sql.q(productName)},
-            SpecificationCode = ${sql.q(specificationCode)},
-            [Size] = ${sql.q(size)},
-            Description = ${sql.q(description)},
-            [Length] = ${sql.n(length, 0)},
-            Qty = ${sql.n(qty, 0)},
-            Unit = ${sql.q(unit)},
-            ${priceSet},
-            ${costSet},
-            SupplierID = ${supplierRef(supplierId)},
-            ReorderLevel = ${sql.n(reorderLevel, 5)},
-            UpdatedAt = Now()
-            WHERE InventoryID = ${id}`;
+        // A cashier may edit the product but not its pricing: keep stored Cost/Price untouched.
+        const allowPricing = canEditPricing(req);
+        const hasQty = qty !== undefined && qty !== null && String(qty).trim() !== '';
 
-        await connection.execute(sqlStr);
-        res.json({ success: true });
+        const result = await connection.withTransaction(async (tx) => {
+            const rows = await tx.query('SELECT InventoryID, Qty, Price, Cost FROM Inventory WHERE InventoryID = ? FOR UPDATE', [id]);
+            if (!rows || rows.length === 0) {
+                const e = new Error('Inventory item not found');
+                e.httpStatus = 404;
+                throw e;
+            }
+            const prevQty = money.num(rows[0].Qty);
+
+            const sets = [
+                'ProductName = ?',
+                'SpecificationCode = ?',
+                '[Size] = ?',
+                'Description = ?',
+                '[Length] = ?',
+                'Unit = ?',
+                'SupplierID = ?',
+                'ReorderLevel = ?',
+                'UpdatedAt = NOW()',
+            ];
+            const params = [
+                productName ?? null,
+                specificationCode ?? null,
+                size ?? null,
+                description ?? null,
+                money.num(length),
+                unit ?? null,
+                supplierId == null || supplierId === '' ? null : Number(supplierId),
+                reorderLevel == null || reorderLevel === '' ? 5 : money.num(reorderLevel),
+            ];
+            if (allowPricing) {
+                sets.push('Price = ?', 'Cost = ?');
+                params.push(money.round2(money.num(price)), money.round2(money.num(cost)));
+            }
+            params.push(id);
+            await tx.execute(`UPDATE Inventory SET ${sets.join(', ')} WHERE InventoryID = ?`, params);
+
+            let movement = null;
+            if (hasQty) {
+                const targetQty = money.round2(money.num(qty));
+                const delta = money.round2(targetQty - prevQty);
+                if (Math.abs(delta) > 0.0001) {
+                    movement = await ledger.recordMovement({
+                        inventoryId: id,
+                        type: 'ADJUST',
+                        qtyChange: delta,
+                        notes: notes ? String(notes).slice(0, 200) : 'Inventory manual edit',
+                        allowNegative: false,
+                        tx,
+                    });
+                }
+            }
+            return { movement };
+        });
+
+        res.json({ success: true, newQty: result.movement ? result.movement.newQty : undefined });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        res.status(err.httpStatus || 500).json({ error: err.message, code: err.code });
     }
 });
 
@@ -163,11 +198,10 @@ router.delete('/api/inventory/:id', adminOnly, async (req, res) => {
 });
 
 
-// Record a stock purchase: logs it to Purchases, refreshes the item's
-// last-purchase price/date and supplier, optionally overwrites the costing
-// price, and (when qty > 0) books a stock-IN movement so quantity goes up.
-// Wrapped in the invoice mutex so the Qty read-modify-write can't race a
-// concurrent invoice finalize.
+// Record a stock purchase through the single canonical Hydraulic GRN path
+// (`proc.receiveGoodsAsync`), ensuring `GoodsReceipts`, `StockMovements`, GL 1300/2150,
+// WAC cost updates, and legacy `Purchases` history stay atomically aligned.
+// Price-only logs (`qty === 0`) update supplier/last-purchase metadata under `FOR UPDATE`.
 router.post('/api/inventory/:id/purchase', adminOnly, async (req, res) => {
     try {
         const id = sql.n(req.params.id);
@@ -175,36 +209,81 @@ router.post('/api/inventory/:id/purchase', adminOnly, async (req, res) => {
         const unitPrice = money.round2(money.num(b.unitPrice));
         const qty = money.round2(money.num(b.qty));
         if (!(unitPrice > 0)) return res.status(400).json({ error: 'A positive unit price is required' });
+        if (qty < 0) return res.status(400).json({ error: 'Purchase quantity cannot be negative' });
 
-        const result = await invoiceMutex.runExclusive(async () => {
-            const inv = await connection.query(`SELECT InventoryID, Cost FROM Inventory WHERE InventoryID = ${id}`);
-            if (inv.length === 0) return { notFound: true };
+        const receiptDate = (b.date && /^\d{4}-\d{2}-\d{2}/.test(String(b.date)))
+            ? String(b.date).slice(0, 10)
+            : new Date().toISOString().slice(0, 10);
+        const actor = (req.user && (req.user.username || req.user.sub)) || null;
+        const key = req.headers['idempotency-key'] || b.idempotencyKey || null;
 
-            const supplierSet = (b.supplierId != null && b.supplierId !== '') ? `, SupplierID = ${supplierRef(b.supplierId)}` : '';
-            const costSet = b.updateCost ? `, Cost = ${unitPrice}` : '';
-            await connection.execute(
-                `UPDATE Inventory SET LastPurchasePrice = ${unitPrice}, LastPurchaseDate = ${sql.dbDate(b.date) === 'NULL' ? 'Now()' : sql.dbDate(b.date)}${supplierSet}${costSet}, UpdatedAt = Now()
-                 WHERE InventoryID = ${id}`
-            );
-            await connection.execute(
-                `INSERT INTO Purchases (InventoryID, SupplierID, Qty, UnitPrice, PurchaseDate, Notes, CreatedAt)
-                 VALUES (${id}, ${supplierRef(b.supplierId)}, ${qty}, ${unitPrice}, ${sql.dbDate(b.date) === 'NULL' ? 'Now()' : sql.dbDate(b.date)}, ${sql.q(b.notes)}, Now())`
-            );
+        const out = await invoiceMutex.runExclusive(() => runIdempotentTxAsync({
+            key,
+            actorId: actor || 'admin',
+            operation: 'inventory_purchase',
+            reqBody: { inventoryId: id, ...b },
+            workFn: async (tx) => {
+                const invRows = await tx.query(
+                    'SELECT InventoryID, ProductName, Qty, Cost FROM Inventory WHERE InventoryID = ? FOR UPDATE',
+                    [id]
+                );
+                if (!invRows || invRows.length === 0) {
+                    const e = new Error('Inventory item not found');
+                    e.httpStatus = 404;
+                    throw e;
+                }
+                const inv = invRows[0];
 
-            let movement = null;
-            if (qty > 0) {
-                movement = await ledger.recordMovement({
-                    inventoryId: id, type: 'IN', qtyChange: qty,
-                    notes: `Purchase${b.notes ? ' — ' + b.notes : ''}`,
-                });
-            }
-            return { movement };
-        });
+                if (qty > 0) {
+                    const grn = await proc.receiveGoodsAsync({
+                        supplierId: b.supplierId != null && b.supplierId !== '' ? Number(b.supplierId) : null,
+                        receiptDate,
+                        notes: b.notes || null,
+                        postedBy: actor,
+                        recordLegacyPurchase: true,
+                        items: [{
+                            inventoryId: id,
+                            description: inv.ProductName || `Item #${id}`,
+                            qty,
+                            unitPrice,
+                        }],
+                    }, tx);
+                    const mv = grn.movements && grn.movements[0];
+                    return {
+                        success: true,
+                        newQty: mv ? mv.newQty : undefined,
+                        grnId: grn.grnId,
+                        grnNo: grn.grnNo,
+                        posting: grn.posting,
+                    };
+                }
 
-        if (result.notFound) return res.status(404).json({ error: 'Inventory item not found' });
-        res.json({ success: true, newQty: result.movement ? result.movement.newQty : undefined });
+                // Price-only purchase log (qty === 0): update last purchase metadata & log Purchases row
+                const sets = ['LastPurchasePrice = ?', 'LastPurchaseDate = ?', 'UpdatedAt = NOW()'];
+                const params = [unitPrice, receiptDate];
+                if (b.supplierId != null && b.supplierId !== '') {
+                    sets.push('SupplierID = ?');
+                    params.push(Number(b.supplierId));
+                }
+                if (b.updateCost) {
+                    sets.push('Cost = ?');
+                    params.push(unitPrice);
+                }
+                params.push(id);
+                await tx.execute(`UPDATE Inventory SET ${sets.join(', ')} WHERE InventoryID = ?`, params);
+                await tx.execute(
+                    `INSERT INTO Purchases (InventoryID, SupplierID, Qty, UnitPrice, PurchaseDate, Notes, CreatedAt)
+                     VALUES (?, ?, 0, ?, ?, ?, NOW())`,
+                    [id, b.supplierId != null && b.supplierId !== '' ? Number(b.supplierId) : null, unitPrice, receiptDate, b.notes || null]
+                );
+                return { success: true, newQty: money.num(inv.Qty) };
+            },
+        }));
+
+        if (out.replayed) res.setHeader('Idempotent-Replayed', 'true');
+        res.status(out.status).json(out.body);
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        res.status(err.httpStatus || 500).json({ error: err.message, code: err.code });
     }
 });
 
@@ -325,40 +404,70 @@ router.post('/api/inventory/import', upload.single('file'), async (req, res) => 
             }
         }
 
-        let processed = 0;
+        const runImport = async (tx) => {
+            let processed = 0;
+            const hasTx = typeof connection.withTransaction === 'function';
 
-        for (const row of data) {
-            if (!row.ProductName && !row.UniqueID) continue;
+            for (const row of data) {
+                if (!row.ProductName && !row.UniqueID) continue;
 
-            let uniqueId = row.UniqueID;
-            if (!uniqueId && row.ProductName) {
-                uniqueId = row.ProductName.toUpperCase().replace(/[^A-Z0-9]/g, '-');
+                let uniqueId = row.UniqueID;
+                if (!uniqueId && row.ProductName) {
+                    uniqueId = row.ProductName.toUpperCase().replace(/[^A-Z0-9]/g, '-');
+                }
+
+                const length = money.num(row.Length);
+                const qty = money.num(row.Qty);
+                const price = allowPricing ? money.num(row.Price) : 0;
+                const cost = allowPricing ? money.num(row.Cost) : 0;
+                const hasMarketMid = allowPricing && row.MarketMid != null && row.MarketMid !== '';
+                const marketMid = hasMarketMid ? money.num(row.MarketMid) : 0;
+
+                const existing = await tx.query(
+                    `SELECT InventoryID, Qty FROM Inventory WHERE UniqueID = ${sql.q(uniqueId)}${hasTx ? ' FOR UPDATE' : ''}`
+                );
+                if (existing.length > 0) {
+                    const priceClause = allowPricing
+                        ? `, Price = ${price}, Cost = ${cost}${hasMarketMid ? `, MarketMid = ${marketMid}` : ''}`
+                        : '';
+                    await tx.execute(`UPDATE Inventory SET
+                        ProductName = ${sql.q(row.ProductName)}, SpecificationCode = ${sql.q(row.SpecificationCode)}, [Size] = ${sql.q(row.Size)}, Description = ${sql.q(row.Description)},
+                        [Length] = ${length}, Unit = ${sql.q(row.Unit || 'Nos')}${priceClause}, UpdatedAt = Now()
+                        WHERE UniqueID = ${sql.q(uniqueId)}`);
+                    if (hasTx && row.Qty !== undefined && row.Qty !== null && String(row.Qty).trim() !== '' && existing[0].Qty !== undefined) {
+                        const delta = money.round2(qty - money.num(existing[0].Qty));
+                        if (Math.abs(delta) > 0.0001) {
+                            await ledger.recordMovement({
+                                inventoryId: Number(existing[0].InventoryID),
+                                type: 'ADJUST',
+                                qtyChange: delta,
+                                notes: 'Inventory Excel import',
+                                allowNegative: false,
+                                tx,
+                            });
+                        }
+                    }
+                } else {
+                    const ins = await tx.execute(`INSERT INTO Inventory (UniqueID, ProductName, SpecificationCode, [Size], Description, [Length], Qty, Unit, Price, Cost, MarketMid, CreatedAt, UpdatedAt)
+                        VALUES (${sql.q(uniqueId)}, ${sql.q(row.ProductName)}, ${sql.q(row.SpecificationCode)}, ${sql.q(row.Size)}, ${sql.q(row.Description)}, ${length}, 0, ${sql.q(row.Unit || 'Nos')}, ${price}, ${cost}, ${hasMarketMid ? marketMid : 0}, Now(), Now())`);
+                    if (hasTx && qty > 0 && ins && Number(ins.lastInsertRowid) > 0) {
+                        await ledger.recordMovement({
+                            inventoryId: Number(ins.lastInsertRowid),
+                            type: 'IN',
+                            qtyChange: qty,
+                            notes: 'Inventory Excel import (opening)',
+                            tx,
+                        });
+                    }
+                }
+                processed++;
             }
+            return processed;
+        };
 
-            const length = money.num(row.Length);
-            const qty = money.num(row.Qty);
-            const price = allowPricing ? money.num(row.Price) : 0;
-            const cost = allowPricing ? money.num(row.Cost) : 0;
-            // MarketMid is optional in the sheet: only write it when the column is
-            // present, so importing an older file never zeroes an existing benchmark.
-            const hasMarketMid = allowPricing && row.MarketMid != null && row.MarketMid !== '';
-            const marketMid = hasMarketMid ? money.num(row.MarketMid) : 0;
-
-            const existing = await connection.query(`SELECT InventoryID FROM Inventory WHERE UniqueID = ${sql.q(uniqueId)}`);
-            if (existing.length > 0) {
-                const priceClause = allowPricing
-                    ? `, Price = ${price}, Cost = ${cost}${hasMarketMid ? `, MarketMid = ${marketMid}` : ''}`
-                    : '';
-                await connection.execute(`UPDATE Inventory SET
-                    ProductName = ${sql.q(row.ProductName)}, SpecificationCode = ${sql.q(row.SpecificationCode)}, [Size] = ${sql.q(row.Size)}, Description = ${sql.q(row.Description)},
-                    [Length] = ${length}, Qty = ${qty}, Unit = ${sql.q(row.Unit || 'Nos')}${priceClause}, UpdatedAt = Now()
-                    WHERE UniqueID = ${sql.q(uniqueId)}`);
-            } else {
-                await connection.execute(`INSERT INTO Inventory (UniqueID, ProductName, SpecificationCode, [Size], Description, [Length], Qty, Unit, Price, Cost, MarketMid, CreatedAt, UpdatedAt)
-                    VALUES (${sql.q(uniqueId)}, ${sql.q(row.ProductName)}, ${sql.q(row.SpecificationCode)}, ${sql.q(row.Size)}, ${sql.q(row.Description)}, ${length}, ${qty}, ${sql.q(row.Unit || 'Nos')}, ${price}, ${cost}, ${hasMarketMid ? marketMid : 0}, Now(), Now())`);
-            }
-            processed++;
-        }
+        const processed = typeof connection.withTransaction === 'function'
+            ? await connection.withTransaction(runImport)
+            : await runImport(connection);
 
         res.json({ success: true, processed });
     } catch (err) {

@@ -26,6 +26,7 @@ function repository(db, module, inTransaction = false) {
   );
   const repo = {
     client: db.client,
+    schema,
     now: () => db.now(),
     coreDb: () => db.withSchema('core'),
     get: (sql, ...params) => readOne(db, qualify(sql), params),

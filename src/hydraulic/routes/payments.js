@@ -8,6 +8,7 @@ const glPosting = require('../services/glPosting');
 const revision = require('../services/invoiceRevision');
 const { invoiceMutex } = require('../lib/mutex');
 const auditLog = require('../lib/auditLog');
+const { runIdempotentTxAsync } = require('../lib/idempotency');
 const router = express.Router();
 
 function runPaymentWork(fn) {
@@ -78,91 +79,113 @@ router.post('/api/invoices/:id/payments', async (req, res) => {
         const amount = money.round2(body.amount);
         if (!(amount > 0)) return res.status(400).json({ error: 'Payment amount must be greater than zero.' });
 
-        let posting = null;
-        let createdPaymentId = null;
         const actorId = (req.user && (req.user.sub || req.user.username)) || 'cashier';
         const allocatedAt = sql.dbDate(body.date) === 'NULL' ? new Date().toISOString().slice(0, 10) : String(body.date).slice(0, 10);
+        const key = req.headers['idempotency-key'] || body.idempotencyKey || null;
 
-        await invoiceMutex.runExclusive(() => runPaymentWork(async (tx) => {
-            const invoice = await tx.query(`SELECT GrandTotal, AmountPaid, Status, IsInternal, COALESCE(IsWarranty, 0) AS IsWarranty FROM Invoices WHERE InvoiceID = ${id}`);
-            if (invoice.length === 0) { const e = new Error('Invoice not found'); e.httpStatus = 404; throw e; }
-            if (Number(invoice[0].IsWarranty) === 1) {
-                const e = new Error('Payments cannot be recorded against zero-charge Warranty Repair invoices.');
-                e.httpStatus = 409;
-                e.code = 'WARRANTY_NO_CHARGE';
-                throw e;
-            }
-            if (Number(invoice[0].IsInternal) === 1) {
-                const e = new Error('Payments cannot be recorded against internal company work.');
-                e.httpStatus = 409;
-                throw e;
-            }
-            if (invoice[0].Status !== 'Finalized') {
-                const e = new Error(`Payments can only be recorded against finalized invoices (this one is ${invoice[0].Status}).`);
-                e.httpStatus = 400;
-                throw e;
-            }
+        const out = await invoiceMutex.runExclusive(() => runIdempotentTxAsync({
+            key,
+            actorId,
+            operation: 'invoice_payment',
+            reqBody: { invoiceId: id, ...body },
+            workFn: async (tx) => {
+                // Lock the invoice row FIRST so concurrent payments strictly serialize and cannot overpay
+                const invoice = await tx.query(
+                    'SELECT GrandTotal, AmountPaid, Status, IsInternal, COALESCE(IsWarranty, 0) AS IsWarranty FROM Invoices WHERE InvoiceID = ? FOR UPDATE',
+                    [id]
+                );
+                if (invoice.length === 0) { const e = new Error('Invoice not found'); e.httpStatus = 404; throw e; }
+                if (Number(invoice[0].IsWarranty) === 1) {
+                    const e = new Error('Payments cannot be recorded against zero-charge Warranty Repair invoices.');
+                    e.httpStatus = 409;
+                    e.code = 'WARRANTY_NO_CHARGE';
+                    throw e;
+                }
+                if (Number(invoice[0].IsInternal) === 1) {
+                    const e = new Error('Payments cannot be recorded against internal company work.');
+                    e.httpStatus = 409;
+                    throw e;
+                }
+                if (invoice[0].Status !== 'Finalized') {
+                    const e = new Error(`Payments can only be recorded against finalized invoices (this one is ${invoice[0].Status}).`);
+                    e.httpStatus = 400;
+                    throw e;
+                }
 
-            // Check balance against authoritative non-voided Payments rows so a stale
-            // Invoices.AmountPaid value can never allow duplicate/over-payments.
-            const livePaid = await sumLivePayments(id, (s, p) => tx.query(s, p));
-            const current = billing.paymentStatus(invoice[0].GrandTotal, livePaid);
-            if (amount > current.balance + 0.005) {
-                const e = new Error(`Payment ${money.formatLKR(amount)} exceeds the outstanding balance ${money.formatLKR(current.balance)}.`);
-                e.httpStatus = 400;
-                throw e;
-            }
+                // Check balance against authoritative non-voided Payments rows so a stale
+                // Invoices.AmountPaid value can never allow duplicate/over-payments.
+                const livePaid = await sumLivePayments(id, (s, p) => tx.query(s, p));
+                const current = billing.paymentStatus(invoice[0].GrandTotal, livePaid);
+                if (amount > current.balance + 0.005) {
+                    const e = new Error(`Payment ${money.formatLKR(amount)} exceeds the outstanding balance ${money.formatLKR(current.balance)}.`);
+                    e.httpStatus = 400;
+                    throw e;
+                }
 
-            const insRes = await tx.execute(
-                `INSERT INTO Payments (InvoiceID, Amount, PaymentDate, Method, Notes, CreatedAt)
-                 VALUES (${id}, ${amount}, ${sql.dbDate(body.date) === 'NULL' ? 'Now()' : sql.dbDate(body.date)}, ${sql.q(body.method || 'Cash')}, ${sql.q(body.notes)}, Now())`
-            );
-            const paymentId = Number(insRes && insRes.lastInsertRowid);
-            if (!Number.isFinite(paymentId) || paymentId <= 0) {
-                const e = new Error('Failed to create payment record (missing PaymentID).');
-                e.httpStatus = 500;
-                throw e;
-            }
-            createdPaymentId = paymentId;
+                const insRes = await tx.execute(
+                    `INSERT INTO Payments (InvoiceID, Amount, PaymentDate, Method, Notes, CreatedAt)
+                     VALUES (${id}, ${amount}, ${sql.dbDate(body.date) === 'NULL' ? 'Now()' : sql.dbDate(body.date)}, ${sql.q(body.method || 'Cash')}, ${sql.q(body.notes)}, Now())`
+                );
+                const paymentId = Number(insRes && insRes.lastInsertRowid);
+                if (!Number.isFinite(paymentId) || paymentId <= 0) {
+                    const e = new Error('Failed to create payment record (missing PaymentID).');
+                    e.httpStatus = 500;
+                    throw e;
+                }
 
-            await tx.execute(
-                `INSERT INTO ReceiptAllocations (PaymentID, InvoiceID, Amount, AllocatedAt, AllocatedBy)
-                 VALUES (?, ?, ?, ?, ?)`,
-                [paymentId, id, amount, allocatedAt, actorId]
-            );
+                await tx.execute(
+                    `INSERT INTO ReceiptAllocations (PaymentID, InvoiceID, Amount, AllocatedAt, AllocatedBy)
+                     VALUES (?, ?, ?, ?, ?)`,
+                    [paymentId, id, amount, allocatedAt, actorId]
+                );
 
-            // Derive AmountPaid from the authoritative payment history using an unambiguous alias.
-            const newPaid = await sumLivePayments(id, (s, p) => tx.query(s, p));
-            const pay = billing.paymentStatus(invoice[0].GrandTotal, newPaid);
-            await tx.execute(
-                `UPDATE Invoices SET AmountPaid = ?, PaymentStatus = ? WHERE InvoiceID = ?`,
-                [pay.amountPaid, pay.status, id]
-            );
+                const newPaid = await sumLivePayments(id, (s, p) => tx.query(s, p));
+                const pay = billing.paymentStatus(invoice[0].GrandTotal, newPaid);
+                await tx.execute(
+                    `UPDATE Invoices SET AmountPaid = ?, PaymentStatus = ? WHERE InvoiceID = ?`,
+                    [pay.amountPaid, pay.status, id]
+                );
 
-            // Post the receipt & business audit atomically inside the active transaction
-            posting = await glPosting.postPaymentAsync(paymentId, { postedBy: req.user && req.user.username }, tx);
+                const posting = await glPosting.postPaymentAsync(paymentId, { postedBy: req.user && req.user.username }, tx);
 
-            await auditLog.recordBusinessAuditAsync(tx, {
-                actorId,
-                actorRole: req.user && req.user.role,
-                action: 'payment_received',
-                entityType: 'Payments',
-                entityId: String(paymentId),
-                payloadAfter: { paymentId, invoiceId: id, amount, method: body.method || 'Cash' },
-                reason: body.notes || 'Customer invoice payment receipt',
-            });
+                await auditLog.recordBusinessAuditAsync(tx, {
+                    actorId,
+                    actorRole: req.user && req.user.role,
+                    action: 'payment_received',
+                    entityType: 'Payments',
+                    entityId: String(paymentId),
+                    payloadAfter: { paymentId, invoiceId: id, amount, method: body.method || 'Cash' },
+                    reason: body.notes || 'Customer invoice payment receipt',
+                });
+
+                return {
+                    success: true,
+                    paymentId,
+                    amountPaid: pay.amountPaid,
+                    balance: pay.balance,
+                    status: pay.status,
+                    posting,
+                };
+            },
         }));
 
-        const invoice = await connection.query(`SELECT GrandTotal, AmountPaid FROM Invoices WHERE InvoiceID = ${id}`);
-        const pay = billing.paymentStatus(invoice[0].GrandTotal, invoice[0].AmountPaid);
-
-        res.locals.audit = {
-            entity: 'payment',
-            entityId: createdPaymentId,
-            action: 'create',
-            after: { invoiceId: id, amount, method: body.method || 'Cash', amountPaid: pay.amountPaid, balance: pay.balance, status: pay.status },
-        };
-        res.json({ success: true, paymentId: createdPaymentId, amountPaid: pay.amountPaid, balance: pay.balance, status: pay.status, posting });
+        if (out.replayed) res.setHeader('Idempotent-Replayed', 'true');
+        if (out.status < 400 && !out.replayed && out.body) {
+            res.locals.audit = {
+                entity: 'payment',
+                entityId: out.body.paymentId,
+                action: 'create',
+                after: {
+                    invoiceId: id,
+                    amount,
+                    method: body.method || 'Cash',
+                    amountPaid: out.body.amountPaid,
+                    balance: out.body.balance,
+                    status: out.body.status,
+                },
+            };
+        }
+        res.status(out.status).json(out.body);
     } catch (err) {
         res.status(err.httpStatus || 500).json({ error: err.message, code: err.code });
     }
@@ -178,7 +201,7 @@ router.post('/api/payments/:id/reallocate', async (req, res) => {
         const actorId = (req.user && (req.user.sub || req.user.username)) || 'system';
 
         const result = await invoiceMutex.runExclusive(() => runPaymentWork(async (tx) => {
-            const payRows = await tx.query('SELECT * FROM Payments WHERE PaymentID = ?', [paymentId]);
+            const payRows = await tx.query('SELECT * FROM Payments WHERE PaymentID = ? FOR UPDATE', [paymentId]);
             const payment = payRows[0];
             if (!payment) { const e = new Error('Payment not found.'); e.httpStatus = 404; throw e; }
             if (payment.VoidedAt) { const e = new Error('Cannot reallocate a voided payment.'); e.httpStatus = 400; throw e; }
@@ -187,12 +210,15 @@ router.post('/api/payments/:id/reallocate', async (req, res) => {
             if (sourceInvoiceId === targetInvoiceId) {
                 const e = new Error('Target invoice must be different from source invoice.'); e.httpStatus = 400; throw e; }
 
-            const [srcRows, tgtRows] = await Promise.all([
-                tx.query('SELECT * FROM Invoices WHERE InvoiceID = ?', [sourceInvoiceId]),
-                tx.query('SELECT * FROM Invoices WHERE InvoiceID = ?', [targetInvoiceId]),
-            ]);
-            const sourceInv = srcRows[0];
-            const targetInv = tgtRows[0];
+            // Lock source and target invoices in deterministic ascending InvoiceID order (deadlock-free)
+            const lockOrder = [sourceInvoiceId, targetInvoiceId].sort((a, b) => a - b);
+            const lockedMap = new Map();
+            for (const invId of lockOrder) {
+                const rows = await tx.query('SELECT * FROM Invoices WHERE InvoiceID = ? FOR UPDATE', [invId]);
+                if (rows[0]) lockedMap.set(invId, rows[0]);
+            }
+            const sourceInv = lockedMap.get(sourceInvoiceId);
+            const targetInv = lockedMap.get(targetInvoiceId);
             if (!sourceInv || !targetInv) { const e = new Error('Source or target invoice not found.'); e.httpStatus = 404; throw e; }
             if (targetInv.Status !== 'Finalized') { const e = new Error('Target invoice must be Finalized.'); e.httpStatus = 400; throw e; }
             if (Number(targetInv.IsWarranty) === 1) { const e = new Error('Cannot reallocate payment to a zero-charge Warranty Repair invoice.'); e.httpStatus = 409; throw e; }
