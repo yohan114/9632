@@ -3,6 +3,7 @@
 const { coreDb, workshopDb } = require('../runtime');
 const scope = require('../../lib/scope');
 const flow = require('../../lib/purchasing_flow');
+const PurchasingService = require('../../services/inventory/PurchasingService');
 
 const { rethrowIfPgSqlError } = require('./pgErrorGuard');
 
@@ -168,93 +169,23 @@ async function markSeen(user) {
 }
 
 async function setLineSource(user, id, body = {}) {
-  const ws = await workshopDb(user);
-  const s = ws.schema;
-  const raw = String(body.purchase_source || body.source || '').trim().toLowerCase();
-  const normalized = raw === 'local' ? 'local_purchase' : (raw || null);
-  await ws.run(
-    `UPDATE ${s}.mrn_lines SET purchase_source = ?, source_changed_at = CURRENT_TIMESTAMP, source_changed_by = ?, source_changed_reason = ? WHERE id = ?`,
-    [normalized, user.fullName || user.username, body.reason || null, Number(id)]
-  );
-  return { ok: true, id: Number(id), purchase_source: normalized };
+  return PurchasingService.setLineSource(user, id, body);
 }
 
-const PRIORITY_ALIASES = {
-  P1: 'P1_CRITICAL',
-  CRITICAL: 'P1_CRITICAL',
-  P1_CRITICAL: 'P1_CRITICAL',
-  P2: 'P2_URGENT',
-  URGENT: 'P2_URGENT',
-  P2_URGENT: 'P2_URGENT',
-  P3: 'P3_ROUTINE',
-  ROUTINE: 'P3_ROUTINE',
-  P3_ROUTINE: 'P3_ROUTINE',
-  P4: 'P4_LOW',
-  LOW: 'P4_LOW',
-  P4_LOW: 'P4_LOW',
-};
-
 async function setLinePriority(user, id, body = {}) {
-  const ws = await workshopDb(user);
-  const s = ws.schema;
-  const raw = String(body.buying_priority || body.priority || 'P3_ROUTINE').trim().toUpperCase();
-  const priority = PRIORITY_ALIASES[raw] || (flow.PRIORITIES.includes(raw) ? raw : 'P3_ROUTINE');
-  await ws.run(
-    `UPDATE ${s}.mrn_lines SET buying_priority = ?, priority_note = ?, priority_updated_at = CURRENT_TIMESTAMP, priority_updated_by = ? WHERE id = ?`,
-    [priority, body.note || null, user.fullName || user.username, Number(id)]
-  );
-  return { ok: true, buying_priority: priority };
+  return PurchasingService.setLinePriority(user, id, body);
 }
 
 async function setLineDeliveryLocation(user, id, body = {}) {
-  const ws = await workshopDb(user);
-  const s = ws.schema;
-  await ws.run(
-    `UPDATE ${s}.mrn_lines SET target_store_location_id = ? WHERE id = ?`,
-    [body.target_store_location_id ? Number(body.target_store_location_id) : null, Number(id)]
-  );
-  return { ok: true, id: Number(id) };
+  return PurchasingService.setLineDeliveryLocation(user, id, body);
 }
 
 async function markLinePurchased(user, id, body = {}) {
-  const ws = await workshopDb(user);
-  const s = ws.schema;
-  await ws.run(
-    `UPDATE ${s}.mrn_lines
-        SET purchased_at = CURRENT_TIMESTAMP, purchased_by = ?, supplier = ?, invoice_no = ?, invoice_date = ?, purchase_amount = ?
-      WHERE id = ?`,
-    [user.fullName || user.username, body.supplier || null, body.invoice_no || null, body.invoice_date || null, body.purchase_amount != null ? num(body.purchase_amount) : null, Number(id)]
-  );
-  return { ok: true, id: Number(id) };
+  return PurchasingService.markLinePurchased(user, id, body);
 }
 
 async function clearLinePurchase(user, id) {
-  const ws = await workshopDb(user);
-  const s = ws.schema;
-  const lineId = Number(id) || 0;
-  const line = await ws.get(`SELECT id, qty_received FROM ${s}.mrn_lines WHERE id = ?`, [lineId]);
-  if (!line) throw Object.assign(new Error('MRN line not found'), { status: 404 });
-  if (num(line.qty_received) > 0) {
-    throw Object.assign(
-      new Error(`Cannot clear purchase details: ${num(line.qty_received)} unit(s) have already been received against this MRN line.`),
-      { status: 409 }
-    );
-  }
-  const activeGrn = await ws.get(
-    `SELECT id FROM ${s}.grn WHERE mrn_line_id = ? AND COALESCE(status, 'pending_approval') <> 'rejected' LIMIT 1`,
-    [lineId]
-  );
-  if (activeGrn) {
-    throw Object.assign(
-      new Error('Cannot clear purchase details while an active GRN exists for this MRN line.'),
-      { status: 409 }
-    );
-  }
-  await ws.run(
-    `UPDATE ${s}.mrn_lines SET purchased_at = NULL, purchased_by = NULL, supplier = NULL, invoice_no = NULL, invoice_date = NULL, purchase_amount = NULL WHERE id = ?`,
-    [lineId]
-  );
-  return { ok: true, message: 'Purchase cleared' };
+  return PurchasingService.clearLinePurchase(user, id);
 }
 
 module.exports = {

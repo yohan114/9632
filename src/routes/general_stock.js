@@ -6,9 +6,10 @@ const express = require('express');
 const { requireCap } = require('../lib/auth');
 const { asyncHandler, require_, toInt, toNum } = require('../lib/http');
 const emitter = require('../lib/emitter');
-const { workshopDb } = require('../db/runtime');
+const { coreDb, workshopDb } = require('../db/runtime');
 const authRepo = require('../db/repos/authRepo');
 const b2Pg = require('../db/repos/batchB2Postgres');
+const PricingService = require('../services/inventory/PricingService');
 
 const router = express.Router();
 
@@ -89,35 +90,11 @@ router.get('/low-stock', asyncHandler(async (req, res) => {
 
 router.post('/items/:id/price', requireCap('general.items.price'), asyncHandler(async (req, res) => {
   const ws = await workshopDb(req.user);
-  const s = ws.schema;
   const id = toInt(req.params.id);
-  const item = await ws.get(`SELECT id, name, unit_cost FROM ${s}.store_items WHERE id = ? AND is_general = TRUE`, [id]);
-  if (!item) return res.status(404).json({ error: 'Item not found' });
-  const raw = (req.body || {}).unit_cost;
-  let priceVal = null;
-  if (raw != null && String(raw).trim() !== '') {
-    priceVal = toNum(String(raw).replace(/,/g, '').trim());
-    if (priceVal == null || !Number.isFinite(priceVal)) return res.status(400).json({ error: 'Price must be a number' });
-    if (priceVal < 0) return res.status(400).json({ error: 'Price cannot be negative' });
-  }
-  await ws.withTransaction(async (txDb) => {
-    await txDb.run(`UPDATE ${s}.store_items SET unit_cost = ? WHERE id = ?`, [priceVal, id]);
-    if (priceVal != null && priceVal > 0) {
-      await txDb.run(`UPDATE ${s}.general_item_txns SET unit_price = ? WHERE store_item_id = ? AND (unit_price IS NULL OR unit_price <= 0)`, [priceVal, id]);
-      await txDb.run(
-        `UPDATE ${s}.issues SET unit_price = ?, store_item_id = COALESCE(store_item_id, ?)
-          WHERE (unit_price IS NULL OR unit_price <= 0)
-            AND (store_item_id = ? OR (store_item_id IS NULL AND grn_id IS NULL AND mrn_line_id IS NULL AND LOWER(TRIM(description)) = LOWER(TRIM(?))))`,
-        [priceVal, id, id, item.name]
-      );
-    }
-  });
-  await authRepo.auditAsync({
-    userId: req.user.id, entity: 'store_item', entityId: id, action: 'price_update',
-    before: { unit_cost: item.unit_cost }, after: { unit_cost: priceVal },
-  }).catch(() => {});
-  const updated = await ws.get(`SELECT * FROM ${s}.store_items WHERE id = ?`, [id]);
-  res.json({ ...updated, balance: Number(updated.balance || 0), unit_cost: updated.unit_cost == null ? null : Number(updated.unit_cost) });
+  const updated = await PricingService.priceStoreItem(ws, coreDb(), req, id, (req.body || {}).unit_cost, { requireGeneral: true });
+  if (!updated) return res.status(404).json({ error: 'Item not found' });
+  emitter.emit('stock_updated', { item_id: id, action: 'price_update' });
+  res.json(updated);
 }));
 
 router.get('/suggestions', asyncHandler(async (req, res) => {

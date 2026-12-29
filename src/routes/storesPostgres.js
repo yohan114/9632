@@ -14,6 +14,10 @@ const { diffDays, classifyDelayBand } = require('../lib/request_delay_report');
 const ItemMasterService = require('../services/inventory/ItemMasterService');
 const StockLedgerService = require('../services/inventory/StockLedgerService');
 const ValuationService = require('../services/inventory/ValuationService');
+const MrnService = require('../services/inventory/MrnService');
+const PurchasingService = require('../services/inventory/PurchasingService');
+const GrnService = require('../services/inventory/GrnService');
+const PricingService = require('../services/inventory/PricingService');
 const {
   fail, clean, day, marks, idOf, storeScope, location, workshopStore, legacyStore, workshopId,
   category, itemById, assetId, signer, noSelf, mrnSeal, approvalLimit, identity, balance, move, checkStock,
@@ -257,6 +261,9 @@ router.patch('/items/:id', requireCap('stores.items.edit'), write('item_edit', a
   }
   if (sets.length) await repo.run(`UPDATE store_items SET ${sets.join(', ')} WHERE id = ?`, ...params, id);
   const after = await itemById(repo, id);
+  if (req.body.unit_cost !== undefined) {
+    await PricingService.syncItemEditPrice(repo, req, after, price(req.body.unit_cost) || '0.00');
+  }
   await repo.audit(req.user, 'store_item', id, 'update', { name: after.name, part_number: after.part_number });
   return ok(after);
 }));
@@ -1979,196 +1986,48 @@ router.get('/mrn/:id', read(async (repo, req, access) => {
 
 const purchaseSources = ['head_office', 'local_purchase'];
 const supplyRoutes = ['main_store', ...purchaseSources, 'direct_delivery'];
+const mrnDeps = { storeFor, document, jobFor, nextNo, askedStore };
 
 router.post('/mrn', requireCap('stores.mrn.create'), write('mrn_create', async (repo, req, access) => {
-  const b = req.body;
-  const requestType = b.request_type === 'general' ? 'general' : 'vehicle';
-  const job = requestType === 'vehicle' && idOf(b.job_id) ? await jobFor(repo, req, idOf(b.job_id), 'mrn') : null;
-  const asset = requestType === 'vehicle' ? await assetId(repo, b) || job?.asset_id : null;
-  if (requestType === 'vehicle' && !asset) fail(400, 'Pick the vehicle / machine this request is for');
-  if (job?.asset_id && job.asset_id !== asset) fail(409, 'That job card belongs to a different vehicle');
-  const loc = await storeFor(repo, req, access, idOf(b.target_store_location_id) || job?.issue_store_location_id || askedStore(req), 'request');
-  const ws = await workshopId(repo, req.user);
-  const actor = await signer(repo, req.user);
-  const source = clean(b.purchase_source);
-  if (source && !purchaseSources.includes(source)) fail(400, 'Invalid purchase_source');
-  const date = b.req_date || day();
-  const no = clean(b.mrn_no) || await nextNo(repo, 'mrn', 'mrn_no', 'MRN-');
-  const chain = clean(b.chain_no) || await nextNo(repo, 'mrn', 'chain_no', `CHN-${date.slice(0, 4)}-`);
-  const id = await repo.insert(`INSERT INTO mrn (mrn_no, req_date, required_date, request_type, asset_id, job_id, project_id,
-    purpose, requested_by, requested_sig, raised_by_user, workshop_id, target_store_location_id, purchase_source, chain_no, site_authority_status)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, no, date, b.required_date || null, requestType, asset || null, job?.id || null,
-  idOf(b.project_id), clean(b.purpose), clean(b.requested_by) || actor.name, actor.signature, req.user.id, ws, loc.id, source, chain,
-  loc.store_type === 'SITE_STORE' || repo.schema !== 'cw' ? 'pending' : 'approved');
-  const sources = new Set();
-  for (const line of Array.isArray(b.lines) ? b.lines : []) {
-    const target = await storeFor(repo, req, access, idOf(line.target_store_location_id) || loc.id, 'request');
-    const item = await itemById(repo, line.store_item_id);
-    const cat = await category(repo, line, item);
-    const description = clean(line.description) || item?.name;
-    if (!description) fail(400, 'A request line needs a description');
-    const route = supplyRoutes.includes(line.supply_route) ? line.supply_route : purchaseSources.includes(line.purchase_source) ? line.purchase_source : 'main_store';
-    const lineSource = purchaseSources.includes(route) ? route : source;
-    if (lineSource) sources.add(lineSource);
-    await repo.run(`INSERT INTO mrn_lines (mrn_id, store_item_id, description, qty, unit, category, category_id,
-      purchase_source, supply_route, target_store_location_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, id, item?.id || null,
-    description, positiveQty(line.qty), clean(line.unit) || item?.unit || 'nos', cat.category, cat.category_id, lineSource, route, target.id);
-  }
-  if (sources.size === 1) await repo.run('UPDATE mrn SET purchase_source = ? WHERE id = ?', [...sources][0], id);
-  await repo.audit(req.user, 'mrn', id, 'create', { mrn_no: no, chain_no: chain });
-  return { ...created({ mrn: await document(repo, 'mrn', id, access), lines: await mrnLines(repo, id), chain_no: chain, unresolved: null }),
-    event: 'request_updated', eventData: { mrn_id: id, action: 'create', approval_status: 'requested' } };
+  const out = await MrnService.createMrn(repo, req, access, req.body, mrnDeps);
+  return {
+    ...created(out),
+    event: 'request_updated',
+    eventData: { mrn_id: out.mrn.id, action: 'create', approval_status: 'requested' },
+  };
 }));
 
 for (const stage of ['certify', 'approve', 'reject']) {
   const capability = `stores.mrn.${stage}`;
   router.post(`/mrn/:id/${stage}`, requireCap(capability), write(`mrn_${stage}`, async (repo, req, access) => {
-    const mrn = await document(repo, 'mrn', req.params.id, access);
-    const actor = await signer(repo, req.user, capability, req.body.stand_in_for);
-    noSelf(req.user, mrn.raised_by_user, actor, stage);
-    const seal = await mrnSeal(repo, mrn.id);
-    if (stage === 'certify' && mrn.approval_status === 'approved') fail(409, 'Already approved — cannot re-certify');
-    if (stage === 'approve') {
-      if (mrn.approval_status !== 'certified') fail(409, 'MRN must be certified before approval');
-      const certifier = await repo.get(`SELECT approver_id FROM mrn_approvals WHERE mrn_id = ? AND stage = 'certify'
-        AND decision = 'approved' ORDER BY id DESC LIMIT 1`, mrn.id);
-      if (!isAdmin(req.user) && certifier && [req.user.id, actor.actingFor?.id].includes(certifier.approver_id)) {
-        fail(403, 'Approver cannot be the same person who certified the requisition');
-      }
-      await approvalLimit(repo, req.user, actor, mrn.id);
-      if (mrn.certified_seal && seal !== mrn.certified_seal) {
-        await repo.run(`UPDATE mrn SET approval_status = 'requested', certified_by = NULL, certified_at = NULL,
-          certified_sig = NULL, certified_seal = NULL WHERE id = ?`, mrn.id);
-        return { status: 409, body: { error: 'This request was changed after it was certified. It must be certified again.', recertification_required: true } };
-      }
-    }
-    const signature = clean(req.body.signature) || actor.signature;
-    const approvalStatus = { certify: 'certified', approve: 'approved', reject: 'rejected' }[stage];
-    if (stage === 'certify') await repo.run(`UPDATE mrn SET approval_status = 'certified', certified_by = ?, certified_sig = ?,
-      certified_at = ?, certified_seal = ? WHERE id = ?`, actor.name, signature, new Date().toISOString(), seal, mrn.id);
-    else if (stage === 'approve') {
-      await repo.run(`UPDATE mrn SET approval_status = 'approved', approved_by = ?, approved_sig = ?, approved_at = NOW() WHERE id = ?`, actor.name, signature, mrn.id);
-      for (const line of Array.isArray(req.body.lines) ? req.body.lines : []) {
-        if (line.qty_approved == null) continue;
-        const qty = Number(line.qty_approved);
-        if (!Number.isFinite(qty) || qty < 0) fail(400, 'Invalid approved quantity');
-        await repo.run('UPDATE mrn_lines SET qty_approved = ?, qty_outstanding = GREATEST(0, qty - ?) WHERE id = ? AND mrn_id = ?', qty, qty, idOf(line.id || line.line_id), mrn.id);
-      }
-    } else await repo.run("UPDATE mrn SET approval_status = 'rejected' WHERE id = ?", mrn.id);
-    await repo.run(`INSERT INTO mrn_approvals (mrn_id, stage, role, approver_id, signed_name, signature, decision, reason)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, mrn.id, stage === 'reject' ? 'approve' : stage,
-    actor.actingFor ? 'stand_in' : stage === 'certify' ? 'workshop' : 'operational_manager', req.user.id, actor.name, signature,
-    stage === 'reject' ? 'rejected' : 'approved', clean(req.body.reason));
-    await repo.audit(req.user, 'mrn', mrn.id, stage, { approval_status: approvalStatus, stand_in_for: actor.actingFor?.id }, clean(req.body.reason));
-    return { ...ok(await document(repo, 'mrn', mrn.id, access)), event: 'request_updated',
-      eventData: { mrn_id: mrn.id, action: stage, approval_status: approvalStatus } };
+    return MrnService.advanceStage(repo, req, access, req.params.id, stage, mrnDeps);
   }));
 }
 
 router.patch('/mrn/:id', requireCap('stores.mrn.edit'), write('mrn_edit', async (repo, req, access) => {
-  const mrn = await document(repo, 'mrn', req.params.id, access);
-  if (mrn.approval_status === 'approved') fail(409, 'Approved MRN cannot be edited');
-  const editable = ['purpose', 'requested_by', 'required_date', 'req_date', 'asset_id', 'project_id', 'job_id'];
-  const sets = [];
-  const params = [];
-  if (req.body.purchase_source !== undefined) {
-    const s = clean(req.body.purchase_source);
-    if (s && !purchaseSources.includes(s)) fail(400, 'Invalid purchase_source');
-    sets.push('purchase_source = ?'); params.push(s);
-  }
-  for (const c of editable) {
-    if (req.body[c] === undefined) continue;
-    const v = ['asset_id', 'project_id', 'job_id'].includes(c) ? (idOf(req.body[c]) || null) : clean(req.body[c]);
-    sets.push(`${c} = ?`); params.push(v);
-  }
-  if (sets.length) await repo.run(`UPDATE mrn SET ${sets.join(', ')} WHERE id = ?`, ...params, mrn.id);
-  const updated = await document(repo, 'mrn', mrn.id, access);
-  await repo.audit(req.user, 'mrn', mrn.id, 'update', { purpose: updated.purpose });
-  return ok({ ...updated, recertification_required: false });
+  return ok(await MrnService.editMrn(repo, req, access, req.params.id, mrnDeps));
 }));
 
 router.post('/mrn/:id/lines', requireCap('stores.mrn.edit'), write('mrn_add_line', async (repo, req, access) => {
-  const mrn = await document(repo, 'mrn', req.params.id, access);
-  const b = req.body || {};
-  const item = await itemById(repo, b.store_item_id);
-  const cat = await category(repo, b, item);
-  const description = clean(b.description) || item?.name;
-  if (!description) fail(400, 'A request line needs a description');
-  const qty = positiveQty(b.qty);
-  const route = supplyRoutes.includes(b.supply_route) ? b.supply_route : purchaseSources.includes(b.purchase_source) ? b.purchase_source : 'main_store';
-  const lineSource = purchaseSources.includes(route) ? route : mrn.purchase_source || null;
-  const lineId = await repo.insert(
-    `INSERT INTO mrn_lines (mrn_id, store_item_id, description, qty, unit, category, category_id, purchase_source, supply_route, target_store_location_id)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    mrn.id, item?.id || null, description, qty, clean(b.unit) || item?.unit || 'nos', cat.category, cat.category_id,
-    lineSource, route, idOf(b.target_store_location_id) || mrn.target_store_location_id || null
-  );
-  const line = await repo.get('SELECT * FROM mrn_lines WHERE id = ?', lineId);
-  await repo.audit(req.user, 'mrn_line', lineId, 'create', { mrn_id: mrn.id, description, qty });
-  return created(line);
+  return created(await MrnService.addLine(repo, req, access, req.params.id, mrnDeps));
 }));
 
 router.patch('/mrn/line/:id', requireCap('stores.mrn.edit'), write('mrn_line_edit', async (repo, req, access) => {
-  const lineId = idOf(req.params.id);
-  const line = await repo.get('SELECT * FROM mrn_lines WHERE id = ?', lineId);
-  if (!line) fail(404, 'MRN line not found');
-  await document(repo, 'mrn', line.mrn_id, access);
-  const sets = [];
-  const params = [];
-  if (req.body.qty !== undefined) {
-    const q = positiveQty(req.body.qty);
-    if (q < Number(line.qty_received || 0)) fail(409, `${line.qty_received} already received — quantity cannot go below that`);
-    sets.push('qty = ?'); params.push(q);
-  }
-  for (const c of ['description', 'unit', 'category']) {
-    if (req.body[c] !== undefined) { sets.push(`${c} = ?`); params.push(clean(req.body[c])); }
-  }
-  if (req.body.purchase_source !== undefined) {
-    const s = clean(req.body.purchase_source);
-    if (s && !purchaseSources.includes(s)) fail(400, 'Invalid purchase_source');
-    sets.push('purchase_source = ?'); params.push(s);
-  }
-  if (req.body.supply_route !== undefined) {
-    const sr = clean(req.body.supply_route);
-    if (sr && !supplyRoutes.includes(sr)) fail(400, 'Invalid supply_route');
-    sets.push('supply_route = ?'); params.push(sr);
-  }
-  if (sets.length) await repo.run(`UPDATE mrn_lines SET ${sets.join(', ')} WHERE id = ?`, ...params, lineId);
-  const updated = await repo.get('SELECT * FROM mrn_lines WHERE id = ?', lineId);
-  await repo.audit(req.user, 'mrn_line', lineId, 'update', { qty: updated.qty, description: updated.description });
-  return ok({ ...updated, recertification_required: false });
+  return ok(await MrnService.editLine(repo, req, access, req.params.id, mrnDeps));
 }));
 
 router.delete('/mrn/line/:id', requireCap('stores.mrn.edit'), write('mrn_line_delete', async (repo, req, access) => {
-  const lineId = idOf(req.params.id);
-  const line = await repo.get('SELECT * FROM mrn_lines WHERE id = ?', lineId);
-  if (!line) fail(404, 'MRN line not found');
-  await document(repo, 'mrn', line.mrn_id, access);
-  if (Number(line.qty_received || 0) > 0) fail(409, `${line.qty_received} already received against this item — cannot remove`);
-  const cnt = await repo.get('SELECT COUNT(*)::int AS c FROM mrn_lines WHERE mrn_id = ?', line.mrn_id);
-  if (cnt && cnt.c <= 1) fail(409, 'A request needs at least one item — reject the request instead');
-  await repo.run('DELETE FROM mrn_lines WHERE id = ?', lineId);
-  await repo.audit(req.user, 'mrn_line', lineId, 'delete', { mrn_id: line.mrn_id, description: line.description });
-  return ok({ ok: true, recertification_required: false });
+  return ok(await MrnService.deleteLine(repo, req, access, req.params.id, mrnDeps));
 }));
 
 router.post('/mrn/:id/close', requireCap('stores.mrn.edit', 'stores.mrn.approve'), write('mrn_close', async (repo, req, access) => {
-  const mrn = await document(repo, 'mrn', req.params.id, access);
-  const notes = clean(req.body?.notes) || 'Closed';
-  await repo.run(`UPDATE mrn SET status = 'closed', closed_at = NOW(), closed_by = ?, closure_notes = ? WHERE id = ?`,
-    req.user.id, notes, mrn.id);
-  const updated = await document(repo, 'mrn', mrn.id, access);
-  await repo.audit(req.user, 'mrn', mrn.id, 'close', { status: 'closed' }, notes);
-  return { ...ok({ ok: true, mrn: updated }), event: 'request_updated', eventData: { mrn_id: mrn.id, action: 'close' } };
+  const out = await MrnService.closeMrn(repo, req, access, req.params.id, mrnDeps);
+  return { ...ok(out), event: 'request_updated', eventData: { mrn_id: out.mrn.id, action: 'close' } };
 }));
 
 router.post('/mrn/:id/reopen', requireCap('stores.mrn.approve', 'stores.mrn.amend_settled'), write('mrn_reopen', async (repo, req, access) => {
-  const mrn = await document(repo, 'mrn', req.params.id, access);
-  const reason = clean(req.body?.reason) || 'Reopened';
-  await repo.run(`UPDATE mrn SET status = 'open', closed_at = NULL, closed_by = NULL, closure_notes = NULL WHERE id = ?`, mrn.id);
-  const updated = await document(repo, 'mrn', mrn.id, access);
-  await repo.audit(req.user, 'mrn', mrn.id, 'reopen', { status: 'open' }, reason);
-  return { ...ok({ ok: true, mrn: updated }), event: 'request_updated', eventData: { mrn_id: mrn.id, action: 'reopen' } };
+  const out = await MrnService.reopenMrn(repo, req, access, req.params.id, mrnDeps);
+  return { ...ok(out), event: 'request_updated', eventData: { mrn_id: out.mrn.id, action: 'reopen' } };
 }));
 
 async function requestLink(repo, access, mrnValue, lineValue) {
@@ -2310,138 +2169,30 @@ router.get('/grn/:id', read(async (repo, req, access) => {
   return { ...g, grn: g, voucher, lines, approvals, photos: allAttachments, attachments: allAttachments };
 }));
 
+const grnDeps = () => ({
+  requestLink,
+  storeFor,
+  document,
+  nextNo,
+  assertNotSelfLabel,
+  saveBatchGrnAttachmentsPg,
+  enforceGrnDocOrOverride,
+  listEvidencePhotos,
+});
+
 router.post('/grn', requireCap('stores.grn.receive'), write('grn_receive', async (repo, req, access) => {
-  const b = req.body;
-  const qty = positiveQty(b.qty);
-  const amount = price(b.unit_price);
-  const source = clean(b.purchase_source);
-  if (source && !purchaseSources.includes(source)) fail(400, 'Invalid purchase_source');
-  const { mrn, line } = await requestLink(repo, access, b.mrn_id, b.mrn_line_id);
-  if (/tyre|batter/i.test(line?.category || '') && !isAdmin(req.user) && !['edit', 'full'].includes(req.user.permissions?.tb_grn)) {
-    fail(403, 'Your role may not take tyres or batteries into stores');
-  }
-  const loc = await storeFor(repo, req, access, idOf(b.physical_store_id || b.store_location_id) || line?.target_store_location_id || mrn?.target_store_location_id, 'receive');
-  const item = await itemById(repo, b.store_item_id || line?.store_item_id);
-  const description = clean(b.description) || line?.description || item?.name;
-  if (!description) fail(400, 'A receipt needs a description');
-  const date = b.delivery_date || b.received_date || day();
-  const preparedBy = clean(b.prepared_by) || req.user?.fullName || req.user?.username || null;
-  const id = await repo.insert(`INSERT INTO grn (status, grn_no, grn_date, mrn_id, mrn_line_id, store_item_id, description, qty,
-    unit_price, supplier, invoice_no, invoice_date, delivery_date, purchase_source, purchase_source_norm, prepared_by, chain_no, store_id, physical_store_id, unit)
-    VALUES ('pending_approval', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, clean(b.grn_no), b.grn_date || null,
-  mrn?.id || null, line?.id || null, item?.id || null, description, qty, amount, clean(b.supplier), clean(b.invoice_no),
-  b.invoice_date || null, date, source, source, preparedBy, clean(b.chain_no) || mrn?.chain_no || null, await legacyStore(repo, loc), loc.id, clean(b.unit) || line?.unit || item?.unit || 'nos');
-  if (line) {
-    await repo.run('UPDATE mrn_lines SET qty_received = qty_received + ? WHERE id = ?', qty, line.id);
-    await repo.run(`UPDATE mrn SET status = CASE WHEN EXISTS (SELECT 1 FROM mrn_lines WHERE mrn_id = ?
-      AND qty_received < qty AND NOT COALESCE(is_cancelled, FALSE)) THEN 'partially_received' ELSE 'received' END WHERE id = ? AND status <> 'closed'`, mrn.id, mrn.id);
-    const expected = Number(b.qty_expected || 0);
-    const short = Number(b.qty_short || Math.max(0, expected - qty));
-    if (short > 0) await repo.run(`INSERT INTO delivery_discrepancies (chain_no, mrn_id, mrn_line_id, grn_id,
-      item_description, qty_expected, qty_received, qty_short, reason, reported_by_user)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, mrn.chain_no, mrn.id, line.id, id, description,
-    expected || qty + short, qty, short, clean(b.discrepancy_reason || b.reason) || 'Short delivery on receipt', req.user.id);
-  }
-  if (Array.isArray(b.attachments) && b.attachments.length) {
-    await saveBatchGrnAttachmentsPg(repo, req, [id], b.attachments, 'invoice');
-  }
-  await move(repo, identity(item, description, line?.category), loc, { kind: 'in', qty, price: amount, date, source: 'grn', id,
-    ref: clean(b.grn_no) || mrn?.mrn_no, asset: mrn?.asset_id, job: mrn?.job_id, line: line?.id });
-  const receipt = await document(repo, 'grn', id, access);
-  if (amount != null) await cascadePrice(repo, receipt, amount);
-  await repo.audit(req.user, 'grn', id, 'create', { physical_store_id: loc.id, attachments_count: Array.isArray(b.attachments) ? b.attachments.length : 0 });
-  return { ...created(receipt), event: 'stock_updated', eventData: { grn_id: id, action: 'create' } };
+  const receipt = await GrnService.receiveSingleGrn(repo, req, access, grnDeps());
+  return { ...created(receipt), event: 'stock_updated', eventData: { grn_id: receipt.id, action: 'create' } };
 }));
 
 router.patch('/grn/:id', requireCap('stores.grn.edit'), write('grn_edit', async (repo, req, access) => {
-  const b = req.body || {};
-  const receipt = await document(repo, 'grn', req.params.id, access);
-  if (receipt.physical_store_id && !access.global && !access.can(receipt.physical_store_id, 'receive') && !access.can(receipt.physical_store_id, 'view')) {
-    access.assert(receipt.physical_store_id, 'receive');
-  }
-  if (b.purchase_source !== undefined && b.purchase_source && !purchaseSources.includes(String(b.purchase_source))) {
-    fail(400, 'Invalid purchase_source');
-  }
-
-  const sets = [];
-  const params = [];
-  let newAmount;
-  const hasPriceNow = b.unit_price !== undefined && b.unit_price !== '' && b.unit_price !== null;
-  if (b.unit_price !== undefined) {
-    newAmount = price(b.unit_price);
-    sets.push('unit_price = ?');
-    params.push(newAmount);
-    if (newAmount != null && receipt.unit_price == null && !receipt.priced_at) {
-      sets.push('priced_at = ?');
-      params.push(new Date().toISOString());
-    }
-  }
-  for (const col of ['supplier', 'invoice_no', 'grn_no', 'received_part_no', 'po_no', 'delivery_note_no']) {
-    if (b[col] !== undefined) {
-      sets.push(`${col} = ?`);
-      params.push(clean(b[col]));
-    }
-  }
-  for (const col of ['invoice_date', 'delivery_date', 'grn_date']) {
-    if (b[col] !== undefined) {
-      const val = clean(b[col]);
-      if (val && !/^\d{4}-\d{2}-\d{2}$/.test(val)) fail(400, `${col} must be YYYY-MM-DD`);
-      sets.push(`${col} = ?`);
-      params.push(val);
-    }
-  }
-  if (b.purchase_source !== undefined) {
-    const src = clean(b.purchase_source);
-    sets.push('purchase_source = ?', 'purchase_source_norm = ?');
-    params.push(src, src);
-  }
-  if (b.physical_store_id !== undefined) {
-    const pId = idOf(b.physical_store_id);
-    if (pId) {
-      const loc = await storeFor(repo, req, access, pId, 'receive');
-      sets.push('physical_store_id = ?', 'store_id = ?');
-      params.push(loc.id, await legacyStore(repo, loc));
-    } else if (access.global) {
-      sets.push('physical_store_id = NULL');
-    }
-  }
-
-  if (Array.isArray(b.attachments) && b.attachments.length) {
-    await saveBatchGrnAttachmentsPg(repo, req, [receipt.id], b.attachments, 'invoice');
-  }
-  if (hasPriceNow) {
-    await enforceGrnDocOrOverride(repo, req, [receipt.id], {
-      entity: 'grn',
-      entityId: receipt.id,
-      action: 'override_missing_doc_pricing',
-      verb: 'pricing',
-      after: { grn_no: receipt.grn_no, unit_price: newAmount },
-    });
-  }
-
-  if (sets.length) {
-    await repo.run(`UPDATE grn SET ${sets.join(', ')} WHERE id = ?`, ...params, receipt.id);
-  }
-  if (b.delivery_date !== undefined && clean(b.delivery_date)) {
-    await repo.run("UPDATE stock_moves SET txn_date = ? WHERE source_table = 'grn' AND source_id = ?", clean(b.delivery_date), receipt.id);
-  }
-  if (b.grn_no !== undefined) {
-    await repo.run("UPDATE stock_moves SET ref = ? WHERE source_table = 'grn' AND source_id = ?", clean(b.grn_no), receipt.id);
-  }
-  if (hasPriceNow && newAmount != null) {
-    await cascadePrice(repo, receipt, newAmount);
-  }
-
-  const after = await document(repo, 'grn', receipt.id, access);
-  after.attachments = await listEvidencePhotos(repo, 'grn', receipt.id);
-  await repo.audit(req.user, 'grn', receipt.id, 'update', {
-    unit_price: after.unit_price,
-    supplier: after.supplier,
-    invoice_no: after.invoice_no,
-    invoice_date: after.invoice_date,
-    purchase_source: after.purchase_source,
+  const out = await PricingService.priceGrn(repo, req, access, req.params.id, req.body || {}, {
+    ...grnDeps(),
+    enforceDocOnPrice: true,
+    allowStoreChange: true,
+    auditEntry: true,
   });
-  return { ...ok(after), event: 'stock_updated', eventData: { grn_id: receipt.id, action: 'update' } };
+  return { ...ok(out.grn), event: 'stock_updated', eventData: { grn_id: out.grn.id, action: 'update' } };
 }));
 
 router.get('/issues', read(async (repo, req, access) => {
@@ -4228,250 +3979,18 @@ router.get('/grn-vouchers/:id', read(async (repo, req) => {
 }));
 
 router.post('/grn-vouchers', requireCap('stores.grn.receive'), write('grn_voucher_create', async (repo, req, access) => {
-  const b = req.body || {};
-  const grnNo = clean(b.grn_no) || await nextNo(repo, 'grn_vouchers', 'grn_no', 'GRN-');
-  const receivedDate = /^\d{4}-\d{2}-\d{2}$/.test(String(b.received_date || '')) ? String(b.received_date) : day();
-  const supplier = clean(b.supplier);
-  const projectSite = clean(b.project_site) || 'Central Workshop';
-  const poNo = clean(b.po_no);
-  const invoiceNo = clean(b.invoice_no);
-  const deliveryNoteNo = clean(b.delivery_note_no);
-  const binCardPage = clean(b.bin_card_page);
-  const actor = await signer(repo, req.user);
-  const preparedBy = clean(b.prepared_by) || actor.name;
-  const preparedSig = clean(b.prepared_sig) || actor.signature;
-  const preparedDesig = clean(b.prepared_designation) || 'Receiving Storekeeper';
-  const grnIds = Array.isArray(b.grn_ids) ? b.grn_ids.map(idOf).filter(Boolean) : [];
-  const lines = Array.isArray(b.lines) ? b.lines : [];
-  const loc = await storeFor(repo, req, access, idOf(b.physical_store_id || b.store_location_id), 'receive');
-
-  let chainNo = clean(b.chain_no);
-  if (!chainNo) {
-    for (const l of lines) {
-      if (idOf(l.mrn_id)) {
-        const m = await repo.get('SELECT chain_no FROM mrn WHERE id = ?', idOf(l.mrn_id));
-        if (m && m.chain_no) { chainNo = m.chain_no; break; }
-      }
-      if (idOf(l.mrn_line_id)) {
-        const ml = await repo.get('SELECT m.chain_no FROM mrn_lines ml JOIN mrn m ON m.id = ml.mrn_id WHERE ml.id = ?', idOf(l.mrn_line_id));
-        if (ml && ml.chain_no) { chainNo = ml.chain_no; break; }
-      }
-    }
-  }
-
-  const voucherId = await repo.insert(`
-    INSERT INTO grn_vouchers (grn_no, received_date, supplier, project_site, po_no, invoice_no, delivery_note_no, bin_card_page,
-                              prepared_by, prepared_sig, prepared_at, prepared_designation, status, chain_no, physical_store_id)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_approval', ?, ?)
-  `, grnNo, receivedDate, supplier, projectSite, poNo, invoiceNo, deliveryNoteNo, binCardPage,
-    preparedBy, preparedSig, new Date().toISOString(), preparedDesig, chainNo, loc.id);
-
-  await repo.run(`
-    INSERT INTO grn_approvals (voucher_id, stage, role, approver_id, signed_name, signature, decision, reason)
-    VALUES (?, 'prepare', 'storekeeper', ?, ?, ?, 'approved', 'Goods received, counted and inspected')
-  `, voucherId, req.user.id, preparedBy, preparedSig);
-
-  const createdIds = [];
-  for (const ln of lines) {
-    const qty = Number(ln.qty || 0);
-    if (!(qty > 0)) continue;
-    const { mrn, line } = await requestLink(repo, access, ln.mrn_id, ln.mrn_line_id);
-    const item = await itemById(repo, ln.store_item_id || ln.stock_item_id || line?.store_item_id);
-    const desc = clean(ln.description) || line?.description || item?.name;
-    if (!desc) continue;
-    const unitPrice = price(ln.unit_price !== '' && ln.unit_price != null ? ln.unit_price : null);
-    const source = clean(ln.purchase_source || b.purchase_source);
-    const lineLoc = idOf(ln.physical_store_id || ln.store_location_id)
-      ? await storeFor(repo, req, access, idOf(ln.physical_store_id || ln.store_location_id), 'receive')
-      : loc;
-    const lineLeg = await legacyStore(repo, lineLoc);
-    const gid = await repo.insert(`
-      INSERT INTO grn (status, voucher_id, grn_no, grn_date, mrn_id, mrn_line_id, store_item_id, description, qty, unit,
-                       unit_price, supplier, po_no, invoice_no, invoice_date, delivery_note_no, delivery_date, bin_card_page,
-                       purchase_source, purchase_source_norm, project_site, prepared_by, prepared_sig, prepared_at,
-                       chain_no, store_id, physical_store_id)
-      VALUES ('pending_approval', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `, voucherId, grnNo, receivedDate, mrn?.id || null, line?.id || null, item?.id || null, desc, qty,
-      clean(ln.unit) || line?.unit || item?.unit || 'nos', unitPrice, clean(ln.supplier) || supplier,
-      poNo, clean(ln.invoice_no) || invoiceNo, ln.invoice_date || b.invoice_date || null, deliveryNoteNo,
-      receivedDate, binCardPage, source, source, projectSite, preparedBy, preparedSig, new Date().toISOString(),
-      chainNo || mrn?.chain_no || null, lineLeg, lineLoc.id);
-    createdIds.push(gid);
-
-    if (line) {
-      await repo.run('UPDATE mrn_lines SET qty_received = COALESCE(qty_received, 0) + ? WHERE id = ?', qty, line.id);
-      await repo.run(`
-        UPDATE mrn SET status = CASE WHEN EXISTS (
-          SELECT 1 FROM mrn_lines WHERE mrn_id = ? AND COALESCE(qty_received, 0) < qty AND NOT COALESCE(is_cancelled, FALSE)
-        ) THEN 'partially_received' ELSE 'received' END
-         WHERE id = ? AND status <> 'closed'
-      `, mrn.id, mrn.id);
-    }
-    await move(repo, identity(item, desc, line?.category || ln.category), lineLoc, {
-      kind: 'in', qty, price: unitPrice, date: receivedDate, source: 'grn', id: gid,
-      ref: grnNo, asset: mrn?.asset_id || null, job: mrn?.job_id || null, line: line?.id || null,
-    });
-    if (unitPrice != null) {
-      const rec = await document(repo, 'grn', gid, access);
-      await cascadePrice(repo, rec, unitPrice);
-    }
-  }
-
-  for (const gid of grnIds) {
-    await repo.run('UPDATE grn SET voucher_id = ?, grn_no = COALESCE(grn_no, ?) WHERE id = ?', voucherId, grnNo, gid);
-  }
-
-  const allAffected = createdIds.concat(grnIds);
-  if (allAffected.length && Array.isArray(b.attachments) && b.attachments.length) {
-    await saveBatchGrnAttachmentsPg(repo, req, allAffected, b.attachments, 'invoice');
-  }
-
-  await repo.audit(req.user, 'grn_voucher', voucherId, 'create', { grn_no: grnNo, lines: allAffected.length, attachments_count: Array.isArray(b.attachments) ? b.attachments.length : 0 });
-  const voucher = await repo.get('SELECT * FROM grn_vouchers WHERE id = ?', voucherId);
-  return { ...created({ ...voucher, id: voucherId, grn_no: grnNo, created_grn_ids: createdIds }), event: 'stock_updated', eventData: { voucher_id: voucherId, action: 'grn_voucher' } };
+  const voucher = await GrnService.createGrnVoucher(repo, req, access, grnDeps());
+  return { ...created(voucher), event: 'stock_updated', eventData: { voucher_id: voucher.id, action: 'grn_voucher' } };
 }));
 
 router.post('/grn-vouchers/:id/approve', requireCap('stores.grn.approve'), write('grn_voucher_approve', async (repo, req, access) => {
-  const raw = String(req.params.id || '');
-  const id = idOf(raw) || -1;
-  const v = await repo.get('SELECT * FROM grn_vouchers WHERE id = ? OR grn_no = ? LIMIT 1', id, raw);
-  if (!v) fail(404, 'GRN voucher not found');
-  if (v.physical_store_id && !access.global && !access.can(Number(v.physical_store_id), 'view')) {
-    fail(403, 'Tenancy boundary violation: document belongs to another store');
-  }
-  if (v.status === 'approved') fail(409, 'Already approved');
-  const actor = await signer(repo, req.user, 'stores.grn.approve', req.body?.stand_in_for);
-  const prepRow = await repo.get("SELECT approver_id FROM grn_approvals WHERE voucher_id = ? AND stage = 'prepare' ORDER BY id ASC LIMIT 1", v.id);
-  let preparerId = prepRow?.approver_id ? Number(prepRow.approver_id) : null;
-  if (!preparerId) {
-    const auditRow = await repo.get("SELECT user_id FROM audit_log WHERE entity = 'grn_voucher' AND entity_id = ? AND action = 'create' ORDER BY id ASC LIMIT 1", v.id);
-    if (auditRow?.user_id) preparerId = Number(auditRow.user_id);
-  }
-  if (preparerId) noSelf(req.user, preparerId, actor, 'approve');
-  else assertNotSelfLabel(req.user, actor, v.prepared_by, 'approve');
-  const vLines = await repo.all('SELECT id FROM grn WHERE voucher_id = ? OR (grn_no IS NOT NULL AND grn_no <> \'\' AND grn_no = ?)', v.id, v.grn_no || '');
-  const vGrnIds = vLines.map((l) => Number(l.id)).filter(Boolean);
-  if (Array.isArray(req.body?.attachments) && req.body.attachments.length && vGrnIds.length) {
-    await saveBatchGrnAttachmentsPg(repo, req, vGrnIds, req.body.attachments, 'invoice');
-  }
-  if (vGrnIds.length) {
-    await enforceGrnDocOrOverride(repo, req, vGrnIds, {
-      entity: 'grn_voucher',
-      entityId: v.id,
-      action: 'override_missing_doc',
-      verb: 'approving',
-      after: { grn_no: v.grn_no, voucher_id: v.id },
-    });
-  }
-  const sig = clean(req.body?.signature) || actor.signature;
-  const desig = clean(req.body?.approved_designation) || 'Store In-Charge';
-  await repo.run(`UPDATE grn_vouchers SET status = 'approved', approved_by = ?, approved_sig = ?, approved_at = NOW(), approved_designation = ? WHERE id = ?`,
-    actor.name, sig, desig, v.id);
-  await repo.run(`UPDATE grn SET status = 'approved', approved_by = ?, approved_sig = ?, approved_at = NOW() WHERE voucher_id = ? OR (grn_no IS NOT NULL AND grn_no <> '' AND grn_no = ?)`,
-    actor.name, sig, v.id, v.grn_no || '');
-  await repo.run(`INSERT INTO grn_approvals (voucher_id, stage, role, approver_id, signed_name, signature, decision, reason)
-    VALUES (?, 'approve', 'manager', ?, ?, ?, 'approved', ?)`, v.id, req.user.id, actor.name, sig, clean(req.body?.reason));
-  await repo.audit(req.user, 'grn_voucher', v.id, 'approve', { approved_by: actor.name });
-  return { ...ok(await repo.get('SELECT * FROM grn_vouchers WHERE id = ?', v.id)), event: 'stock_updated', eventData: { voucher_id: v.id, action: 'approve' } };
+  const voucher = await GrnService.approveGrnVoucher(repo, req, access, req.params.id, grnDeps());
+  return { ...ok(voucher), event: 'stock_updated', eventData: { voucher_id: voucher.id, action: 'approve' } };
 }));
 
-async function reverseGrnLinesOnReject(repo, grnRows, reason) {
-  const active = grnRows.filter((g) => g && g.status !== 'rejected');
-  if (!active.length) fail(409, 'GRN is already rejected');
-
-  for (const g of active) {
-    const issRow = await repo.get(`
-      SELECT COALESCE(SUM(i.qty), 0)::double precision AS issued_qty,
-             COALESCE((
-               SELECT SUM(r.qty) FROM issue_returns r
-                 JOIN issues ir ON ir.id = r.issue_id
-                WHERE ir.grn_id = ? AND NOT COALESCE(ir.voided, FALSE)
-             ), 0)::double precision AS returned_qty
-        FROM issues i
-       WHERE i.grn_id = ? AND NOT COALESCE(i.voided, FALSE)
-    `, g.id, g.id);
-    const netIssued = Number(issRow?.issued_qty || 0) - Number(issRow?.returned_qty || 0);
-    if (netIssued > 0.0001) {
-      fail(409, `Cannot reject GRN #${g.grn_no || g.id}: ${netIssued} unit(s) have already been issued; return or reject the MIN first.`);
-    }
-  }
-
-  const todayStr = day();
-  const touchedMrnIds = new Set();
-  const affectedJobIds = new Set();
-  for (const g of active) {
-    await repo.run("UPDATE grn SET status = 'rejected', rejection_reason = ? WHERE id = ?", reason, g.id);
-    const origMoves = await repo.all(
-      "SELECT * FROM stock_moves WHERE source_table = 'grn' AND source_id = ? AND kind = 'in' ORDER BY id",
-      g.id
-    );
-    for (const m of origMoves) {
-      const revQty = Math.abs(Number(m.qty || 0));
-      if (!(revQty > 0)) continue;
-      await repo.run(`
-        INSERT INTO stock_moves (section, item_key, item_name, store_item_id, kind, qty, unit_price,
-                                 txn_date, source_table, source_id, counts, store_id, physical_store_id,
-                                 ref, note, asset_id, job_id, mrn_line_id, grn_id)
-        VALUES (?, ?, ?, ?, 'adjust', ?, ?, ?, 'grn_reject', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `, m.section, m.item_key, m.item_name, m.store_item_id || null, -revQty, m.unit_price ?? null,
-        todayStr, g.id, m.counts != null ? m.counts : 1, m.store_id || null, m.physical_store_id || null,
-        `REJECT ${g.grn_no || g.id}`, reason, m.asset_id || null, m.job_id || null, m.mrn_line_id || null, g.id);
-    }
-    if (g.mrn_line_id) {
-      await repo.run(
-        'UPDATE mrn_lines SET qty_received = GREATEST(0, COALESCE(qty_received, 0) - ?) WHERE id = ?',
-        Number(g.qty || 0), g.mrn_line_id
-      );
-    }
-    if (g.mrn_id) touchedMrnIds.add(Number(g.mrn_id));
-    const delParts = await repo.all(
-      "DELETE FROM job_parts WHERE source_type = 'grn' AND source_id = ? RETURNING job_id",
-      g.id
-    );
-    for (const dp of delParts) if (dp.job_id) affectedJobIds.add(Number(dp.job_id));
-  }
-
-  for (const mrnId of touchedMrnIds) {
-    await repo.run(`
-      UPDATE mrn
-         SET status = CASE
-           WHEN NOT EXISTS (
-             SELECT 1 FROM mrn_lines WHERE mrn_id = ? AND COALESCE(qty_received, 0) > 0 AND NOT COALESCE(is_cancelled, FALSE)
-           ) THEN 'open'
-           WHEN EXISTS (
-             SELECT 1 FROM mrn_lines WHERE mrn_id = ? AND COALESCE(qty_received, 0) < qty AND NOT COALESCE(is_cancelled, FALSE)
-           ) THEN 'partially_received'
-           ELSE 'received'
-         END
-       WHERE id = ? AND status <> 'closed'
-    `, mrnId, mrnId, mrnId);
-  }
-  if (affectedJobIds.size) await refreshCosts(repo, [...affectedJobIds], []);
-  return active.length;
-}
-
 router.post('/grn-vouchers/:id/reject', requireCap('stores.grn.reject', 'stores.grn.approve'), write('grn_voucher_reject', async (repo, req, access) => {
-  const raw = String(req.params.id || '');
-  const id = idOf(raw) || -1;
-  const v = await repo.get('SELECT * FROM grn_vouchers WHERE id = ? OR grn_no = ? LIMIT 1', id, raw);
-  if (!v) fail(404, 'GRN voucher not found');
-  if (v.physical_store_id && !access.global && !access.can(Number(v.physical_store_id), 'view')) {
-    fail(403, 'Tenancy boundary violation: document belongs to another store');
-  }
-  if (v.status === 'rejected') fail(409, 'GRN voucher is already rejected');
-  const reason = clean(req.body?.reason);
-  if (!reason) fail(400, 'A reason is required to reject');
-  const actor = await signer(repo, req.user);
-  const vLines = await repo.all(
-    "SELECT * FROM grn WHERE voucher_id = ? OR (grn_no IS NOT NULL AND grn_no <> '' AND grn_no = ?) ORDER BY id",
-    v.id, v.grn_no || ''
-  );
-  const reversedCount = vLines.length ? await reverseGrnLinesOnReject(repo, vLines, reason) : 0;
-  await repo.run(`UPDATE grn_vouchers SET status = 'rejected', rejection_reason = ? WHERE id = ?`, reason, v.id);
-  await repo.run(`INSERT INTO grn_approvals (voucher_id, stage, role, approver_id, signed_name, signature, decision, reason)
-    VALUES (?, 'approve', 'manager', ?, ?, ?, 'rejected', ?)`, v.id, req.user.id, actor.name, clean(req.body?.signature) || actor.signature, reason);
-  await repo.audit(req.user, 'grn_voucher', v.id, 'reject', { reason, reversed_lines: reversedCount });
-  return { ...ok(await repo.get('SELECT * FROM grn_vouchers WHERE id = ?', v.id)), event: 'stock_updated', eventData: { voucher_id: v.id, action: 'reject' } };
+  const voucher = await GrnService.rejectGrnVoucher(repo, req, access, req.params.id);
+  return { ...ok(voucher), event: 'stock_updated', eventData: { voucher_id: voucher.id, action: 'reject' } };
 }));
 
 router.post('/grn-vouchers/:id/sign', requireCap('stores.grn.receive', 'stores.grn.approve'), write('grn_voucher_sign', async (repo, req, access) => {
@@ -4496,60 +4015,13 @@ router.post('/grn-vouchers/:id/sign', requireCap('stores.grn.receive', 'stores.g
 }));
 
 router.post('/grn/:id/approve', requireCap('stores.grn.approve'), write('grn_approve', async (repo, req, access) => {
-  const g = await document(repo, 'grn', req.params.id, access);
-  const actor = await signer(repo, req.user, 'stores.grn.approve', req.body?.stand_in_for);
-  let preparerId = null;
-  if (g.voucher_id) {
-    const prepRow = await repo.get("SELECT approver_id FROM grn_approvals WHERE voucher_id = ? AND stage = 'prepare' ORDER BY id ASC LIMIT 1", g.voucher_id);
-    if (prepRow?.approver_id) preparerId = Number(prepRow.approver_id);
-  }
-  if (!preparerId) {
-    const auditRow = await repo.get("SELECT user_id FROM audit_log WHERE entity = 'grn' AND entity_id = ? AND action = 'create' ORDER BY id ASC LIMIT 1", g.id);
-    if (auditRow?.user_id) preparerId = Number(auditRow.user_id);
-  }
-  if (preparerId) noSelf(req.user, preparerId, actor, 'approve');
-  else assertNotSelfLabel(req.user, actor, g.prepared_by, 'approve');
-  if (Array.isArray(req.body?.attachments) && req.body.attachments.length) {
-    await saveBatchGrnAttachmentsPg(repo, req, [g.id], req.body.attachments, 'invoice');
-  }
-  await enforceGrnDocOrOverride(repo, req, [g.id], {
-    entity: 'grn',
-    entityId: g.id,
-    action: 'override_missing_doc',
-    verb: 'approving',
-    after: { grn_no: g.grn_no, id: g.id },
-  });
-  const sig = clean(req.body?.signature) || actor.signature;
-  await repo.run(`UPDATE grn SET status = 'approved', approved_by = ?, approved_sig = ?, approved_at = NOW() WHERE id = ?`, actor.name, sig, g.id);
-  if (g.voucher_id) {
-    await repo.run(`UPDATE grn_vouchers SET status = 'approved', approved_by = ?, approved_sig = ?, approved_at = NOW() WHERE id = ?`, actor.name, sig, g.voucher_id);
-    await repo.run(`INSERT INTO grn_approvals (voucher_id, stage, role, approver_id, signed_name, signature, decision, reason)
-      VALUES (?, 'approve', 'manager', ?, ?, ?, 'approved', ?)`, g.voucher_id, req.user.id, actor.name, sig, clean(req.body?.reason));
-  }
-  await repo.audit(req.user, 'grn', g.id, 'approve', { approved_by: actor.name });
-  return { ...ok(await document(repo, 'grn', g.id, access)), event: 'stock_updated', eventData: { grn_id: g.id, action: 'approve' } };
+  const g = await GrnService.approveGrn(repo, req, access, req.params.id, grnDeps());
+  return { ...ok(g), event: 'stock_updated', eventData: { grn_id: g.id, action: 'approve' } };
 }));
 
 router.post('/grn/:id/reject', requireCap('stores.grn.reject', 'stores.grn.approve'), write('grn_reject', async (repo, req, access) => {
-  const g = await document(repo, 'grn', req.params.id, access);
-  if (g.status === 'rejected') fail(409, 'GRN is already rejected');
-  const reason = clean(req.body?.reason);
-  if (!reason) fail(400, 'A reason is required to reject');
-  const actor = await signer(repo, req.user);
-  await reverseGrnLinesOnReject(repo, [g], reason);
-  if (g.voucher_id) {
-    const remaining = await repo.get(
-      "SELECT COUNT(*)::int AS c FROM grn WHERE voucher_id = ? AND COALESCE(status, 'pending_approval') <> 'rejected'",
-      g.voucher_id
-    );
-    if (Number(remaining?.c || 0) === 0) {
-      await repo.run(`UPDATE grn_vouchers SET status = 'rejected', rejection_reason = ? WHERE id = ?`, reason, g.voucher_id);
-      await repo.run(`INSERT INTO grn_approvals (voucher_id, stage, role, approver_id, signed_name, signature, decision, reason)
-        VALUES (?, 'approve', 'manager', ?, ?, ?, 'rejected', ?)`, g.voucher_id, req.user.id, actor.name, clean(req.body?.signature) || actor.signature, reason);
-    }
-  }
-  await repo.audit(req.user, 'grn', g.id, 'reject', { reason, qty_reversed: Number(g.qty || 0) });
-  return { ...ok(await document(repo, 'grn', g.id, access)), event: 'stock_updated', eventData: { grn_id: g.id, action: 'reject' } };
+  const g = await GrnService.rejectGrn(repo, req, access, req.params.id, grnDeps());
+  return { ...ok(g), event: 'stock_updated', eventData: { grn_id: g.id, action: 'reject' } };
 }));
 
 router.get('/received', read(async (repo, req, access) => {
@@ -4614,171 +4086,21 @@ router.get('/received', read(async (repo, req, access) => {
 }));
 
 router.post('/grn/bulk-receive', requireCap('stores.grn.receive'), write('grn_bulk_receive', async (repo, req, access) => {
-  const b = req.body || {};
-  const rows = Array.isArray(b.rows) ? b.rows : [];
-  if (!rows.length) fail(400, 'Nothing to receive');
-  const bulkLocId = idOf(b.physical_store_id || b.store_location_id);
-  const createdIds = [];
-  const mrnIds = new Set();
-  const skipped = [];
-
-  for (const r of rows) {
-    const lineId = idOf(r.mrn_line_id);
-    const qty = Number(r.qty || 0);
-    if (!lineId || !(qty > 0)) continue;
-    const { mrn, line } = await requestLink(repo, access, r.mrn_id, lineId);
-    if (!line) { skipped.push({ mrn_line_id: lineId, reason: `Line #${lineId} not found` }); continue; }
-    if (/tyre|batter/i.test(line.category || '') && !isAdmin(req.user) && !['edit', 'full'].includes(req.user.permissions?.tb_grn)) {
-      skipped.push({ mrn_line_id: lineId, reason: 'your role may not take tyres or batteries into stores' });
-      continue;
-    }
-    const alreadyRec = Number(line.qty_received || 0);
-    const orderedQty = Number(line.qty || 0);
-    if (alreadyRec + qty > orderedQty + 0.0001) {
-      skipped.push({ mrn_line_id: lineId, reason: `would exceed the requested ${orderedQty} (already ${alreadyRec})` });
-      continue;
-    }
-    const rowLoc = await storeFor(
-      repo, req, access,
-      idOf(r.physical_store_id || r.store_location_id) || bulkLocId || line.target_store_location_id || mrn.target_store_location_id,
-      'receive'
-    );
-    const rowLeg = await legacyStore(repo, rowLoc);
-    const item = await itemById(repo, r.store_item_id || line.store_item_id);
-    const desc = clean(r.description) || line.description || item?.name;
-    const unitPrice = price(r.unit_price !== '' && r.unit_price != null ? r.unit_price : null);
-    const source = clean(r.purchase_source || b.purchase_source || line.purchase_source);
-    if (source && !purchaseSources.includes(source)) {
-      skipped.push({ mrn_line_id: lineId, reason: 'Invalid purchase_source' });
-      continue;
-    }
-    const date = /^\d{4}-\d{2}-\d{2}$/.test(String(r.delivery_date || b.delivery_date || '')) ? String(r.delivery_date || b.delivery_date) : day();
-    const grnDate = /^\d{4}-\d{2}-\d{2}$/.test(String(r.grn_date || b.grn_date || '')) ? String(r.grn_date || b.grn_date) : date;
-    const grnNo = clean(r.grn_no || b.grn_no) || await nextNo(repo, 'grn', 'grn_no', 'GRN-');
-    const receivedPart = clean(r.received_part_no);
-    const preparedBy = clean(r.prepared_by || b.prepared_by) || req.user?.fullName || req.user?.username || null;
-    const gid = await repo.insert(`
-      INSERT INTO grn (status, grn_no, grn_date, mrn_id, mrn_line_id, store_item_id, description, received_part_no, qty, unit,
-                       unit_price, supplier, invoice_no, invoice_date, delivery_date, purchase_source, purchase_source_norm,
-                       prepared_by, chain_no, store_id, physical_store_id)
-      VALUES ('pending_approval', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `, grnNo, grnDate, mrn.id, line.id, item?.id || null, desc, receivedPart, qty, clean(r.unit) || line.unit || item?.unit || 'nos',
-      unitPrice, clean(r.supplier || b.supplier), clean(r.invoice_no || b.invoice_no), r.invoice_date || b.invoice_date || null,
-      date, source, source, preparedBy, mrn.chain_no || null, rowLeg, rowLoc.id);
-    createdIds.push(gid);
-    mrnIds.add(Number(mrn.id));
-
-    await repo.run('UPDATE mrn_lines SET qty_received = COALESCE(qty_received, 0) + ? WHERE id = ?', qty, line.id);
-    await repo.run(`
-      UPDATE mrn SET status = CASE WHEN EXISTS (
-        SELECT 1 FROM mrn_lines WHERE mrn_id = ? AND COALESCE(qty_received, 0) < qty AND NOT COALESCE(is_cancelled, FALSE)
-      ) THEN 'partially_received' ELSE 'received' END
-       WHERE id = ? AND status <> 'closed'
-    `, mrn.id, mrn.id);
-    if (Array.isArray(r.attachments) && r.attachments.length) {
-      await saveBatchGrnAttachmentsPg(repo, req, [gid], r.attachments, 'invoice');
-    }
-    await move(repo, identity(item, desc, line.category), rowLoc, {
-      kind: 'in', qty, price: unitPrice, date, source: 'grn', id: gid,
-      ref: grnNo, asset: mrn.asset_id || null, job: mrn.job_id || null, line: line.id,
-    });
-    if (unitPrice != null) {
-      const rec = await document(repo, 'grn', gid, access);
-      await cascadePrice(repo, rec, unitPrice);
-    }
-  }
-  if (createdIds.length) {
-    await repo.audit(req.user, 'grn', null, 'bulk_receive', { count: createdIds.length, mrns: [...mrnIds] });
-  }
+  const out = await GrnService.bulkReceiveGrn(repo, req, access, grnDeps());
   return {
-    ...created({ ok: true, received: createdIds.length, count: createdIds.length, mrns: mrnIds.size, created: createdIds, skipped }),
+    ...created(out),
     event: 'stock_updated',
-    eventData: { action: 'bulk_receive', count: createdIds.length },
+    eventData: { action: 'bulk_receive', count: out.count },
   };
 }));
 
 router.post('/grn/bulk-price', requireCap('stores.grn.edit'), write('grn_bulk_price', async (repo, req, access) => {
-  const rows = Array.isArray(req.body?.rows) ? req.body.rows : [];
-  if (!rows.length) fail(400, 'Nothing to save');
-  let saved = 0;
-  let jobsRefreshed = 0;
-  let jobPartsUpdated = 0;
-  for (const r of rows) {
-    const id = idOf(r.id);
-    if (!id) continue;
-    const rec = await document(repo, 'grn', id, access);
-    const sets = [];
-    const params = [];
-    let amt = null;
-    const hasPriceNow = r.unit_price !== undefined && r.unit_price !== '' && r.unit_price !== null;
-    if (r.unit_price !== undefined) {
-      amt = price(r.unit_price);
-      sets.push('unit_price = ?');
-      params.push(amt);
-      if (amt != null && rec.unit_price == null && !rec.priced_at) {
-        sets.push('priced_at = ?');
-        params.push(new Date().toISOString());
-      }
-    }
-    for (const col of ['supplier', 'invoice_no', 'grn_no', 'received_part_no']) {
-      if (r[col] !== undefined) { sets.push(`${col} = ?`); params.push(clean(r[col])); }
-    }
-    for (const col of ['invoice_date', 'grn_date', 'delivery_date']) {
-      if (r[col] !== undefined) {
-        const val = clean(r[col]);
-        if (val && !/^\d{4}-\d{2}-\d{2}$/.test(val)) fail(400, `${col} must be YYYY-MM-DD`);
-        sets.push(`${col} = ?`);
-        params.push(val);
-      }
-    }
-    if (r.purchase_source !== undefined) {
-      const src = clean(r.purchase_source);
-      if (src && !purchaseSources.includes(src)) continue;
-      sets.push('purchase_source = ?', 'purchase_source_norm = ?');
-      params.push(src, src);
-    }
-    const hasAtts = Array.isArray(r.attachments) && r.attachments.length > 0;
-    if (!sets.length && !hasAtts) continue;
-    if (sets.length) {
-      await repo.run(`UPDATE grn SET ${sets.join(', ')} WHERE id = ?`, ...params, rec.id);
-    }
-    if (r.delivery_date !== undefined && clean(r.delivery_date)) {
-      await repo.run("UPDATE stock_moves SET txn_date = ? WHERE source_table = 'grn' AND source_id = ?", clean(r.delivery_date), rec.id);
-    }
-    if (hasAtts) {
-      await saveBatchGrnAttachmentsPg(repo, req, [rec.id], r.attachments, 'invoice');
-    }
-    if (hasPriceNow && amt != null) {
-      const casc = await cascadePrice(repo, rec, amt);
-      jobsRefreshed += casc?.jobsRefreshed || 0;
-      jobPartsUpdated += casc?.jobPartsUpdated || 0;
-    }
-    saved++;
-  }
-  if (saved) await repo.audit(req.user, 'grn', null, 'bulk_price', { saved, jobs_refreshed: jobsRefreshed, job_parts_updated: jobPartsUpdated });
-  return { ...ok({ ok: true, saved, jobs_refreshed: jobsRefreshed, job_parts_updated: jobPartsUpdated }), event: 'stock_updated', eventData: { action: 'bulk_price', saved } };
+  const out = await PricingService.bulkPriceGrns(repo, req, access, req.body?.rows, grnDeps());
+  return { ...ok(out), event: 'stock_updated', eventData: { action: 'bulk_price', saved: out.saved } };
 }));
 
 router.post('/job-parts/bulk-price', requireCap('stores.grn.edit'), write('job_parts_bulk_price', async (repo, req) => {
-  const rows = Array.isArray(req.body?.rows) ? req.body.rows : [];
-  if (!rows.length) fail(400, 'Nothing to save');
-  let saved = 0;
-  const touchedJobs = new Set();
-  for (const r of rows) {
-    const id = idOf(r.id);
-    if (!id || r.unit_price === '' || r.unit_price == null) continue;
-    const amt = price(r.unit_price);
-    const jp = await repo.get('SELECT * FROM job_parts WHERE id = ?', id);
-    if (!jp) continue;
-    await repo.run('UPDATE job_parts SET unit_price = ? WHERE id = ?', amt, jp.id);
-    if (jp.source_type === 'issue' && jp.source_id) {
-      await repo.run('UPDATE issues SET unit_price = ?, line_total = ROUND((qty * ?)::numeric, 2) WHERE id = ?', amt, amt, jp.source_id);
-    }
-    if (jp.job_id) touchedJobs.add(Number(jp.job_id));
-    saved++;
-  }
-  if (touchedJobs.size) await refreshCosts(repo, [...touchedJobs], []);
-  return ok({ ok: true, saved, jobs_refreshed: touchedJobs.size });
+  return ok(await PricingService.bulkPriceJobParts(repo, req, req.body?.rows));
 }));
 
 router.post('/items/:id/txn', requireCap('stores.items.txn', 'stores.items.edit'), write('item_txn', async (repo, req, access) => {
@@ -5443,140 +4765,31 @@ router.post('/rebalance/create-mtn', requireCap('stores.mtn.edit'), write('rebal
 }));
 
 router.post('/mrn/line/:id/map-stock', requireCap('stores.mrn.edit', 'stores.issue', 'stores.stock_issue'), write('mrn_line_map_stock', async (repo, req) => {
-  const lineId = idOf(req.params.id);
-  const line = await repo.get('SELECT * FROM mrn_lines WHERE id = ?', lineId);
-  if (!line) fail(404, 'MRN line not found');
-  const b = req.body || {};
-  const stockId = idOf(b.stock_item_id || b.store_item_id);
-  const status = clean(b.mapping_status) || (stockId ? 'MAPPED' : 'NON_STOCK');
-
-  let stockItem = null;
-  if (status === 'MAPPED') {
-    if (!stockId) fail(400, 'Select a Stock Master item to map');
-    stockItem = await repo.get('SELECT * FROM core.stock_items WHERE id = ?', stockId);
-    if (!stockItem) fail(404, 'Stock Master item not found');
-  }
-  const partNo = status === 'NON_STOCK' ? null : (stockItem?.part_number || clean(b.part_number) || null);
-  const nonStockReason = status === 'NON_STOCK' ? (clean(b.non_stock_reason) || 'Direct / Non-Stock') : null;
-  const nowIso = new Date().toISOString();
-
-  await repo.run(`
-    UPDATE mrn_lines
-       SET stock_item_id = ?,
-           part_number = ?,
-           mapping_status = ?,
-           non_stock_reason = ?,
-           mapped_by = ?,
-           mapped_at = ?
-     WHERE id = ?
-  `, stockItem ? Number(stockItem.id) : null, partNo, status, nonStockReason, req.user.id, nowIso, line.id);
-
-  // Propagate mapping to all linked GRNs for this MRN line so Direct Issue and MRN detail stay in sync
-  await repo.run(`
-    UPDATE grn
-       SET stock_item_id = ?,
-           part_number = ?,
-           mapping_status = ?
-     WHERE mrn_line_id = ?
-  `, stockItem ? Number(stockItem.id) : null, partNo, status, line.id);
-
-  const updatedLine = await repo.get('SELECT * FROM mrn_lines WHERE id = ?', line.id);
-  const normalizedStock = stockItem ? {
-    ...stockItem,
-    id: Number(stockItem.id),
-    stock_item_id: Number(stockItem.id),
-    on_hand_qty: Number(stockItem.on_hand_qty || 0),
-  } : null;
-
+  const out = await MrnService.mapLineToStockItem(repo, req, req.params.id);
   return {
-    ...ok({
-      ok: true,
-      mode: status,
-      line: updatedLine,
-      stock_item: normalizedStock,
-      non_stock_reason: nonStockReason,
-    }),
+    ...ok(out),
     event: 'stock_updated',
-    eventData: { mrn_line_id: line.id, action: 'map_stock' },
+    eventData: { mrn_line_id: out.line.id, action: 'map_stock' },
   };
 }));
 
 router.patch('/mrn/line/:id/route', requireCap('stores.mrn.edit', 'stores.mrn.approve'), write('mrn_line_route', async (repo, req) => {
-  const lineId = idOf(req.params.id);
-  const line = await repo.get('SELECT * FROM mrn_lines WHERE id = ?', lineId);
-  if (!line) fail(404, 'MRN line not found');
-  const b = req.body || {};
-  const routeVal = clean(b.supply_route) || 'main_store';
-  const actor = req.user?.fullName || req.user?.username || 'User';
-  await repo.run(`
-    UPDATE mrn_lines
-       SET supply_route = ?,
-           source_store_location_id = ?,
-           purchase_source = COALESCE(?, purchase_source),
-           route_assigned_by = ?,
-           route_assigned_at = ?,
-           route_assigned_reason = ?
-     WHERE id = ?
-  `, routeVal, idOf(b.source_store_location_id) || null, clean(b.purchase_source) || null,
-    actor, new Date().toISOString(), clean(b.reason || b.route_assigned_reason) || null, line.id);
-  return ok(await repo.get('SELECT * FROM mrn_lines WHERE id = ?', line.id));
+  return ok(await PurchasingService.routeLine(repo, req, req.params.id));
 }));
 
 const cancelMrnLineHandler = write('mrn_line_cancel', async (repo, req, access) => {
-  const lineId = idOf(req.params.id);
-  const line = await repo.get('SELECT * FROM mrn_lines WHERE id = ?', lineId);
-  if (!line) fail(404, 'MRN line not found');
-  await document(repo, 'mrn', line.mrn_id, access);
-  const reason = clean(req.body?.reason || req.body?.cancellation_reason) || 'Cancelled';
-  const actor = req.user?.fullName || req.user?.username || 'User';
-  await repo.run(`
-    UPDATE mrn_lines
-       SET is_cancelled = TRUE, cancellation_reason = ?, cancelled_by = ?, cancelled_at = NOW()
-     WHERE id = ?
-  `, reason, actor, line.id);
-  const updated = await repo.get('SELECT * FROM mrn_lines WHERE id = ?', line.id);
-  await repo.audit(req.user, 'mrn_line', line.id, 'cancel', { is_cancelled: true, reason }, reason);
-  return { ...ok({ ...updated, ok: true, line: updated }), event: 'request_updated', eventData: { mrn_id: line.mrn_id, action: 'line_cancel' } };
+  const out = await MrnService.cancelLine(repo, req, access, req.params.id, mrnDeps);
+  return { ...ok(out), event: 'request_updated', eventData: { mrn_id: out.mrn_id, action: 'line_cancel' } };
 });
 router.post('/mrn/line/:id/cancel', requireCap('stores.mrn.edit', 'stores.mrn.approve'), cancelMrnLineHandler);
 router.post('/mrn-lines/:id/cancel', requireCap('stores.mrn.edit', 'stores.mrn.approve'), cancelMrnLineHandler);
 
 router.post('/mrn/:id/site-authority-review', requireCap('stores.mrn.site_authority'), write('mrn_site_review', async (repo, req, access) => {
-  const mrn = await document(repo, 'mrn', req.params.id, access);
-  if (mrn.approval_status === 'approved' || mrn.approval_status === 'rejected') {
-    fail(409, `MRN approval workflow is already finalized (${mrn.approval_status})`);
-  }
-  const decisionRaw = String(req.body?.decision || '').trim().toLowerCase();
-  const decision = decisionRaw || 'approved';
-  if (!['approved', 'rejected'].includes(decision)) {
-    fail(400, "Decision must be 'approved' or 'rejected'");
-  }
-  const actor = await signer(repo, req.user, 'stores.mrn.site_authority', req.body?.stand_in_for);
-  noSelf(req.user, mrn.raised_by_user, actor, 'review');
-  const reason = clean(req.body?.reason || req.body?.note);
-  const signature = clean(req.body?.signature) || actor.signature;
-  await repo.run(
-    `UPDATE mrn
-        SET site_authority_status = ?,
-            site_authority_user_id = ?,
-            site_authority_at = ?,
-            site_authority_notes = ?
-      WHERE id = ?`,
-    decision, req.user.id, new Date().toISOString(), reason, mrn.id
-  );
-  await repo.run(
-    `INSERT INTO mrn_approvals (mrn_id, stage, role, approver_id, signed_name, signature, decision, reason)
-     VALUES (?, 'site_authority', ?, ?, ?, ?, ?, ?)`,
-    mrn.id, actor.actingFor ? 'stand_in' : 'site_authority', req.user.id, actor.name, signature, decision, reason
-  );
-  await repo.audit(req.user, 'mrn', mrn.id, 'site_authority_review', {
-    site_authority_status: decision,
-    stand_in_for: actor.actingFor?.id || null,
-  }, reason);
+  const out = await MrnService.siteAuthorityReview(repo, req, access, req.params.id, mrnDeps);
   return {
-    ...ok(await document(repo, 'mrn', mrn.id, access)),
+    ...ok(out.mrn),
     event: 'request_updated',
-    eventData: { mrn_id: mrn.id, action: 'site_authority_review', site_authority_status: decision },
+    eventData: { mrn_id: out.mrn.id, action: 'site_authority_review', site_authority_status: out.decision },
   };
 }));
 
