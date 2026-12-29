@@ -348,17 +348,26 @@ test('Live PostgreSQL 16 PR 2 verification: savepoints, triggers, cancelled_by B
   // 3. stock_transactions immutability triggers block UPDATE & DELETE on canonical core.stock_transactions
   await db.withTransaction(async (tx) => {
     const tag = randomUUID().slice(0, 8);
+    await tx.query(
+      `SELECT setval(pg_get_serial_sequence('core.stock_items', 'id'), GREATEST(COALESCE(MAX(id), 1), 1), COUNT(*) > 0) FROM core.stock_items`
+    );
     const stockItem = await tx.run(
       `INSERT INTO core.stock_items (code, section, name, item_key, source_table, part_number)
        VALUES (?, 'general', 'PR2 Probe Item', ?, 'pr2_probe', 'PR2-PROBE')`,
       [`PR2-SI-${tag}`, `pr2:${tag}`],
       { returning: 'id' }
     );
+    const storeLoc = await tx.run(
+      `INSERT INTO core.store_locations (code, name, store_type, active)
+       VALUES (?, 'PR2 Probe Store', 'MAIN_WORKSHOP_STORE', TRUE)`,
+      [`PR2-LOC-${tag}`],
+      { returning: 'id' }
+    );
     const ins = await tx.run(
       `INSERT INTO core.stock_transactions
          (txn_no, stock_item_id, part_number, store_id, txn_type, qty_delta, balance_before, balance_after)
-       VALUES (?, ?, 'PR2-PROBE', 1, 'ADJUSTMENT', 1, 0, 1)`,
-      [`PR2-TXN-${tag}`, stockItem.lastInsertRowid],
+       VALUES (?, ?, 'PR2-PROBE', ?, 'ADJUSTMENT', 1, 0, 1)`,
+      [`PR2-TXN-${tag}`, stockItem.lastInsertRowid, storeLoc.lastInsertRowid],
       { returning: 'id' }
     );
     await assert.rejects(
