@@ -6,6 +6,7 @@ const { coreDb, workshopDb } = require('../../db/runtime');
 const { asyncHandler } = require('../../lib/http');
 const { requireSapAuth } = require('./auth');
 const scope = require('../../lib/scope');
+const ValuationService = require('../../services/inventory/ValuationService');
 
 function parseODataParams(query, defaultTop = 50, maxTop = 500) {
   let top = parseInt(query['$top'] || query.top, 10);
@@ -86,6 +87,11 @@ router.get('/\\$metadata', requireSapAuth(), (_req, res) => {
         <Property Name="StockUoM" Type="Edm.String" />
         <Property Name="CurrentStock" Type="Edm.Decimal" Scale="2" />
         <Property Name="BinLocation" Type="Edm.String" />
+        <Property Name="MovingAverageCost" Type="Edm.Decimal" Scale="4" />
+        <Property Name="StockValue" Type="Edm.Decimal" Scale="2" />
+        <Property Name="NegativeExposureValue" Type="Edm.Decimal" Scale="2" />
+        <Property Name="Section" Type="Edm.String" />
+        <Property Name="ItemType" Type="Edm.String" />
       </EntityType>
 
       <EntityType Name="GoodsMovement">
@@ -185,6 +191,26 @@ router.get('/MaintenanceOrders', requireSapAuth('EAM_Tech'), asyncHandler(async 
 
 router.get('/MaterialMaster', requireSapAuth('MM_Clerk'), asyncHandler(async (req, res) => {
   const { top, skip, count } = parseODataParams(req.query);
+  if (ValuationService.isCanonicalValuationEnabled()) {
+    let storeIds = null;
+    const rawStore = req.query.store_id ?? req.query.store_location_id;
+    if (rawStore != null && String(rawStore).trim() !== '' && String(rawStore).trim().toLowerCase() !== 'all') {
+      const sid = Number(rawStore);
+      if (!Number.isSafeInteger(sid) || sid <= 0) {
+        return res.status(400).json({ error: 'Invalid store_id' });
+      }
+      storeIds = [sid];
+    }
+    const out = await ValuationService.getODataMaterialMaster(coreDb(), { top, skip, count, storeIds });
+    const baseUrl = safeODataBase(req);
+    const response = {
+      '@odata.context': `${baseUrl}/$metadata#MaterialMaster`,
+      '@WorkshopOne.valuation': out.valuation,
+      value: out.value,
+    };
+    if (count) response['@odata.count'] = out.total;
+    return res.json(response);
+  }
   const ws = await workshopDb(req.user || null);
   const s = ws.schema;
   let total;

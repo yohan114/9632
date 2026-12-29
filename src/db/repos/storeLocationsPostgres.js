@@ -5,6 +5,7 @@ const { rethrowIfPgSqlError } = require('./pgErrorGuard');
 const { hasCap } = require('../../lib/auth');
 const { isAdmin } = require('../../lib/access_rules');
 const { storeScope, signer, noSelf, idOf, quantitySql } = require('../../lib/storesAsync');
+const ValuationService = require('../../services/inventory/ValuationService');
 
 function wrapDb(raw, inTx = false) {
   const sp = raw.schema === 'core' ? 'core, public' : `${raw.schema}, core, public`;
@@ -255,6 +256,15 @@ async function getStoreLocationStock(user, id, query = {}) {
   access.assert(Number(id), 'view');
   const store = await getStoreLocationById(id);
   if (!store) return null;
+
+  if (ValuationService.isCanonicalValuationEnabled()) {
+    const [canonical, in_transit] = await Promise.all([
+      ValuationService.getStoreLocationStock(rawCoreDb(), Number(id), query),
+      inTransit(user, null, id),
+    ]);
+    return { store, ...canonical, in_transit };
+  }
+
   const db = await workshopDb(user);
 
   const aggRows = await db.all(`
