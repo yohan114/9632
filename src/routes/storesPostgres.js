@@ -18,6 +18,10 @@ const MrnService = require('../services/inventory/MrnService');
 const PurchasingService = require('../services/inventory/PurchasingService');
 const GrnService = require('../services/inventory/GrnService');
 const PricingService = require('../services/inventory/PricingService');
+const IssueService = require('../services/inventory/IssueService');
+const ReturnService = require('../services/inventory/ReturnService');
+const StockCountService = require('../services/inventory/StockCountService');
+const TransferService = require('../services/inventory/TransferService');
 const {
   fail, clean, day, marks, idOf, storeScope, location, workshopStore, legacyStore, workshopId,
   category, itemById, assetId, signer, noSelf, mrnSeal, approvalLimit, identity, balance, move, checkStock,
@@ -239,6 +243,7 @@ router.post('/items', requireCap('stores.items.edit'), write('item_create', asyn
     access.assert(loc.id, 'receive');
     await move(repo, identity(item), loc, { kind: 'opening', qty: quantity, source: 'store_items', id, date: day(), price: item.unit_cost });
   }
+  await IssueService.provisionStoreItemOpening(repo, req, loc, item, quantity);
   await repo.audit(req.user, 'store_item', id, 'create', { name: item.name });
   return created({ ...item, balance: quantity });
 }));
@@ -2246,85 +2251,19 @@ router.get('/issues', read(async (repo, req, access) => {
   `, ...params, limitOf(req));
 }));
 router.post('/issues', requireCap('stores.issue'), write('issue_create', async (repo, req, access) => {
-  const b = req.body;
-  require_(b, 'description');
-  const jobId = idOf(b.job_id);
-  if (!jobId) fail(400, 'Select the job card this issue belongs to');
-  const job = await jobFor(repo, req, jobId, 'issue');
-  const fabrication = job.type === 'fabrication';
-  const grn = idOf(b.grn_id) && await document(repo, 'grn', b.grn_id, access);
-  const { mrn, line } = await requestLink(repo, access, grn?.mrn_id, b.mrn_line_id || grn?.mrn_line_id);
-  const loc = await storeFor(repo, req, access, fabrication ? job.issue_store_location_id || 1
-    : idOf(b.physical_store_id || b.store_location_id)
-      || (idOf(b.store_id) && (await workshopStore(repo, idOf(b.store_id)))?.id)
-      || grn?.physical_store_id
-      || askedStore(req), 'issue');
-  if (grn && grn.physical_store_id && grn.physical_store_id !== loc.id) fail(403, 'The receipt belongs to another store');
-  const item = await itemById(repo, b.store_item_id || grn?.store_item_id || line?.store_item_id);
-  if (grn?.store_item_id && item?.id !== grn.store_item_id) fail(400, 'The selected item does not match the receipt');
-  const cat = await category(repo, b, item);
-  const qty = positiveQty(b.qty ?? 1);
-  const amount = price(b.unit_price ?? (item?.unit_cost > 0 ? item.unit_cost : grn?.unit_price));
-  const date = b.issue_date || day();
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) fail(400, 'issue_date must be YYYY-MM-DD');
-  const shelf = identity(item, b.description, cat.category || line?.category);
-  const rule = await repo.get('SELECT mode, cutover FROM stock_opening WHERE section = ?', shelf.section);
-  await checkStock(repo, req, shelf, loc, qty, { always: fabrication, counted: !(rule?.mode === 'cutover' && date < rule.cutover) });
-  const project = idOf(b.project_id) || job.project_id || loc.project_id || null;
-  const projectSource = idOf(b.project_id) ? 'explicit' : job.project_id ? 'job_card' : loc.project_id ? 'store_location' : null;
-  const id = await repo.insert(`INSERT INTO issues (asset_id, project_id, project_id_source, job_id, service_id, store_item_id,
-    description, qty, unit_price, issue_date, issued_by, category, category_id, grn_id, mrn_line_id, chain_no, physical_store_id, store_id)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, job.asset_id, project, projectSource, jobId, idOf(b.service_id), item?.id || null,
-  clean(b.description), qty, amount, date, clean(b.issued_by), cat.category, cat.category_id, grn?.id || null, line?.id || null,
-  clean(b.chain_no) || mrn?.chain_no || grn?.chain_no || null, loc.id, await legacyStore(repo, loc));
-  if (line) await repo.run('UPDATE mrn_lines SET qty_issued = COALESCE(qty_issued, 0) + ? WHERE id = ?', qty, line.id);
-  await repo.run(`INSERT INTO job_parts (job_id, source_type, source_id, description, qty, unit_price, mrn_line_id)
-    VALUES (?, 'issue', ?, ?, ?, ?, ?)`, jobId, id, clean(b.description), qty, amount, line?.id || null);
-  await move(repo, shelf, loc, { kind: 'out', qty, price: amount, date, source: 'issues', id,
-    asset: job.asset_id, job: jobId, line: line?.id, grn: grn?.id });
-  const issue = await repo.get('SELECT * FROM issues WHERE id = ?', id);
-  await refreshCosts(repo, [jobId], [issue]);
-  await repo.audit(req.user, 'issue', id, 'create', { job_id: jobId, total_cost: issue.total_cost }, jobstate.isFinal(job.status) ? 'Late issue' : null);
-  return { ...created({ issue }), event: 'stock_updated', eventData: { issue_id: id, action: 'issue' } };
+  const out = await IssueService.createDirectIssue(repo, req, access, {
+    jobFor, document, requestLink, storeFor, askedStore,
+  });
+  return { ...created(out), event: 'stock_updated', eventData: { issue_id: out.issue.id, action: 'issue' } };
 }));
 
 router.post('/issues/:id/return', requireCap('stores.issue_return'), write('issue_return', async (repo, req, access) => {
-  const issueId = idOf(req.params.id);
-  const issue = await repo.get('SELECT * FROM issues WHERE id = ?', issueId);
-  if (!issue) fail(404, 'Issue not found');
-  if (issue.voided) fail(409, 'This issue was cancelled — there is nothing to return.');
-  const qty = positiveQty(req.body?.qty);
-  const retRow = await repo.get('SELECT COALESCE(SUM(qty), 0)::double precision AS v FROM issue_returns WHERE issue_id = ?', issueId);
-  const back = Number(retRow?.v || 0);
-  const left = Math.round((Number(issue.qty) - back) * 100) / 100;
-  if (qty > left + 0.001) fail(400, `Only ${left} of this issue can come back.`);
-  const date = /^\d{4}-\d{2}-\d{2}$/.test(String(req.body?.return_date || '')) ? req.body.return_date : day();
-  const issueDateStr = formatDateOnly(issue.issue_date) || '';
-  if (issueDateStr && date < issueDateStr) fail(400, 'A return cannot be dated before the issue.');
-  const loc = await storeFor(repo, req, access, issue.physical_store_id || askedStore(req), 'receive');
-  const rid = await repo.insert(
-    `INSERT INTO issue_returns (issue_id, qty, return_date, note, store_id, physical_store_id, returned_by)
-     VALUES (?, ?, ?, ?, ?, ?, ?)`,
-    issue.id, qty, date, clean(req.body?.note), issue.store_id || null, loc.id, req.user.id
-  );
-  const ownPart = await repo.get("SELECT job_id, unit_price FROM job_parts WHERE source_type = 'issue' AND source_id = ? LIMIT 1", issue.id);
-  if (ownPart) {
-    const jpId = await repo.insert(
-      `INSERT INTO job_parts (job_id, source_type, source_id, description, qty, unit_price, is_external_repair)
-       VALUES (?, 'return', ?, ?, ?, ?, FALSE)`,
-      ownPart.job_id, rid, 'Returned to store: ' + (issue.description || ''), -qty, ownPart.unit_price
-    );
-    await repo.run('UPDATE issue_returns SET job_part_id = ? WHERE id = ?', jpId, rid);
-  }
-  const shelf = identity(await itemById(repo, issue.store_item_id), issue.description, issue.category);
-  await move(repo, shelf, loc, { kind: 'in', qty, price: issue.unit_price, date, source: 'issue_returns', id: rid,
-    ref: 'Return', asset: issue.asset_id, job: issue.job_id, line: issue.mrn_line_id, grn: issue.grn_id });
-  if (issue.mrn_line_id) {
-    await repo.run('UPDATE mrn_lines SET qty_issued = GREATEST(0, COALESCE(qty_issued, 0) - ?) WHERE id = ?', qty, issue.mrn_line_id);
-  }
-  if (ownPart?.job_id) await refreshCosts(repo, [ownPart.job_id], [issue]);
-  await repo.audit(req.user, 'issue_returns', rid, 'create', { issue_id: issue.id, qty, date });
-  return { ...created({ ok: true, id: rid, qty, left: Math.round((left - qty) * 100) / 100 }), event: 'stock_updated', eventData: { issue_id: issue.id, action: 'return' } };
+  const out = await ReturnService.returnIssue(repo, req, access, req.params.id, { storeFor, askedStore });
+  return {
+    ...created({ ok: out.ok, id: out.id, qty: out.qty, left: out.left }),
+    event: 'stock_updated',
+    eventData: { issue_id: out.issue_id, action: 'return' },
+  };
 }));
 
 const mtnLines = (repo, id) => repo.all(`
@@ -2608,197 +2547,34 @@ async function endpoint(repo, body, side) {
   return loc || null;
 }
 
+const mtnDeps = () => ({ endpoint, requestLink, nextNo, mtnLines, document, storeFor, refreshMtnHeader });
+
 router.post('/mtn', requireCap('stores.mtn.edit'), write('mtn_create', async (repo, req, access) => {
-  const b = req.body;
-  const lines = b.lines || b.items || (b.description != null || b.qty != null ? [b] : []);
-  if (!Array.isArray(lines) || !lines.length) fail(400, 'A transfer needs at least one item');
-  const from = await endpoint(repo, b, 'from');
-  const to = await endpoint(repo, b, 'to');
-  if (from && from.id === to?.id) fail(400, 'Origin and destination store locations cannot be the same');
-  if (!access.global && !(from && access.can(from.id, 'dispatch')) && !(to && access.can(to.id, 'receive'))) {
-    fail(403, 'Tenancy boundary violation: You must be assigned to either the origin or destination store location');
-  }
-  const ws = await workshopId(repo, req.user);
-  const { mrn } = await requestLink(repo, access, b.mrn_id);
-  const no = clean(b.mtn_no) || await nextNo(repo, 'mtn', 'mtn_no', 'MTN-');
-  const id = await repo.insert(`INSERT INTO mtn (mtn_no, txn_date, from_location, to_location, from_asset_id, to_asset_id,
-    from_place, to_place, transferred_by, received_by, reason, workshop_id, raised_by_user, mrn_id, chain_no,
-    from_store_location_id, to_store_location_id, from_store_id, to_store_id)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, no, b.txn_date || day(), clean(b.from_location) || from?.name || null,
-  clean(b.to_location) || to?.name || null, await assetId(repo, b, 'from'), await assetId(repo, b, 'to'), clean(b.from_place), clean(b.to_place),
-  clean(b.transferred_by), clean(b.received_by), clean(b.reason), ws, req.user.id, mrn?.id || null, clean(b.chain_no) || mrn?.chain_no || null,
-  from?.id || null, to?.id || null, from && await legacyStore(repo, from), to && await legacyStore(repo, to));
-  for (const [index, line] of lines.entries()) {
-    const origin = await endpoint(repo, line, 'from') || from;
-    const dest = await endpoint(repo, line, 'to') || to;
-    if (origin && origin.id === dest?.id) fail(400, 'Origin and destination store locations cannot be the same');
-    if (!access.global && !(origin && access.can(origin.id, 'dispatch')) && !(dest && access.can(dest.id, 'receive'))) {
-      fail(403, 'Tenancy boundary violation: transfer line belongs to another store');
-    }
-    const item = await itemById(repo, line.store_item_id);
-    const cat = await category(repo, line, item);
-    const description = clean(line.description) || item?.name;
-    if (!description) fail(400, 'A transfer line needs a description');
-    const link = await requestLink(repo, access, mrn?.id, line.mrn_line_id);
-    await repo.run(`INSERT INTO mtn_lines (mtn_id, line_no, store_item_id, description, qty, unit, category, category_id,
-      from_store_location_id, to_store_location_id, from_store_id, to_store_id, from_location, to_location, reason, mrn_id, mrn_line_id)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, id, index + 1, item?.id || null, description, positiveQty(line.qty),
-    clean(line.unit) || item?.unit || 'nos', cat.category, cat.category_id, origin?.id || null, dest?.id || null,
-    origin && await legacyStore(repo, origin), dest && await legacyStore(repo, dest), clean(line.from_location), clean(line.to_location),
-    clean(line.reason), link.mrn?.id || null, link.line?.id || null);
-  }
-  const saved = await mtnLines(repo, id);
-  const first = saved[0];
-  const categories = new Set(saved.map((line) => line.category).filter(Boolean));
-  await repo.run('UPDATE mtn SET description = ?, qty = ?, store_item_id = ?, category = ?, category_id = ? WHERE id = ?',
-    saved.length === 1 ? first.description : `${first.description} + ${saved.length - 1} more`, saved.reduce((total, line) => total + line.qty, 0),
-    saved.length === 1 ? first.store_item_id : null, categories.size > 1 ? 'Mixed' : [...categories][0] || null,
-    saved.length === 1 ? first.category_id : null, id);
-  await repo.audit(req.user, 'mtn', id, 'create', { mtn_no: no, items: saved.length });
-  return created({ ...await document(repo, 'mtn', id, access), lines: saved });
+  return created(await TransferService.createMtn(repo, req, access, mtnDeps()));
 }));
 
 router.post('/mtn/:id/approve', requireCap('stores.mtn.approve'), write('mtn_approve', async (repo, req, access) => {
-  const mtn = await document(repo, 'mtn', req.params.id, access);
-  const actor = await signer(repo, req.user, 'stores.mtn.approve', req.body.stand_in_for);
-  noSelf(req.user, mtn.raised_by_user, actor, 'approve');
-  if (mtn.status !== 'draft' && mtn.status !== 'pending_approval') fail(409, 'Transfer is not awaiting approval');
-  const signature = clean(req.body.signature) || actor.signature;
-  await repo.run(`UPDATE mtn SET status = 'approved', approved_by = ?, approved_sig = ?, approved_at = NOW(),
-    approved_designation = ? WHERE id = ?`, actor.name, signature, clean(req.body.approved_designation) || 'Store In-Charge', mtn.id);
-  await repo.run(`INSERT INTO mtn_approvals (mtn_id, stage, role, approver_id, signed_name, signature, decision, reason)
-    VALUES (?, 'approve', ?, ?, ?, ?, 'approved', ?)`, mtn.id, actor.actingFor ? 'stand_in' : 'workshop', req.user.id, actor.name, signature, clean(req.body.reason));
-  await repo.audit(req.user, 'mtn', mtn.id, 'approve', { stand_in_for: actor.actingFor?.id });
-  return ok(await document(repo, 'mtn', mtn.id, access));
+  return ok(await TransferService.approveMtn(repo, req, access, req.params.id, mtnDeps()));
 }));
 
 router.post('/mtn/:id/dispatch', requireCap('stores.mtn.edit'), write('mtn_dispatch', async (repo, req, access) => {
-  const mtn = await document(repo, 'mtn', req.params.id, access);
-  if (!['draft', 'pending_approval', 'approved'].includes(mtn.status)) fail(409, 'Transfer has already left the origin or was rejected');
-  const lines = await mtnLines(repo, mtn.id);
-  if (!lines.length) fail(400, 'A transfer needs at least one item');
-  if (!access.global && access.primary && mtn.from_store_location_id && access.primary !== mtn.from_store_location_id) {
-    fail(403, 'Only the origin store may dispatch this transfer');
-  }
-  if (mtn.raised_by_user && mtn.status !== 'approved') fail(409, 'Transfer must be approved before dispatch');
-  const actor = await signer(repo, req.user);
-  for (const line of lines) {
-    const loc = await storeFor(repo, req, access, line.from_store_location_id || mtn.from_store_location_id, 'dispatch');
-    if (!access.global && access.primary !== loc.id) fail(403, 'Only the origin store may dispatch this transfer');
-    const shelf = identity(await itemById(repo, line.store_item_id), line.description, line.category);
-    await checkStock(repo, req, shelf, loc, line.qty, { always: true });
-    await move(repo, shelf, loc, { kind: 'out', qty: line.qty, price: line.value, date: day(),
-      source: 'mtn_lines', id: line.id, ref: mtn.mtn_no, line: line.mrn_line_id });
-    if (line.mrn_line_id) await repo.run('UPDATE mrn_lines SET qty_sent = COALESCE(qty_sent, 0) + ? WHERE id = ?', line.qty, line.mrn_line_id);
-  }
-  const now = new Date().toISOString();
-  const driver = clean(req.body.received_by || req.body.driver_name) || actor.name;
-  const signature = clean(req.body.received_sig);
-  await repo.run(`UPDATE mtn SET status = 'dispatched', stock_synced_at = ?, received_by = ?, received_sig = ?, received_at = ?,
-    received_designation = ? WHERE id = ?`, now, driver, signature, now, clean(req.body.received_designation) || 'Transport Driver', mtn.id);
-  await repo.run(`INSERT INTO mtn_approvals (mtn_id, stage, role, approver_id, signed_name, signature, decision, reason)
-    VALUES (?, 'dispatch', 'driver', ?, ?, ?, 'approved', ?)`, mtn.id, req.user.id, driver, signature, clean(req.body.reason) || 'Handed over for transit');
-  // The destination can track the note in its own workshop. Only the origin shelf
-  // changes on dispatch, and local catalogue IDs must never cross schemas.
-  const destinations = new Map();
-  for (const line of lines) {
-    const loc = await location(repo, line.to_store_location_id || mtn.to_store_location_id);
-    if (!loc?.workshop_id) continue;
-    const ws = await repo.get('SELECT LOWER(code) AS schema FROM workshops WHERE id = ?', loc.workshop_id);
-    if (!ws || ws.schema === repo.schema || !['cw', 'mtr'].includes(ws.schema)) continue;
-    if (!destinations.has(ws.schema)) destinations.set(ws.schema, []);
-    destinations.get(ws.schema).push({ loc, line });
-  }
-  for (const [schema, entries] of destinations) {
-    const dest = repo.forWorkshop(schema);
-    const receiveNo = `${mtn.mtn_no}/${repo.schema.toUpperCase()}`;
-    const destination = entries[0].loc;
-    const transferId = await dest.insert(`INSERT INTO mtn (mtn_no, txn_date, description, qty, status, chain_no,
-      from_store_location_id, to_store_location_id, from_store_id, to_store_id, from_location, to_location,
-      workshop_id, transferred_by, approved_by, approved_sig, approved_at, received_by, received_sig, received_at)
-      VALUES (?, ?, ?, ?, 'dispatched', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    receiveNo, mtn.txn_date, mtn.description, entries.reduce((sum, entry) => sum + entry.line.qty, 0), mtn.chain_no,
-    mtn.from_store_location_id, destination.id, mtn.from_store_id, destination.workshop_id, mtn.from_location,
-    destination.name, destination.workshop_id, mtn.transferred_by, mtn.approved_by, mtn.approved_sig, mtn.approved_at,
-    driver, signature, now);
-    for (const [index, { loc, line }] of entries.entries()) {
-      const sourceItem = await itemById(repo, line.store_item_id);
-      const item = sourceItem && await dest.get(`SELECT id FROM store_items WHERE
-        (item_no IS NOT NULL AND item_no = ?) OR (LOWER(name) = LOWER(?) AND part_number IS NOT DISTINCT FROM ?)
-        ORDER BY id LIMIT 1`, sourceItem.item_no, sourceItem.name, sourceItem.part_number);
-      await dest.run(`INSERT INTO mtn_lines (mtn_id, line_no, store_item_id, description, qty, unit, category, category_id,
-        from_store_location_id, to_store_location_id, from_store_id, to_store_id, value)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, transferId, index + 1, item?.id || null, line.description,
-      line.qty, line.unit, line.category, line.category_id, line.from_store_location_id || mtn.from_store_location_id,
-      loc.id, line.from_store_id || mtn.from_store_id, loc.workshop_id, line.value);
-    }
-  }
-  await repo.audit(req.user, 'mtn', mtn.id, 'dispatch', { status: 'dispatched', received_by: driver, lines_count: lines.length });
-  return { ...ok({ ok: true, status: 'dispatched', received_by: driver, received_at: now }), event: 'stock_updated', eventData: { mtn_id: mtn.id, action: 'dispatch' } };
+  const out = await TransferService.dispatchMtn(repo, req, access, req.params.id, mtnDeps());
+  return { ...ok(out), event: 'stock_updated', eventData: { mtn_id: idOf(req.params.id), action: 'dispatch' } };
 }));
 
 router.post('/mtn/:id/reject', requireCap('stores.mtn.reject'), write('mtn_reject', async (repo, req, access) => {
-  const mtn = await document(repo, 'mtn', req.params.id, access);
-  const reason = clean(req.body?.reason);
-  if (!reason) fail(400, 'A reason is required to reject');
-  const actor = await signer(repo, req.user);
-  const signature = clean(req.body?.signature) || actor.signature;
-  await repo.run(`UPDATE mtn SET status = 'rejected', rejection_reason = ? WHERE id = ?`, reason, mtn.id);
-  await repo.run(`INSERT INTO mtn_approvals (mtn_id, stage, role, approver_id, signed_name, signature, decision, reason)
-    VALUES (?, 'approve', 'workshop', ?, ?, ?, 'rejected', ?)`, mtn.id, req.user.id, actor.name, signature, reason);
-  await repo.audit(req.user, 'mtn', mtn.id, 'reject', { status: 'rejected' }, reason);
-  return { ...ok(await document(repo, 'mtn', mtn.id, access)), event: 'stock_updated', eventData: { mtn_id: mtn.id, action: 'reject' } };
+  const out = await TransferService.rejectMtn(repo, req, access, req.params.id, mtnDeps());
+  return { ...ok(out), event: 'stock_updated', eventData: { mtn_id: out.id, action: 'reject' } };
 }));
 
 router.post('/mtn/:id/receive', requireCap('stores.mtn.edit'), write('mtn_receive', async (repo, req, access) => {
-  const mtn = await document(repo, 'mtn', req.params.id, access);
-  const lines = await mtnLines(repo, mtn.id);
-  const actor = await signer(repo, req.user);
-  const recBy = clean(req.body?.received_by) || actor.name;
-  const recSig = clean(req.body?.received_sig) || actor.signature;
-  const desig = clean(req.body?.received_designation) || 'Transport Driver';
-  const now = new Date().toISOString();
-  await repo.run(`UPDATE mtn SET status = 'received', received_by = ?, received_sig = ?, received_at = ?, received_designation = ? WHERE id = ?`,
-    recBy, recSig, now, desig, mtn.id);
-  await repo.run(`INSERT INTO mtn_approvals (mtn_id, stage, role, approver_id, signed_name, signature, decision, reason)
-    VALUES (?, 'receive', 'driver', ?, ?, ?, 'approved', ?)`, mtn.id, req.user.id, recBy, recSig, clean(req.body?.reason) || 'Transit confirmed');
-  if (!mtn.receive_stock_synced_at) {
-    for (const line of lines) {
-      const destLoc = await storeFor(repo, req, access, line.to_store_location_id || mtn.to_store_location_id, 'receive');
-      const shelf = identity(await itemById(repo, line.store_item_id), line.description, line.category);
-      await move(repo, shelf, destLoc, { kind: 'in', qty: line.qty, price: line.value, date: day(),
-        source: 'mtn_lines', id: line.id, ref: mtn.mtn_no, line: line.mrn_line_id });
-    }
-    await repo.run('UPDATE mtn SET receive_stock_synced_at = ? WHERE id = ?', now, mtn.id);
-  }
-  await repo.audit(req.user, 'mtn', mtn.id, 'receive', { status: 'received', received_by: recBy });
-  return { ...ok({ ok: true, status: 'received', received_by: recBy, received_at: now }), event: 'stock_updated', eventData: { mtn_id: mtn.id, action: 'receive' } };
+  const out = await TransferService.receiveMtn(repo, req, access, req.params.id, mtnDeps());
+  return { ...ok(out), event: 'stock_updated', eventData: { mtn_id: idOf(req.params.id), action: 'receive' } };
 }));
 
 router.post('/mtn/:id/accept', requireCap('stores.mtn.edit'), write('mtn_accept', async (repo, req, access) => {
-  const mtn = await document(repo, 'mtn', req.params.id, access);
-  const lines = await mtnLines(repo, mtn.id);
-  const actor = await signer(repo, req.user);
-  const accBy = clean(req.body?.accepted_by) || actor.name;
-  const accSig = clean(req.body?.accepted_sig) || actor.signature;
-  const desig = clean(req.body?.accepted_designation) || 'Receiving Storekeeper';
-  const now = new Date().toISOString();
-  await repo.run(`UPDATE mtn SET status = 'accepted', accepted_by = ?, accepted_sig = ?, accepted_at = ?, accepted_designation = ? WHERE id = ?`,
-    accBy, accSig, now, desig, mtn.id);
-  await repo.run(`INSERT INTO mtn_approvals (mtn_id, stage, role, approver_id, signed_name, signature, decision, reason)
-    VALUES (?, 'accept', 'storekeeper', ?, ?, ?, 'approved', ?)`, mtn.id, req.user.id, accBy, accSig, clean(req.body?.reason) || 'Goods received, inspected and accepted into destination stock');
-  if (!mtn.receive_stock_synced_at) {
-    for (const line of lines) {
-      const destLoc = await storeFor(repo, req, access, line.to_store_location_id || mtn.to_store_location_id, 'receive');
-      const shelf = identity(await itemById(repo, line.store_item_id), line.description, line.category);
-      await move(repo, shelf, destLoc, { kind: 'in', qty: line.qty, price: line.value, date: day(),
-        source: 'mtn_lines', id: line.id, ref: mtn.mtn_no, line: line.mrn_line_id });
-    }
-    await repo.run('UPDATE mtn SET receive_stock_synced_at = ? WHERE id = ?', now, mtn.id);
-  }
-  const discrepancies = await repo.all('SELECT * FROM delivery_discrepancies WHERE mtn_id = ? ORDER BY id DESC', mtn.id);
-  await repo.audit(req.user, 'mtn', mtn.id, 'accept', { status: 'accepted', accepted_by: accBy });
-  return { ...ok({ ok: true, status: 'accepted', accepted_by: accBy, accepted_at: now, discrepancies }), event: 'stock_updated', eventData: { mtn_id: mtn.id, action: 'accept' } };
+  const out = await TransferService.acceptMtn(repo, req, access, req.params.id, mtnDeps());
+  return { ...ok(out), event: 'stock_updated', eventData: { mtn_id: idOf(req.params.id), action: 'accept' } };
 }));
 
 // ---- Evidence Photos (MRN lines & GRN receipts, PG parity) ----
@@ -3429,182 +3205,8 @@ router.get('/issues/kpis', read(async (repo, req, access) => {
 }));
 
 router.post('/stock-issue', requireCap('stores.stock_issue', 'stores.issue'), write('stock_issue', async (repo, req, access) => {
-  const b = req.body || {};
-  const lines = Array.isArray(b.lines) ? b.lines : (Array.isArray(b.items) ? b.items : []);
-  if (!lines.length) fail(400, 'Add at least one item to issue');
-
-  let jobId = idOf(b.job_id);
-  let assetId = idOf(b.asset_id);
-  let job = null;
-  let landedOn = null;
-  if (jobId) {
-    job = await jobFor(repo, req, jobId, 'issue');
-    if (!assetId && job.asset_id) assetId = Number(job.asset_id);
-  } else if (assetId) {
-    const open = await repo.get(`
-      SELECT id, job_no, asset_id, project_id, type, issue_store_location_id
-        FROM job_cards
-       WHERE asset_id = ? AND status NOT IN ('closed', 'cancelled')
-       ORDER BY id DESC LIMIT 1
-    `, assetId);
-    if (open) {
-      job = open;
-      jobId = Number(open.id);
-      landedOn = open.job_no;
-    } else {
-      const gw = await repo.get(`SELECT id, job_no, asset_id, project_id, type, issue_store_location_id FROM job_cards WHERE LOWER(COALESCE(job_no, '')) LIKE '%general%' OR LOWER(COALESCE(description, '')) LIKE '%general workshop%' ORDER BY id LIMIT 1`);
-      if (gw) { job = gw; jobId = Number(gw.id); landedOn = gw.job_no || 'General Workshop'; }
-    }
-  } else if (!idOf(b.project_id) && !clean(b.purpose)) {
-    fail(400, 'Choose the job card, vehicle, or project this issue is for');
-  }
-
-  const issueDate = /^\d{4}-\d{2}-\d{2}$/.test(String(b.issue_date || '')) ? String(b.issue_date) : day();
-  const issuedBy = clean(b.issued_by) || req.user?.fullName || req.user?.username || 'Storekeeper';
-  const receivedBy = clean(b.received_by) || clean(b.recipient_name) || issuedBy;
-  const minNo = clean(b.min_no) || await nextNo(repo, 'min_notes', 'min_no', 'MIN-');
-  const purposeText = clean(b.purpose) || landedOn || (job ? `Job Card ${job.job_no}` : 'Store Issue');
-  const isFab = job && job.type === 'fabrication';
-  const firstGrnId = lines.map((ln) => idOf(ln.grn_id)).find(Boolean);
-  const firstGrn = firstGrnId ? await repo.get('SELECT physical_store_id FROM grn WHERE id = ?', firstGrnId) : null;
-  const loc = await storeFor(repo, req, access, isFab
-    ? (job.issue_store_location_id || 1)
-    : (idOf(b.physical_store_id || b.store_location_id) || firstGrn?.physical_store_id || askedStore(req)), 'issue');
-  const legStore = await legacyStore(repo, loc);
-  const wsId = await workshopId(repo, req.user);
-  const projectId = idOf(b.project_id) || (job && job.project_id ? Number(job.project_id) : null) || loc.project_id || null;
-  const projectSource = idOf(b.project_id) ? 'explicit' : (job && job.project_id ? 'job_card' : (loc.project_id ? 'store_location' : null));
-
-  const minId = await repo.insert(`
-    INSERT INTO min_notes (min_no, issue_date, project_id, asset_id, job_id, workshop_id, purpose,
-                           requested_by, approved_by, received_by, status)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'issued')
-  `, minNo, issueDate, projectId, assetId || null, jobId || null, wsId, purposeText, issuedBy, 'Store Supervisor', receivedBy);
-
-  const done = [];
-  const warnings = [];
-  const skipped = [];
-  const createdIssues = [];
-
-  for (const ln of lines) {
-    const qty = Number(ln.qty || 0);
-    if (!(qty > 0)) continue;
-    const grnId = idOf(ln.grn_id);
-    const grn = grnId ? await repo.get('SELECT * FROM grn WHERE id = ?', grnId) : null;
-    if (grnId && !grn) { skipped.push(`Receipt #${grnId} not found`); continue; }
-    if (grn && grn.physical_store_id && !access.global && !access.can(grn.physical_store_id, 'issue')) {
-      fail(403, 'The receipt belongs to another store');
-    }
-
-    const mrnLineId = idOf(ln.mrn_line_id) || (grn && grn.mrn_line_id ? Number(grn.mrn_line_id) : null);
-    const mrnLine = mrnLineId ? await repo.get('SELECT id, mrn_id, stock_item_id, part_number, mapping_status, non_stock_reason, store_item_id, description, unit, category FROM mrn_lines WHERE id = ?', mrnLineId) : null;
-    const mrnNoRow = (grn && grn.mrn_id) || (mrnLine && mrnLine.mrn_id)
-      ? await repo.get('SELECT mrn_no FROM mrn WHERE id = ?', Number(grn?.mrn_id || mrnLine?.mrn_id))
-      : null;
-
-    const reqMappingStatus = clean(ln.mapping_status) || clean(grn?.mapping_status) || clean(mrnLine?.mapping_status) || null;
-    const isNonStock = reqMappingStatus === 'NON_STOCK';
-    const stockItemId = isNonStock ? null : (idOf(ln.stock_item_id) || idOf(grn?.stock_item_id) || idOf(mrnLine?.stock_item_id) || null);
-    const stockItem = stockItemId
-      ? await repo.get('SELECT id, name, part_number, section, unit, unit_price, on_hand_qty, baseline_at FROM core.stock_items WHERE id = ?', stockItemId)
-      : null;
-    const item = await itemById(repo, ln.store_item_id || grn?.store_item_id || mrnLine?.store_item_id);
-    const description = clean(ln.description) || clean(ln.name) || grn?.description || stockItem?.name || item?.name || mrnLine?.description;
-    if (!description) continue;
-    const cat = await category(repo, { category: ln.category || grn?.category || mrnLine?.category, category_id: ln.category_id }, item);
-    const unitPrice = price(ln.unit_price !== '' && ln.unit_price != null ? ln.unit_price : (grn?.unit_price != null ? grn.unit_price : (stockItem?.unit_price != null ? stockItem.unit_price : item?.unit_cost)));
-    const lineTotal = unitPrice != null ? Math.round(qty * Number(unitPrice) * 100) / 100 : null;
-    const unit = clean(ln.unit) || grn?.unit || stockItem?.unit || item?.unit || mrnLine?.unit || 'nos';
-    const partNumber = isNonStock ? null : (stockItem?.part_number || clean(ln.part_number) || clean(grn?.part_number) || clean(mrnLine?.part_number) || item?.part_number || null);
-    const mappingStatus = isNonStock ? 'NON_STOCK' : (stockItem || partNumber ? 'MAPPED' : (reqMappingStatus || 'PENDING_MAPPING'));
-    const nonStockReason = isNonStock ? (clean(ln.non_stock_reason) || clean(mrnLine?.non_stock_reason) || 'Direct / Non-Stock') : null;
-    const shelf = identity(item || (stockItem ? { id: null, name: stockItem.name, part_number: stockItem.part_number, category: cat.category } : null), description, cat.category);
-
-    if (b.allow_negative_override) {
-      if (isFab) fail(403, 'Negative stock override is not permitted on fabrication jobs.');
-      if (!hasCap(req.user, 'stores.stock.override_negative')) {
-        fail(403, 'Negative stock override requires stores.stock.override_negative capability.');
-      }
-      const overrideReason = clean(b.override_reason || b.reason);
-      if (!overrideReason || overrideReason.length < 5) {
-        fail(400, 'Override reason (at least 5 characters) is required.');
-      }
-      req.body.override_reason = overrideReason;
-    }
-
-    if (!isNonStock) {
-      const rule = await repo.get('SELECT mode, cutover FROM stock_opening WHERE section = ?', shelf.section);
-      await checkStock(repo, req, shelf, loc, qty, {
-        always: isFab,
-        counted: !(rule?.mode === 'cutover' && issueDate < rule.cutover),
-      });
-    }
-
-    const issueId = await repo.insert(`
-      INSERT INTO issues (asset_id, project_id, project_id_source, job_id, grn_id, mrn_line_id, mrn_no,
-                          store_item_id, stock_item_id, part_number, mapping_status, non_stock_reason,
-                          description, unit, qty, unit_price, line_total,
-                          issue_date, issued_by, received_by, category, category_id, min_id, min_no,
-                          purpose, chain_no, physical_store_id, store_id)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `, assetId || null, idOf(ln.project_id) || projectId, projectSource, jobId || null, grn?.id || null, mrnLineId,
-      mrnNoRow?.mrn_no || clean(ln.mrn_no) || null,
-      item?.id || null, stockItem?.id || null, partNumber, mappingStatus, nonStockReason,
-      description, unit, qty, unitPrice, lineTotal,
-      issueDate, issuedBy, receivedBy, cat.category, cat.category_id, minId, minNo,
-      clean(ln.note) || purposeText, grn?.chain_no || clean(b.chain_no) || null, loc.id, legStore);
-
-    if (stockItem && !isNonStock && !grn) {
-      await repo.run(
-        'UPDATE core.stock_items SET on_hand_qty = GREATEST(0, COALESCE(on_hand_qty, 0) - ?), updated_at = ? WHERE id = ?',
-        qty, new Date().toISOString(), stockItem.id
-      );
-    }
-
-    if (mrnLineId) {
-      await repo.run('UPDATE mrn_lines SET qty_issued = COALESCE(qty_issued, 0) + ? WHERE id = ?', qty, mrnLineId);
-    }
-    if (jobId) {
-      const already = mrnLineId
-        ? await repo.get("SELECT 1 AS v FROM job_parts WHERE mrn_line_id = ? AND source_type = 'grn' LIMIT 1", mrnLineId)
-        : null;
-      if (!already) {
-        await repo.run(`
-          INSERT INTO job_parts (job_id, source_type, source_id, mrn_line_id, description, qty, unit_price, is_external_repair)
-          VALUES (?, 'issue', ?, ?, ?, ?, ?, FALSE)
-        `, jobId, issueId, mrnLineId, description, qty, unitPrice);
-      }
-    }
-
-    await move(repo, shelf, loc, {
-      kind: 'out', qty, price: unitPrice, date: issueDate, source: 'issues', id: issueId,
-      ref: minNo, asset: assetId || null, job: jobId || null, line: mrnLineId, grn: grn?.id || null,
-    });
-    const savedIss = await repo.get('SELECT * FROM issues WHERE id = ?', issueId);
-    if (savedIss) createdIssues.push(savedIss);
-    done.push({
-      issue_id: issueId,
-      stock_item_id: stockItem?.id || null,
-      part_number: partNumber,
-      mapping_status: mappingStatus,
-      code: partNumber || minNo,
-      name: description,
-      section: stockItem?.section || shelf.section,
-      qty,
-      unit_price: unitPrice,
-      line_total: lineTotal,
-      received_by: receivedBy,
-      from_receipt: Boolean(grn),
-    });
-  }
-
-  if (jobId && createdIssues.length) await refreshCosts(repo, [jobId], createdIssues);
-  await repo.audit(req.user, 'stock_issue', minId, 'create', { min_no: minNo, job_id: jobId, count: done.length });
-  return {
-    ...created({ ok: true, id: minId, min_id: minId, min_no: minNo, issued: done, count: done.length, warnings, skipped }),
-    event: 'stock_updated',
-    eventData: { min_id: minId, action: 'stock_issue' },
-  };
+  const out = await IssueService.createStockIssue(repo, req, access, { jobFor, storeFor, askedStore, nextNo });
+  return { ...created(out), event: 'stock_updated', eventData: { min_id: out.min_id, action: 'stock_issue' } };
 }));
 
 router.get('/min', read(async (repo, req) => {
@@ -3683,217 +3285,23 @@ router.get('/min/:id', read(async (repo, req) => {
 }));
 
 router.post('/min', requireCap('stores.issue'), write('min_create', async (repo, req, access) => {
-  const b = req.body || {};
-  const itemsList = Array.isArray(b.items) ? b.items : (Array.isArray(b.lines) ? b.lines : []);
-  if (!itemsList.length) fail(400, 'A Material Issue Note requires at least one item');
-
-  let jobId = idOf(b.job_id);
-  let assetId = idOf(b.asset_id);
-  let job = null;
-  if (jobId) {
-    job = await jobFor(repo, req, jobId, 'issue');
-    if (!assetId && job.asset_id) assetId = Number(job.asset_id);
-  }
-  const isFab = job && job.type === 'fabrication';
-  const firstGrnId = itemsList.map((ln) => idOf(ln.grn_id)).find(Boolean);
-  const firstGrn = firstGrnId ? await repo.get('SELECT physical_store_id FROM grn WHERE id = ?', firstGrnId) : null;
-  const loc = await storeFor(repo, req, access, isFab
-    ? (job.issue_store_location_id || 1)
-    : (idOf(b.physical_store_id || b.store_location_id) || firstGrn?.physical_store_id || askedStore(req)), 'issue');
-  const legStore = await legacyStore(repo, loc);
-  const wsId = (job && job.workshop_id) || await workshopId(repo, req.user);
-  const projectId = idOf(b.project_id) || (job && job.project_id) || loc.project_id || null;
-  const issueDate = /^\d{4}-\d{2}-\d{2}$/.test(String(b.issue_date || '')) ? String(b.issue_date) : day();
-  const minNo = clean(b.min_no) || await nextNo(repo, 'min_notes', 'min_no', 'MIN-');
-  const purpose = clean(b.purpose) || (job ? `Job Card ${job.job_no}` : 'General Issue');
-  const actor = await signer(repo, req.user);
-  const reqBy = clean(b.requested_by) || actor.name;
-  const reqSig = clean(b.requested_sig) || actor.signature;
-  const reqDesig = clean(b.requested_designation) || 'Store Clerk / Requester';
-  const initialStatus = clean(b.status) || 'requested';
-  const chainNo = clean(b.chain_no) || null;
-
-  const minId = await repo.insert(`
-    INSERT INTO min_notes (min_no, issue_date, project_id, asset_id, job_id, workshop_id, purpose,
-                           requested_by, requested_sig, requested_at, requested_designation, status, chain_no)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), ?, ?, ?)
-  `, minNo, issueDate, projectId, assetId || null, jobId || null, wsId, purpose, reqBy, reqSig, reqDesig, initialStatus, chainNo);
-
-  await repo.run(`
-    INSERT INTO min_approvals (min_id, stage, role, approver_id, signed_name, signature, decision, reason)
-    VALUES (?, 'request', 'storekeeper', ?, ?, ?, 'approved', 'Material Issue requested for vehicle / job')
-  `, minId, req.user.id, reqBy, reqSig);
-
-  const createdIssues = [];
-  let sumCost = 0;
-  for (const it of itemsList) {
-    const qty = positiveQty(it.qty ?? 1);
-    const item = await itemById(repo, it.store_item_id);
-    const stockItem = !item && idOf(it.stock_item_id)
-      ? await repo.get('SELECT id, name, part_number, section, unit, unit_price FROM core.stock_items WHERE id = ?', idOf(it.stock_item_id))
-      : null;
-    const desc = clean(it.description) || item?.name || stockItem?.name;
-    if (!desc) fail(400, 'Every item needs a description');
-    const unit = clean(it.unit) || item?.unit || stockItem?.unit || 'nos';
-    const unitPrice = price(it.unit_price !== '' && it.unit_price != null ? it.unit_price : (item?.unit_cost ?? stockItem?.unit_price));
-    const cat = await category(repo, it, item);
-    const shelf = identity(item || (stockItem ? { id: null, name: stockItem.name, part_number: stockItem.part_number, category: cat.category || stockItem.section } : null), desc, cat.category);
-    if (isFab) await checkStock(repo, req, shelf, loc, qty, { always: true });
-
-    const lineTotal = unitPrice != null ? Math.round(qty * Number(unitPrice) * 100) / 100 : null;
-    sumCost += lineTotal || 0;
-
-    const issueId = await repo.insert(`
-      INSERT INTO issues (asset_id, project_id, job_id, store_item_id, stock_item_id, part_number, description, qty, unit, unit_price, line_total,
-                          issue_date, issued_by, category, category_id, min_id, min_no, purpose, chain_no, physical_store_id, store_id)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `, assetId || null, idOf(it.project_id) || projectId, jobId || null, item?.id || null, stockItem?.id || null,
-      stockItem?.part_number || item?.part_number || null, desc, qty, unit, unitPrice, lineTotal,
-      issueDate, reqBy, cat.category, cat.category_id, minId, minNo, clean(it.purpose) || purpose, chainNo, loc.id, legStore);
-
-    if (jobId) {
-      await repo.run(`
-        INSERT INTO job_parts (job_id, source_type, source_id, description, qty, unit_price, is_external_repair)
-        VALUES (?, 'issue', ?, ?, ?, ?, FALSE)
-      `, jobId, issueId, desc, qty, unitPrice);
-    }
-    await move(repo, shelf, loc, {
-      kind: 'out', qty, price: unitPrice, date: issueDate, source: 'issues', id: issueId,
-      ref: minNo, asset: assetId || null, job: jobId || null,
-    });
-    const savedIss = await repo.get('SELECT * FROM issues WHERE id = ?', issueId);
-    if (savedIss) createdIssues.push(savedIss);
-  }
-
-  if (jobId && createdIssues.length) await refreshCosts(repo, [jobId], createdIssues);
-  await repo.audit(req.user, 'min_notes', minId, 'create', { min_no: minNo, items: itemsList.length, total: sumCost, status: initialStatus });
-  return {
-    ...created({ ok: true, id: minId, min_no: minNo, chain_no: chainNo, items_count: itemsList.length, total_cost: Math.round(sumCost * 100) / 100, status: initialStatus }),
-    event: 'stock_updated',
-    eventData: { min_id: minId, action: 'create' },
-  };
+  const out = await IssueService.createMin(repo, req, access, { jobFor, storeFor, askedStore, nextNo });
+  return { ...created(out), event: 'stock_updated', eventData: { min_id: out.id, action: 'create' } };
 }));
 
 router.post('/min/:id/approve', requireCap('stores.min.approve'), write('min_approve', async (repo, req, access) => {
-  const raw = String(req.params.id || '');
-  const n = await repo.get('SELECT * FROM min_notes WHERE id = ? OR min_no = ? LIMIT 1', idOf(raw) || -1, raw);
-  if (!n) fail(404, 'Material Issue Note not found');
-  await assertMinStoreAccess(repo, access, n);
-  const actor = await signer(repo, req.user, 'stores.min.approve', req.body?.stand_in_for);
-  let creatorId = null;
-  try {
-    const reqApproval = await repo.get("SELECT approver_id FROM min_approvals WHERE min_id = ? AND stage = 'request' ORDER BY id ASC LIMIT 1", n.id);
-    if (reqApproval?.approver_id) creatorId = Number(reqApproval.approver_id);
-  } catch (err) {
-    if (repo.client === 'postgres' || !/no such table/i.test(String(err?.message))) throw err;
-  }
-  if (!creatorId) {
-    const auditRow = await repo.get(
-      "SELECT user_id FROM audit_log WHERE entity IN ('min_notes', 'stock_issue') AND entity_id = ? AND action = 'create' ORDER BY id ASC LIMIT 1",
-      n.id
-    );
-    if (auditRow?.user_id) creatorId = Number(auditRow.user_id);
-  }
-  if (creatorId) noSelf(req.user, creatorId, actor, 'approve');
-  else assertNotSelfLabel(req.user, actor, n.requested_by, 'approve');
-  const sig = clean(req.body?.signature) || actor.signature;
-  const desig = clean(req.body?.approved_designation) || 'Workshop Foreman';
-  await repo.run(`UPDATE min_notes SET status = 'approved', approved_by = ?, approved_sig = ?, approved_at = NOW(), approved_designation = ? WHERE id = ?`,
-    actor.name, sig, desig, n.id);
-  await repo.run(`INSERT INTO min_approvals (min_id, stage, role, approver_id, signed_name, signature, decision, reason)
-    VALUES (?, 'approve', ?, ?, ?, ?, 'approved', ?)`, n.id, isAdmin(req.user) ? 'admin' : 'manager', req.user.id, actor.name, sig, clean(req.body?.reason));
-  await repo.audit(req.user, 'min_notes', n.id, 'approve', { approved_by: actor.name, status: 'approved' }, clean(req.body?.reason));
-  return { ...ok(await repo.get('SELECT * FROM min_notes WHERE id = ?', n.id)), event: 'stock_updated', eventData: { min_id: n.id, action: 'approve' } };
+  const out = await IssueService.approveMin(repo, req, access, req.params.id, { assertMinStoreAccess, assertNotSelfLabel });
+  return { ...ok(out), event: 'stock_updated', eventData: { min_id: out.id, action: 'approve' } };
 }));
 
 router.post('/min/:id/receive', requireCap('stores.issue', 'stores.stock_issue', 'stores.min.approve', 'jobs.parts'), write('min_receive', async (repo, req, access) => {
-  const raw = String(req.params.id || '');
-  const n = await repo.get('SELECT * FROM min_notes WHERE id = ? OR min_no = ? LIMIT 1', idOf(raw) || -1, raw);
-  if (!n) fail(404, 'Material Issue Note not found');
-  await assertMinStoreAccess(repo, access, n);
-  const actor = await signer(repo, req.user);
-  const recName = clean(req.body?.received_by) || actor.name || 'Recipient Mechanic';
-  const sig = clean(req.body?.signature) || actor.signature;
-  const desig = clean(req.body?.received_designation) || 'Mechanic / Fitter';
-  await repo.run(`UPDATE min_notes SET status = 'issued', received_by = ?, received_sig = ?, received_at = NOW(), received_designation = ? WHERE id = ?`,
-    recName, sig, desig, n.id);
-  await repo.run('UPDATE issues SET received_by = ? WHERE min_id = ? OR min_no = ?', recName, n.id, n.min_no);
-  await repo.run(`INSERT INTO min_approvals (min_id, stage, role, approver_id, signed_name, signature, decision, reason)
-    VALUES (?, 'receive', 'mechanic', ?, ?, ?, 'approved', ?)`, n.id, req.user?.id || null, recName, sig, clean(req.body?.reason));
-  await repo.audit(req.user, 'min_notes', n.id, 'receive', { received_by: recName, status: 'issued' });
-  return { ...ok(await repo.get('SELECT * FROM min_notes WHERE id = ?', n.id)), event: 'stock_updated', eventData: { min_id: n.id, action: 'receive' } };
+  const out = await IssueService.receiveMin(repo, req, access, req.params.id, { assertMinStoreAccess });
+  return { ...ok(out), event: 'stock_updated', eventData: { min_id: out.id, action: 'receive' } };
 }));
 
 router.post('/min/:id/reject', requireCap('stores.min.reject'), write('min_reject', async (repo, req, access) => {
-  const raw = String(req.params.id || '');
-  const n = await repo.get('SELECT * FROM min_notes WHERE id = ? OR min_no = ? LIMIT 1', idOf(raw) || -1, raw);
-  if (!n) fail(404, 'Material Issue Note not found');
-  await assertMinStoreAccess(repo, access, n);
-  if (n.status === 'rejected') fail(409, 'Material Issue Note is already rejected');
-  const reason = clean(req.body?.reason);
-  if (!reason) fail(400, 'A reason is required to reject');
-  const actor = await signer(repo, req.user);
-
-  const activeIssues = await repo.all(
-    "SELECT * FROM issues WHERE (min_id = ? OR (min_no IS NOT NULL AND min_no <> '' AND min_no = ?)) AND NOT COALESCE(voided, FALSE) ORDER BY id",
-    n.id, n.min_no || ''
-  );
-  for (const iss of activeIssues) {
-    const retRow = await repo.get('SELECT COALESCE(SUM(qty), 0)::double precision AS v FROM issue_returns WHERE issue_id = ?', iss.id);
-    if (Number(retRow?.v || 0) > 0.0001) {
-      fail(409, 'Cannot reject a Material Issue Note that already has recorded issue returns; return the remaining quantity instead.');
-    }
-  }
-
-  const todayStr = day();
-  const nowIso = new Date().toISOString();
-  const affectedJobIds = new Set();
-  for (const iss of activeIssues) {
-    await repo.run('UPDATE issues SET voided = TRUE, voided_reason = ? WHERE id = ?', reason, iss.id);
-    const origMoves = await repo.all(
-      "SELECT * FROM stock_moves WHERE source_table = 'issues' AND source_id = ? AND kind = 'out' ORDER BY id",
-      iss.id
-    );
-    for (const m of origMoves) {
-      const revQty = Math.abs(Number(m.qty || 0));
-      if (!(revQty > 0)) continue;
-      await repo.run(`
-        INSERT INTO stock_moves (section, item_key, item_name, store_item_id, kind, qty, unit_price,
-                                 txn_date, source_table, source_id, counts, store_id, physical_store_id,
-                                 ref, note, asset_id, job_id, mrn_line_id, grn_id)
-        VALUES (?, ?, ?, ?, 'adjust', ?, ?, ?, 'min_reject', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `, m.section, m.item_key, m.item_name, m.store_item_id || null, revQty, m.unit_price ?? null,
-        todayStr, iss.id, m.counts != null ? m.counts : 1, m.store_id || null, m.physical_store_id || null,
-        `REJECT ${n.min_no || n.id}`, reason, m.asset_id || null, m.job_id || null, m.mrn_line_id || null, m.grn_id || null);
-    }
-    if (iss.mrn_line_id) {
-      await repo.run(
-        'UPDATE mrn_lines SET qty_issued = GREATEST(0, COALESCE(qty_issued, 0) - ?) WHERE id = ?',
-        Number(iss.qty || 0), iss.mrn_line_id
-      );
-    }
-    if (iss.stock_item_id && !iss.grn_id && iss.mapping_status !== 'NON_STOCK') {
-      await repo.run(
-        'UPDATE core.stock_items SET on_hand_qty = COALESCE(on_hand_qty, 0) + ?, updated_at = ? WHERE id = ?',
-        Number(iss.qty || 0), nowIso, iss.stock_item_id
-      );
-    }
-    const delParts = await repo.all(
-      "DELETE FROM job_parts WHERE source_type = 'issue' AND source_id = ? RETURNING job_id",
-      iss.id
-    );
-    for (const dp of delParts) if (dp.job_id) affectedJobIds.add(Number(dp.job_id));
-    if (iss.job_id) affectedJobIds.add(Number(iss.job_id));
-  }
-
-  await repo.run(`UPDATE min_notes SET status = 'rejected', rejection_reason = ? WHERE id = ?`, reason, n.id);
-  await repo.run(`INSERT INTO min_approvals (min_id, stage, role, approver_id, signed_name, signature, decision, reason)
-    VALUES (?, 'approve', 'manager', ?, ?, ?, 'rejected', ?)`, n.id, req.user.id, actor.name, clean(req.body?.signature) || actor.signature, reason);
-  if (affectedJobIds.size || activeIssues.some((i) => i.asset_id)) {
-    await refreshCosts(repo, [...affectedJobIds], activeIssues);
-  }
-  await repo.audit(req.user, 'min_notes', n.id, 'reject', { status: 'rejected', reversed_issues: activeIssues.length }, reason);
-  return { ...ok(await repo.get('SELECT * FROM min_notes WHERE id = ?', n.id)), event: 'stock_updated', eventData: { min_id: n.id, action: 'reject' } };
+  const out = await IssueService.rejectMin(repo, req, access, req.params.id, { assertMinStoreAccess });
+  return { ...ok(out), event: 'stock_updated', eventData: { min_id: out.id, action: 'reject' } };
 }));
 
 router.post('/min/:id/sign', requireCap('stores.issue'), write('min_sign', async (repo, req, access) => {
@@ -4104,76 +3512,11 @@ router.post('/job-parts/bulk-price', requireCap('stores.grn.edit'), write('job_p
 }));
 
 router.post('/items/:id/txn', requireCap('stores.items.txn', 'stores.items.edit'), write('item_txn', async (repo, req, access) => {
-  const itemId = idOf(req.params.id);
-  const item = await itemById(repo, itemId);
-  if (!item) fail(404, 'Item not found');
-  const b = req.body || {};
-  require_(b, ['txn_type', 'qty']);
-  const loc = await storeFor(repo, req, access, idOf(b.physical_store_id || b.store_location_id), 'receive');
-  const txnType = String(b.txn_type).trim().toLowerCase();
-  const kindMap = {
-    receipt: 'in',
-    in: 'in',
-    issue: 'out',
-    out: 'out',
-    opening: 'opening',
-    adjust: 'adjust',
-    adjustment: 'adjust',
-  };
-  const kind = kindMap[txnType];
-  if (!kind) fail(400, 'txn_type must be receipt, issue, opening, or adjust');
-  const gitTypeMap = { in: 'receipt', out: 'issue', opening: 'opening', adjust: 'adjustment' };
-
-  const rawQty = Number(b.qty);
-  if (!Number.isFinite(rawQty)) fail(400, 'Invalid qty');
-  let moveQty;
-  if (kind === 'in' || kind === 'out') {
-    moveQty = positiveQty(rawQty);
-  } else if (kind === 'opening') {
-    if (rawQty < 0) fail(400, 'Opening quantity cannot be negative');
-    moveQty = rawQty;
-  } else {
-    if (Math.abs(rawQty) < 0.000001) fail(400, 'Adjustment quantity cannot be zero');
-    moveQty = rawQty;
-  }
-
-  const shelf = identity(item);
-  const unitPrice = price(b.unit_price != null && b.unit_price !== '' ? b.unit_price : item.unit_cost);
-  const date = /^\d{4}-\d{2}-\d{2}$/.test(String(b.txn_date || '')) ? String(b.txn_date) : day();
-  if (kind === 'out') {
-    const rule = await repo.get('SELECT mode, cutover FROM stock_opening WHERE section = ?', shelf.section);
-    await checkStock(repo, req, shelf, loc, moveQty, { always: false, counted: !(rule?.mode === 'cutover' && date < rule.cutover) });
-  }
-
-  const prevBal = Number(await balance(repo, shelf, loc.id) || 0);
-  const signedDelta = kind === 'out' ? -moveQty : moveQty;
-  const balanceAfter = Math.round((prevBal + signedDelta) * 1000) / 1000;
-  const legStore = await legacyStore(repo, loc);
-  const ref = clean(b.ref) || clean(b.reference) || txnType.toUpperCase();
-  const note = clean(b.note) || clean(b.reason) || null;
-  const txnId = await repo.insert(`
-    INSERT INTO general_item_txns (store_item_id, txn_type, qty, balance_after, unit_price, ref, txn_date, source, store_id, physical_store_id)
-    VALUES (?, ?, ?, ?, ?, ?, ?, 'item_txn', ?, ?)
-  `, item.id, gitTypeMap[kind], signedDelta, balanceAfter, unitPrice, ref, date, legStore, loc.id);
-
-  await move(repo, shelf, loc, {
-    kind, qty: moveQty, price: unitPrice, date, source: 'general_item_txns', id: txnId, ref, note,
-  });
-  await repo.run(`
-    UPDATE store_items
-       SET balance = COALESCE((
-         SELECT SUM(CASE WHEN sm.kind IN ('in','opening','adjust') THEN COALESCE(sm.qty, 0) ELSE -COALESCE(sm.qty, 0) END)
-           FROM stock_moves sm
-          WHERE sm.store_item_id = store_items.id AND COALESCE(sm.counts, 1) = 1
-       ), ?)
-     WHERE id = ?
-  `, balanceAfter, item.id);
-
-  await repo.audit(req.user, 'store_item', item.id, `txn_${txnType}`, { txn_id: txnId, qty: moveQty, signed_delta: signedDelta, balance_after: balanceAfter, physical_store_id: loc.id });
+  const out = await IssueService.recordItemTxn(repo, req, access, req.params.id, { storeFor });
   return {
-    ...created({ ok: true, id: txnId, txn_id: txnId, item_id: item.id, txn_type: txnType, kind, qty: moveQty, balance_after: balanceAfter }),
+    ...created(out),
     event: 'stock_updated',
-    eventData: { store_item_id: item.id, action: txnType },
+    eventData: { store_item_id: out.item_id, action: out.txn_type },
   };
 }));
 
@@ -4608,160 +3951,31 @@ async function refreshMtnHeader(repo, mtnId) {
 }
 
 router.patch('/mtn/:id', requireCap('stores.mtn.edit'), write('mtn_edit', async (repo, req, access) => {
-  const mtn = await document(repo, 'mtn', req.params.id, access);
-  if (['dispatched', 'in_transit', 'received', 'accepted'].includes(mtn.status)) {
-    fail(409, 'Cannot edit a transfer after dispatch');
-  }
-  const b = req.body || {};
-  const from = (b.from_store_location_id !== undefined || b.from_store_id !== undefined) ? await endpoint(repo, b, 'from') : null;
-  const to = (b.to_store_location_id !== undefined || b.to_store_id !== undefined) ? await endpoint(repo, b, 'to') : null;
-  const sets = [];
-  const params = [];
-  if (b.txn_date !== undefined && /^\d{4}-\d{2}-\d{2}$/.test(String(b.txn_date))) { sets.push('txn_date = ?'); params.push(b.txn_date); }
-  if (b.from_location !== undefined) { sets.push('from_location = ?'); params.push(clean(b.from_location)); }
-  if (b.to_location !== undefined) { sets.push('to_location = ?'); params.push(clean(b.to_location)); }
-  if (b.from_place !== undefined) { sets.push('from_place = ?'); params.push(clean(b.from_place)); }
-  if (b.to_place !== undefined) { sets.push('to_place = ?'); params.push(clean(b.to_place)); }
-  if (b.transferred_by !== undefined) { sets.push('transferred_by = ?'); params.push(clean(b.transferred_by)); }
-  if (b.received_by !== undefined) { sets.push('received_by = ?'); params.push(clean(b.received_by)); }
-  if (b.reason !== undefined) { sets.push('reason = ?'); params.push(clean(b.reason)); }
-  if (from) { sets.push('from_store_location_id = ?', 'from_store_id = ?'); params.push(from.id, await legacyStore(repo, from)); }
-  if (to) { sets.push('to_store_location_id = ?', 'to_store_id = ?'); params.push(to.id, await legacyStore(repo, to)); }
-  if (sets.length) {
-    params.push(mtn.id);
-    await repo.run(`UPDATE mtn SET ${sets.join(', ')} WHERE id = ?`, ...params);
-  }
-  await repo.audit(req.user, 'mtn', mtn.id, 'update', b);
-  return ok({ ...await document(repo, 'mtn', mtn.id, access), lines: await mtnLines(repo, mtn.id) });
+  return ok(await TransferService.editMtn(repo, req, access, req.params.id, mtnDeps()));
 }));
 
 router.post('/mtn/:id/lines', requireCap('stores.mtn.edit'), write('mtn_line_add', async (repo, req, access) => {
-  const mtn = await document(repo, 'mtn', req.params.id, access);
-  if (['dispatched', 'in_transit', 'received', 'accepted'].includes(mtn.status)) {
-    fail(409, 'Cannot add lines after dispatch');
-  }
-  const b = req.body || {};
-  const item = await itemById(repo, b.store_item_id || b.stock_item_id);
-  const desc = clean(b.description) || item?.name;
-  if (!desc) fail(400, 'A transfer line needs a description');
-  const cat = await category(repo, b, item);
-  const existing = await mtnLines(repo, mtn.id);
-  const lineNo = existing.length + 1;
-  await repo.run(`
-    INSERT INTO mtn_lines (mtn_id, line_no, store_item_id, description, qty, unit, category, category_id,
-                           from_store_location_id, to_store_location_id, from_store_id, to_store_id,
-                           from_location, to_location, reason, remarks)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `, mtn.id, lineNo, item?.id || null, desc, positiveQty(b.qty ?? 1), clean(b.unit) || item?.unit || 'nos',
-    cat.category, cat.category_id, mtn.from_store_location_id || null, mtn.to_store_location_id || null,
-    mtn.from_store_id || null, mtn.to_store_id || null, mtn.from_location || null, mtn.to_location || null,
-    clean(b.reason) || mtn.reason || null, clean(b.remarks) || null);
-  const saved = await refreshMtnHeader(repo, mtn.id);
-  await repo.audit(req.user, 'mtn', mtn.id, 'add_line', { description: desc, qty: b.qty });
-  return created({ ...await document(repo, 'mtn', mtn.id, access), lines: saved });
+  return created(await TransferService.addLine(repo, req, access, req.params.id, mtnDeps()));
 }));
 
 router.patch('/mtn/line/:id', requireCap('stores.mtn.edit'), write('mtn_line_edit', async (repo, req, access) => {
-  const lineId = idOf(req.params.id);
-  const line = await repo.get('SELECT * FROM mtn_lines WHERE id = ?', lineId);
-  if (!line) fail(404, 'Transfer line not found');
-  const mtn = await document(repo, 'mtn', line.mtn_id, access);
-  if (['dispatched', 'in_transit', 'received', 'accepted'].includes(mtn.status)) {
-    fail(409, 'Cannot edit lines after dispatch');
-  }
-  const b = req.body || {};
-  const sets = [];
-  const params = [];
-  if (b.description !== undefined) { sets.push('description = ?'); params.push(clean(b.description)); }
-  if (b.qty !== undefined) { sets.push('qty = ?'); params.push(positiveQty(b.qty)); }
-  if (b.unit !== undefined) { sets.push('unit = ?'); params.push(clean(b.unit) || 'nos'); }
-  if (b.reason !== undefined) { sets.push('reason = ?'); params.push(clean(b.reason)); }
-  if (b.remarks !== undefined) { sets.push('remarks = ?'); params.push(clean(b.remarks)); }
-  if (sets.length) {
-    params.push(line.id);
-    await repo.run(`UPDATE mtn_lines SET ${sets.join(', ')} WHERE id = ?`, ...params);
-  }
-  const saved = await refreshMtnHeader(repo, mtn.id);
-  return ok({ ...await document(repo, 'mtn', mtn.id, access), lines: saved });
+  return ok(await TransferService.editLine(repo, req, access, req.params.id, mtnDeps()));
 }));
 
 router.delete('/mtn/line/:id', requireCap('stores.mtn.edit'), write('mtn_line_delete', async (repo, req, access) => {
-  const lineId = idOf(req.params.id);
-  const line = await repo.get('SELECT * FROM mtn_lines WHERE id = ?', lineId);
-  if (!line) fail(404, 'Transfer line not found');
-  const mtn = await document(repo, 'mtn', line.mtn_id, access);
-  if (['dispatched', 'in_transit', 'received', 'accepted'].includes(mtn.status)) {
-    fail(409, 'Cannot delete lines after dispatch');
-  }
-  await repo.run('DELETE FROM mtn_lines WHERE id = ?', line.id);
-  const saved = await refreshMtnHeader(repo, mtn.id);
-  return ok({ ok: true, lines: saved });
+  return ok(await TransferService.deleteLine(repo, req, access, req.params.id, mtnDeps()));
 }));
 
 router.post('/mtn/:id/sign', requireCap('stores.mtn.edit', 'stores.mtn.approve'), write('mtn_sign', async (repo, req, access) => {
-  const mtn = await document(repo, 'mtn', req.params.id, access);
-  const b = req.body || {};
-  if (b.approved_by !== undefined || b.approved_sig !== undefined || b.accepted_by !== undefined || b.accepted_sig !== undefined) {
-    fail(403, 'Approval and acceptance signatures cannot be overwritten via /sign — use the MTN approve/accept workflow.');
-  }
-  const sets = [];
-  const params = [];
-  if (b.prepared_by !== undefined) { sets.push('prepared_by = ?'); params.push(clean(b.prepared_by)); }
-  if (b.prepared_sig !== undefined) { sets.push('prepared_sig = ?', 'prepared_at = ?'); params.push(clean(b.prepared_sig), new Date().toISOString()); }
-  if (b.received_by !== undefined) { sets.push('received_by = ?'); params.push(clean(b.received_by)); }
-  if (b.received_sig !== undefined) { sets.push('received_sig = ?', 'received_at = NOW()'); params.push(clean(b.received_sig)); }
-  if (sets.length) {
-    params.push(mtn.id);
-    await repo.run(`UPDATE mtn SET ${sets.join(', ')} WHERE id = ?`, ...params);
-  }
-  return ok(await document(repo, 'mtn', mtn.id, access));
+  return ok(await TransferService.signMtn(repo, req, access, req.params.id, mtnDeps()));
 }));
 
 router.post('/rebalance/apply-rop', requireCap('stores.items.edit'), write('rebalance_apply_rop', async (repo, req) => {
-  const rows = Array.isArray(req.body?.items) ? req.body.items : (req.body?.store_item_id ? [req.body] : []);
-  let updated = 0;
-  for (const r of rows) {
-    const id = idOf(r.store_item_id || r.id);
-    const rop = Number(r.min_stock ?? r.rop);
-    if (!id || !Number.isFinite(rop) || rop < 0) continue;
-    await repo.run('UPDATE store_items SET min_stock = ? WHERE id = ?', rop, id);
-    updated++;
-  }
-  return ok({ ok: true, updated });
+  return ok(await StockCountService.applyReorderPoints(repo, req));
 }));
 
 router.post('/rebalance/create-mtn', requireCap('stores.mtn.edit'), write('rebalance_create_mtn', async (repo, req, access) => {
-  const b = req.body || {};
-  const lines = Array.isArray(b.lines) ? b.lines : (Array.isArray(b.items) ? b.items : []);
-  if (!lines.length) fail(400, 'Select at least one rebalance item');
-  const from = await endpoint(repo, b, 'from');
-  const to = await endpoint(repo, b, 'to');
-  if (from && to && from.id === to.id) fail(400, 'Origin and destination store locations cannot be the same');
-  const ws = await workshopId(repo, req.user);
-  const no = await nextNo(repo, 'mtn', 'mtn_no', 'MTN-');
-  const id = await repo.insert(`
-    INSERT INTO mtn (mtn_no, txn_date, from_location, to_location, reason, workshop_id, raised_by_user,
-                     from_store_location_id, to_store_location_id, from_store_id, to_store_id, auto_generated)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, TRUE)
-  `, no, day(), from?.name || clean(b.from_location) || null, to?.name || clean(b.to_location) || null,
-    clean(b.reason) || 'Stock rebalance transfer', ws, req.user.id,
-    from?.id || null, to?.id || null, from && await legacyStore(repo, from), to && await legacyStore(repo, to));
-  for (const [idx, ln] of lines.entries()) {
-    const item = await itemById(repo, ln.store_item_id || ln.id);
-    const desc = clean(ln.description || ln.name) || item?.name;
-    if (!desc) continue;
-    const cat = await category(repo, ln, item);
-    await repo.run(`
-      INSERT INTO mtn_lines (mtn_id, line_no, store_item_id, description, qty, unit, category, category_id,
-                             from_store_location_id, to_store_location_id, from_store_id, to_store_id)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `, id, idx + 1, item?.id || null, desc, positiveQty(ln.qty || ln.transfer_qty || 1), clean(ln.unit) || item?.unit || 'nos',
-      cat.category, cat.category_id, from?.id || null, to?.id || null,
-      from && await legacyStore(repo, from), to && await legacyStore(repo, to));
-  }
-  const saved = await refreshMtnHeader(repo, id);
-  await repo.audit(req.user, 'mtn', id, 'rebalance_create', { mtn_no: no, lines: saved.length });
-  return created({ ...await document(repo, 'mtn', id, access), lines: saved });
+  return created(await TransferService.createRebalanceMtn(repo, req, access, mtnDeps()));
 }));
 
 router.post('/mrn/line/:id/map-stock', requireCap('stores.mrn.edit', 'stores.issue', 'stores.stock_issue'), write('mrn_line_map_stock', async (repo, req) => {
