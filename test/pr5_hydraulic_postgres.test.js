@@ -67,6 +67,7 @@ function translatePgToSqliteForTest(sql) {
     .replace(/\bTO_CHAR\s*\(\s*NOW\(\)\s*,\s*'YYYY-MM-DD HH24:MI:SS'\s*\)/gi, "datetime('now')")
     .replace(/\bLEFT\s*\(\s*CAST\s*\(([^)]+)\s+AS\s+TEXT\)\s*,\s*(\d+)\s*\)/gi, 'SUBSTR($1, 1, $2)')
     .replace(/\bLEFT\s*\(\s*([^,()]+)\s*,\s*(\d+)\s*\)/gi, 'SUBSTR($1, 1, $2)')
+    .replace(/\s+FOR\s+(?:NO\s+KEY\s+)?UPDATE(?:\s+OF\s+[A-Za-z0-9_.,\s]+)?(?:\s+(?:NOWAIT|SKIP\s+LOCKED))?/gi, '')
     .replace(/\bTRUE\b/g, '1')
     .replace(/\bFALSE\b/g, '0');
 }

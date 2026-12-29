@@ -14,6 +14,8 @@ const permissions = require('../lib/permissions');
 const { requireModule } = permissions;
 const { asyncHandler, require_, toInt, toNum } = require('../lib/http');
 const tb = require('../lib/tyre_battery');
+const OilService = require('../services/inventory/OilService');
+const TyreBatteryStockService = require('../services/inventory/TyreBatteryStockService');
 
 const fail = (status, msg) => { const e = new Error(msg); e.status = status; throw e; };
 const router = express.Router();
@@ -117,8 +119,11 @@ router.post('/requests', requireModule('tb_request'), asyncHandler(async (req, r
 
   const wsRow = await core.get('SELECT id FROM core.workshops WHERE LOWER(code) = LOWER(?) LIMIT 1', [s]);
   const wsId = wsRow ? Number(wsRow.id) : (req.user.activeWorkshopId || req.user.workshop_id || 1);
-  const defaultLoc = await core.get('SELECT id FROM core.store_locations WHERE active = TRUE ORDER BY is_default DESC, id LIMIT 1');
-  const locId = defaultLoc ? Number(defaultLoc.id) : null;
+  const locId = await OilService.resolveStoreLocationId(core, {
+    explicitStoreId: toInt(b.target_store_location_id || b.physical_store_id),
+    legacyStoreId: wsId,
+    schema: s,
+  });
   const today = new Date().toISOString().slice(0, 10);
 
   const created = await ws.withTransaction(async (txDb) => {
@@ -213,175 +218,18 @@ router.post('/requests/:id/purchase', requireModule('tb_purchase'), asyncHandler
 // Issuing against an approved request
 // ---------------------------------------------------------------------------
 router.post('/issue', requireModule('tb_issue'), asyncHandler(async (req, res) => {
-  const b = req.body || {};
-  require_(b, ['mrn_line_id', 'qty']);
-  const core = coreDb();
   const ws = await workshopDb(req.user);
-  const s = ws.schema;
-  const line = await ws.get(
-    `SELECT l.id, l.mrn_id, l.qty, l.description, m.mrn_no, m.approval_status, m.asset_id, m.job_id,
-            r.kind, r.spec_id, r.site, r.position, r.km_reading, r.km_remark, r.old_serial,
-            sp.label AS spec_label, sp.unit_price
-       FROM ${s}.mrn_lines l
-       JOIN ${s}.mrn m ON m.id = l.mrn_id
-       JOIN ${s}.tb_request_lines r ON r.mrn_line_id = l.id
-       LEFT JOIN core.tb_specs sp ON sp.id = r.spec_id
-      WHERE l.id = ?`,
-    [toInt(b.mrn_line_id)]
-  );
-  if (!line) return res.status(404).json({ error: 'That is not a tyre or battery request line' });
-  if (line.approval_status !== 'approved') {
-    return res.status(409).json({
-      error: `Request ${line.mrn_no} is ${line.approval_status || 'not approved'} — it has to be approved before anything leaves the store`,
-    });
-  }
-  const qty = toNum(b.qty, 0);
-  if (!(qty > 0)) return res.status(400).json({ error: 'How many are going out?' });
-  const alrRow = await ws.get(`SELECT COALESCE(SUM(qty), 0)::double precision AS v FROM ${s}.tyre_battery_issues WHERE mrn_line_id = ?`, [line.id]);
-  const already = Number(alrRow?.v || 0);
-  if (already + qty > Number(line.qty) + 0.001) {
-    return res.status(400).json({ error: `${line.description}: ${line.qty} was approved and ${already} already went out` });
-  }
-  const issueDate = /^\d{4}-\d{2}-\d{2}$/.test(String(b.issue_date || '')) ? b.issue_date : new Date().toISOString().slice(0, 10);
-  const priceVal = b.unit_price === '' || b.unit_price == null ? (line.unit_price == null ? null : Number(line.unit_price)) : toNum(b.unit_price);
-  const asset = line.asset_id ? await core.get('SELECT id, code, registration, current_project_id FROM core.assets WHERE id = ?', [line.asset_id]) : null;
-  const byUnit = isUnitKind(line.kind);
-  let wanted = [];
-  if (byUnit) {
-    wanted = Array.isArray(b.units) ? b.units
-      : [{ serial_no: b.serial_no, position: b.position, old_serial: b.old_serial, old_condition: b.old_condition, old_reason: b.old_reason, photo: b.photo }];
-    if (!Number.isInteger(qty) || wanted.length !== qty || wanted.some((u) => !cleanSerial(u && u.serial_no))) {
-      return res.status(400).json({ error: `Give the serial number of each ${line.kind} going out (${qty}).` });
-    }
-    if (!line.asset_id) return res.status(400).json({ error: 'This request names no vehicle, so nothing can be fitted.' });
-  }
-  const projectId = toInt(b.project_id) || (asset ? asset.current_project_id : null);
-  const ids = await ws.withTransaction(async (txDb) => {
-    const createdIds = [];
-    const insertIssue = async (q, serial, position) => {
-      const resIss = await txDb.run(
-        `INSERT INTO ${s}.tyre_battery_issues
-           (kind, issue_date, vehicle, asset_id, project_id, site, qty, qty_raw, category, category_norm,
-            min_number, km, unit_price, source, spec_id, mrn_line_id, serial_no, position, issued_by, job_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'request', ?, ?, ?, ?, ?, ?)`,
-        [
-          line.kind, issueDate, asset ? asset.code : null, line.asset_id || null, projectId || null, line.site || null,
-          q, String(q), line.spec_label || line.description, tb.parse(line.kind, line.spec_label || '').spec_key,
-          line.mrn_no, line.km_reading == null ? '' : String(line.km_reading),
-          priceVal, line.spec_id || null, line.id, serial || null, position || null,
-          clean(b.issued_by) || req.user.username, line.job_id || null,
-        ],
-        { returning: 'id' }
-      );
-      return Number(resIss.lastInsertRowid);
-    };
-    if (!byUnit) {
-      createdIds.push(await insertIssue(qty, clean(b.serial_no), line.position));
-    } else {
-      for (const u of wanted) {
-        const pos = line.kind === 'tyre' ? (clean(u.position) || line.position || null) : null;
-        const serial = cleanSerial(u.serial_no);
-        const issId = await insertIssue(1, serial, pos ? pos.toUpperCase() : null);
-        let unitId = null;
-        if (line.kind === 'tyre') {
-          const existing = await txDb.get(`SELECT id FROM ${s}.tyres WHERE UPPER(serial_no) = UPPER(?) LIMIT 1`, [serial]);
-          if (existing) {
-            unitId = Number(existing.id);
-            await txDb.run(`UPDATE ${s}.tyres SET state = 'installed', current_asset_id = ?, position = ? WHERE id = ?`, [line.asset_id, pos ? pos.toUpperCase() : null, unitId]);
-          } else {
-            const insT = await txDb.run(
-              `INSERT INTO ${s}.tyres (serial_no, spec_id, state, current_asset_id, position) VALUES (?, ?, 'installed', ?, ?)`,
-              [serial, line.spec_id || null, line.asset_id, pos ? pos.toUpperCase() : null],
-              { returning: 'id' }
-            );
-            unitId = Number(insT.lastInsertRowid);
-          }
-          await txDb.run(
-            `INSERT INTO ${s}.tyre_events (tyre_id, event_type, to_asset_id, position, km_reading, reason, issue_id, user_id, event_date)
-             VALUES (?, 'install', ?, ?, ?, ?, ?, ?, ?)`,
-            [unitId, line.asset_id, pos ? pos.toUpperCase() : null, line.km_reading || null, 'Issued on request ' + line.mrn_no, issId, req.user.id, issueDate]
-          );
-        } else if (line.kind === 'battery') {
-          const existing = await txDb.get(`SELECT id FROM ${s}.batteries WHERE UPPER(serial_no) = UPPER(?) LIMIT 1`, [serial]);
-          if (existing) {
-            unitId = Number(existing.id);
-            await txDb.run(`UPDATE ${s}.batteries SET state = 'installed', current_asset_id = ? WHERE id = ?`, [line.asset_id, unitId]);
-          } else {
-            const insB = await txDb.run(
-              `INSERT INTO ${s}.batteries (serial_no, spec_id, condition, state, current_asset_id) VALUES (?, ?, 'new', 'installed', ?)`,
-              [serial, line.spec_id || null, line.asset_id],
-              { returning: 'id' }
-            );
-            unitId = Number(insB.lastInsertRowid);
-          }
-        }
-        if (unitId) await txDb.run(`UPDATE ${s}.tyre_battery_issues SET unit_id = ? WHERE id = ?`, [unitId, issId]);
-        createdIds.push(issId);
-      }
-    }
-    await txDb.run(`UPDATE ${s}.mrn_lines SET qty_issued = COALESCE(qty_issued, 0) + ? WHERE id = ?`, [qty, line.id]);
-    return createdIds;
-  });
-  await authRepo.auditAsync({
-    userId: req.user.id,
-    entity: 'tyre_battery_issues',
-    entityId: ids[0],
-    action: 'issue',
-    after: { mrn_no: line.mrn_no, kind: line.kind, qty, asset: asset && asset.code },
-  }).catch(() => {});
-  const dueRow = byUnit
-    ? await ws.get(`SELECT COUNT(*)::int AS n FROM ${s}.tyre_battery_issues i WHERE i.id = ANY(?::bigint[]) AND NOT EXISTS (SELECT 1 FROM ${s}.tb_returns r WHERE r.issue_id = i.id)`, [ids])
-    : { n: 0 };
-  const due = Number(dueRow?.n || 0);
-  res.status(201).json({
-    id: ids[0],
-    ids,
-    mrn_no: line.mrn_no,
-    kind: line.kind,
-    qty,
-    old_unit_due: due > 0,
-    message: due ? `Issued against ${line.mrn_no}. Record what came off before this is finished.` : `Issued against ${line.mrn_no}.`,
-  });
+  const out = await TyreBatteryStockService.issueTbFromMrn(ws, req, req.body || {});
+  res.status(201).json(out);
 }));
 
 // ---------------------------------------------------------------------------
 // What came off (returns)
 // ---------------------------------------------------------------------------
 router.post('/returns', requireModule('tb_issue'), asyncHandler(async (req, res) => {
-  const b = req.body || {};
-  require_(b, ['issue_id', 'condition']);
   const ws = await workshopDb(req.user);
-  const s = ws.schema;
-  const issue = await ws.get(`SELECT * FROM ${s}.tyre_battery_issues WHERE id = ?`, [toInt(b.issue_id)]);
-  if (!issue) return res.status(404).json({ error: 'No such issue' });
-  const condition = String(b.condition || '');
-  if (!CONDITIONS.includes(condition)) return res.status(400).json({ error: `Say what became of the old one (${CONDITIONS.join(', ')})` });
-  const reason = clean(b.exception_reason);
-  if (condition === 'not_returned' && !reason) return res.status(400).json({ error: 'Say why the old one is not coming back' });
-  const existing = await ws.get(`SELECT id FROM ${s}.tb_returns WHERE issue_id = ?`, [issue.id]);
-  if (existing) return res.status(409).json({ error: 'What came off this issue is already recorded' });
-  const date = /^\d{4}-\d{2}-\d{2}$/.test(String(b.return_date || '')) ? b.return_date : new Date().toISOString().slice(0, 10);
-  const serial = clean(b.serial_no);
-  const retKind = issue.kind === 'battery' ? 'battery' : 'tyre';
-  const ins = await ws.run(
-    `INSERT INTO ${s}.tb_returns (issue_id, kind, asset_id, serial_no, condition, exception_reason, km_reading, returned_to, received_by, notes, return_date)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    [
-      issue.id, retKind, issue.asset_id || null, serial, condition, reason,
-      b.km_reading == null || b.km_reading === '' ? null : toNum(b.km_reading),
-      clean(b.returned_to), clean(b.received_by) || req.user.username, clean(b.notes), date,
-    ],
-    { returning: 'id' }
-  );
-  const retId = Number(ins.lastInsertRowid);
-  await authRepo.auditAsync({
-    userId: req.user.id,
-    entity: 'tb_returns',
-    entityId: retId,
-    action: 'create',
-    after: { issue_id: issue.id, condition, kind: retKind },
-  }).catch(() => {});
-  res.status(201).json(await ws.get(`SELECT * FROM ${s}.tb_returns WHERE id = ?`, [retId]));
+  const out = await TyreBatteryStockService.recordTbReturn(ws, req, req.body || {});
+  res.status(201).json(out);
 }));
 
 router.get('/vehicle/:assetId', requireAuth, permissions.requireView('stores', ...TB), asyncHandler(async (req, res) => {
@@ -429,56 +277,9 @@ router.delete('/tyres/:id/photos/:photoId', requireModule('tb_issue'), asyncHand
 }));
 
 router.post('/tyres/:id/event', requireModule('tb_issue'), asyncHandler(async (req, res) => {
-  const b = req.body || {};
-  const core = coreDb();
   const ws = await workshopDb(req.user);
-  const s = ws.schema;
-  const tyreId = toInt(req.params.id);
-  const tyre = await ws.get(`SELECT * FROM ${s}.tyres WHERE id = ?`, [tyreId]);
-  if (!tyre) return res.status(404).json({ error: 'No such tyre' });
-  const type = String(b.event_type || '');
-  const date = /^\d{4}-\d{2}-\d{2}$/.test(String(b.event_date || '')) ? b.event_date : new Date().toISOString().slice(0, 10);
-  const reason = clean(b.reason);
-  await ws.withTransaction(async (txDb) => {
-    if (type === 'install') {
-      const assetId = toInt(b.to_asset_id);
-      if (!assetId || !(await core.get('SELECT id FROM core.assets WHERE id = ?', [assetId]))) fail(400, 'Which vehicle is it going on?');
-      if (!['in_store', 'removed'].includes(tyre.state)) fail(409, `Tyre ${tyre.serial_no} is ${tyre.state}. Only a tyre in the store can be fitted.`);
-      await txDb.run(`UPDATE ${s}.tyres SET state = 'installed', current_asset_id = ?, position = ? WHERE id = ?`, [assetId, clean(b.position), tyre.id]);
-      await txDb.run(
-        `INSERT INTO ${s}.tyre_events (tyre_id, event_type, to_asset_id, position, reason, user_id, event_date) VALUES (?, 'install', ?, ?, ?, ?, ?)`,
-        [tyre.id, assetId, clean(b.position), reason || 'Fitted again', req.user.id, date]
-      );
-    } else if (type === 'remove') {
-      await txDb.run(`UPDATE ${s}.tyres SET state = 'removed', current_asset_id = NULL, position = NULL WHERE id = ?`, [tyre.id]);
-      await txDb.run(
-        `INSERT INTO ${s}.tyre_events (tyre_id, event_type, from_asset_id, reason, user_id, event_date) VALUES (?, 'remove', ?, ?, ?, ?)`,
-        [tyre.id, tyre.current_asset_id || null, reason, req.user.id, date]
-      );
-    } else if (type === 'return') {
-      if (FINISHED_STATES.includes(tyre.state)) fail(409, `Tyre ${tyre.serial_no} is ${tyre.state}.`);
-      await txDb.run(`UPDATE ${s}.tyres SET state = 'in_store', current_asset_id = NULL, position = NULL WHERE id = ?`, [tyre.id]);
-      await txDb.run(
-        `INSERT INTO ${s}.tyre_events (tyre_id, event_type, from_asset_id, reason, user_id, event_date) VALUES (?, 'return', ?, ?, ?, ?)`,
-        [tyre.id, tyre.current_asset_id || null, reason, req.user.id, date]
-      );
-    } else if (['repair', 'retread', 'warranty', 'scrap'].includes(type)) {
-      if (FINISHED_STATES.includes(tyre.state)) fail(409, `Tyre ${tyre.serial_no} is ${tyre.state}.`);
-      await txDb.run(`UPDATE ${s}.tyres SET state = ?, current_asset_id = NULL, position = NULL WHERE id = ?`, [type, tyre.id]);
-      await txDb.run(
-        `INSERT INTO ${s}.tyre_events (tyre_id, event_type, from_asset_id, reason, user_id, event_date) VALUES (?, ?, ?, ?, ?, ?)`,
-        [tyre.id, type, tyre.current_asset_id || null, reason, req.user.id, date]
-      );
-    } else fail(400, 'Say what happened to the tyre.');
-  });
-  await authRepo.auditAsync({
-    userId: req.user.id,
-    entity: 'tyre',
-    entityId: tyre.id,
-    action: 'event',
-    after: { event: type },
-  }).catch(() => {});
-  res.status(201).json(await ws.get(`SELECT * FROM ${s}.tyres WHERE id = ?`, [tyre.id]));
+  const updated = await TyreBatteryStockService.recordTyreEvent(ws, req, toInt(req.params.id), req.body || {});
+  res.status(201).json(updated);
 }));
 
 router.get('/returns/outstanding', requireAuth, readsTB, asyncHandler(async (req, res) => {

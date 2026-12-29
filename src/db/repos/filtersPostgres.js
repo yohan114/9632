@@ -3,6 +3,7 @@
 const { coreDb: rawCoreDb, workshopDb: rawWorkshopDb } = require('../runtime');
 const scope = require('../../lib/scope');
 const { rethrowIfPgSqlError } = require('./pgErrorGuard');
+const ServiceConsumptionService = require('../../services/inventory/ServiceConsumptionService');
 
 function isPg() {
   return true;
@@ -18,6 +19,9 @@ function wrapDb(raw, inTx = false) {
     });
   };
   return {
+    schema: raw.schema,
+    raw,
+    coreDb: () => raw.withSchema('core'),
     get: (sql, ...params) => runScoped('get', sql, params),
     all: (sql, ...params) => runScoped('all', sql, params),
     run: (sql, ...params) => runScoped('run', sql, params),
@@ -883,6 +887,8 @@ function parseServiceBody(b, user) {
 }
 
 async function writeServiceChildLinesPg(tx, sid, p) {
+  const insertedFilters = [];
+  const insertedOils = [];
   for (const f of p.filters) {
     const fn = cleanTxt(f.filter_no);
     const norm = normKey(fn);
@@ -892,11 +898,24 @@ async function writeServiceChildLinesPg(tx, sid, p) {
       if (bp && Number(bp.unit_price) > 0) price = Number(bp.unit_price);
     }
     const reqNo = cleanTxt(f.required_no) && normKey(f.required_no) !== norm ? cleanTxt(f.required_no) : null;
-    await tx.run(
+    const actionType = cleanTxt(f.xe) || cleanTxt(f.action_type);
+    const qty = toNum(f.qty, 1);
+    const fRow = await tx.get(
       `INSERT INTO service_filters (service_id, filter_no, filter_no_norm, category, action_type, qty, price, required_no, required_no_norm)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      sid, fn, norm, cleanTxt(f.category), cleanTxt(f.xe) || cleanTxt(f.action_type), toNum(f.qty, 1), price || 0, reqNo, reqNo ? normKey(reqNo) : null
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+       RETURNING id`,
+      sid, fn, norm, cleanTxt(f.category), actionType, qty, price || 0, reqNo, reqNo ? normKey(reqNo) : null
     );
+    insertedFilters.push({
+      id: Number(fRow.id),
+      filter_no: fn,
+      category: cleanTxt(f.category),
+      action_type: actionType,
+      qty,
+      price: price || 0,
+      filter_stock_id: f.filter_stock_id ? Number(f.filter_stock_id) : null,
+      stock_item_id: f.stock_item_id ? Number(f.stock_item_id) : null,
+    });
     if (norm && price && price > 0) {
       const ex = await tx.get('SELECT id FROM core.filter_prices WHERE filter_no_norm = ? LIMIT 1', norm);
       if (ex) {
@@ -913,10 +932,24 @@ async function writeServiceChildLinesPg(tx, sid, p) {
     }
   }
   for (const o of p.oils) {
-    await tx.run(
-      `INSERT INTO service_oils (service_id, oil_name, oil_type, action_type, qty, price) VALUES (?, ?, ?, ?, ?, ?)`,
-      sid, cleanTxt(o.oil_name), cleanTxt(o.oil_type), cleanTxt(o.cv) || cleanTxt(o.action_type), toNum(o.qty, 0), toNum(o.price, 0)
+    const actionType = cleanTxt(o.cv) || cleanTxt(o.action_type);
+    const qty = toNum(o.qty, 0);
+    const linePrice = toNum(o.price, 0);
+    const oRow = await tx.get(
+      `INSERT INTO service_oils (service_id, oil_name, oil_type, action_type, qty, price)
+       VALUES (?, ?, ?, ?, ?, ?)
+       RETURNING id`,
+      sid, cleanTxt(o.oil_name), cleanTxt(o.oil_type), actionType, qty, linePrice
     );
+    insertedOils.push({
+      id: Number(oRow.id),
+      oil_name: cleanTxt(o.oil_name),
+      oil_type: cleanTxt(o.oil_type),
+      action_type: actionType,
+      qty,
+      price: linePrice,
+      product_id: o.product_id ? Number(o.product_id) : null,
+    });
   }
   for (const pt of p.parts) {
     const amt = r2(toNum(pt.amount, 0) || toNum(pt.rate, 0) * toNum(pt.qty, 0));
@@ -925,6 +958,7 @@ async function writeServiceChildLinesPg(tx, sid, p) {
       sid, cleanTxt(pt.description), cleanTxt(pt.unit), toNum(pt.rate, 0), toNum(pt.qty, 0), amt
     );
   }
+  return { filters: insertedFilters, oils: insertedOils };
 }
 
 async function createService(user, body = {}) {
@@ -936,7 +970,7 @@ async function createService(user, body = {}) {
   if (p.performedByType === 'EXTERNAL_VENDOR' && !p.vendorName) {
     throw Object.assign(new Error('Vendor name is required when Performed By is External Vendor'), { status: 400 });
   }
-  const sid = await db.tx(async (tx) => {
+  const { sid, stockResult } = await db.tx(async (tx) => {
     if (p.jobRequestId) {
       const jr = await tx.get(
         'SELECT id, jr_no, approval_status, service_id FROM job_requests WHERE id = ? FOR UPDATE',
@@ -956,6 +990,8 @@ async function createService(user, body = {}) {
         }
       }
     }
+    const jobNo = p.jobNo || `SVC-${Date.now()}`;
+    const physStoreId = body.physical_store_id ? Number(body.physical_store_id) : (body.store_location_id ? Number(body.store_location_id) : null);
     const row = await tx.get(`
       INSERT INTO service_jobs (
         vehicle_label, asset_id, project_id, service_date, job_no, invoice_no, reg_id, model_no,
@@ -963,41 +999,67 @@ async function createService(user, body = {}) {
         service_type, site_location, performed_by_type, vendor_name,
         repair_details, notes, upkeeping, labour_mode, labour_rate, sundry_rate,
         parts_subtotal, labour_charge, sundry_amount, external_service_charge, outside_estimate, grand_total,
-        workshop_id, job_request_id, job_card_id, status, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', CURRENT_TIMESTAMP)
-      RETURNING id
+        workshop_id, physical_store_id, job_request_id, job_card_id, status, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', CURRENT_TIMESTAMP)
+      RETURNING *
     `,
-      p.vehicleLabel, p.assetId, p.projectId, p.date, p.jobNo || `SVC-${Date.now()}`, p.invoiceNo, p.regId, p.modelNo,
+      p.vehicleLabel, p.assetId, p.projectId, p.date, jobNo, p.invoiceNo, p.regId, p.modelNo,
       p.meterReading, p.meterUnit, p.nextServiceMeter, p.nextServiceDate,
       p.serviceType, p.siteLocation, p.performedByType, p.vendorName,
       p.repairDetails, p.notes, p.upkeeping, p.labourMode, p.labourRate, p.sundryRate,
       p.partsSubtotal, p.labourCharge, p.sundryAmount, p.externalServiceCharge, p.outsideEstimate, p.grandTotal,
-      p.workshopId, p.jobRequestId, p.jobCardId
+      p.workshopId, physStoreId, p.jobRequestId, p.jobCardId
     );
     const id = Number(row.id);
     if (p.jobRequestId) {
       await tx.run('UPDATE job_requests SET service_id = ? WHERE id = ?', id, p.jobRequestId);
     }
-    await writeServiceChildLinesPg(tx, id, p);
-    return id;
+    const insertedLines = await writeServiceChildLinesPg(tx, id, p);
+    const stockRes = await ServiceConsumptionService.applyServiceConsumption(
+      tx.raw,
+      tx.coreDb(),
+      tx.schema,
+      row,
+      insertedLines,
+      user,
+      { body, physical_store_id: physStoreId }
+    );
+    return { sid: id, stockResult: stockRes };
   });
   const full = await getService(user, sid);
-  return { ...full, id: sid, service: full.service, oil_issues: p.oils.length };
+  return {
+    ...full,
+    id: sid,
+    service: full.service,
+    oil_issues: p.oils.length,
+    stock_deducted: stockResult.stock_deducted,
+    stock_deductions: stockResult.deductions,
+    skipped_unmatched: stockResult.skipped_unmatched,
+  };
 }
 
 async function updateService(user, id, body = {}) {
   const db = await workshopDb(user);
   const sid = Number(id);
-  const existing = await safeGet(db, 'SELECT * FROM service_jobs WHERE id = ?', sid);
-  if (!existing) return null;
-  if (existing.status === 'VOIDED') {
-    throw Object.assign(new Error('Cannot edit a voided service record'), { status: 409 });
-  }
   const hasLines = Array.isArray(body.filters) || Array.isArray(body.oils) || Array.isArray(body.parts);
-  if (hasLines) {
-    const p = parseServiceBody(body, user);
-    await db.tx(async (tx) => {
-      await tx.run(`
+  const updated = await db.tx(async (tx) => {
+    const existing = await tx.get('SELECT * FROM service_jobs WHERE id = ? FOR UPDATE', sid);
+    if (!existing) return null;
+    if (existing.status === 'VOIDED') {
+      throw Object.assign(new Error('Cannot edit a voided service record'), { status: 409 });
+    }
+    const prevPbt = String(existing.performed_by_type || 'INTERNAL_WORKSHOP').trim().toUpperCase();
+
+    if (hasLines) {
+      const p = parseServiceBody(body, user);
+      if (p.performedByType === 'EXTERNAL_VENDOR' && !p.vendorName && !existing.vendor_name) {
+        throw Object.assign(new Error('Vendor name is required when Performed By is External Vendor'), { status: 400 });
+      }
+      // Reverse previous stock deductions before replacing lines
+      await ServiceConsumptionService.reverseServiceConsumption(
+        tx.raw, tx.coreDb(), tx.schema, sid, user, `Service #${sid} edited`
+      );
+      const savedRow = await tx.get(`
         UPDATE service_jobs SET
           vehicle_label = COALESCE(?, vehicle_label),
           asset_id = COALESCE(?, asset_id),
@@ -1030,10 +1092,11 @@ async function updateService(user, id, body = {}) {
           job_card_id = COALESCE(?, job_card_id),
           updated_at = CURRENT_TIMESTAMP
         WHERE id = ?
+        RETURNING *
       `,
         p.vehicleLabel, p.assetId, p.projectId, p.date, p.jobNo, p.invoiceNo, p.regId, p.modelNo,
         p.meterReading, p.meterUnit, p.nextServiceMeter, p.nextServiceDate,
-        p.serviceType, p.siteLocation, p.performedByType, p.vendorName,
+        p.serviceType, p.siteLocation, p.performedByType, p.vendorName || existing.vendor_name,
         p.repairDetails, p.notes, p.upkeeping, p.labourMode, p.labourRate, p.sundryRate,
         p.partsSubtotal, p.labourCharge, p.sundryAmount, p.externalServiceCharge,
         (body.outside_estimate !== undefined || body.outside_labour !== undefined) ? p.outsideEstimate : existing.outside_estimate,
@@ -1043,40 +1106,68 @@ async function updateService(user, id, body = {}) {
       await tx.run('DELETE FROM service_filters WHERE service_id = ?', sid);
       await tx.run('DELETE FROM service_oils WHERE service_id = ?', sid);
       await tx.run('DELETE FROM service_parts WHERE service_id = ?', sid);
-      await writeServiceChildLinesPg(tx, sid, p);
-    });
-    return getService(user, sid);
-  }
-  const labour = body.labour_charge != null ? Number(body.labour_charge) : Number(existing.labour_charge || 0);
-  const sundry = body.sundry_amount != null ? Number(body.sundry_amount) : Number(existing.sundry_amount || 0);
-  const ext = body.external_service_charge != null ? Number(body.external_service_charge) : Number(existing.external_service_charge || 0);
-  const rawOut = body.outside_estimate !== undefined ? body.outside_estimate : body.outside_labour;
-  const outEst = rawOut === undefined
-    ? existing.outside_estimate
-    : ((rawOut === null || rawOut === '') ? null : Math.max(0, r2(Number(rawOut) || 0)));
-  const grand = body.grand_total != null ? Number(body.grand_total) : r2(Number(existing.parts_subtotal || 0) + labour + sundry + ext);
-  await db.run(
-    `UPDATE service_jobs
-        SET asset_id = COALESCE(?, asset_id),
-            service_date = COALESCE(?, service_date),
-            service_type = COALESCE(?, service_type),
-            meter_reading = COALESCE(?, meter_reading),
-            labour_charge = ?,
-            sundry_amount = ?,
-            external_service_charge = ?,
-            outside_estimate = ?,
-            grand_total = ?,
-            notes = COALESCE(?, notes),
-            updated_at = CURRENT_TIMESTAMP
-      WHERE id = ?`,
-    body.asset_id != null ? Number(body.asset_id) : null,
-    body.service_date || null,
-    body.service_type || null,
-    body.meter_reading != null ? String(body.meter_reading) : null,
-    labour, sundry, ext, outEst, grand,
-    body.notes !== undefined ? (body.notes || null) : null,
-    sid
-  );
+      const insertedLines = await writeServiceChildLinesPg(tx, sid, p);
+      await ServiceConsumptionService.applyServiceConsumption(
+        tx.raw, tx.coreDb(), tx.schema, savedRow, insertedLines, user, { body }
+      );
+      return true;
+    }
+
+    const rawNextPbt = body.performed_by_type !== undefined ? String(body.performed_by_type || '').trim().toUpperCase() : null;
+    const nextPbt = rawNextPbt
+      ? ((rawNextPbt === 'EXTERNAL_VENDOR' || rawNextPbt === 'EXTERNAL' || rawNextPbt === 'VENDOR') ? 'EXTERNAL_VENDOR' : 'INTERNAL_WORKSHOP')
+      : prevPbt;
+    const labour = body.labour_charge != null ? Number(body.labour_charge) : Number(existing.labour_charge || 0);
+    const sundry = body.sundry_amount != null ? Number(body.sundry_amount) : Number(existing.sundry_amount || 0);
+    const ext = body.external_service_charge != null ? Number(body.external_service_charge) : Number(existing.external_service_charge || 0);
+    const rawOut = body.outside_estimate !== undefined ? body.outside_estimate : body.outside_labour;
+    const outEst = rawOut === undefined
+      ? existing.outside_estimate
+      : ((rawOut === null || rawOut === '') ? null : Math.max(0, r2(Number(rawOut) || 0)));
+    const grand = body.grand_total != null ? Number(body.grand_total) : r2(Number(existing.parts_subtotal || 0) + labour + sundry + ext);
+    const savedRow = await tx.get(
+      `UPDATE service_jobs
+          SET asset_id = COALESCE(?, asset_id),
+              service_date = COALESCE(?, service_date),
+              service_type = COALESCE(?, service_type),
+              meter_reading = COALESCE(?, meter_reading),
+              performed_by_type = ?,
+              vendor_name = COALESCE(?, vendor_name),
+              labour_charge = ?,
+              sundry_amount = ?,
+              external_service_charge = ?,
+              outside_estimate = ?,
+              grand_total = ?,
+              notes = COALESCE(?, notes),
+              updated_at = CURRENT_TIMESTAMP
+        WHERE id = ?
+        RETURNING *`,
+      body.asset_id != null ? Number(body.asset_id) : null,
+      body.service_date || null,
+      body.service_type || null,
+      body.meter_reading != null ? String(body.meter_reading) : null,
+      nextPbt,
+      body.vendor_name !== undefined ? cleanTxt(body.vendor_name) : null,
+      labour, sundry, ext, outEst, grand,
+      body.notes !== undefined ? (body.notes || null) : null,
+      sid
+    );
+    if (prevPbt !== nextPbt) {
+      await ServiceConsumptionService.reverseServiceConsumption(
+        tx.raw, tx.coreDb(), tx.schema, sid, user, `Service #${sid} switched to ${nextPbt}`
+      );
+      if (nextPbt === 'INTERNAL_WORKSHOP') {
+        const curFilters = await tx.all('SELECT * FROM service_filters WHERE service_id = ? ORDER BY id ASC', sid);
+        const curOils = await tx.all('SELECT * FROM service_oils WHERE service_id = ? ORDER BY id ASC', sid);
+        await ServiceConsumptionService.applyServiceConsumption(
+          tx.raw, tx.coreDb(), tx.schema, savedRow, { filters: curFilters, oils: curOils }, user,
+          { body, revTag: Date.now() }
+        );
+      }
+    }
+    return true;
+  });
+  if (!updated) return null;
   return getService(user, sid);
 }
 
@@ -1372,13 +1463,22 @@ async function getOutsideSuggestions(user, query = {}) {
 async function deleteService(user, id, reason = '') {
   const db = await workshopDb(user);
   const sid = Number(id);
-  const existing = await safeGet(db, 'SELECT id FROM service_jobs WHERE id = ?', sid);
-  if (!existing) return null;
-  await db.run(
-    "UPDATE service_jobs SET status = 'VOIDED', voided_at = CURRENT_TIMESTAMP, voided_by = ?, void_reason = ? WHERE id = ?",
-    user ? user.id : null, reason || 'Voided', sid
-  );
-  return { ok: true, id: sid };
+  const result = await db.tx(async (tx) => {
+    const existing = await tx.get('SELECT id, status FROM service_jobs WHERE id = ? FOR UPDATE', sid);
+    if (!existing) return null;
+    if (existing.status === 'VOIDED') {
+      return { ok: true, id: sid, already_voided: true, reversed_count: 0 };
+    }
+    const rev = await ServiceConsumptionService.reverseServiceConsumption(
+      tx.raw, tx.coreDb(), tx.schema, sid, user, reason || 'Voided'
+    );
+    await tx.run(
+      "UPDATE service_jobs SET status = 'VOIDED', voided_at = CURRENT_TIMESTAMP, voided_by = ?, void_reason = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+      user ? user.id : null, reason || 'Voided', sid
+    );
+    return { ok: true, id: sid, reversed_count: rev.reversed_count };
+  });
+  return result;
 }
 
 module.exports = {

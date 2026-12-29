@@ -27,6 +27,7 @@ function translateHydraulicSql(sql, meta) {
     'delete', 'create', 'table', 'if', 'returning', 'conflict', 'do', 'nothing', 'now', 'current_date',
     'current_timestamp', 'to_char', 'timestamp', 'numeric', 'decimal', 'text', 'varchar', 'integer', 'int', 'bigint', 'real', 'float', 'boolean', 'double', 'precision',
     'date', 'substr', 'substring', 'upper', 'lower', 'trim', 'length', 'abs', 'replace', 'nullif', 'with',
+    'for', 'of', 'nowait', 'skip', 'locked', 'key',
   ]);
 
   // Track mixed-case SQL aliases declared with `AS Alias` so later ORDER BY / GROUP BY references preserve case in PostgreSQL.
@@ -43,6 +44,7 @@ function translateHydraulicSql(sql, meta) {
   let res = '';
   let i = 0;
   let prevWord = '';
+  let inForClause = false;
   let afterDot = false;
   while (i < out.length) {
     const ch = out[i];
@@ -81,7 +83,10 @@ function translateHydraulicSql(sql, meta) {
       const tok = out.slice(i, j);
       const low = tok.toLowerCase();
       const nextCh = out[j];
-      if (!afterDot && tableCtx.has(prevWord) && meta.tables.has(low)) {
+      if (!afterDot && low === 'for') inForClause = true;
+      else if (!afterDot && (low === 'select' || low === 'from' || low === 'where')) inForClause = false;
+
+      if (!afterDot && !inForClause && tableCtx.has(prevWord) && meta.tables.has(low)) {
         res += `"hydraulic"."${meta.tables.get(low)}"`;
       } else if (!afterDot && prevWord === 'as' && !KEYWORDS.has(low)) {
         res += /[A-Z]/.test(tok) ? `"${tok}"` : tok;
@@ -104,6 +109,7 @@ function translateHydraulicSql(sql, meta) {
     if (ch === '.') afterDot = true;
     else if (!/\s/.test(ch)) {
       afterDot = false;
+      if (ch === ';') inForClause = false;
       if (ch !== '(') prevWord = '';
     }
     res += ch;
@@ -193,6 +199,7 @@ async function loadHydraulicMeta() {
 
 const pgConn = {
   client: 'postgres',
+  supportsAdvisoryLock: true,
   dbPath: 'postgres://hydraulic',
   translateHydraulicSql,
   resetMetaCache() { metaPromise = null; },
@@ -212,6 +219,7 @@ const pgConn = {
     return runtimeDb().withSchema('hydraulic').withTransaction(async (tx) => {
       const txConn = {
         client: 'postgres',
+        supportsAdvisoryLock: true,
         async query(sql, params = []) {
           const translated = translateHydraulicSql(sql, meta);
           const rows = await tx.all(translated, params);

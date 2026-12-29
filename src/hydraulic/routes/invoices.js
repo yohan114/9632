@@ -20,7 +20,7 @@ const priceAnalysis = require('../services/priceAnalysis');
 const pricingEngine = require('../services/pricingEngine');
 const { sanitizeFormula } = require('../lib/sanitize');
 const auditLog = require('../lib/auditLog');
-const { checkIdempotencyAsync, recordIdempotencyAsync } = require('../lib/idempotency');
+const { checkIdempotencyAsync, recordIdempotencyAsync, runIdempotentTxAsync } = require('../lib/idempotency');
 const warrantyLib = require('../lib/warranty');
 const router = express.Router();
 
@@ -40,12 +40,15 @@ async function getScopedSiteFilter(req) {
     return null;
 }
 
-async function getNextInvoiceNo(dateStr) {
+async function getNextInvoiceNo(dateStr, conn = connection) {
+    if (conn && conn.supportsAdvisoryLock) {
+        await conn.query('SELECT pg_advisory_xact_lock(hashtext(?))', ['hyd_seq:Invoices']);
+    }
     const date = dateStr ? new Date(dateStr) : new Date();
     const prefix = invoiceNoLib.monthPrefix(isNaN(date.getTime()) ? new Date() : date);
     // No silent fallback: a query failure here must surface, otherwise we could
     // blindly return `${prefix}001` and collide with an existing number.
-    const rows = await connection.query(
+    const rows = await conn.query(
         `SELECT InvoiceNo FROM Invoices WHERE InvoiceNo LIKE '${sql.esc(prefix)}%'`
     );
     return invoiceNoLib.nextForPrefix(rows.map((r) => r.InvoiceNo), prefix);
@@ -55,8 +58,8 @@ async function getNextInvoiceNo(dateStr) {
 // Asserts exactly one row so a duplicate number can never attach items/stock to
 // the wrong (older) invoice.
 
-async function resolveInvoiceIdByNo(invoiceNo) {
-    const rows = await connection.query(`SELECT InvoiceID FROM Invoices WHERE InvoiceNo = ${sql.q(invoiceNo)}`);
+async function resolveInvoiceIdByNo(invoiceNo, conn = connection) {
+    const rows = await conn.query(`SELECT InvoiceID FROM Invoices WHERE InvoiceNo = ${sql.q(invoiceNo)}`);
     if (rows.length !== 1) {
         throw new Error(`Expected exactly one invoice for ${invoiceNo}, found ${rows.length}. Aborting to avoid corrupting another invoice.`);
     }
@@ -368,13 +371,22 @@ async function resolveWarrantyOriginalRef(warranty) {
 }
 
 // Look up current stock for the inventory ids referenced by the items.
+// When `lock` is true, locks Inventory rows in deterministic ascending InventoryID order (`FOR UPDATE`).
 
-async function loadStock(items) {
-    const ids = [...new Set(items.filter((i) => i.inventoryId != null).map((i) => i.inventoryId))];
+async function loadStock(items, conn = connection, { lock = false } = {}) {
+    const ids = [...new Set(items.filter((i) => i.inventoryId != null).map((i) => Number(i.inventoryId)))].sort((a, b) => a - b);
     const stockById = new Map();
     const nameById = new Map();
+    if (lock) {
+        const locked = await ledger.lockInventoryRows(conn, ids);
+        for (const [id, row] of locked.entries()) {
+            stockById.set(id, money.num(row.Qty));
+            nameById.set(id, row.ProductName);
+        }
+        return { stockById, nameById };
+    }
     for (const id of ids) {
-        const inv = await connection.query(`SELECT Qty, ProductName FROM Inventory WHERE InventoryID = ${sql.n(id)}`);
+        const inv = await conn.query(`SELECT Qty, ProductName FROM Inventory WHERE InventoryID = ${sql.n(id)}`);
         if (inv.length > 0) {
             stockById.set(id, money.num(inv[0].Qty));
             nameById.set(id, inv[0].ProductName);
@@ -385,7 +397,7 @@ async function loadStock(items) {
 
 // Insert the line items for an invoice using engine-computed amounts.
 
-async function insertItems(invoiceId, items, lineAmounts, carriedBasis, opts = {}) {
+async function insertItems(invoiceId, items, lineAmounts, carriedBasis, opts = {}, conn = connection) {
     const isWarranty = Boolean(opts && opts.isWarranty);
     // Snapshot cost + market benchmark for each line AT BILLING TIME so a bill's
     // profitability is frozen (cost/market prices drift later). Purely additive —
@@ -437,7 +449,7 @@ async function insertItems(invoiceId, items, lineAmounts, carriedBasis, opts = {
         const priceFlag = isWarranty ? 'warranty' : s.priceFlag;
         const labourPayRateSql = item.labourPayRate != null ? sql.n(item.labourPayRate, 0) : 'NULL';
         const labourPayAmtSql = item.labourPayAmount != null ? sql.n(item.labourPayAmount, 0) : 'NULL';
-        await connection.execute(
+        await conn.execute(
             `INSERT INTO InvoiceItems (InvoiceID, InventoryID, ItemDescription, Unit, [Length], Qty, Rate, Amount,
                 UnitCostAtBilling, OurBillRate, MarketBillRate, SuggestedBillRate, PricingSource, PricingRuleApplied, ProfitAmount, MarginPercent, MarketGap, PriceFlag, LabourPayRate, LabourPayAmount)
              VALUES (${invoiceId}, ${invIdVal}, ${sql.q(item.description)}, ${sql.q(item.unit)}, ${sql.n(item.length, 0)}, ${sql.n(item.qty, 0)}, ${sql.n(item.rate, 0)}, ${lineAmounts[i]},
@@ -519,11 +531,11 @@ async function hasPgInvoiceColumn(colName) {
     }
 }
 
-async function setInvoiceW1JobCard(invoiceId, w1JobCardId, { allowNull = false } = {}) {
+async function setInvoiceW1JobCard(invoiceId, w1JobCardId, { allowNull = false, conn = connection } = {}) {
     if (w1JobCardId == null && !allowNull) return;
     try {
         if (await hasPgInvoiceColumn('W1JobCardID')) {
-            await connection.execute('UPDATE Invoices SET W1JobCardID = ? WHERE InvoiceID = ?', [w1JobCardId ?? null, invoiceId]);
+            await conn.execute('UPDATE Invoices SET W1JobCardID = ? WHERE InvoiceID = ?', [w1JobCardId ?? null, invoiceId]);
         }
     } catch (_) {}
 }
@@ -536,7 +548,7 @@ function parseW1ProjectId(body) {
     return Number.isFinite(n) && n > 0 ? n : null;
 }
 
-async function stampInvoiceW1Project(invoiceId, { explicitProjectId = null, w1JobCardId = null, machineId = null, invoiceDate = null, isInternal = false, user = null } = {}) {
+async function stampInvoiceW1Project(invoiceId, { explicitProjectId = null, w1JobCardId = null, machineId = null, invoiceDate = null, isInternal = false, user = null, conn = connection } = {}) {
     try {
         const d = invoiceDate instanceof Date
             ? invoiceDate.toISOString().slice(0, 10)
@@ -545,11 +557,11 @@ async function stampInvoiceW1Project(invoiceId, { explicitProjectId = null, w1Jo
         if (!(await hasPgInvoiceColumn('W1ProjectID'))) return;
         let assetId = null;
         if (machineId != null) {
-            const mRows = await connection.query('SELECT W1AssetID FROM Machines WHERE MachineID = ?', [Number(machineId)]);
+            const mRows = await conn.query('SELECT W1AssetID FROM Machines WHERE MachineID = ?', [Number(machineId)]);
             if (mRows[0] && mRows[0].W1AssetID) assetId = Number(mRows[0].W1AssetID);
         }
         if (!isInternal && !assetId && !w1JobCardId && !explicitProjectId) {
-            await connection.execute(
+            await conn.execute(
                 "UPDATE Invoices SET W1ProjectID = NULL, W1ProjectSource = 'unassigned' WHERE InvoiceID = ?",
                 [invoiceId]
             );
@@ -593,7 +605,7 @@ async function stampInvoiceW1Project(invoiceId, { explicitProjectId = null, w1Jo
                 }
             }
         }
-        await connection.execute(
+        await conn.execute(
             'UPDATE Invoices SET W1ProjectID = ?, W1ProjectSource = ? WHERE InvoiceID = ?',
             [projectId, source, invoiceId]
         );
@@ -621,12 +633,12 @@ function invoiceHeaderValues(body, totals, invoiceNo, ownership = {}, warranty =
     return `${sql.q(invoiceNo)}, ${sql.dbDate(invDate)}, ${sql.q(body.poNo)}, ${sql.dbDate(body.poDate)}, ${sql.dbDate(body.deliveryDate)}, ${sql.q(body.billedToName)}, ${sql.q(body.billedToAddress)}, ${sql.q(body.deliveredToName)}, ${sql.q(body.deliveredToAddress)}, ${totals.subTotal}, ${totals.ssclRate}, ${totals.ssclAmount}, ${totals.vatRate}, ${totals.vatAmount}, ${totals.discount}, ${totals.roundOff}, ${totals.grandTotal}, ${custId}, ${machId}, ${internal}, ${siteId}, ${isW}, ${wFault}, ${wPayLab}, ${wOrigId}, ${wOrigNo}, ${wNotes}`;
 }
 
-async function markWarrantyOverheadStatus(invoiceId, warranty) {
+async function markWarrantyOverheadStatus(invoiceId, warranty, conn = connection) {
     if (!warranty || !warranty.isWarranty) return;
     try {
         const note = `Warranty repair (${warrantyLib.faultLabel(warranty.faultType)}) absorbed by Hydraulic Workshop — not re-charged to vehicle`;
         if (await hasPgInvoiceColumn('W1CostStatus')) {
-            await connection.execute(
+            await conn.execute(
                 `UPDATE Invoices
                     SET W1CostStatus = 'SHOP_OVERHEAD',
                         W1CostReviewNote = ?
@@ -732,15 +744,6 @@ router.post('/api/invoices/finalize', async (req, res) => {
     const body = req.body || {};
     const key = req.headers['idempotency-key'] || body.idempotencyKey;
     const actor = (req.user && (req.user.sub || req.user.username)) || 'anonymous';
-    if (key) {
-        const idemp = await checkIdempotencyAsync(key, actor, body);
-        if (idemp.match) {
-            if (idemp.mismatch) {
-                return res.status(409).json({ error: 'Payload does not match idempotency key.', code: 'IDEMPOTENCY_PAYLOAD_MISMATCH' });
-            }
-            return res.status(idemp.cached.status).json(idemp.cached.body);
-        }
-    }
 
     const parsedWarranty = warrantyLib.parseWarrantyInput(body);
     if (!parsedWarranty.ok) return res.status(400).json({ error: parsedWarranty.error });
@@ -765,60 +768,57 @@ router.post('/api/invoices/finalize', async (req, res) => {
     const ownership = await resolveOwnership(body);
     const invDate = effectiveInvoiceDate(body.invoiceDate);
 
-    // The whole finalize (stock check -> insert -> deduct -> lock -> GL post) and its
-    // compensation run inside a single mutex critical section.
+    // Entire finalize (idempotency check -> row locks -> stock check -> insert -> deduct ->
+    // GL post -> business audit -> idempotency record) executes inside ONE atomic PG transaction.
     try {
-        const result = await invoiceMutex.runExclusive(async () => {
-            // Stock validation inside the lock (avoids check/deduct races).
-            const { stockById, nameById } = await loadStock(items);
-            const stockCheck = billing.validateInvoice({ ...body, items }, { checkStock: true, stockById, nameById });
-            if (!stockCheck.ok) {
-                const e = new Error(stockCheck.errors.join(' '));
-                e.httpStatus = 409;
-                e.code = 'INSUFFICIENT_STOCK';
-                throw e;
-            }
-
-            let invoiceId;
-            let invoiceNo;
-            let usedExistingDraft = false;
-            const finalPaymentStatus = warranty.isWarranty
-                ? 'Warranty (No Charge)'
-                : (ownership.isInternal ? 'Not Applicable' : 'Unpaid');
-            // Unpaid workmanship warranty rework never enters technician payout queue
-            const initialTechChargePaid = (warranty.isWarranty && !warranty.payTechnicianLabour) ? 1 : 0;
-
-            if (body.invoiceId) {
-                const invId = sql.n(body.invoiceId);
-                const existing = await connection.query(`SELECT Status, InvoiceNo FROM Invoices WHERE InvoiceID = ${invId}`);
-                if (existing.length === 0) { const e = new Error('Invoice not found'); e.httpStatus = 404; throw e; }
-                if (existing[0].Status !== 'Draft') {
-                    const e = new Error(`Invoice is ${existing[0].Status} and cannot be finalized again.`);
-                    e.httpStatus = 403;
+        const out = await invoiceMutex.runExclusive(() => runIdempotentTxAsync({
+            key,
+            actorId: actor,
+            operation: 'finalize_invoice',
+            reqBody: body,
+            workFn: async (tx) => {
+                // Lock Inventory rows in ascending InventoryID order (deadlock-free) and validate stock
+                const { stockById, nameById } = await loadStock(items, tx, { lock: true });
+                const stockCheck = billing.validateInvoice({ ...body, items }, { checkStock: true, stockById, nameById });
+                if (!stockCheck.ok) {
+                    const e = new Error(stockCheck.errors.join(' '));
+                    e.httpStatus = 409;
+                    e.code = 'INSUFFICIENT_STOCK';
                     throw e;
                 }
-                invoiceId = invId;
-                invoiceNo = existing[0].InvoiceNo;
-                usedExistingDraft = true;
-            } else {
-                invoiceNo = await getNextInvoiceNo(invDate);
-                await connection.execute(
-                    `INSERT INTO Invoices (${invoiceHeaderColumns()}, Status, AmountPaid, PaymentStatus, TechChargePaid, CreatedAt, FinalizedAt)
-                     VALUES (${invoiceHeaderValues(body, totals, invoiceNo, ownership, warranty)}, 'Finalized', 0, '${finalPaymentStatus}', ${initialTechChargePaid}, Now(), Now())`
-                );
-                try {
-                    invoiceId = await resolveInvoiceIdByNo(invoiceNo);
-                } catch (resolveErr) {
-                    try { await connection.execute(`DELETE FROM Invoices WHERE InvoiceNo = ${sql.q(invoiceNo)}`); } catch (_) {}
-                    throw resolveErr;
-                }
-            }
 
-            const applied = [];
-            let posting = null;
-            try {
-                if (usedExistingDraft) await connection.execute(`DELETE FROM InvoiceItems WHERE InvoiceID = ${invoiceId}`);
-                await insertItems(invoiceId, items, totals.lineAmounts, null, { isWarranty: warranty.isWarranty === 1 });
+                let invoiceId;
+                let invoiceNo;
+                let usedExistingDraft = false;
+                const finalPaymentStatus = warranty.isWarranty
+                    ? 'Warranty (No Charge)'
+                    : (ownership.isInternal ? 'Not Applicable' : 'Unpaid');
+                // Unpaid workmanship warranty rework never enters technician payout queue
+                const initialTechChargePaid = (warranty.isWarranty && !warranty.payTechnicianLabour) ? 1 : 0;
+
+                if (body.invoiceId) {
+                    const invId = sql.n(body.invoiceId);
+                    const existing = await tx.query('SELECT Status, InvoiceNo FROM Invoices WHERE InvoiceID = ? FOR UPDATE', [invId]);
+                    if (existing.length === 0) { const e = new Error('Invoice not found'); e.httpStatus = 404; throw e; }
+                    if (existing[0].Status !== 'Draft') {
+                        const e = new Error(`Invoice is ${existing[0].Status} and cannot be finalized again.`);
+                        e.httpStatus = 403;
+                        throw e;
+                    }
+                    invoiceId = invId;
+                    invoiceNo = existing[0].InvoiceNo;
+                    usedExistingDraft = true;
+                } else {
+                    invoiceNo = await getNextInvoiceNo(invDate, tx);
+                    await tx.execute(
+                        `INSERT INTO Invoices (${invoiceHeaderColumns()}, Status, AmountPaid, PaymentStatus, TechChargePaid, CreatedAt, FinalizedAt)
+                         VALUES (${invoiceHeaderValues(body, totals, invoiceNo, ownership, warranty)}, 'Finalized', 0, '${finalPaymentStatus}', ${initialTechChargePaid}, Now(), Now())`
+                    );
+                    invoiceId = await resolveInvoiceIdByNo(invoiceNo, tx);
+                }
+
+                if (usedExistingDraft) await tx.execute(`DELETE FROM InvoiceItems WHERE InvoiceID = ${invoiceId}`);
+                await insertItems(invoiceId, items, totals.lineAmounts, null, { isWarranty: warranty.isWarranty === 1 }, tx);
 
                 const stockNote = warranty.isWarranty
                     ? `Warranty Repair (${warrantyLib.faultLabel(warranty.faultType)}) ${invoiceNo}${warranty.originalInvoiceNo ? ` [Ref: ${warranty.originalInvoiceNo}]` : ''}`
@@ -828,19 +828,22 @@ router.post('/api/invoices/finalize', async (req, res) => {
                     if (item.inventoryId == null) continue;
                     const qty = money.num(item.qty);
                     await ledger.recordMovement({
-                        inventoryId: item.inventoryId, invoiceId, type: 'OUT', qtyChange: -qty,
+                        inventoryId: item.inventoryId,
+                        invoiceId,
+                        type: 'OUT',
+                        qtyChange: -qty,
                         notes: stockNote,
+                        tx,
                     });
-                    applied.push({ inventoryId: item.inventoryId, qty });
                 }
 
                 if (usedExistingDraft) {
-                    await connection.execute(
+                    await tx.execute(
                         `UPDATE Invoices SET InvoiceDate = ${sql.dbDate(invDate)}, PONo = ${sql.q(body.poNo)}, PODate = ${sql.dbDate(body.poDate)}, DeliveryDate = ${sql.dbDate(body.deliveryDate)}, BilledToName = ${sql.q(body.billedToName)}, BilledToAddress = ${sql.q(body.billedToAddress)}, DeliveredToName = ${sql.q(body.deliveredToName)}, DeliveredToAddress = ${sql.q(body.deliveredToAddress)}, SubTotal = ${totals.subTotal}, SSCLRate = ${totals.ssclRate}, SSCLAmount = ${totals.ssclAmount}, VATRate = ${totals.vatRate}, VATAmount = ${totals.vatAmount}, Discount = ${totals.discount}, RoundOff = ${totals.roundOff}, GrandTotal = ${totals.grandTotal}, Status = 'Finalized', PaymentStatus = '${finalPaymentStatus}', TechChargePaid = ${initialTechChargePaid}, FinalizedAt = Now(), CustomerID = ${ownership.customerId != null ? ownership.customerId : 'NULL'}, MachineID = ${ownership.machineId != null ? ownership.machineId : 'NULL'}, IsInternal = ${ownership.isInternal ? 1 : 0}, SiteID = ${body.siteId ? sql.q(body.siteId) : "'main'"}, IsWarranty = ${warranty.isWarranty}, WarrantyFaultType = ${warranty.isWarranty && warranty.faultType ? sql.q(warranty.faultType) : 'NULL'}, PayTechnicianLabour = ${warranty.isWarranty ? warranty.payTechnicianLabour : 1}, OriginalInvoiceID = ${warranty.isWarranty && warranty.originalInvoiceId ? sql.n(warranty.originalInvoiceId) : 'NULL'}, OriginalInvoiceNo = ${warranty.isWarranty && warranty.originalInvoiceNo ? sql.q(warranty.originalInvoiceNo) : 'NULL'}, WarrantyNotes = ${warranty.isWarranty && warranty.warrantyNotes ? sql.q(warranty.warrantyNotes) : 'NULL'} WHERE InvoiceID = ${invoiceId}`
                     );
                 }
                 const w1JidFin = parseW1JobCardId(body);
-                await setInvoiceW1JobCard(invoiceId, w1JidFin);
+                await setInvoiceW1JobCard(invoiceId, w1JidFin, { conn: tx });
                 await stampInvoiceW1Project(invoiceId, {
                     explicitProjectId: parseW1ProjectId(body),
                     w1JobCardId: w1JidFin,
@@ -848,56 +851,38 @@ router.post('/api/invoices/finalize', async (req, res) => {
                     invoiceDate: invDate,
                     isInternal: ownership.isInternal,
                     user: req.user,
+                    conn: tx,
                 });
-                await markWarrantyOverheadStatus(invoiceId, warranty);
+                await markWarrantyOverheadStatus(invoiceId, warranty, tx);
 
-                // Post the sale / warranty expense to the ledger & record transactional business audit
-                posting = await connection.withTransaction(async (tx) => {
-                    const p = await glPosting.postInvoiceAsync(invoiceId, { postedBy: req.user && req.user.username }, tx);
-                    await auditLog.recordBusinessAuditAsync(tx, {
-                        actorId: actor,
-                        actorRole: req.user && req.user.role,
-                        action: warranty.isWarranty ? 'finalize_warranty_repair' : 'finalize_invoice',
-                        entityType: 'Invoices',
-                        entityId: String(invoiceId),
-                        payloadAfter: { invoiceId, invoiceNo, totals, isInternal: ownership.isInternal, warranty },
-                        reason: warranty.isWarranty ? `Warranty repair finalization (${warranty.faultType})` : 'Invoice finalization',
-                    });
-                    return p;
+                const posting = await glPosting.postInvoiceAsync(invoiceId, { postedBy: req.user && req.user.username }, tx);
+                await auditLog.recordBusinessAuditAsync(tx, {
+                    actorId: actor,
+                    actorRole: req.user && req.user.role,
+                    action: warranty.isWarranty ? 'finalize_warranty_repair' : 'finalize_invoice',
+                    entityType: 'Invoices',
+                    entityId: String(invoiceId),
+                    payloadAfter: { invoiceId, invoiceNo, totals, isInternal: ownership.isInternal, warranty },
+                    reason: warranty.isWarranty ? `Warranty repair finalization (${warranty.faultType})` : 'Invoice finalization',
                 });
-            } catch (workErr) {
-                try {
-                    for (const d of applied) {
-                        await connection.execute(`UPDATE Inventory SET Qty = Qty + ${money.num(d.qty)} WHERE InventoryID = ${sql.n(d.inventoryId)}`);
-                    }
-                    await connection.execute(`DELETE FROM StockMovements WHERE InvoiceID = ${invoiceId}`);
-                    await connection.execute(`DELETE FROM InvoiceItems WHERE InvoiceID = ${invoiceId}`);
-                    if (!usedExistingDraft) {
-                        await connection.execute(`DELETE FROM Invoices WHERE InvoiceID = ${invoiceId}`);
-                    }
-                } catch (compErr) {
-                    console.error('Finalize compensation failed:', compErr);
+
+                return { success: true, invoiceId, invoiceNo, totals, posting };
+            },
+        }));
+
+        if (out.replayed) res.setHeader('Idempotent-Replayed', 'true');
+
+        if (out.status < 400 && !out.replayed) {
+            // Asynchronous check for workshop labour bill generation triggers
+            try {
+                const hydPg = require('../../db/repos/hydraulicExtraPostgres');
+                if (typeof hydPg.evaluateLabourBillTriggersPg === 'function') {
+                    hydPg.evaluateLabourBillTriggersPg({ actor: 'system' }).catch((e) => console.warn('Auto labour bill check:', e.message));
                 }
-                throw workErr;
-            }
-
-            return { invoiceId, invoiceNo, posting };
-        });
-
-        const resp = { success: true, invoiceId: result.invoiceId, invoiceNo: result.invoiceNo, totals, posting: result.posting };
-        if (key) {
-            await recordIdempotencyAsync(key, actor, 'finalize_invoice', body, 200, resp);
+            } catch (_) {}
         }
 
-        // Asynchronous check for workshop labour bill generation triggers
-        try {
-            const hydPg = require('../../db/repos/hydraulicExtraPostgres');
-            if (typeof hydPg.evaluateLabourBillTriggersPg === 'function') {
-                hydPg.evaluateLabourBillTriggersPg({ actor: 'system' }).catch((e) => console.warn('Auto labour bill check:', e.message));
-            }
-        } catch (_) {}
-
-        res.json(resp);
+        res.status(out.status).json(out.body);
     } catch (err) {
         res.status(err.httpStatus || 500).json({ error: err.message, code: err.code });
     }
@@ -1150,8 +1135,8 @@ router.post('/api/invoices/:id/revise', async (req, res) => {
     const carryPayments = body.carryPayments !== false;
 
     try {
-        const result = await invoiceMutex.runExclusive(async () => {
-            const original = await revision.loadRevisable(id);
+        const result = await invoiceMutex.runExclusive(() => connection.withTransaction(async (tx) => {
+            const original = await revision.loadRevisable(id, tx, { lock: true });
 
             // New invoices are not taxed, but a handful of May-2026 invoices
             // still carry SSCL/VAT. A revision must bill on the SAME basis as
@@ -1167,19 +1152,25 @@ router.post('/api/invoices/:id/revise', async (req, res) => {
             });
 
             // Availability is judged against the shelf AS IT WILL BE once the
-            // original gives its stock back. Checking before the return would
-            // fail a revision that merely re-rates the very parts it returns.
-            const returning = await revision.originalStock(id);
+            // original gives its stock back. Lock the union of returning + new Inventory
+            // rows in ascending InventoryID order inside tx (deadlock-free).
+            const returning = await revision.originalStock(id, tx);
             const returnedById = new Map(returning.map((r) => [Number(r.InventoryID), money.num(r.Qty)]));
-            const originalCosts = await revision.originalCostBasis(id);
-            const { stockById, nameById } = await loadStock(items);
+            const originalCosts = await revision.originalCostBasis(id, tx);
+            const allInvIds = [
+                ...returnedById.keys(),
+                ...items.filter((i) => i.inventoryId != null).map((i) => Number(i.inventoryId)),
+            ];
+            await ledger.lockInventoryRows(tx, allInvIds);
+
+            const { stockById, nameById } = await loadStock(items, tx, { lock: false });
             for (const [invId, qty] of returnedById) {
                 if (stockById.has(invId)) stockById.set(invId, money.round2(stockById.get(invId) + qty));
             }
             const stockCheck = billing.validateInvoice({ ...body, items }, { checkStock: true, stockById, nameById });
             if (!stockCheck.ok) { const e = new Error(stockCheck.errors.join(' ')); e.httpStatus = 400; throw e; }
 
-            const existingNos = await connection.query(
+            const existingNos = await tx.query(
                 `SELECT InvoiceNo FROM Invoices WHERE InvoiceNo = ${sql.q(invoiceNoLib.baseNo(original.InvoiceNo))}
                  OR InvoiceNo LIKE ${sql.q(`${invoiceNoLib.baseNo(original.InvoiceNo)}-R%`)}`
             );
@@ -1187,283 +1178,161 @@ router.post('/api/invoices/:id/revise', async (req, res) => {
             const newRevisionNo = invoiceNoLib.revisionIndex(newNo);
             const invoiceDate = body.invoiceDate || String(original.InvoiceDate || '').slice(0, 10);
 
-            // Nothing has moved yet. Every posting a revision makes lands on
-            // this date, or falls back to it, so this one check is the whole
-            // guarantee that the correction reaches the books.
-            await revision.assertPostableAsync(invoiceDate);
+            await revision.assertPostableAsync(invoiceDate, tx);
 
-            // Every movement applied, so a failure can unwind exactly what landed.
-            const applied = [];
-            let newId = null;
-            let creditId = null;
-            let excessCash = 0;
-            try {
-                // 1. Give the original's stock back.
-                for (const [invId, qty] of returnedById) {
-                    await ledger.recordMovement({
-                        inventoryId: invId, invoiceId: id, type: 'IN', qtyChange: qty,
-                        notes: `Revised as ${newNo}: ${reason}`.slice(0, 200),
-                    });
-                    applied.push({ inventoryId: invId, qtyChange: qty });
-                }
-
-                // 2. Void the payments standing against the original. The rows
-                //    stay, stamped. Their JOURNALS are reversed at step 8, not
-                //    here — see the note there.
-                const openPayments = await connection.query(
-                    `SELECT * FROM Payments WHERE InvoiceID = ${id} AND VoidedAt IS NULL ORDER BY PaymentID ASC`);
-                for (const p of openPayments) {
-                    await connection.execute(
-                        `UPDATE Payments SET VoidedAt = Now(), VoidedBy = ${sql.q(actor)},
-                         VoidReason = ${sql.q(`Superseded by ${newNo}: ${reason}`)} WHERE PaymentID = ${sql.n(p.PaymentID)}`);
-                }
-
-                // 3. Issue the replacement, already finalized.
-                //
-                // FinalizedAt is inherited, not stamped Now(). The dashboard
-                // buckets sales by FinalizedAt while the price analysis buckets
-                // by InvoiceDate; stamping today would move a September sale
-                // into October on one chart and not the other, and the two would
-                // silently disagree by a whole invoice.
-                const finalizedAt = original.FinalizedAt
-                    ? sql.q(String(original.FinalizedAt))
-                    : 'Now()';
-                const carriedOwnership = {
-                    customerId: original.CustomerID,
-                    machineId: original.MachineID,
-                    isInternal: original.IsInternal,
-                };
-                const extraCarriedCols = ['JobID', 'TechChargePaid'];
-                const extraCarriedVals = [
-                    original.JobID != null ? sql.n(original.JobID) : 'NULL',
-                    original.TechChargePaid != null ? sql.n(original.TechChargePaid) : 'NULL'
-                ];
-
-                await connection.execute(
-                    `INSERT INTO Invoices (${invoiceHeaderColumns()}, Status, AmountPaid, PaymentStatus, CreatedAt, FinalizedAt,
-                        RevisionOf, RevisionNo, ${extraCarriedCols.join(', ')})
-                     VALUES (${invoiceHeaderValues({ ...body, invoiceDate }, totals, newNo, carriedOwnership)}, 'Finalized', 0, 'Unpaid', Now(), ${finalizedAt},
-                        ${id}, ${newRevisionNo}, ${extraCarriedVals.join(', ')})`
-                );
-                newId = await resolveInvoiceIdByNo(newNo);
-                await insertItems(newId, items, totals.lineAmounts, originalCosts);
-
-                for (const item of items) {
-                    if (item.inventoryId == null) continue;
-                    const qty = money.num(item.qty);
-                    await ledger.recordMovement({
-                        inventoryId: item.inventoryId, invoiceId: newId, type: 'OUT', qtyChange: -qty,
-                        notes: `Invoice Finalized ${newNo} (revision of ${original.InvoiceNo})`,
-                    });
-                    applied.push({ inventoryId: item.inventoryId, qtyChange: -qty });
-                }
-
-                // 5. Retire the original.
-                await connection.execute(
-                    `UPDATE Invoices SET Status = 'Revised', AmountPaid = 0, PaymentStatus = 'Unpaid',
-                        SupersededBy = ${newId}, RevisedAt = Now(), RevisedBy = ${sql.q(actor)},
-                        RevisionReason = ${sql.q(reason)}
-                     WHERE InvoiceID = ${id}`
-                );
-
-                // 6. Move everything that pointed AT the original onto the
-                //    replacement, or the job card would keep showing a
-                //    superseded number and the technician's charge would come
-                //    back round as unpaid on a job already paid out.
-                await connection.execute(
-                    `UPDATE JobCards SET InvoiceID = ${newId}, UpdatedAt = Now() WHERE InvoiceID = ${id}`);
-                // The marker is written as `TECHPAYOUT#<id> · <InvoiceNo>`, so it
-                // has to be matched on the prefix. Matching the bare tag alone
-                // would silently update nothing and the technician's charge would
-                // come round as owed a second time on a job already paid out.
-                // The trailing space keeps #4 from matching #40.
-                await connection.execute(
-                    `UPDATE LabourPayments SET Notes = ${sql.q(`TECHPAYOUT#${newId} · ${newNo}`)}
-                     WHERE Notes = ${sql.q(`TECHPAYOUT#${money.num(id)}`)}
-                        OR Notes LIKE ${sql.q(`TECHPAYOUT#${money.num(id)} %`)}`);
-
-                // 7. Carry the cash across. Inside the lock, because the
-                //    replacement's balance must not be observable as unpaid
-                //    while another request could take a second payment for it.
-                const paidBefore = money.round2(openPayments.reduce((a, p) => a + money.num(p.Amount), 0));
-                const carriedIds = [];
-                let carriedTotal = 0;
-                if (carryPayments && paidBefore > 0) {
-                    for (const p of openPayments) {
-                        // The FULL amount carries, even when it exceeds the
-                        // corrected bill. Capping it would reverse cash out of
-                        // the books that is still sitting in the till: the
-                        // over-payment belongs on the invoice as a credit the
-                        // customer is owed, which is what a negative receivable
-                        // is for. refundDue reports it so it gets handed back.
-                        const amount = money.round2(money.num(p.Amount));
-                        if (amount <= 0) continue;
-                        // The carried payment keeps its original date only while
-                        // that period is still open; postPayment posts on this
-                        // date, so a closed one would silently fail to reach the
-                        // books after the cash had already been moved.
-                        const paidOn = await revision.correctionDateAsync(p.PaymentDate, invoiceDate);
-                        await connection.execute(
-                            `INSERT INTO Payments (InvoiceID, Amount, PaymentDate, Method, Notes, CreatedAt, CarriedFromPaymentID)
-                             VALUES (${newId}, ${amount}, ${sql.dbDate(paidOn)}, ${sql.q(p.Method || 'Cash')},
-                                ${sql.q(`Carried from ${original.InvoiceNo}`)}, Now(), ${sql.n(p.PaymentID)})`);
-                        const last = await connection.query(
-                            `SELECT PaymentID FROM Payments WHERE InvoiceID = ${newId} ORDER BY PaymentID DESC LIMIT 1`);
-                        if (last.length) {
-                            carriedIds.push(last[0].PaymentID);
-                            try {
-                                await connection.execute(
-                                    `INSERT INTO ReceiptAllocations (PaymentID, InvoiceID, Amount, AllocatedAt, AllocatedBy)
-                                     VALUES (?, ?, ?, ?, ?)`,
-                                    [last[0].PaymentID, newId, Math.min(amount, totals.grandTotal), paidOn, actor || 'system']
-                                );
-                            } catch (_) {}
-                        }
-                        carriedTotal = money.round2(carriedTotal + amount);
-                    }
-                    const pay = billing.paymentStatus(totals.grandTotal, carriedTotal);
-                    await connection.execute(
-                        `UPDATE Invoices SET AmountPaid = ${carriedTotal}, PaymentStatus = ${sql.q(pay.status)}
-                         WHERE InvoiceID = ${newId}`);
-                }
-
-                // If downward revision created excess cash (refundDue > 0), record CustomerCredit liability (T10)
-                excessCash = carryPayments
-                    ? money.round2(Math.max(0, carriedTotal - totals.grandTotal))
-                    : money.round2(paidBefore);
-                if (excessCash > 0 && original.CustomerID) {
-                    try {
-                        const creditIns = await connection.execute(
-                            `INSERT INTO CustomerCredits (CustomerID, SourceType, SourceID, OriginalAmount, RemainingAmount, Status, Notes, CreatedAt, CreatedBy)
-                             VALUES (?, 'revision', ?, ?, ?, 'open', ?, NOW(), ?)`,
-                            [
-                                original.CustomerID,
-                                newId,
-                                excessCash,
-                                excessCash,
-                                `Excess cash from downward revision of ${original.InvoiceNo} to ${newNo}`,
-                                actor,
-                            ]
-                        );
-                        creditId = Number(creditIns.lastInsertRowid);
-                    } catch (_) {}
-                }
-
-                // 8. LAST: reverse the original's journals.
-                //
-                // Deliberately after everything that can fail. A journal cannot
-                // be un-reversed, so reversing early and then failing at step 3
-                // or 7 would leave the books saying the invoice never happened
-                // while the invoice, its payment and its stock all said it did —
-                // which is precisely the mess this feature exists to clean up.
-                const paymentReversals = [];
-                for (const p of openPayments) {
-                    try {
-                        // Date-corrected like the invoice reversal: a payment
-                        // taken in a month since closed still reverses, into the
-                        // open period the revision is dated in.
-                        const revDate = await revision.correctionDateAsync(p.PaymentDate, invoiceDate);
-                        paymentReversals.push(await revision.reversePaymentJournalAsync(p.PaymentID, {
-                            postedBy: actor,
-                            date: revDate,
-                        }));
-                    } catch (e) {
-                        console.error('Payment reversal failed for', p.PaymentID, '-', e.message);
-                        paymentReversals.push({ paymentId: p.PaymentID, error: e.message });
-                    }
-                }
-                let originalReversal = null;
-                try {
-                    const revDate = await revision.correctionDateAsync(original.InvoiceDate, invoiceDate);
-                    originalReversal = await revision.reverseInvoiceJournalAsync(id, {
-                        postedBy: actor,
-                        date: revDate,
-                    });
-                } catch (e) {
-                    console.error('Ledger reversal failed for invoice', id, '-', e.message);
-                    originalReversal = { error: e.message };
-                }
-
-                return {
-                    original, newId, newNo, newRevisionNo, invoiceDate, openPayments,
-                    originalReversal, paymentReversals, totals, paidBefore, carriedTotal, carriedIds,
-                    creditId, creditAmount: excessCash,
-                };
-            } catch (workErr) {
-                if (creditId != null) {
-                    try {
-                        await connection.execute('DELETE FROM CustomerCredits WHERE CreditID = ?', [creditId]);
-                    } catch (_) {}
-                }
-                if (newId != null) {
-                    try {
-                        await connection.execute('DELETE FROM ReceiptAllocations WHERE InvoiceID = ?', [newId]);
-                    } catch (_) {}
-                }
-                // Undo the steps in reverse. Nothing has reached the ledger yet —
-                // step 8 is the last thing in the try, deliberately — so this is
-                // a pure data unwind and the books never learn anything happened.
-                //
-                // ORDER MATTERS. Everything that POINTS AT the replacement has to
-                // let go of it before it can be deleted: SupersededBy is a real
-                // foreign key, so deleting the replacement while the original
-                // still references it would fail.
-                //
-                // Each step is attempted INDEPENDENTLY. Whatever made the forward
-                // pass fail may well make one of these fail too, and abandoning
-                // the rest of the rollback at that point is how an invoice ends
-                // up half-revised — which is the exact state this whole feature
-                // exists to get out of. Best effort, every step, always.
-                const undo = async (what, statement) => {
-                    try { await connection.execute(statement); }
-                    catch (e) { console.error(`Revise rollback (${what}) failed:`, e.message); }
-                };
-
-                // step 7 — the carried cash
-                if (newId != null) await undo('carried payments', `DELETE FROM Payments WHERE InvoiceID = ${newId}`);
-
-                // step 6 — put the job card and the technician marker back
-                if (newId != null) {
-                    await undo('job card', `UPDATE JobCards SET InvoiceID = ${id}, UpdatedAt = Now() WHERE InvoiceID = ${newId}`);
-                    await undo('technician marker',
-                        `UPDATE LabourPayments SET Notes = ${sql.q(`TECHPAYOUT#${money.num(id)} · ${original.InvoiceNo}`)}
-                         WHERE Notes LIKE ${sql.q(`TECHPAYOUT#${newId} %`)}`);
-                }
-
-                // step 5 — the original was never revised
-                await undo('original status',
-                    `UPDATE Invoices SET Status = 'Finalized', SupersededBy = NULL, RevisedAt = NULL,
-                        RevisedBy = NULL, RevisionReason = NULL WHERE InvoiceID = ${id}`);
-
-                // steps 4 and 1 — the replacement, and the stock both moved
-                for (const m of applied.slice().reverse()) {
-                    await undo('stock',
-                        `UPDATE Inventory SET Qty = Qty - ${money.num(m.qtyChange)} WHERE InventoryID = ${sql.n(m.inventoryId)}`);
-                }
-                await undo('return movements',
-                    `DELETE FROM StockMovements WHERE InvoiceID = ${id} AND Notes LIKE ${sql.q(`Revised as ${newNo}:%`)}`);
-                if (newId != null) {
-                    await undo('replacement movements', `DELETE FROM StockMovements WHERE InvoiceID = ${newId}`);
-                    await undo('replacement items', `DELETE FROM InvoiceItems WHERE InvoiceID = ${newId}`);
-                    await undo('replacement', `DELETE FROM Invoices WHERE InvoiceID = ${newId}`);
-                }
-
-                // step 2 — the payments still stand, so AmountPaid comes back
-                await undo('payment voids',
-                    `UPDATE Payments SET VoidedAt = NULL, VoidedBy = NULL, VoidReason = NULL
-                     WHERE InvoiceID = ${id} AND VoidReason LIKE ${sql.q(`Superseded by ${newNo}%`)}`);
-                try {
-                    const restored = await revision.livePaidTotal(id);
-                    const pay = billing.paymentStatus(original.GrandTotal, restored);
-                    await undo('amount paid',
-                        `UPDATE Invoices SET AmountPaid = ${restored}, PaymentStatus = ${sql.q(pay.status)}
-                         WHERE InvoiceID = ${id}`);
-                } catch (e) {
-                    console.error('Revise rollback (amount paid) failed:', e.message);
-                }
-                throw workErr;
+            // 1. Give the original's stock back inside tx.
+            for (const [invId, qty] of returnedById) {
+                await ledger.recordMovement({
+                    inventoryId: invId,
+                    invoiceId: id,
+                    type: 'IN',
+                    qtyChange: qty,
+                    notes: `Revised as ${newNo}: ${reason}`.slice(0, 200),
+                    tx,
+                });
             }
-        });
+
+            // 2. Void the payments standing against the original.
+            const openPayments = await tx.query(
+                `SELECT * FROM Payments WHERE InvoiceID = ${id} AND VoidedAt IS NULL ORDER BY PaymentID ASC FOR UPDATE`
+            );
+            for (const p of openPayments) {
+                await tx.execute(
+                    `UPDATE Payments SET VoidedAt = Now(), VoidedBy = ${sql.q(actor)},
+                     VoidReason = ${sql.q(`Superseded by ${newNo}: ${reason}`)} WHERE PaymentID = ${sql.n(p.PaymentID)}`
+                );
+            }
+
+            // 3. Issue the replacement, already finalized.
+            const finalizedAt = original.FinalizedAt
+                ? sql.q(String(original.FinalizedAt))
+                : 'Now()';
+            const carriedOwnership = {
+                customerId: original.CustomerID,
+                machineId: original.MachineID,
+                isInternal: original.IsInternal,
+            };
+            const extraCarriedCols = ['JobID', 'TechChargePaid'];
+            const extraCarriedVals = [
+                original.JobID != null ? sql.n(original.JobID) : 'NULL',
+                original.TechChargePaid != null ? sql.n(original.TechChargePaid) : 'NULL',
+            ];
+
+            await tx.execute(
+                `INSERT INTO Invoices (${invoiceHeaderColumns()}, Status, AmountPaid, PaymentStatus, CreatedAt, FinalizedAt,
+                    RevisionOf, RevisionNo, ${extraCarriedCols.join(', ')})
+                 VALUES (${invoiceHeaderValues({ ...body, invoiceDate }, totals, newNo, carriedOwnership)}, 'Finalized', 0, 'Unpaid', Now(), ${finalizedAt},
+                    ${id}, ${newRevisionNo}, ${extraCarriedVals.join(', ')})`
+            );
+            const newId = await resolveInvoiceIdByNo(newNo, tx);
+            await insertItems(newId, items, totals.lineAmounts, originalCosts, {}, tx);
+
+            for (const item of items) {
+                if (item.inventoryId == null) continue;
+                const qty = money.num(item.qty);
+                await ledger.recordMovement({
+                    inventoryId: item.inventoryId,
+                    invoiceId: newId,
+                    type: 'OUT',
+                    qtyChange: -qty,
+                    notes: `Invoice Finalized ${newNo} (revision of ${original.InvoiceNo})`,
+                    tx,
+                });
+            }
+
+            // 5. Retire the original.
+            await tx.execute(
+                `UPDATE Invoices SET Status = 'Revised', AmountPaid = 0, PaymentStatus = 'Unpaid',
+                    SupersededBy = ${newId}, RevisedAt = Now(), RevisedBy = ${sql.q(actor)},
+                    RevisionReason = ${sql.q(reason)}
+                 WHERE InvoiceID = ${id}`
+            );
+
+            // 6. Move JobCards and technician payout markers onto the replacement.
+            await tx.execute(
+                `UPDATE JobCards SET InvoiceID = ${newId}, UpdatedAt = Now() WHERE InvoiceID = ${id}`
+            );
+            await tx.execute(
+                `UPDATE LabourPayments SET Notes = ${sql.q(`TECHPAYOUT#${newId} · ${newNo}`)}
+                 WHERE Notes = ${sql.q(`TECHPAYOUT#${money.num(id)}`)}
+                    OR Notes LIKE ${sql.q(`TECHPAYOUT#${money.num(id)} %`)}`
+            );
+
+            // 7. Carry the cash across inside tx.
+            const paidBefore = money.round2(openPayments.reduce((a, p) => a + money.num(p.Amount), 0));
+            const carriedIds = [];
+            let carriedTotal = 0;
+            if (carryPayments && paidBefore > 0) {
+                for (const p of openPayments) {
+                    const amount = money.round2(money.num(p.Amount));
+                    if (amount <= 0) continue;
+                    const paidOn = await revision.correctionDateAsync(p.PaymentDate, invoiceDate, tx);
+                    const pIns = await tx.execute(
+                        `INSERT INTO Payments (InvoiceID, Amount, PaymentDate, Method, Notes, CreatedAt, CarriedFromPaymentID)
+                         VALUES (${newId}, ${amount}, ${sql.dbDate(paidOn)}, ${sql.q(p.Method || 'Cash')},
+                            ${sql.q(`Carried from ${original.InvoiceNo}`)}, Now(), ${sql.n(p.PaymentID)})`
+                    );
+                    const carriedPid = Number(pIns && pIns.lastInsertRowid);
+                    if (carriedPid > 0) {
+                        carriedIds.push(carriedPid);
+                        try {
+                            await tx.execute(
+                                `INSERT INTO ReceiptAllocations (PaymentID, InvoiceID, Amount, AllocatedAt, AllocatedBy)
+                                 VALUES (?, ?, ?, ?, ?)`,
+                                [carriedPid, newId, Math.min(amount, totals.grandTotal), paidOn, actor || 'system']
+                            );
+                        } catch (_) {}
+                    }
+                    carriedTotal = money.round2(carriedTotal + amount);
+                }
+                const pay = billing.paymentStatus(totals.grandTotal, carriedTotal);
+                await tx.execute(
+                    `UPDATE Invoices SET AmountPaid = ${carriedTotal}, PaymentStatus = ${sql.q(pay.status)}
+                     WHERE InvoiceID = ${newId}`
+                );
+            }
+
+            let creditId = null;
+            const excessCash = carryPayments
+                ? money.round2(Math.max(0, carriedTotal - totals.grandTotal))
+                : money.round2(paidBefore);
+            if (excessCash > 0 && original.CustomerID) {
+                const creditIns = await tx.execute(
+                    `INSERT INTO CustomerCredits (CustomerID, SourceType, SourceID, OriginalAmount, RemainingAmount, Status, Notes, CreatedAt, CreatedBy)
+                     VALUES (?, 'revision', ?, ?, ?, 'open', ?, NOW(), ?)`,
+                    [
+                        original.CustomerID,
+                        newId,
+                        excessCash,
+                        excessCash,
+                        `Excess cash from downward revision of ${original.InvoiceNo} to ${newNo}`,
+                        actor,
+                    ]
+                );
+                creditId = Number(creditIns.lastInsertRowid);
+            }
+
+            // 8. Reverse the original's journals inside tx.
+            const paymentReversals = [];
+            for (const p of openPayments) {
+                const revDate = await revision.correctionDateAsync(p.PaymentDate, invoiceDate, tx);
+                paymentReversals.push(await revision.reversePaymentJournalAsync(p.PaymentID, {
+                    postedBy: actor,
+                    date: revDate,
+                }, tx));
+            }
+            const origRevDate = await revision.correctionDateAsync(original.InvoiceDate, invoiceDate, tx);
+            const originalReversal = await revision.reverseInvoiceJournalAsync(id, {
+                postedBy: actor,
+                date: origRevDate,
+            }, tx);
+
+            return {
+                original, newId, newNo, newRevisionNo, invoiceDate, openPayments,
+                originalReversal, paymentReversals, totals, paidBefore, carriedTotal, carriedIds,
+                creditId, creditAmount: excessCash,
+            };
+        }));
 
         // Post the replacement and the cash that came with it. Reported rather
         // than thrown: the invoice is saved and the stock has moved, so
@@ -1552,21 +1421,17 @@ router.post('/api/invoices/:id/cancel', async (req, res) => {
     try {
         const id = sql.n(req.params.id);
         const reason = (req.body && req.body.reason) || '';
-        await invoiceMutex.runExclusive(async () => {
-            const invoice = await connection.query(`SELECT Status, AmountPaid FROM Invoices WHERE InvoiceID = ${id}`);
+        const reversal = await invoiceMutex.runExclusive(() => connection.withTransaction(async (tx) => {
+            const invoice = await tx.query('SELECT Status, AmountPaid FROM Invoices WHERE InvoiceID = ? FOR UPDATE', [id]);
             if (invoice.length === 0) { const e = new Error('Invoice not found'); e.httpStatus = 404; throw e; }
             const status = invoice[0].Status;
-            if (status === 'Cancelled') { const e = new Error('Invoice is already cancelled.'); e.httpStatus = 400; throw e; }
+            if (status === 'Cancelled') { const e = new Error('Invoice is already cancelled.'); e.httpStatus = 409; throw e; }
             if (status === 'Revised') {
                 const e = new Error('This invoice has already been superseded by a revision. Cancel the revision instead.');
                 e.httpStatus = 400;
                 throw e;
             }
 
-            // Refuse to void an invoice that has money against it — otherwise the
-            // collected cash would silently disappear from all reporting. Void
-            // the payment first (which reverses its journal), or revise the
-            // invoice instead, which carries the money onto the corrected bill.
             const paid = money.round2(invoice[0].AmountPaid);
             if (paid > 0) {
                 const e = new Error(`Cannot cancel: ${money.formatLKR(paid)} has been recorded as paid. Void the payment first, or use Revise to correct the invoice and keep the money against it.`);
@@ -1575,29 +1440,30 @@ router.post('/api/invoices/:id/cancel', async (req, res) => {
             }
 
             if (status === 'Finalized') {
-                // Reverse the stock this invoice deducted.
-                const its = await connection.query(`SELECT InventoryID, Qty FROM InvoiceItems WHERE InvoiceID = ${id} AND InventoryID IS NOT NULL`);
+                const its = await tx.query(
+                    'SELECT InventoryID, Qty FROM InvoiceItems WHERE InvoiceID = ? AND InventoryID IS NOT NULL ORDER BY InventoryID ASC',
+                    [id]
+                );
+                await ledger.lockInventoryRows(tx, its.map((it) => it.InventoryID));
                 for (const it of its) {
                     await ledger.recordMovement({
-                        inventoryId: it.InventoryID, invoiceId: id, type: 'IN', qtyChange: money.num(it.Qty),
+                        inventoryId: it.InventoryID,
+                        invoiceId: id,
+                        type: 'IN',
+                        qtyChange: money.num(it.Qty),
                         notes: 'Invoice Cancelled: ' + String(reason).slice(0, 180),
+                        tx,
                     });
                 }
             }
 
-            await connection.execute(
-                `UPDATE Invoices SET Status = 'Cancelled', CancelledAt = Now(), CancelReason = ${sql.q(reason)} WHERE InvoiceID = ${id}`
+            await tx.execute(
+                `UPDATE Invoices SET Status = 'Cancelled', CancelledAt = NOW(), CancelReason = ? WHERE InvoiceID = ?`,
+                [reason, id]
             );
-        });
 
-        // A void is corrected by reversing its journal, never by deleting one.
-        let reversal = null;
-        try {
-            reversal = await glPosting.reverseInvoiceAsync(id, { postedBy: req.user && req.user.username });
-        } catch (revErr) {
-            console.error('Ledger reversal failed for invoice', id, '-', revErr.message);
-            reversal = { error: revErr.message };
-        }
+            return glPosting.reverseInvoiceAsync(id, { postedBy: req.user && req.user.username }, tx);
+        }));
 
         res.json({ success: true, reversal });
     } catch (err) {

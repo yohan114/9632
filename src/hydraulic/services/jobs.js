@@ -30,6 +30,9 @@ function requireDate(value, label) {
 }
 
 async function nextDocNoAsync(tx, prefix, table, column) {
+  if (tx && tx.supportsAdvisoryLock) {
+    await tx.query('SELECT pg_advisory_xact_lock(hashtext(?))', [`hyd_seq:${table}`]);
+  }
   const year = new Date().getFullYear();
   const rows = await tx.query(
     `SELECT ${column} AS no FROM ${table} WHERE ${column} LIKE ? ORDER BY ${column} DESC LIMIT 1`,
@@ -106,7 +109,7 @@ async function createJobAsync(job, outerTx = null) {
 async function quotationToJobAsync(quoteId, opts = {}) {
   const qid = Number(quoteId);
   return connection.withTransaction(async (tx) => {
-    const qRows = await tx.query('SELECT * FROM Quotations WHERE QuoteID = ?', [qid]);
+    const qRows = await tx.query('SELECT * FROM Quotations WHERE QuoteID = ? FOR UPDATE', [qid]);
     const quote = qRows[0];
     if (!quote) throw new JobError(`Quotation ${qid} not found`, 404);
     if (quote.Status === 'declined') throw new JobError('That quotation was declined');
@@ -134,7 +137,7 @@ async function quotationToJobAsync(quoteId, opts = {}) {
 async function updateJobAsync(jobId, patch = {}) {
   const jid = Number(jobId);
   return connection.withTransaction(async (tx) => {
-    const rows = await tx.query('SELECT * FROM JobCards WHERE JobID = ?', [jid]);
+    const rows = await tx.query('SELECT * FROM JobCards WHERE JobID = ? FOR UPDATE', [jid]);
     const job = rows[0];
     if (!job) throw new JobError(`Job ${jid} not found`, 404);
     const nextStatus = patch.status ?? patch.Status;
@@ -220,18 +223,18 @@ async function addJobLabourAsync(jobId, labour) {
 }
 
 async function payJobLabourAsync(p) {
-  const ids = (p.jobLabourIds || []).map(Number).filter((n) => Number.isFinite(n) && n > 0);
+  const ids = [...new Set((p.jobLabourIds || []).map(Number).filter((n) => Number.isFinite(n) && n > 0))].sort((a, b) => a - b);
   if (!ids.length) throw new JobError('Select at least one piece of labour to pay');
   const paymentDate = requireDate(p.paymentDate || new Date().toISOString().slice(0, 10), 'payment date');
 
   return connection.withTransaction(async (tx) => {
     const rows = await tx.query(
-      `SELECT * FROM JobLabour WHERE JobLabourID IN (${ids.map(() => '?').join(',')})`,
+      `SELECT * FROM JobLabour WHERE JobLabourID IN (${ids.map(() => '?').join(',')}) ORDER BY JobLabourID ASC FOR UPDATE`,
       ids
     );
     if (rows.length !== ids.length) throw new JobError('Some labour records were not found', 404);
     const already = rows.filter((r) => r.LabourPaymentID);
-    if (already.length) throw new JobError(`Already paid: ${already.map((r) => r.JobLabourID).join(', ')}`);
+    if (already.length) throw new JobError(`Already paid: ${already.map((r) => r.JobLabourID).join(', ')}`, 409);
 
     const amount = money.round2(rows.reduce((a, r) => a + money.num(r.Amount), 0));
     if (!(amount > 0)) throw new JobError('Nothing to pay');

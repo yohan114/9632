@@ -10,6 +10,7 @@ const emitter = require('../lib/emitter');
 const { sendXlsx } = require('../lib/export');
 
 const lubricants = require('../lib/lubricants');
+const OilService = require('../services/inventory/OilService');
 
 const router = express.Router();
 
@@ -122,6 +123,10 @@ router.post('/products', requireCap('oil.products.edit'),
       (await repo.run('INSERT INTO product_prices (product_id, unit_price, effective_from) VALUES (?, ?, ?)',
         pid, toNum(b.unit_price), new Date().toISOString().slice(0, 10)));
     }
+    await OilService.syncOilProductMaster(repo, req, pid, {
+      priceChanged: false,
+      newUnitPrice: b.unit_price !== undefined && b.unit_price !== '' && b.unit_price !== null ? toNum(b.unit_price) : null,
+    });
     return pid;
   }));
   (await repo.audit({ userId: req.user.id, entity: 'product', entityId: result, action: 'create' }));
@@ -141,10 +146,15 @@ router.patch('/products/:id', requireCap('oil.products.edit'),
       if (b[c] !== undefined) { sets.push(`${c} = ?`); params.push(b[c]); }
     }
     if (sets.length) (await repo.run(`UPDATE products SET ${sets.join(', ')} WHERE id = ?`, ...params, id));
-    if (b.unit_price !== undefined && b.unit_price !== '' && b.unit_price !== null && Number(b.unit_price) !== before.unit_price) {
+    const priceChanged = b.unit_price !== undefined && b.unit_price !== '' && b.unit_price !== null && Number(b.unit_price) !== Number(before.unit_price);
+    if (priceChanged) {
       (await repo.run('INSERT INTO product_prices (product_id, unit_price, effective_from) VALUES (?, ?, ?)',
         id, toNum(b.unit_price), new Date().toISOString().slice(0, 10)));
     }
+    await OilService.syncOilProductMaster(repo, req, id, {
+      priceChanged,
+      newUnitPrice: priceChanged ? toNum(b.unit_price) : null,
+    });
   }));
   const after = (await repo.get('SELECT * FROM products WHERE id = ?', id));
   (await repo.audit({ userId: req.user.id, entity: 'product', entityId: id, action: 'update', before, after }));
@@ -163,6 +173,10 @@ router.post('/products/:id/prices', requireCap('oil.prices.edit'),
   (await repo.tx(async () => {
     (await repo.run('INSERT INTO product_prices (product_id, unit_price, effective_from) VALUES (?, ?, ?)', id, toNum(req.body.unit_price), eff));
     (await repo.run('UPDATE products SET unit_price = ? WHERE id = ?', toNum(req.body.unit_price), id));
+    await OilService.syncOilProductMaster(repo, req, id, {
+      priceChanged: true,
+      newUnitPrice: toNum(req.body.unit_price),
+    });
   }));
   (await repo.audit({ userId: req.user.id, entity: 'product_price', entityId: id, action: 'create' }));
   res.status(201).json((await repo.get('SELECT * FROM products WHERE id = ?', id)));
@@ -187,95 +201,7 @@ router.get('/ledger',
 }));
 
 router.post('/ledger', requireCap('oil.ledger.post'),
-  oilRepo.write('post:/ledger', async (req, res, repo, notify) => {
-  const b = req.body;
-  require_(b, ['product_id', 'kind', 'qty']);
-  // Single source of truth for service lubricants: they may ONLY be issued through the
-  // Service form (which tags them consumer_type='service' and owns the cost). Blocking it
-  // here removes the second entry point, so a service's oil can never be double-counted.
-  if (b.consumer_type === 'service') {
-    return res.status(400).json({ error: 'Service lubricants must be entered on the Service record, not as a manual oil issue — this keeps each service\'s oil cost in one place.' });
-  }
-  // RETIRED (owner, 2026-08-21): handing lubricants out has ONE door — Stores → Issue. The Oil
-  // section kept a second one, so the same drum could be written down twice and its cost land in
-  // two different places. Receipts, openings, counts and adjustments still belong here; only the
-  // handover moved. Stores can find every lubricant by name now, which is what made this possible.
-  if (b.kind === 'issue') {
-    return res.status(400).json({ error: 'Lubricants are issued from Stores → Issue now, not here. That way one handover is recorded once, and its cost reaches the job and the vehicle.' });
-  }
-  const productId = toInt(b.product_id);
-  if (!(await repo.get('SELECT id FROM products WHERE id = ?', productId))) return res.status(400).json({ error: 'Unknown product' });
-  const qtyMag = Math.abs(toNum(b.qty, 0));
-  const prev = (await repo.currentBalance(productId));
-  let signed;
-  let balanceAfter;
-  switch (b.kind) {
-    case 'receipt':
-    case 'transfer': signed = qtyMag; balanceAfter = prev + qtyMag; break;
-    case 'issue': signed = -qtyMag; balanceAfter = prev - qtyMag; break;
-    case 'opening':
-    case 'adjustment': balanceAfter = qtyMag; signed = qtyMag - prev; break;
-    default: return res.status(400).json({ error: 'Invalid kind' });
-  }
-  // Stage 4: an opening or an adjustment sets the whole company's figure — not with several stores.
-  if (['opening', 'adjustment'].includes(b.kind) && (await repo.wholeCountRefusal())) {
-    return res.status(409).json({ error: (await repo.wholeCountRefusal()) });
-  }
-  const txnDate = b.txn_date || new Date().toISOString().slice(0, 10);
-  let assetId = toInt(b.asset_id);
-  let unresolved = null;
-  if (!assetId && toInt(b.job_id)) { const j = (await repo.get('SELECT asset_id FROM job_cards WHERE id = ?', toInt(b.job_id))); assetId = j ? j.asset_id : null; }
-  if (!assetId && b.asset) {
-    const r = (await repo.resolveAsset(b.asset, { source: 'oil' }));
-    assetId = r.assetId;
-    if (!r.resolved) unresolved = { aliasId: r.aliasId, raw: b.asset };
-  }
-  const unitPrice = b.unit_price === undefined || b.unit_price === '' ? (await costing.productPriceOnAsync(repo, productId, txnDate)) : toNum(b.unit_price);
-  // Rollup period + guards. Service-consumed oil is accounted under the service record's
-  // cost, so it is NOT rolled into the vehicle's oil_cost bucket (avoids double count).
-  const [yr, mo] = txnDate.split('-').map((n) => parseInt(n, 10));
-  const validPeriod = /^\d{4}-\d{2}-\d{2}/.test(txnDate) && yr >= 1900 && mo >= 1 && mo <= 12;
-  const isService = b.consumer_type === 'service';
-  const lineCost = qtyMag * (unitPrice || 0);
-
-  const oilSiteAttr = (await repo.siteAtDate(assetId, txnDate, {
-    explicitProjectId: toInt(b.project_id),
-    jobCardId: toInt(b.job_id),
-  }));
-
-  const ledgerId = (await repo.tx(async () => {
-    const info = (await repo.insert(
-      `INSERT INTO stock_ledger (product_id, kind, qty, balance_after, unit_price, asset_id, project_id, project_id_source, job_id, consumer, consumer_type, mr_no, mtn_no, txn_date, note, store_id)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      productId, b.kind, signed, balanceAfter, unitPrice == null ? null : unitPrice, assetId || null,
-      oilSiteAttr.project_id, oilSiteAttr.project_id_source, toInt(b.job_id), b.consumer || null, b.consumer_type || null, b.mr_no || null, b.mtn_no || null, txnDate, b.note || null,
-      (await repo.entryStore(req.user, toInt(b.job_id), txnDate))   // Stage 4: the job's store, else the writer's
-    ));
-    // Keep the denormalised balance in lock-step with the ledger (source of truth stays
-    // balance_after; stock_qty simply mirrors the latest balance so lookups are cheap).
-    (await repo.run('UPDATE products SET stock_qty = ? WHERE id = ?', balanceAfter, productId));
-    // Stores plan, Part 3: the store's shelf now, not at the next rebuild.
-    (await repo.syncLedger(info.lastInsertRowid));
-    // Issue to a vehicle → roll the oil cost into that month's bucket (component += Δ,
-    // total += Δ; single basis qty × unit_price — see lib vehicle_monthly_costs invariant).
-    if (b.kind === 'issue' && assetId && validPeriod && !isService) {
-      (await repo.run(
-        `INSERT INTO vehicle_monthly_costs (asset_id, year, month, oil_cost, total_cost)
-         VALUES (?, ?, ?, ?, ?)
-         ON CONFLICT(asset_id, year, month) DO UPDATE SET
-           oil_cost = oil_cost + excluded.oil_cost,
-           total_cost = total_cost + excluded.oil_cost,
-           updated_at = CURRENT_TIMESTAMP`,
-        assetId, yr, mo, lineCost, lineCost
-      ));
-    }
-    return info.lastInsertRowid;
-  }));
-  (await repo.audit({ userId: req.user.id, entity: 'stock_ledger', entityId: ledgerId, action: 'create', after: { kind: b.kind, balance: balanceAfter } }));
-  notify(() => emitter.emit('oil_updated', { product_id: productId, kind: b.kind, balance: balanceAfter, asset_id: assetId || null }));
-  notify(() => emitter.emit('dashboard_refresh', { reason: 'oil_' + b.kind, asset_id: assetId || null, year: yr, month: mo }));
-  res.status(201).json({ ledger: (await repo.get('SELECT * FROM stock_ledger WHERE id = ?', ledgerId)), unresolved });
-}));
+  oilRepo.write('post:/ledger', (req, res, repo, notify) => OilService.postOilLedgerEntry(req, res, repo, notify)));
 
 router.get('/balances',
   oilRepo.read(async (req, res, repo) => {
@@ -364,63 +290,7 @@ router.get('/counts',
 }));
 
 router.post('/counts', requireCap('oil.count'),
-  oilRepo.write('post:/counts', async (req, res, repo, notify) => {
-  const b = req.body;
-  require_(b, ['product_id', 'period', 'counted_qty']);
-  { const no = (await repo.companyCountsRefusal(req.user)); if (no) return res.status(409).json({ error: no }); }
-  // Stage 4: posting the count sets the whole company's figure — not with several stores.
-  if (b.post_adjustment && (await repo.wholeCountRefusal())) return res.status(409).json({ error: (await repo.wholeCountRefusal()) });
-  const productId = toInt(b.product_id);
-  if (b.post_adjustment) {
-    if (!isAdmin(req.user) && !hasCap(req.user, 'stores.count.approve')) {
-      return res.status(403).json({ error: 'Posting a stock count adjustment requires stores.count.approve.' });
-    }
-    if (!isAdmin(req.user)) {
-      const existing = await repo.get('SELECT counted_by FROM stock_counts WHERE product_id = ? AND period = ?', productId, b.period);
-      const countedByUserId = toInt(b.counted_by_user_id);
-      const standInId = toInt(b.stand_in_for);
-      const selfIds = [Number(req.user.id), standInId].filter(Boolean);
-      const counterLabel = String(b.counted_by || existing?.counted_by || '').trim();
-      const selfLabels = [req.user.username, req.user.fullName, req.user.full_name]
-        .filter(Boolean)
-        .map((v) => String(v).trim().toLowerCase());
-      const isSelfById = Boolean(countedByUserId && selfIds.includes(countedByUserId));
-      const isSelfByLabel = Boolean(counterLabel && selfLabels.includes(counterLabel.toLowerCase()));
-      const missingIndependentCounter = !countedByUserId && !counterLabel;
-      if (isSelfById || isSelfByLabel || missingIndependentCounter) {
-        return res.status(403).json({
-          error: 'Segregation of duties: someone other than the person who recorded the oil stock count must approve and post the adjustment.',
-          own_request: true,
-        });
-      }
-    }
-  }
-  const counted = toNum(b.counted_qty, 0);
-  const book = (await repo.currentBalance(productId));
-  const variance = counted - book;
-  const result = (await repo.tx(async () => {
-    (await repo.run(
-      `INSERT INTO stock_counts (product_id, period, book_qty, counted_qty, variance, note, counted_by)
-       VALUES (?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(product_id, period) DO UPDATE SET book_qty=excluded.book_qty, counted_qty=excluded.counted_qty,
-         variance=excluded.variance, note=excluded.note, counted_by=excluded.counted_by`,
-      productId, b.period, book, counted, variance, b.note || null, b.counted_by || null
-    ));
-    if (b.post_adjustment && variance !== 0) {
-      (await repo.run(
-        `INSERT INTO stock_ledger (product_id, kind, qty, balance_after, txn_date, note)
-         VALUES (?, 'adjustment', ?, ?, ?, ?)`,
-        productId, variance, counted, new Date().toISOString().slice(0, 10), `Stock count adjustment ${b.period}`
-      ));
-      // Keep the denormalised balance in step with the adjustment.
-      (await repo.run('UPDATE products SET stock_qty = ? WHERE id = ?', counted, productId));
-    }
-    return (await repo.get('SELECT * FROM stock_counts WHERE product_id = ? AND period = ?', productId, b.period));
-  }));
-  (await repo.audit({ userId: req.user.id, entity: 'stock_count', entityId: result.id, action: 'create' }));
-  if (b.post_adjustment && variance !== 0) notify(() => emitter.emit('oil_updated', { product_id: productId, kind: 'adjustment', balance: counted }));
-  res.status(201).json(result);
-}));
+  oilRepo.write('post:/counts', (req, res, repo, notify) => OilService.postOilCount(req, res, repo, notify)));
 
 // ---- forecast -------------------------------------------------------------
 router.get('/forecast',

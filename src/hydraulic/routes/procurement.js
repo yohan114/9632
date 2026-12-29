@@ -11,12 +11,14 @@ const express = require('express');
 const connection = require('../db');
 const sql = require('../lib/sql');
 const proc = require('../services/procurement');
+const { runIdempotentTxAsync } = require('../lib/idempotency');
 const router = express.Router();
 
 function fail(res, err) {
-  res.status(err && err.httpStatus ? err.httpStatus : 500).json({ error: err.message || String(err) });
+  res.status(err && err.httpStatus ? err.httpStatus : 500).json({ error: err.message || String(err), code: err && err.code });
 }
-const actor = (req) => (req.user && req.user.username) || null;
+const actor = (req) => (req.user && (req.user.username || req.user.sub)) || null;
+const idemKey = (req) => req.headers['idempotency-key'] || (req.body && req.body.idempotencyKey) || null;
 
 // -------------------------------------------------------------- orders
 
@@ -64,18 +66,31 @@ router.get('/api/purchase-orders/:id', async (req, res) => {
 
 router.post('/api/purchase-orders', async (req, res) => {
   try {
-    const result = await proc.createPurchaseOrderAsync({ ...(req.body || {}), postedBy: actor(req) });
-    res.locals.audit = { entity: 'purchase-order', entityId: result.poId, action: 'create' };
-    res.json({ success: true, ...result });
+    const body = req.body || {};
+    const out = await runIdempotentTxAsync({
+      key: idemKey(req),
+      actorId: actor(req) || 'anonymous',
+      operation: 'create_purchase_order',
+      reqBody: body,
+      workFn: async (tx) => {
+        const result = await proc.createPurchaseOrderAsync({ ...body, postedBy: actor(req) }, tx);
+        return { success: true, ...result };
+      },
+    });
+    if (out.replayed) res.setHeader('Idempotent-Replayed', 'true');
+    if (out.status < 400 && !out.replayed && out.body && out.body.poId) {
+      res.locals.audit = { entity: 'purchase-order', entityId: out.body.poId, action: 'create' };
+    }
+    res.status(out.status).json(out.body);
   } catch (err) { fail(res, err); }
 });
 
 router.post('/api/purchase-orders/:id/cancel', async (req, res) => {
   try {
     const id = sql.n(req.params.id);
-    await connection.execute(`UPDATE PurchaseOrders SET Status = 'cancelled', UpdatedAt = Now() WHERE POID = ${id}`);
+    const result = await proc.cancelPurchaseOrderAsync(id);
     res.locals.audit = { entity: 'purchase-order', entityId: id, action: 'cancel' };
-    res.json({ success: true });
+    res.json({ success: true, ...result });
   } catch (err) { fail(res, err); }
 });
 
@@ -118,9 +133,22 @@ router.get('/api/goods-receipts/:id', async (req, res) => {
 
 router.post('/api/goods-receipts', async (req, res) => {
   try {
-    const result = await proc.receiveGoodsAsync({ ...(req.body || {}), postedBy: actor(req) });
-    res.locals.audit = { entity: 'goods-receipt', entityId: result.grnId, action: 'receive' };
-    res.json({ success: true, ...result });
+    const body = req.body || {};
+    const out = await runIdempotentTxAsync({
+      key: idemKey(req),
+      actorId: actor(req) || 'anonymous',
+      operation: 'receive_goods',
+      reqBody: body,
+      workFn: async (tx) => {
+        const result = await proc.receiveGoodsAsync({ ...body, postedBy: actor(req) }, tx);
+        return { success: true, ...result };
+      },
+    });
+    if (out.replayed) res.setHeader('Idempotent-Replayed', 'true');
+    if (out.status < 400 && !out.replayed && out.body && out.body.grnId) {
+      res.locals.audit = { entity: 'goods-receipt', entityId: out.body.grnId, action: 'receive' };
+    }
+    res.status(out.status).json(out.body);
   } catch (err) { fail(res, err); }
 });
 
@@ -143,17 +171,43 @@ router.get('/api/purchase-bills', async (req, res) => {
 
 router.post('/api/purchase-bills', async (req, res) => {
   try {
-    const result = await proc.recordBillAsync({ ...(req.body || {}), postedBy: actor(req) });
-    res.locals.audit = { entity: 'purchase-bill', entityId: result.billId, action: 'create' };
-    res.json({ success: true, ...result });
+    const body = req.body || {};
+    const out = await runIdempotentTxAsync({
+      key: idemKey(req),
+      actorId: actor(req) || 'anonymous',
+      operation: 'record_purchase_bill',
+      reqBody: body,
+      workFn: async (tx) => {
+        const result = await proc.recordBillAsync({ ...body, postedBy: actor(req) }, tx);
+        return { success: true, ...result };
+      },
+    });
+    if (out.replayed) res.setHeader('Idempotent-Replayed', 'true');
+    if (out.status < 400 && !out.replayed && out.body && out.body.billId) {
+      res.locals.audit = { entity: 'purchase-bill', entityId: out.body.billId, action: 'create' };
+    }
+    res.status(out.status).json(out.body);
   } catch (err) { fail(res, err); }
 });
 
 router.post('/api/supplier-payments', async (req, res) => {
   try {
-    const result = await proc.paySupplierAsync({ ...(req.body || {}), postedBy: actor(req) });
-    res.locals.audit = { entity: 'supplier-payment', entityId: result.paymentId, action: 'pay' };
-    res.json({ success: true, ...result });
+    const body = req.body || {};
+    const out = await runIdempotentTxAsync({
+      key: idemKey(req),
+      actorId: actor(req) || 'anonymous',
+      operation: 'pay_supplier',
+      reqBody: body,
+      workFn: async (tx) => {
+        const result = await proc.paySupplierAsync({ ...body, postedBy: actor(req) }, tx);
+        return { success: true, ...result };
+      },
+    });
+    if (out.replayed) res.setHeader('Idempotent-Replayed', 'true');
+    if (out.status < 400 && !out.replayed && out.body && out.body.paymentId) {
+      res.locals.audit = { entity: 'supplier-payment', entityId: out.body.paymentId, action: 'pay' };
+    }
+    res.status(out.status).json(out.body);
   } catch (err) { fail(res, err); }
 });
 
