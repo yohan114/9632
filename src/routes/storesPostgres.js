@@ -11,6 +11,8 @@ const jobstate = require('../lib/jobstate');
 const emitter = require('../lib/emitter');
 const scope = require('../lib/scope');
 const { diffDays, classifyDelayBand } = require('../lib/request_delay_report');
+const ItemMasterService = require('../services/inventory/ItemMasterService');
+const StockLedgerService = require('../services/inventory/StockLedgerService');
 const {
   fail, clean, day, marks, idOf, storeScope, location, workshopStore, legacyStore, workshopId,
   category, itemById, assetId, signer, noSelf, mrnSeal, approvalLimit, identity, balance, move, checkStock,
@@ -4824,8 +4826,7 @@ router.post('/stock-master/opening-baseline', requireCap('stores.items.edit', 's
   const loc = await storeFor(repo, req, access, idOf(b.store_id || b.physical_store_id), 'count');
   const baseDate = /^\d{4}-\d{2}-\d{2}$/.test(String(b.baseline_date || '')) ? String(b.baseline_date) : day();
   const notes = clean(b.notes || b.note) || 'Opening Stock Baseline';
-  const actorName = req.user?.fullName || req.user?.username || 'User';
-  const nowIso = new Date().toISOString();
+  const coreTx = repo.coreDb();
   let count = 0;
 
   for (const it of items) {
@@ -4839,48 +4840,21 @@ router.post('/stock-master/opening-baseline', requireCap('stores.items.edit', 's
       ? it.unit_cost
       : (it.unit_price !== undefined && it.unit_price !== '' && it.unit_price !== null ? it.unit_price : null);
     const uPrice = rawPrice != null ? price(rawPrice) : stockRow.unit_price;
-    const prevBalRow = await repo.get(
-      'SELECT on_hand_qty FROM core.stock_item_balances WHERE stock_item_id = ? AND store_id = ?',
-      id, loc.id
-    );
-    const prevOnHand = prevBalRow ? Number(prevBalRow.on_hand_qty || 0) : Number(stockRow.on_hand_qty || 0);
-    const qtyDelta = Math.round((qty - prevOnHand) * 1000) / 1000;
 
-    await repo.run(`
-      INSERT INTO core.stock_item_balances (stock_item_id, store_id, on_hand_qty, reserved_qty, baseline_date, updated_at)
-      VALUES (?, ?, ?, 0, ?, ?)
-      ON CONFLICT (stock_item_id, store_id) DO UPDATE
-         SET on_hand_qty = EXCLUDED.on_hand_qty,
-             baseline_date = EXCLUDED.baseline_date,
-             updated_at = EXCLUDED.updated_at
-    `, id, loc.id, qty, baseDate, nowIso);
+    const baselineRes = await StockLedgerService.setBaselineBalance(coreTx, {
+      storeLocationId: loc.id,
+      workshopId: loc.workshop_id || null,
+      stockItemId: id,
+      countedQty: qty,
+      unitCost: uPrice != null ? Number(uPrice) : undefined,
+      baselineDate: baseDate,
+      notes,
+      actor: req.user,
+    });
+    const stxId = baselineRes.transaction ? baselineRes.transaction.id : (baselineRes.balance?.last_txn_id || id);
+    const txnNo = baselineRes.transaction ? baselineRes.transaction.txn_no : `OB-${baseDate.replace(/-/g, '')}-${id}`;
 
-    const aggRow = await repo.get(
-      'SELECT COALESCE(SUM(on_hand_qty), 0)::double precision AS total FROM core.stock_item_balances WHERE stock_item_id = ?',
-      id
-    );
-    const totalOnHand = aggRow ? Number(aggRow.total || 0) : qty;
-
-    await repo.run(
-      `UPDATE core.stock_items
-          SET on_hand_qty = ?,
-              unit_price = COALESCE(?, unit_price),
-              baseline_at = ?,
-              updated_at = ?
-        WHERE id = ?`,
-      totalOnHand, uPrice, baseDate, nowIso, id
-    );
-
-    const txnNo = `OB-${baseDate.replace(/-/g, '')}-${id}-${Date.now().toString(36)}-${count + 1}`;
-    const totalVal = uPrice != null ? Math.round(qty * Number(uPrice) * 100) / 100 : null;
-    const stxId = await repo.insert(`
-      INSERT INTO core.stock_transactions
-        (txn_no, stock_item_id, part_number, store_id, txn_type, qty_delta, balance_before, balance_after,
-         unit_cost, total_value, ref_type, ref_id, ref_no, notes, created_by, created_by_name)
-      VALUES (?, ?, ?, ?, 'OPENING_BALANCE', ?, ?, ?, ?, ?, 'opening_baseline', ?, ?, ?, ?, ?)
-    `, txnNo, id, stockRow.part_number || `ITEM-${id}`, loc.id, qtyDelta, prevOnHand, qty,
-      uPrice ?? null, totalVal, id, txnNo, notes, req.user.id, actorName);
-
+    // Legacy stock_moves mirror retained until Phase 2 cutover
     const shelf = identity({ id: null, name: stockRow.name, part_number: stockRow.part_number, category: stockRow.section });
     const priorMoveRow = await repo.get(`
       SELECT COUNT(*)::int AS cnt,
@@ -4916,50 +4890,64 @@ router.post('/stock-master/quick-create', requireCap('stores.items.edit', 'store
   require_(b, 'name');
   const loc = await storeFor(repo, req, access, idOf(b.store_id || b.physical_store_id), 'request');
   const name = clean(b.name);
-  const section = clean(b.section) || 'general';
-  const secPrefixMap = { oil: 'OIL', lubricants: 'OIL', filters: 'FLT', batteries: 'BAT', tyres: 'TYR', general: 'GEN', parts: 'PRT' };
-  const prefix = clean(b.category_prefix || b.prefix) || secPrefixMap[section.toLowerCase()] || 'GEN';
-  let partNumber = clean(b.part_number);
-  if (!partNumber) partNumber = await nextCorePartNumber(repo, prefix);
-  const partNumberNorm = normPn(partNumber);
-
-  const dup = await repo.get('SELECT id, name, part_number FROM core.stock_items WHERE part_number_norm = ? OR LOWER(TRIM(COALESCE(part_number, \'\'))) = LOWER(TRIM(?)) LIMIT 1', partNumberNorm, partNumber);
-  if (dup) fail(409, `Part Number "${partNumber}" is already assigned to "${dup.name}"`);
-
+  const rawSection = clean(b.section) || 'general';
+  const secPrefixMap = { oil: 'OIL', lubricants: 'OIL', filters: 'FLT', filter: 'FLT', batteries: 'BAT', battery: 'BAT', tyres: 'TYR', tyre: 'TYR', general: 'GEN', parts: 'PRT', part: 'PRT', tools: 'TOL', tool: 'TOL' };
+  const prefix = clean(b.category_prefix || b.prefix) || secPrefixMap[rawSection.toLowerCase()] || 'GEN';
   const openingQty = Math.max(0, Number(b.opening_qty ?? b.on_hand_qty ?? b.balance ?? 0) || 0);
   const unitPrice = price(b.unit_price ?? b.unit_cost) || '0.00';
-  const unit = clean(b.unit) || 'nos';
-  const itemKey = normPn(`${section}_${name}_${partNumber}`).slice(0, 120) || partNumberNorm;
-  const maxRow = await repo.get('SELECT COALESCE(MAX(id), 0)::bigint + 1 AS next_id FROM core.stock_items');
-  const id = Number(maxRow?.next_id || 1);
-  const nowIso = new Date().toISOString();
+  const coreTx = repo.coreDb();
 
-  await repo.run(`
-    INSERT INTO core.stock_items
-      (id, code, section, name, part_no, item_key, unit, unit_price, source_table, source_id,
-       active, part_number, part_number_norm, oem_part_numbers, category_prefix,
-       on_hand_qty, reserved_qty, min_stock, rack, baseline_at, stock_tracking_enabled, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'quick_create', NULL,
-            TRUE, ?, ?, ?, ?,
-            ?, 0, ?, ?, ?, 1, ?)
-  `, id, partNumber, section, name, clean(b.oem_part_numbers) || partNumber, itemKey, unit, unitPrice,
-    partNumber, partNumberNorm, clean(b.oem_part_numbers) || null, prefix,
-    openingQty, Math.max(0, Number(b.min_stock || 0) || 0), clean(b.rack) || null,
-    openingQty > 0 ? nowIso : null, nowIso);
+  const createdItem = await ItemMasterService.createItem(coreTx, {
+    name,
+    section: rawSection,
+    item_type: b.item_type || undefined,
+    category_prefix: prefix,
+    part_number: clean(b.part_number) || undefined,
+    oem_part_numbers: clean(b.oem_part_numbers) || undefined,
+    unit: clean(b.unit) || 'nos',
+    min_stock: Math.max(0, Number(b.min_stock || 0) || 0),
+    reorder_point: Math.max(0, Number(b.reorder_point ?? b.min_stock ?? 0) || 0),
+    rack: clean(b.rack) || undefined,
+    default_wac_unit_cost: Number(unitPrice),
+    source_table: 'quick_create',
+    store_location_id: loc.id,
+  }, req.user);
 
-  const createdItem = await repo.get('SELECT * FROM core.stock_items WHERE id = ?', id);
+  const id = Number(createdItem.id);
+  let onHandQty = 0;
   if (openingQty > 0) {
-    await move(repo, identity({ id: null, name, part_number: partNumber, category: section }), loc, {
+    const mov = await StockLedgerService.postMovement(coreTx, {
+      storeLocationId: loc.id,
+      workshopId: loc.workshop_id || null,
+      stockItemId: id,
+      txnType: 'OPENING_BALANCE',
+      qtyDelta: openingQty,
+      unitCost: Number(unitPrice),
+      baselineDate: day(),
+      refType: 'quick_create',
+      refId: id,
+      refNo: createdItem.part_number,
+      sourceTable: 'stock_items',
+      sourceId: id,
+      notes: 'Quick-create opening stock',
+      actor: req.user,
+    });
+    onHandQty = Number(mov.balance?.on_hand_qty ?? openingQty);
+
+    // Legacy stock_moves mirror retained until Phase 2 cutover
+    await move(repo, identity({ id: null, name, part_number: createdItem.part_number, category: createdItem.section }), loc, {
       kind: 'opening', qty: openingQty, source: 'stock_items', id, date: day(), price: unitPrice,
     });
   }
-  await repo.audit(req.user, 'stock_item', id, 'quick_create', { name, part_number: partNumber, section });
+
+  const latestItem = await repo.get('SELECT * FROM core.stock_items WHERE id = ?', id);
+  await repo.audit(req.user, 'stock_item', id, 'quick_create', { name, part_number: createdItem.part_number, section: createdItem.section });
   return {
     ...created({
-      ...createdItem,
-      stock_item_id: Number(createdItem.id),
-      on_hand_qty: Number(createdItem.on_hand_qty || 0),
-      balance: Number(createdItem.on_hand_qty || 0),
+      ...latestItem,
+      stock_item_id: Number(latestItem.id),
+      on_hand_qty: onHandQty,
+      balance: onHandQty,
     }),
     event: 'stock_updated',
     eventData: { stock_item_id: id, action: 'quick_create' },
