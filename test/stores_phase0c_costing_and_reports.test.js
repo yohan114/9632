@@ -361,21 +361,20 @@ test('PR 0C PostgreSQL integration: zero fan-out, no double-counts, report recon
       [jobId]
     );
 
-    // Deliberately insert THREE duplicate job_costs snapshots (2 older stale + 1 latest)
-    await cw.run(
-      `INSERT INTO cw.job_costs (job_id, labour_cost, material_cost, oil_cost, general_cost, external_cost, total_cost, snapshot_json)
-       VALUES (?, 4000, 8000, 0, 0, 0, 12000, '{"total_cost":12000}')`,
-      [jobId]
-    );
-    await cw.run(
-      `INSERT INTO cw.job_costs (job_id, labour_cost, material_cost, oil_cost, general_cost, external_cost, total_cost, snapshot_json)
-       VALUES (?, 4500, 9500, 0, 0, 0, 14000, '{"total_cost":14000}')`,
-      [jobId]
-    );
+    // Insert the canonical job_costs snapshot and verify Phase 3A UNIQUE (job_id) blocks duplicates
     await cw.run(
       `INSERT INTO cw.job_costs (job_id, labour_cost, material_cost, oil_cost, general_cost, external_cost, total_cost, snapshot_json)
        VALUES (?, 5000, 10000, 0, 0, 0, 15000, '{"total_cost":15000}')`,
       [jobId]
+    );
+    await assert.rejects(
+      cw.run(
+        `INSERT INTO cw.job_costs (job_id, labour_cost, material_cost, oil_cost, general_cost, external_cost, total_cost, snapshot_json)
+         VALUES (?, 4000, 8000, 0, 0, 0, 12000, '{"total_cost":12000}')`,
+        [jobId]
+      ),
+      (err) => err && err.code === '23505',
+      'Phase 3A UNIQUE (job_id) constraint must reject duplicate job_costs rows'
     );
 
     // Verify loadPeriodFinancials counts the job ONCE (Rs 15,000, NOT Rs 41,000!)
