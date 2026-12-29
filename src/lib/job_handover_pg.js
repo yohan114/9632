@@ -174,15 +174,26 @@ async function executeCrossSchemaHandoverPg(repo, job, plan, overrides, user) {
     newJobId, job.workshop_id, newWorkshopId, handoverReason, user ? Number(user.id) : null
   );
 
-  // Update core cross-references if any point to this job
-  await repo.run(
-    'UPDATE core.outsourcing_requests SET repair_job_id = ?, workshop_id = ? WHERE repair_job_id = ?',
-    newJobId, newWorkshopId, oldId
-  ).catch(() => {});
-  await repo.run(
-    'UPDATE core.vehicle_holds SET workshop_id = ?, job_id = ? WHERE job_id = ?',
-    newWorkshopId, newJobId, oldId
-  ).catch(() => {});
+  // Update core cross-references scoped strictly to the source workshop so cw/mtr job IDs never collide
+  const oldWorkshopId = job.workshop_id != null ? Number(job.workshop_id) : null;
+  if (oldWorkshopId) {
+    const osWhere = srcSchema === 'cw'
+      ? 'WHERE repair_job_id = ? AND (workshop_id = ? OR workshop_id IS NULL)'
+      : 'WHERE repair_job_id = ? AND workshop_id = ?';
+    await repo.run(
+      `UPDATE core.outsourcing_requests SET repair_job_id = ?, workshop_id = ? ${osWhere}`,
+      newJobId, newWorkshopId, oldId, oldWorkshopId
+    ).catch(() => {});
+    await repo.run(
+      'UPDATE core.vehicle_holds SET workshop_id = ?, job_id = ? WHERE job_id = ? AND workshop_id = ?',
+      newWorkshopId, newJobId, oldId, oldWorkshopId
+    ).catch(() => {});
+  } else if (srcSchema === 'cw') {
+    await repo.run(
+      'UPDATE core.outsourcing_requests SET repair_job_id = ?, workshop_id = ? WHERE repair_job_id = ? AND workshop_id IS NULL',
+      newJobId, newWorkshopId, oldId
+    ).catch(() => {});
+  }
 
   // Delete source job_cards row (child rows already deleted above)
   await repo.run(`DELETE FROM "${srcSchema}"."job_cards" WHERE id = ?`, oldId);

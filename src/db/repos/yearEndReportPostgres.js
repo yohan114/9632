@@ -204,8 +204,22 @@ async function buildYearEndCostDataPg(req, year, { computeOverheadVehiclesSummar
       num(md.repair.spares_sec?.total)
     );
     const repOil = r2(num(md.repair.closed_sec?.oil) + num(md.repair.pending_sec?.oil));
-    const repGeneral = r2(num(md.repair.closed_sec?.general) + num(md.repair.pending_sec?.general));
-    const repExternal = r2(num(md.repair.closed_sec?.other) + num(md.repair.pending_sec?.other));
+    const repGeneral = r2(
+      (md.repair.closed_sec?.general != null
+        ? num(md.repair.closed_sec.general)
+        : (md.repair.closed_jobs || []).reduce((a, x) => a + num(x.general), 0)) +
+      (md.repair.pending_sec?.general != null
+        ? num(md.repair.pending_sec.general)
+        : (md.repair.pending_jobs || []).reduce((a, x) => a + num(x.general), 0))
+    );
+    const repExternal = r2(
+      (md.repair.closed_sec?.external != null
+        ? num(md.repair.closed_sec.external)
+        : (md.repair.closed_jobs || []).reduce((a, x) => a + num(x.external), 0)) +
+      (md.repair.pending_sec?.external != null
+        ? num(md.repair.pending_sec.external)
+        : (md.repair.pending_jobs || []).reduce((a, x) => a + num(x.external), 0))
+    );
     const repOutsideEst = r2(
       (md.repair.closed_jobs || []).reduce((a, x) => a + num(x.outside_estimate), 0) +
       (md.repair.pending_jobs || []).reduce((a, x) => a + num(x.outside_estimate), 0) +
@@ -217,8 +231,15 @@ async function buildYearEndCostDataPg(req, year, { computeOverheadVehiclesSummar
     const svcOil = r2(num(md.service.sums?.oil));
     const svcParts = r2(num(md.service.sums?.other));
     const svcLabour = r2(num(md.service.sums?.labour));
-    const svcSundry = r2(num(md.service.sums?.sundry));
-    const svcExt = r2(num(md.service.sums?.external_service_charge));
+    const svcRowSundry = r2(
+      num(md.service.sums?.sundry) ||
+      (md.service.rows || []).reduce((a, x) => a + num(x.sundry), 0)
+    );
+    const svcSundry = r2(svcRowSundry > 0 ? svcRowSundry : num(md.totals?.serviceSundry));
+    const svcExt = r2(
+      num(md.service.sums?.external_service_charge) ||
+      (md.service.rows || []).reduce((a, x) => a + num(x.external_service_charge), 0)
+    );
     const svcOutsideEst = r2(num(md.service.sums?.outsideWithTrn));
 
     const fabTotal = r2(num(md.fabrication?.sums?.total));

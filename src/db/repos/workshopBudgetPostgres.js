@@ -130,12 +130,13 @@ async function buildWorkshopBudgetPlanPg(req, baseYear, targetYear, { computeOve
   // Repair Materials net of repair-channel filters (so Filters gets its own clean cash bucket!)
   const repairFilters = num(ye.filters.repair_cost);
   const directFilters = num(ye.filters.direct_cost);
-  const serviceFilters = num(ye.filters.service_filter);
-  const totalFiltersCash = r2(ye.filters.total_cost);
+  const serviceFilters = num(ye.filters.service_cost ?? ye.filters.service_filter);
+  const totalFiltersCash = r2(ye.filters.total_cost || (serviceFilters + repairFilters + directFilters));
 
   const repairMaterialsNet = r2(Math.max(0, T.repair_material - repairFilters) + T.service_parts);
   const totalLubricantsCash = r2(ye.lubricants.total_reconciled_oil_spend);
-  const totalGeneralCash = r2(Math.max(0, T.general_direct_total - directFilters) + T.repair_general);
+  // monthlyCostReportPostgres already excludes filters from general_direct_total — do not double-subtract directFilters
+  const totalGeneralCash = r2(T.general_direct_total + T.repair_general);
   const totalTyreBatCash = r2(T.battery_total + T.tyre_total);
   const totalExternalCash = r2(T.repair_external + T.service_external);
   const totalTransportCash = r2(T.ws_vehicles_cost);
@@ -180,7 +181,7 @@ async function buildWorkshopBudgetPlanPg(req, baseYear, targetYear, { computeOve
       ann_factor: annualizeFactor,
       growth_pct: assumptions.parts_inflation_pct,
       extra_annual: 0,
-      note: `${ye.filters.total_qty} units across ${ye.filters.by_category.length} filter categories`,
+      note: `${ye.filters.total_qty} units across ${ye.filters.by_category.length} filter categories (Service Rs. ${serviceFilters.toLocaleString()} + Repair Rs. ${repairFilters.toLocaleString()} + Direct Rs. ${directFilters.toLocaleString()})`,
     },
     {
       key: 'general',

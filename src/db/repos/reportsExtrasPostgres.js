@@ -990,12 +990,21 @@ async function teardownAssetPg(req, assetId) {
   let hydPending = 0;
   try {
     const hRow = await safeGet(core, `
-      SELECT COALESCE(SUM(CASE WHEN UPPER(COALESCE(i."ReconStatus", '')) = 'VERIFIED' THEN COALESCE(i."TotalAmount", 0) ELSE 0 END), 0)::double precision AS verified,
-             COALESCE(SUM(CASE WHEN UPPER(COALESCE(i."ReconStatus", '')) <> 'VERIFIED' THEN COALESCE(i."TotalAmount", 0) ELSE 0 END), 0)::double precision AS pending
+      SELECT COALESCE(SUM(
+               CASE WHEN UPPER(COALESCE(i."W1CostStatus", 'PENDING_REVIEW')) IN ('INCLUDE_OUR_COST', 'INCLUDE_BILLED', 'VERIFIED', 'INCLUDED', 'APPROVED')
+                    THEN COALESCE(i."W1CostBasisAmount", i."GrandTotal", 0)
+                    ELSE 0 END
+             ), 0)::double precision AS verified,
+             COALESCE(SUM(
+               CASE WHEN UPPER(COALESCE(i."W1CostStatus", 'PENDING_REVIEW')) NOT IN ('INCLUDE_OUR_COST', 'INCLUDE_BILLED', 'VERIFIED', 'INCLUDED', 'APPROVED', 'EXCLUDE_DUPLICATE', 'SHOP_OVERHEAD', 'EXCLUDED')
+                    THEN COALESCE(i."GrandTotal", 0)
+                    ELSE 0 END
+             ), 0)::double precision AS pending
         FROM hydraulic."Invoices" i
         JOIN hydraulic."Machines" m ON m."MachineID" = i."MachineID"
        WHERE m."W1AssetID" = ?
-         AND COALESCE(i."IsVoid", FALSE) = FALSE
+         AND COALESCE(i."IsInternal", 0) = 1
+         AND COALESCE(i."Status", '') = 'Finalized'
     `, [aid], { verified: 0, pending: 0 });
     hydVerified = r2(hRow && hRow.verified);
     hydPending = r2(hRow && hRow.pending);

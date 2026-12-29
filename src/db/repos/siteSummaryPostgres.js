@@ -636,11 +636,12 @@ async function preloadMonthlyBundlePg(bounds, options = {}) {
          AND fdc.condition_date >= $1::date
          AND fdc.condition_date <= $2::date
     `, [bounds.start, bounds.end]),
-    // Monthly workshop repair costs across 5 sources (matching breakdowns.getWorkshopRepairCostMap)
+    // Monthly workshop repair costs across 5 deduplicated sources (matching breakdowns.getWorkshopRepairCostMap)
     safeAll(db, `
       SELECT i.asset_id, COALESCE(SUM(COALESCE(i.qty, 0) * COALESCE(i.unit_price, 0)), 0) AS cost
         FROM cw.issues i
        WHERE i.asset_id IS NOT NULL
+         AND i.service_id IS NULL
          AND COALESCE(i.voided, FALSE) = FALSE
          AND i.issue_date >= $1::date
          AND i.issue_date <= $2::date
@@ -658,8 +659,30 @@ async function preloadMonthlyBundlePg(bounds, options = {}) {
                TO_CHAR(jc.requested_at AT TIME ZONE 'Asia/Colombo', 'YYYY-MM-DD'),
                TO_CHAR(jc.created_at AT TIME ZONE 'Asia/Colombo', 'YYYY-MM-DD')
              ), 1, 7) = $1
+         AND NOT (
+           jp.source_type = 'issue' AND jp.source_id IS NOT NULL AND EXISTS (
+             SELECT 1 FROM cw.issues i
+              WHERE i.id = jp.source_id
+                AND i.asset_id IS NOT NULL
+                AND i.service_id IS NULL
+                AND COALESCE(i.voided, FALSE) = FALSE
+                AND i.issue_date >= $2::date
+                AND i.issue_date <= $3::date
+           )
+         )
+         AND NOT (
+           jp.source_type = 'grn' AND jp.mrn_line_id IS NOT NULL AND EXISTS (
+             SELECT 1 FROM cw.issues i
+              WHERE i.mrn_line_id = jp.mrn_line_id
+                AND i.asset_id IS NOT NULL
+                AND i.service_id IS NULL
+                AND COALESCE(i.voided, FALSE) = FALSE
+                AND i.issue_date >= $2::date
+                AND i.issue_date <= $3::date
+           )
+         )
        GROUP BY jc.asset_id
-    `, [bounds.periodKey]),
+    `, [bounds.periodKey, bounds.start, bounds.end]),
     safeAll(db, `
       SELECT jc.asset_id, COALESCE(SUM(COALESCE(jl.amount, COALESCE(jl.hours, 0) * COALESCE(jl.rate, 0))), 0) AS cost
         FROM cw.job_labour jl
@@ -676,19 +699,21 @@ async function preloadMonthlyBundlePg(bounds, options = {}) {
        GROUP BY jc.asset_id
     `, [bounds.periodKey]),
     safeAll(db, `
-      SELECT sj.asset_id, COALESCE(SUM(COALESCE(so.qty, 0) * COALESCE(so.price, 0)), 0) AS cost
+      SELECT sj.asset_id, COALESCE(SUM(COALESCE(so.price, 0)), 0) AS cost
         FROM cw.service_oils so
         JOIN cw.service_jobs sj ON sj.id = so.service_id
        WHERE sj.asset_id IS NOT NULL
+         AND COALESCE(sj.status, 'ACTIVE') <> 'VOIDED'
          AND sj.service_date >= $1::date
          AND sj.service_date <= $2::date
        GROUP BY sj.asset_id
     `, [bounds.start, bounds.end]),
     safeAll(db, `
-      SELECT sj.asset_id, COALESCE(SUM(COALESCE(sf.qty, 0) * COALESCE(sf.price, 0)), 0) AS cost
+      SELECT sj.asset_id, COALESCE(SUM(COALESCE(sf.qty, 1) * COALESCE(sf.price, 0)), 0) AS cost
         FROM cw.service_filters sf
         JOIN cw.service_jobs sj ON sj.id = sf.service_id
        WHERE sj.asset_id IS NOT NULL
+         AND COALESCE(sj.status, 'ACTIVE') <> 'VOIDED'
          AND sj.service_date >= $1::date
          AND sj.service_date <= $2::date
        GROUP BY sj.asset_id

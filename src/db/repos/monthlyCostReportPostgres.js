@@ -444,13 +444,23 @@ async function buildMonthlyCostDataPg(req, year, month, { computeOverheadVehicle
        GROUP BY t.job_id
     `, [pendingIds, ym]) : Promise.resolve([]),
     fabPendingIds.length ? safeAll(ws, `
-      SELECT job_id, description, COALESCE(qty, 0)::double precision AS qty,
-             COALESCE(unit_price, 0)::double precision AS unit_price
-        FROM ${s}.issues
-       WHERE job_id = ANY(?::bigint[])
-         AND COALESCE(voided, FALSE) = FALSE
-         AND TO_CHAR(issue_date, 'YYYY-MM') = ?
-    `, [fabPendingIds, ym]) : Promise.resolve([]),
+      SELECT i.job_id, i.description, COALESCE(i.qty, 0)::double precision AS qty,
+             COALESCE(i.unit_price, 0)::double precision AS unit_price
+        FROM ${s}.issues i
+       WHERE i.job_id = ANY(?::bigint[])
+         AND COALESCE(i.voided, FALSE) = FALSE
+         AND TO_CHAR(i.issue_date, 'YYYY-MM') = ?
+         AND NOT EXISTS (
+           SELECT 1
+             FROM ${s}.job_parts jp
+             JOIN ${s}.mrn_lines ml ON ml.id = jp.mrn_line_id
+             JOIN ${s}.mrn m ON m.id = ml.mrn_id
+            WHERE jp.job_id = i.job_id
+              AND TO_CHAR(m.req_date, 'YYYY-MM') = ?
+              AND ((jp.source_type = 'issue' AND jp.source_id = i.id)
+                OR (i.mrn_line_id IS NOT NULL AND jp.mrn_line_id = i.mrn_line_id))
+         )
+    `, [fabPendingIds, ym, ym]) : Promise.resolve([]),
     sparesIds.length ? safeAll(ws, `
       SELECT job_id, description FROM ${s}.job_parts WHERE job_id = ANY(?::bigint[])
     `, [sparesIds]) : Promise.resolve([]),
@@ -734,6 +744,8 @@ async function buildMonthlyCostDataPg(req, year, month, { computeOverheadVehicle
     labour: r2(arr.reduce((a, x) => a + num(x.labour), 0)),
     material: r2(arr.reduce((a, x) => a + num(x.material), 0)),
     oil: r2(arr.reduce((a, x) => a + num(x.oil), 0)),
+    general: r2(arr.reduce((a, x) => a + num(x.general), 0)),
+    external: r2(arr.reduce((a, x) => a + num(x.external), 0)),
     other: r2(arr.reduce((a, x) => a + num(x.general) + num(x.other), 0)),
     total: r2(arr.reduce((a, x) => a + num(x.total || x.labour), 0)),
     outside: r2(arr.reduce((a, x) => a + num(x.outside_estimate != null ? x.outside_estimate : x.outside), 0)),
@@ -789,16 +801,20 @@ async function buildMonthlyCostDataPg(req, year, month, { computeOverheadVehicle
   const totalSvcSubAll = svcAllRows.reduce((acc, sv) => acc + calcSvcSub(sv).subCost, 0);
   const svcFiltered = effWsId ? svcAllRows.filter((sv) => Number(sv.ws_id) === effWsId) : svcAllRows;
 
-  const serviceSums = { labour: 0, filter: 0, oil: 0, other: 0, total: 0, subCost: 0, transport: 0, outsideNoTrn: 0, outsideWithTrn: 0 };
+  const serviceSums = { labour: 0, filter: 0, oil: 0, other: 0, sundry: 0, external_service_charge: 0, total: 0, subCost: 0, transport: 0, outsideNoTrn: 0, outsideWithTrn: 0 };
   const serviceRows = svcFiltered.map((sv) => {
     const { oil, otherParts, filter, lab, subCost } = calcSvcSub(sv);
     const outsideNoTrn = r2(sv.outside_estimate);
     const trnCost = totalSvcSubAll > 0 ? r2((transportPoolRs / totalSvcSubAll) * subCost) : 0;
     const outsideWithTrn = r2(trnCost + outsideNoTrn);
+    const svcRowSundry = r2(sv.sundry);
+    const svcRowExt = r2(sv.external_service_charge);
     serviceSums.labour += lab;
     serviceSums.filter += filter;
     serviceSums.oil += oil;
     serviceSums.other += otherParts;
+    serviceSums.sundry += svcRowSundry;
+    serviceSums.external_service_charge += svcRowExt;
     serviceSums.subCost += subCost;
     serviceSums.total += subCost;
     serviceSums.transport += trnCost;
@@ -1931,7 +1947,9 @@ async function buildMonthlyCostWorkbookPg(req, year, month, deps) {
     formulaMoney(wsSal, rr, 12, `K${rr}*J${rr}`, m.amount);
     rr++;
   }
+  let mechSalGr = null;
   if (d.salaries.mechanics.length) {
+    mechSalGr = rr;
     wsSal.getCell(rr, 9).value = 'Total'; wsSal.getCell(rr, 9).font = { bold: true }; border(wsSal.getCell(rr, 9));
     const th = wsSal.getCell(rr, 10); th.value = { formula: `SUM(J6:J${rr - 1})`, result: r2(d.salaries.mechanics.reduce((a, m) => a + m.hours, 0)) }; th.numFmt = '#,##0.##'; th.font = { bold: true }; border(th);
     border(wsSal.getCell(rr, 11));
@@ -1990,7 +2008,7 @@ async function buildMonthlyCostWorkbookPg(req, year, month, deps) {
     { row: 13, label: 'Oils & Lubrication', cells: { 6: [`'Oils & Lubrication'!H${oilGr}`, d.oils.total] }, sundryPct: 0 },
     { row: 14, label: 'General Items', cells: { 7: [`'General Items'!G${genGr}`, d.general.total] }, sundryPct: 0 },
     { row: 15, label: 'Fuel & Rental Cost', cells: { 8: [`'Fuel & Rental Cost'!H${fuelGr}+'Fuel & Rental Cost'!L${fuelGr}`, d.fuel.cost + d.fuel.rental] }, sundryPct: 0 },
-    { row: 16, label: 'Salaries Cost', cells: { 8: [`'Salaries Cost'!G${salGr}`, d.salaries.staff_total] }, sundryPct: 0 },
+    { row: 16, label: 'Salaries Cost', cells: { 8: [mechSalGr ? `'Salaries Cost'!G${salGr}+'Salaries Cost'!L${mechSalGr}` : `'Salaries Cost'!G${salGr}`, r2(d.salaries.staff_total + d.salaries.mechanic_total)] }, sundryPct: 0 },
     { row: 17, label: 'Other Cost', cells: { 8: [`'Other Cost'!D${othGr}`, d.other.total] }, sundryPct: 0 },
   ];
   for (const def of totRowDefs) {

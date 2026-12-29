@@ -160,8 +160,9 @@ function computeEntryLabour(ctx, entry, { useDateRate = false, fallbackRate = nu
 }
 
 /**
- * Refresh labour_cost, external_cost, and total_cost on cw.job_cards for the given job IDs
- * based on cw.job_labour + cw.job_daily_work + existing material/oil/general/other costs.
+ * Refresh labour_cost, external_cost (CCOM-only, matching src/lib/costing.js), and total_cost
+ * on job_cards for the given job IDs without wiping CCOM costs or double-counting external job_parts
+ * (which are already included in material_cost).
  */
 async function refreshJobCardsTotalsPg(db, jobIds, schemaOverride = null) {
   const s = schemaOverride || (db && db.schema) || 'cw';
@@ -174,6 +175,11 @@ async function refreshJobCardsTotalsPg(db, jobIds, schemaOverride = null) {
     }
     return db.query(sql, params);
   };
+
+  const isCwSchema = String(s).toLowerCase() === 'cw';
+  const ccomWsCond = isCwSchema
+    ? '(orq.workshop_id = j.workshop_id OR orq.workshop_id IS NULL OR j.workshop_id IS NULL)'
+    : 'orq.workshop_id = j.workshop_id';
 
   for (const jid of ids) {
     try {
@@ -188,13 +194,12 @@ async function refreshJobCardsTotalsPg(db, jobIds, schemaOverride = null) {
                   WHERE jl.job_id = j.id
                ), 0),
                external_cost = COALESCE((
-                 SELECT ROUND(COALESCE(SUM(CASE WHEN COALESCE(w.is_external, FALSE) = TRUE THEN COALESCE(w.external_value, 0) ELSE 0 END), 0)::numeric, 2)
-                   FROM ${s}.job_daily_work w
-                  WHERE w.job_id = j.id
-               ), 0) + COALESCE((
-                 SELECT ROUND(COALESCE(SUM(COALESCE(jp.qty, 0) * COALESCE(jp.unit_price, 0)), 0)::numeric, 2)
-                   FROM ${s}.job_parts jp
-                  WHERE jp.job_id = j.id AND (jp.source_type = 'external' OR COALESCE(jp.is_external_repair, FALSE) = TRUE)
+                 SELECT ROUND(COALESCE(SUM(ocl.amount), 0)::numeric, 2)
+                   FROM core.outsourcing_cost_links ocl
+                   JOIN core.outsourcing_requests orq ON orq.id = ocl.request_id
+                  WHERE orq.repair_job_id = j.id
+                    AND COALESCE(ocl.posted_to_parent, FALSE) = TRUE
+                    AND ${ccomWsCond}
                ), 0),
                updated_at = NOW()
          WHERE j.id = ?
