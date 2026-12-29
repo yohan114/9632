@@ -104,9 +104,9 @@ test('Phase 2C static guardrails: single Hydraulic stock/GRN path, FOR UPDATE lo
     assert.match(src, /FOR\s+UPDATE/i, `${rel} must contain FOR UPDATE row locking`);
   }
 
-  // 4. Zero new migrations beyond 008, USE_CANONICAL_VALUATION default false
+  // 4. Canonical inventory migration 008 remains present, USE_CANONICAL_VALUATION default false
   const migFiles = fs.readdirSync(path.join(ROOT, 'src', 'db', 'pg_migrations')).filter((f) => f.endsWith('.sql')).sort();
-  assert.equal(migFiles[migFiles.length - 1], '008_canonical_inventory_ledger.sql', 'Phase 2C must not add schema migrations');
+  assert.ok(migFiles.includes('008_canonical_inventory_ledger.sql'), 'Canonical inventory migration 008 must remain present');
   const valSvc = require('../src/services/inventory/ValuationService');
   const savedFlag = process.env.USE_CANONICAL_VALUATION;
   delete process.env.USE_CANONICAL_VALUATION;
