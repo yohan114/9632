@@ -11,7 +11,7 @@ const emitter = require('../lib/emitter');
 const router = express.Router();
 
 router.get('/overview', requireAuth, asyncHandler(async (req, res) => {
-  res.json(await ocPg.cockpitOverview(req.user));
+  res.json(await ocPg.cockpitOverview(req.user, req.query || {}));
 }));
 
 router.get('/search', requireAuth, asyncHandler(async (req, res) => {

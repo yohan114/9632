@@ -6,6 +6,7 @@ const workshops = require('../../lib/workshops');
 const mechanics = require('../../lib/mechanics');
 const { loadLabourRateContextPg, syncJobLabourForMonthPg, refreshJobCardsTotalsPg } = require('./dailyWorkLabourPostgres');
 const monthlyCostPg = require('./monthlyCostReportPostgres');
+const ValuationService = require('../../services/inventory/ValuationService');
 
 const { rethrowIfPgSqlError } = require('./pgErrorGuard');
 
@@ -409,6 +410,49 @@ async function vehicleCostCompletePg(req) {
 
 async function stockValuationPg(req) {
   const core = coreDb();
+  if (ValuationService.isCanonicalValuationEnabled()) {
+    let storeIds = null;
+    const rawStore = req && req.query && (req.query.store_id ?? req.query.store_location_id);
+    if (rawStore != null && String(rawStore).trim() !== '' && String(rawStore).trim().toLowerCase() !== 'all') {
+      const sid = Number(rawStore);
+      if (!Number.isSafeInteger(sid) || sid <= 0) {
+        const err = new Error('Invalid store_id');
+        err.status = 400;
+        throw err;
+      }
+      storeIds = [sid];
+    }
+    const val = await ValuationService.getValuationSummary(core, {
+      storeIds,
+      includeRows: true,
+      includeByCategory: true,
+      rowsLimit: 500,
+    });
+    return {
+      general_parts_value: val.by_section.general.value,
+      oil_value: val.by_section.oil.value,
+      filter_value: val.by_section.filter.value,
+      tyre_value: val.by_section.tyre.value,
+      battery_value: val.by_section.battery.value,
+      tool_value: val.by_section.tool.value,
+      grand_total: val.total_value,
+      total_value: val.total_value,
+      negative_exposure_value: val.negative_exposure_value,
+      negative_item_count: val.negative_item_count,
+      counts: {
+        general: val.by_section.general.positive_items,
+        oil: val.by_section.oil.positive_items,
+        filter: val.by_section.filter.positive_items,
+        tyre: val.by_section.tyre.positive_items,
+        battery: val.by_section.battery.positive_items,
+        tool: val.by_section.tool.positive_items,
+      },
+      by_category: val.by_category,
+      rows: val.rows,
+      count: val.rows.length,
+      valuation_source: 'canonical',
+    };
+  }
   const ws = await workshopDb(req.user);
   const s = ws.schema;
   const [rows, genAgg, oilAgg, filterAgg, byCat] = await Promise.all([

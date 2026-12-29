@@ -298,7 +298,7 @@ async function syncStockItemRollup(tx, stockItemId, { baselineDate = null, updat
     await tx.run(
       `UPDATE core.stock_items
           SET on_hand_qty = ?,
-              default_wac_unit_cost = CASE WHEN ? > 0 THEN ? ELSE default_wac_unit_cost END,
+              default_wac_unit_cost = CASE WHEN CAST(? AS NUMERIC) > 0 THEN CAST(? AS NUMERIC) ELSE default_wac_unit_cost END,
               baseline_at = COALESCE(?, baseline_at),
               updated_at = CURRENT_TIMESTAMP
         WHERE id = ?`,

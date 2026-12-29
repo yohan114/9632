@@ -13,6 +13,7 @@ const scope = require('../lib/scope');
 const { diffDays, classifyDelayBand } = require('../lib/request_delay_report');
 const ItemMasterService = require('../services/inventory/ItemMasterService');
 const StockLedgerService = require('../services/inventory/StockLedgerService');
+const ValuationService = require('../services/inventory/ValuationService');
 const {
   fail, clean, day, marks, idOf, storeScope, location, workshopStore, legacyStore, workshopId,
   category, itemById, assetId, signer, noSelf, mrnSeal, approvalLimit, identity, balance, move, checkStock,
@@ -1205,7 +1206,73 @@ router.get('/reorder', read(async (repo) => {
   `);
 }));
 
-router.get('/stock/summary', read(async (repo) => {
+async function resolveStockViewScope(repo, req, access) {
+  const allStores = await repo.all(
+    'SELECT id, code, name, store_type, workshop_id FROM core.store_locations WHERE COALESCE(active, TRUE) = TRUE ORDER BY id'
+  );
+  const allowedStores = access.global
+    ? allStores
+    : allStores.filter((s) => access.ids.includes(Number(s.id)));
+
+  const raw = req.query.store_id ?? req.query.store_location_id ?? req.query.physical_store_id;
+  const rawStr = raw == null ? '' : String(raw).trim();
+  if (rawStr && rawStr.toLowerCase() !== 'all') {
+    const reqStoreId = idOf(rawStr);
+    if (!reqStoreId) fail(400, 'Invalid store_id');
+    access.assert(reqStoreId, 'view');
+    const store = allStores.find((s) => Number(s.id) === reqStoreId) || null;
+    if (!store) fail(404, 'Store location not found');
+    return {
+      storeIds: [reqStoreId],
+      store,
+      stores: allowedStores,
+      fixed: !access.global && allowedStores.length <= 1,
+      multi: allowedStores.length > 1,
+    };
+  }
+
+  if (access.global) {
+    return {
+      storeIds: null,
+      store: null,
+      stores: allStores,
+      fixed: false,
+      multi: allStores.length > 1,
+    };
+  }
+  if (allowedStores.length === 1) {
+    return {
+      storeIds: [Number(allowedStores[0].id)],
+      store: allowedStores[0],
+      stores: allowedStores,
+      fixed: true,
+      multi: false,
+    };
+  }
+  return {
+    storeIds: allowedStores.map((s) => Number(s.id)),
+    store: null,
+    stores: allowedStores,
+    fixed: false,
+    multi: allowedStores.length > 1,
+  };
+}
+
+router.get('/stock/summary', read(async (repo, req, access) => {
+  if (ValuationService.isCanonicalValuationEnabled()) {
+    const view = await resolveStockViewScope(repo, req, access);
+    const val = await ValuationService.getValuationSummary(repo.coreDb(), { storeIds: view.storeIds });
+    return val.sections.map((b) => ({
+      section: b.section,
+      items: b.items,
+      total_qty: b.total_qty,
+      value: b.value,
+      negative_exposure_value: b.negative_exposure_value,
+      negative_item_count: b.negative_item_count,
+      mode: 'canonical',
+      cutover: null,
+    }));
+  }
   const rows = await repo.all(`
     SELECT section,
            COUNT(DISTINCT item_key)::int AS items,
@@ -1221,7 +1288,46 @@ router.get('/stock/summary', read(async (repo) => {
   });
 }));
 
-router.get('/stock/overview', read(async (repo, req) => {
+router.get('/stock/overview', read(async (repo, req, access) => {
+  if (ValuationService.isCanonicalValuationEnabled()) {
+    const view = await resolveStockViewScope(repo, req, access);
+    const [val, workshops, countRow] = await Promise.all([
+      ValuationService.getValuationSummary(repo.coreDb(), { storeIds: view.storeIds }),
+      repo.all('SELECT id, code, name, is_default FROM core.workshops WHERE COALESCE(active, TRUE) = TRUE ORDER BY id'),
+      repo.get(`SELECT COALESCE(SUM(CASE WHEN status = 'counting' THEN 1 ELSE 0 END), 0)::int AS counting,
+                       COALESCE(SUM(CASE WHEN status = 'submitted' THEN 1 ELSE 0 END), 0)::int AS submitted FROM count_sessions`),
+    ]);
+    const home = workshops.find((w) => w.is_default) || workshops[0] || { id: 1, code: 'CW', name: 'Central Workshop' };
+    return {
+      can: {
+        approve: isAdmin(req.user) || hasCap(req.user, 'stores.counts.approve', 'stores.count.approve'),
+        count: isAdmin(req.user) || hasCap(req.user, 'stores.counts.edit', 'stores.count'),
+        levels: isAdmin(req.user) || hasCap(req.user, 'stores.items.edit', 'stores.stock.levels'),
+      },
+      counts: { counting: Number(countRow?.counting || 0), submitted: Number(countRow?.submitted || 0) },
+      home: { id: Number(home.id), code: home.code, name: home.name },
+      kinds: val.sections.map((b) => ({
+        kind: b.section,
+        section: b.section,
+        count: b.items,
+        items: b.items,
+        total_qty: b.total_qty,
+        value: b.value,
+        low: b.low_stock_count,
+        negative_item_count: b.negative_item_count,
+        negative_exposure_value: b.negative_exposure_value,
+        full_count: null,
+      })),
+      multi: view.multi,
+      fixed: view.fixed,
+      store: view.store,
+      stores: view.stores,
+      total_value: val.total_value,
+      negative_exposure_value: val.negative_exposure_value,
+      negative_item_count: val.negative_item_count,
+      valuation_source: 'canonical',
+    };
+  }
   const [stores, workshops, countRow, kindsRow] = await Promise.all([
     repo.all('SELECT id, code, name, store_type, workshop_id FROM core.store_locations WHERE COALESCE(active, TRUE) = TRUE ORDER BY id'),
     repo.all('SELECT id, code, name, is_default FROM core.workshops WHERE COALESCE(active, TRUE) = TRUE ORDER BY id'),
@@ -1272,8 +1378,41 @@ router.get('/stock/:section/moves', read(async (repo, req) => {
   `, ...args, lim);
 }));
 
-router.get('/stock/:section', read(async (repo, req) => {
+router.get('/stock/:section', read(async (repo, req, access) => {
   const section = String(req.params.section || '').toLowerCase();
+  if (ValuationService.isCanonicalValuationEnabled()) {
+    if (!ValuationService.ALL_SECTIONS.includes(section)) fail(400, 'Unknown section');
+    const q = String(req.query.q || '').trim();
+    const lim = Math.min(Math.max(Number(req.query.limit) || 500, 1), 2000);
+    const lowOnly = req.query.low === '1' || req.query.low === 'true';
+    const view = await resolveStockViewScope(repo, req, access);
+    const [data, workshops] = await Promise.all([
+      ValuationService.getSectionStock(repo.coreDb(), {
+        section,
+        storeIds: view.storeIds,
+        q,
+        lowOnly,
+        limit: lim,
+      }),
+      repo.all('SELECT id, code, name, is_default FROM core.workshops WHERE COALESCE(active, TRUE) = TRUE ORDER BY id'),
+    ]);
+    const home = workshops.find((w) => w.is_default) || workshops[0] || { id: 1, code: 'CW', name: 'Central Workshop' };
+    return {
+      summary: data.summary,
+      items: data.items,
+      can: {
+        approve: isAdmin(req.user) || hasCap(req.user, 'stores.counts.approve', 'stores.count.approve'),
+        count: isAdmin(req.user) || hasCap(req.user, 'stores.counts.edit', 'stores.count'),
+        levels: isAdmin(req.user) || hasCap(req.user, 'stores.items.edit', 'stores.stock.levels'),
+      },
+      home: { id: Number(home.id), code: home.code, name: home.name },
+      multi: view.multi,
+      fixed: view.fixed,
+      store: view.store,
+      stores: view.stores,
+      valuation_source: 'canonical',
+    };
+  }
   if (!STOCK_SECTIONS.includes(section)) fail(400, 'Unknown section');
   const q = String(req.query.q || '').trim();
   const lim = Math.min(Math.max(Number(req.query.limit) || 500, 1), 2000);

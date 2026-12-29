@@ -7,6 +7,9 @@ const { rethrowIfPgSqlError } = require('./pgErrorGuard');
 const outsourcingAccess = require('../../lib/outsourcing_access');
 const outsourcingValidation = require('../../lib/outsourcing_validation');
 const outsourcingPdf = require('../../lib/outsourcing_pdf');
+const storesRepo = require('./storesRepo');
+const { storeScope } = require('../../lib/storesAsync');
+const ValuationService = require('../../services/inventory/ValuationService');
 
 const num = (v) => (v == null ? 0 : Number(v) || 0);
 const r2 = (v) => Math.round((Number(v) || 0) * 100) / 100;
@@ -719,10 +722,110 @@ async function listRequestEvents(id) {
 // ===========================================================================
 // 2. Stock Cockpit
 // ===========================================================================
-async function cockpitOverview(user) {
+async function cockpitOverview(user, query = {}) {
   const core = coreDb();
   const ws = await workshopDb(user);
   const s = ws.schema;
+
+  if (ValuationService.isCanonicalValuationEnabled()) {
+    let storeIds = null;
+    const rawStore = query && (query.store_id ?? query.store_location_id);
+    const rawStoreStr = rawStore == null ? '' : String(rawStore).trim();
+    const access = user ? await storeScope(await storesRepo.forUser(user), user) : { global: true, ids: [], assert() {} };
+    if (rawStoreStr && rawStoreStr.toLowerCase() !== 'all') {
+      const sid = Number(rawStoreStr);
+      if (!Number.isSafeInteger(sid) || sid <= 0) throw httpError(400, 'Invalid store_id');
+      access.assert(sid, 'view');
+      storeIds = [sid];
+    } else if (!access.global) {
+      storeIds = access.ids;
+    }
+
+    const recentStoreClause = storeIds && storeIds.length
+      ? ` WHERE st.store_id IN (${storeIds.map(() => '?').join(', ')})`
+      : (storeIds && storeIds.length === 0 ? ' WHERE FALSE' : '');
+    const recentParams = storeIds && storeIds.length ? [...storeIds] : [];
+
+    const [val, pendingMrns, openMtns, batCount, recentRows] = await Promise.all([
+      ValuationService.getValuationSummary(core, { storeIds, includeLowStock: true, lowLimit: 50 }),
+      safeGet(ws, `SELECT COUNT(*)::int AS n FROM ${s}.mrn WHERE approval_status IN ('pending','submitted','approved')`, [], { n: 0 }),
+      safeGet(ws, `SELECT COUNT(*)::int AS n FROM ${s}.mtn WHERE status IN ('pending','dispatched','in_transit')`, [], { n: 0 }),
+      safeGet(ws, `SELECT COUNT(*)::int AS n FROM ${s}.batteries WHERE state = 'in_store'`, [], { n: 0 }),
+      safeAll(core, `
+        SELECT st.id::bigint AS id,
+               si.section,
+               si.item_key,
+               si.name AS item_name,
+               st.txn_type AS kind,
+               COALESCE(st.qty_delta, 0)::double precision AS qty,
+               COALESCE(st.unit_cost, 0)::double precision AS unit_price,
+               LEFT(CAST(st.created_at AS TEXT), 10) AS txn_date,
+               st.source_table,
+               st.source_id,
+               st.store_id,
+               st.store_id AS physical_store_id,
+               sl.name AS store_name
+          FROM core.stock_transactions st
+          JOIN core.stock_items si ON si.id = st.stock_item_id
+          LEFT JOIN core.store_locations sl ON sl.id = st.store_id${recentStoreClause}
+         ORDER BY st.id DESC
+         LIMIT 25
+      `, recentParams),
+    ]);
+
+    const lowItems = val.low_stock || [];
+    const criticalCount = lowItems.filter((i) => num(i.current_stock) <= 0).length;
+    const totalEstCost = r2(lowItems.reduce((acc, i) => acc + Math.max(0, num(i.reorder_level) - num(i.current_stock)) * num(i.unit_price), 0));
+    const gen = val.by_section.general;
+    const oil = val.by_section.oil;
+    const fil = val.by_section.filter;
+    const tyr = val.by_section.tyre;
+    const bat = val.by_section.battery;
+    const tol = val.by_section.tool;
+
+    return {
+      total_valuation: val.total_value,
+      valuation_breakdown: {
+        general: gen.value,
+        oil: oil.value,
+        filters: fil.value,
+        tyre: tyr.value,
+        battery: bat.value,
+        tool: tol.value,
+      },
+      negative_exposure_value: val.negative_exposure_value,
+      negative_item_count: val.negative_item_count,
+      sku_counts: {
+        general: gen.items,
+        oil: oil.items,
+        filters: fil.items,
+        tyre: tyr.items,
+        battery: bat.items,
+        tool: tol.items,
+        in_store_batteries: num(batCount.n),
+        total: val.total_items,
+      },
+      reorder_alerts: lowItems,
+      reorder_summary: {
+        total_alerts: lowItems.length,
+        critical_count: criticalCount,
+        low_count: lowItems.length - criticalCount,
+        total_estimated_cost: totalEstCost,
+      },
+      summary: {
+        total_items: val.total_items,
+        pending_mrns: num(pendingMrns.n),
+        open_mtns: num(openMtns.n),
+        negative_stock_count: val.negative_item_count,
+        negative_exposure_value: val.negative_exposure_value,
+      },
+      low_stock: lowItems,
+      recent_moves: recentRows,
+      valuation_source: 'canonical',
+      generated_at: new Date().toISOString(),
+    };
+  }
+
   const [stockCount, pendingMrns, openMtns, negCount, genAgg, oilAgg, filterAgg, batCount, lowItems, recentMoves] = await Promise.all([
     safeGet(core, 'SELECT COUNT(*)::int AS n FROM core.stock_items WHERE active IS TRUE', [], { n: 0 }),
     safeGet(ws, `SELECT COUNT(*)::int AS n FROM ${s}.mrn WHERE approval_status IN ('pending','submitted','approved')`, [], { n: 0 }),
@@ -747,7 +850,6 @@ async function cockpitOverview(user) {
        LIMIT 25
     `),
   ]);
-  const r2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
   const genVal = r2(genAgg.val);
   const oilVal = r2(oilAgg.val);
   const filVal = r2(filterAgg.val);
