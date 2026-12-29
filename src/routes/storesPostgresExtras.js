@@ -22,6 +22,8 @@ const permissions = require('../lib/permissions');
 const { sendXlsx } = require('../lib/export');
 const { sendPdf } = require('../lib/pdf_generator');
 const storesRepo = require('../db/repos/storesRepo');
+const StockCountService = require('../services/inventory/StockCountService');
+const DisposalService = require('../services/inventory/DisposalService');
 const {
   renderMrnDocumentHtmlPg,
   renderGrnDocumentHtmlPg,
@@ -521,65 +523,9 @@ function registerStoresPostgresExtras(router, helpers) {
   }
 
   router.post('/stock/:section/count', requireCap('stores.stock.count'), write('stock_quick_count', async (repo, req, access) => {
-    const section = String(req.params.section || '').toLowerCase();
-    if (!SECTIONS.includes(section)) fail(400, 'Invalid inventory section');
-    const b = req.body || {};
-    const itemKey = clean(b.item_key);
-    if (!itemKey) fail(400, 'item_key is required');
-
-    const targetPhys = idOf(b.physical_store_id);
-    if (targetPhys) access.assert(targetPhys, 'count');
-
-    const containers = b.containers != null && b.containers !== '' ? Number(b.containers) : null;
-    const containerSize = b.container_size != null && b.container_size !== '' ? Number(b.container_size) : null;
-    const loose = b.loose_qty != null && b.loose_qty !== '' ? Number(b.loose_qty) : 0;
-    const counted = b.counted != null && b.counted !== ''
-      ? Number(b.counted)
-      : (containers != null && containerSize != null ? containers * containerSize + loose : NaN);
-    if (!Number.isFinite(counted) || counted < 0) fail(400, 'counted quantity must be >= 0');
-
-    const storeId = idOf(b.store_id) || await workshopId(repo, req.user);
-    const countDate = clean(b.count_date || b.date) || day();
-    const note = clean(b.note) || 'Quick count';
-    const book = await shelfBalanceAt(repo, storeId, section, itemKey);
-    const delta = n3(counted - book);
-    const mv = await repo.get('SELECT item_name, unit_price FROM stock_moves WHERE section = ? AND item_key = ? ORDER BY id DESC LIMIT 1', section, itemKey);
-    const itemName = clean(b.item_name) || mv?.item_name || itemKey;
-
-    const countedByUserId = idOf(b.counted_by_user_id || b.counted_by);
-    const canIndependentAutoApprove = isAdmin(req.user) || (
-      mayApproveCounts(req.user) && countedByUserId && countedByUserId !== Number(req.user.id)
-    );
-    if (canIndependentAutoApprove) {
-      if (!isAdmin(req.user)) {
-        const actor = await signer(repo, req.user, 'stores.count.approve', b.stand_in_for);
-        noSelf(req.user, countedByUserId, actor, 'approve');
-      }
-      const scId = await repo.insert(`
-        INSERT INTO store_counts (store_id, section, item_key, item_name, count_date, book_qty, counted_qty, delta, note, counted_by)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `, storeId, section, itemKey, itemName, countDate, book, counted, delta, note, countedByUserId || req.user.id);
-      if (Math.abs(delta) > 0.0005) {
-        await repo.run(`
-          INSERT INTO stock_moves (section, item_key, item_name, kind, qty, unit_price, txn_date, source_table, source_id, counts, store_id, note)
-          VALUES (?, ?, ?, 'adjust', ?, ?, ?, 'store_counts', ?, 1, ?, ?)
-        `, section, itemKey, itemName, delta, mv?.unit_price || null, countDate, scId, storeId, note);
-      }
-      await repo.audit(req.user, 'store_count', scId, 'quick_count_approved', { store_id: storeId, section, item_key: itemKey, book, counted, delta });
-      return created({ id: scId, status: 'approved', store_id: storeId, section, item_key: itemKey, book_qty: book, counted_qty: counted, delta });
-    }
-
-    const countNo = await nextNo(repo, 'count_sessions', 'count_no', 'CNT-');
-    const sid = await repo.insert(`
-      INSERT INTO count_sessions (count_no, store_id, kind, scope, status, count_date, note, started_by, submitted_by, submitted_at)
-      VALUES (?, ?, ?, 'spot', 'submitted', ?, ?, ?, ?, ?)
-    `, countNo, storeId, section, countDate, note, req.user.id, req.user.id, new Date().toISOString());
-    await repo.run(`
-      INSERT INTO count_lines (session_id, section, item_key, item_name, unit_price, book_start, book_at_count, counted_qty, containers, container_size, loose_qty, note, counted_by, counted_on, counted_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `, sid, section, itemKey, itemName, mv?.unit_price || null, book, book, counted, containers, containerSize, loose || null, note, req.user.id, countDate, new Date().toISOString());
-    await repo.audit(req.user, 'count_session', sid, 'quick_count_submitted', { count_no: countNo, section, item_key: itemKey, counted });
-    return created(await loadCountDetail(repo, sid, req.user));
+    return created(await StockCountService.quickCount(repo, req, access, req.params.section, {
+      shelfBalanceAt, loadCountDetail, nextNo,
+    }));
   }));
 
   router.post('/counts', requireCap('stores.stock.count'), write('count_start', async (repo, req, access) => {
@@ -716,47 +662,7 @@ function registerStoresPostgresExtras(router, helpers) {
   }));
 
   router.post('/counts/:id/approve', requireCap('stores.count.approve'), write('count_approve', async (repo, req) => {
-    const sid = idOf(req.params.id);
-    const session = await repo.get('SELECT * FROM count_sessions WHERE id = ?', sid);
-    if (!session) fail(404, 'Count session not found');
-    if (session.status !== 'submitted') fail(409, `Only submitted count sessions can be approved (current: ${session.status})`);
-    const lines = await repo.all('SELECT * FROM count_lines WHERE session_id = ? AND counted_qty IS NOT NULL', sid);
-    const participants = new Set([
-      idOf(session.submitted_by),
-      idOf(session.started_by),
-      ...lines.map((l) => idOf(l.counted_by)),
-    ].filter(Boolean));
-    for (const pid of participants) {
-      noSelf(req.user, pid, { actingFor: null }, 'approve');
-    }
-    if (!isAdmin(req.user) && (req.body?.stand_in_for || typeof repo.coreDb === 'function')) {
-      const actor = await signer(repo, req.user, 'stores.count.approve', req.body?.stand_in_for);
-      for (const pid of participants) {
-        noSelf(req.user, pid, actor, 'approve');
-      }
-    }
-    for (const l of lines) {
-      const book = l.book_at_count != null ? Number(l.book_at_count) : Number(l.book_start || 0);
-      const counted = Number(l.counted_qty);
-      const delta = n3(counted - book);
-      const scId = await repo.insert(`
-        INSERT INTO store_counts (store_id, section, item_key, item_name, count_date, book_qty, counted_qty, delta, note, counted_by, session_id)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `, session.store_id, l.section, l.item_key, l.item_name || l.item_key, session.count_date, book, counted, delta, l.note || session.note || session.count_no, l.counted_by || req.user.id, sid);
-      if (Math.abs(delta) > 0.0005) {
-        await repo.run(`
-          INSERT INTO stock_moves (section, item_key, item_name, kind, qty, unit_price, txn_date, source_table, source_id, counts, store_id, note)
-          VALUES (?, ?, ?, 'adjust', ?, ?, ?, 'store_counts', ?, 1, ?, ?)
-        `, l.section, l.item_key, l.item_name || l.item_key, delta, l.unit_price || null, session.count_date, scId, session.store_id, `Count ${session.count_no}`);
-      }
-    }
-
-    await repo.run(
-      "UPDATE count_sessions SET status = 'approved', decided_by = ?, decided_at = ?, decision_note = ? WHERE id = ?",
-      req.user.id, new Date().toISOString(), clean(req.body && req.body.note) || null, sid
-    );
-    await repo.audit(req.user, 'count_session', sid, 'approve', { count_no: session.count_no, posted_lines: lines.length });
-    return ok(await loadCountDetail(repo, sid, req.user));
+    return ok(await StockCountService.approveCountSession(repo, req, req.params.id, { loadCountDetail }));
   }));
 
   router.post('/counts/:id/send-back', requireCap('stores.count.approve'), write('count_send_back', async (repo, req) => {
@@ -894,43 +800,7 @@ function registerStoresPostgresExtras(router, helpers) {
   }));
 
   router.post('/disposals/:id/approve', requireCap('stores.disposal.approve'), write('disposal_approve', async (repo, req, access) => {
-    const id = idOf(req.params.id);
-    const note = await repo.get('SELECT * FROM disposals WHERE id = ?', id);
-    if (!note) fail(404, 'Disposal note not found');
-    if (note.status !== 'open') fail(409, `Disposal note is already ${note.status}`);
-    if (note.store_id && !access.global) {
-      const userWs = idOf(req.user.activeWorkshopId || req.user.workshop_id);
-      const canStore = access.can(Number(note.store_id), 'view') || (userWs && Number(note.store_id) === userWs);
-      if (!canStore) fail(403, 'Tenancy boundary violation: disposal note belongs to another store');
-    }
-    const createdBy = idOf(note.created_by);
-    noSelf(req.user, createdBy, { actingFor: null }, 'approve');
-    if (!isAdmin(req.user) && (req.body?.stand_in_for || typeof repo.coreDb === 'function')) {
-      const actor = await signer(repo, req.user, 'stores.disposal.approve', req.body?.stand_in_for);
-      noSelf(req.user, createdBy, actor, 'approve');
-    }
-    const b = req.body || {};
-    const lines = await repo.all('SELECT * FROM disposal_lines WHERE disposal_id = ?', id);
-    for (const l of lines) {
-      if (l.kind === 'tyre' && l.tyre_id) {
-        await repo.run("UPDATE tyres SET state = 'disposed' WHERE id = ?", l.tyre_id);
-      } else if (l.kind === 'battery' && l.battery_id) {
-        await repo.run("UPDATE batteries SET state = 'disposed' WHERE id = ?", l.battery_id);
-      }
-    }
-    await repo.run(`
-      UPDATE disposals
-         SET status = 'approved',
-             buyer = COALESCE(?, buyer),
-             amount = COALESCE(?, amount),
-             sale_date = COALESCE(?, sale_date),
-             decided_by = ?,
-             decided_at = ?,
-             decision_note = ?
-       WHERE id = ?
-    `, clean(b.buyer) || null, b.amount != null && b.amount !== '' ? Number(b.amount) : null, clean(b.sale_date) || null, req.user.id, new Date().toISOString(), clean(b.note || b.decision_note) || null, id);
-    await repo.audit(req.user, 'disposal', id, 'approve', { disposal_no: note.disposal_no, lines: lines.length });
-    return ok(await loadDisposalDetail(repo, id, req.user));
+    return ok(await DisposalService.approveDisposal(repo, req, access, req.params.id, { loadDisposalDetail }));
   }));
 
   router.post('/disposals/:id/cancel', disposalCancelGuard, write('disposal_cancel', async (repo, req) => {
@@ -951,30 +821,7 @@ function registerStoresPostgresExtras(router, helpers) {
   // 7. REORDER LEVELS, REBUILD, PIPELINE, SUPPLY ROUTES, DISCREPANCIES, SYNC & VEHICLE COSTS
   // -------------------------------------------------------------------------
   router.put('/stock/:section/level', requireCap('stores.stock.levels'), write('stock_reorder_level', async (repo, req) => {
-    const section = String(req.params.section || '').toLowerCase();
-    if (!SECTIONS.includes(section)) fail(400, 'Invalid inventory section');
-    const b = req.body || {};
-    const itemKey = clean(b.item_key);
-    if (!itemKey) fail(400, 'item_key is required');
-    const storeId = idOf(b.store_id) || await workshopId(repo, req.user);
-    const level = b.level === '' || b.level == null ? 0 : Number(b.level);
-    if (!Number.isFinite(level) || level < 0) fail(400, 'Reorder level must be >= 0');
-
-    if (level === 0) {
-      await repo.run('DELETE FROM store_reorder WHERE store_id = ? AND section = ? AND item_key = ?', storeId, section, itemKey);
-      return ok({ ok: true, store_id: storeId, section, item_key: itemKey, level: null, removed: true });
-    }
-    const existing = await repo.get('SELECT id FROM store_reorder WHERE store_id = ? AND section = ? AND item_key = ?', storeId, section, itemKey);
-    if (existing) {
-      await repo.run('UPDATE store_reorder SET level = ?, set_by = ?, set_at = ? WHERE id = ?', level, req.user.id, new Date().toISOString(), existing.id);
-    } else {
-      await repo.run(
-        'INSERT INTO store_reorder (store_id, section, item_key, level, set_by, set_at) VALUES (?, ?, ?, ?, ?, ?)',
-        storeId, section, itemKey, level, req.user.id, new Date().toISOString()
-      );
-    }
-    await repo.audit(req.user, 'store_reorder', existing?.id || null, 'set_level', { store_id: storeId, section, item_key: itemKey, level });
-    return ok({ ok: true, store_id: storeId, section, item_key: itemKey, level });
+    return ok(await StockCountService.setReorderLevel(repo, req, req.params.section));
   }));
 
   router.post('/stock/rebuild', requireCap('stores.stock.rebuild'), write('stock_rebuild', async (repo, req) => {

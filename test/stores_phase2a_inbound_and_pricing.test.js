@@ -530,12 +530,13 @@ test('PR 2A PostgreSQL integration: MRN, Purchasing, GRN 3-path unification & Pr
       assert.equal(r2(rvlTxn.wac_after), 2500.00);
 
       const balAfterPrice = await core.get(
-        `SELECT wac_unit_cost::double precision AS wac, inventory_value_cents::bigint AS cents
+        `SELECT on_hand_qty::double precision AS qty, wac_unit_cost::double precision AS wac, inventory_value_cents::bigint AS cents
            FROM core.stock_item_balances WHERE store_id = ? AND stock_item_id = ?`,
         [storeId, canonItem.id]
       );
+      assert.equal(balAfterPrice.qty, 3, '5 received - 3 issued + 1 returned = 3 on hand');
       assert.equal(r2(balAfterPrice.wac), 2500.00);
-      assert.equal(Number(balAfterPrice.cents), 1250000, '5 * 2500.00 = Rs 12,500.00 in integer cents');
+      assert.equal(Number(balAfterPrice.cents), 750000, '(5 - 3 + 1) * 2500.00 = Rs 7,500.00 in integer cents');
 
       // 2) BOTH positive issue job_parts (+3) AND negative return job_parts (-1) updated to 2500.00!
       const jpRows = await ws.all(
@@ -603,12 +604,13 @@ test('PR 2A PostgreSQL integration: MRN, Purchasing, GRN 3-path unification & Pr
       assert.equal(r2(jc2After.mat), 1400.00, 'general-stock price update must refresh job_cards.material_cost');
 
       const genBal = await core.get(
-        `SELECT wac_unit_cost::double precision AS wac, inventory_value_cents::bigint AS cents
+        `SELECT on_hand_qty::double precision AS qty, wac_unit_cost::double precision AS wac, inventory_value_cents::bigint AS cents
            FROM core.stock_item_balances WHERE store_id = ? AND stock_item_id = ?`,
         [storeId, genCanon.id]
       );
+      assert.equal(genBal.qty, 6, '10 received - 4 issued = 6 on hand');
       assert.equal(r2(genBal.wac), 350.00, 'general-stock price update must revalue canonical WAC');
-      assert.equal(Number(genBal.cents), 350000);
+      assert.equal(Number(genBal.cents), 210000, '(10 - 4) * 350.00 = Rs 2,100.00 in integer cents');
     });
   } finally {
     await new Promise((resolve) => server.close(resolve));

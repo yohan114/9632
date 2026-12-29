@@ -6,6 +6,7 @@ const { hasCap } = require('../../lib/auth');
 const { isAdmin } = require('../../lib/access_rules');
 const { storeScope, signer, noSelf, idOf, quantitySql } = require('../../lib/storesAsync');
 const ValuationService = require('../../services/inventory/ValuationService');
+const StockCountService = require('../../services/inventory/StockCountService');
 
 function wrapDb(raw, inTx = false) {
   const sp = raw.schema === 'core' ? 'core, public' : `${raw.schema}, core, public`;
@@ -18,7 +19,9 @@ function wrapDb(raw, inTx = false) {
   };
   return {
     client: raw.client,
+    schema: raw.schema,
     coreDb: () => rawCoreDb(),
+    withSchema: (s) => (typeof raw.withSchema === 'function' ? raw.withSchema(s) : raw),
     get: (sql, ...params) => runScoped('get', sql, params),
     all: (sql, ...params) => runScoped('all', sql, params),
     run: (sql, ...params) => runScoped('run', sql, params),
@@ -341,118 +344,14 @@ async function getStoreLocationStock(user, id, query = {}) {
 }
 
 async function quickAdjust(user, id, body = {}) {
-  const access = await resolveAccess(user);
-  access.assert(Number(id), 'count');
-  const store = await getStoreLocationById(id);
-  if (!store) return null;
-  const db = await workshopDb(user);
-  const section = String(body.section || 'general').trim();
-  if (!ADJUST_SECTIONS.has(section)) {
-    const err = new Error(`Invalid section '${section}'.`);
-    err.status = 400;
-    throw err;
-  }
-  const itemName = String(body.item_name || '').trim();
-  const itemKey = String(body.item_key || '').trim() || itemName.toUpperCase().replace(/[^A-Z0-9]+/g, '_');
-  if (!itemKey || itemKey === 'UNKNOWN') {
-    const err = new Error('Valid item_key or item_name is required.');
-    err.status = 400;
-    throw err;
-  }
-
-  const hasCountedQty = body.counted_qty !== undefined && body.counted_qty !== null && body.counted_qty !== '';
-  const countedByUserId = idOf(body.counted_by_user_id || body.counted_by);
-  if (hasCountedQty && !isAdmin(user)) {
-    const actor = body.stand_in_for
-      ? await signer(coreDb(), user, 'stores.count.approve', body.stand_in_for)
-      : { actingFor: null, name: user?.fullName || user?.full_name || user?.username || null };
-    if (countedByUserId) {
-      noSelf(user, countedByUserId, actor, 'approve');
-    } else {
-      const counterLabel = String(body.counted_by || '').trim();
-      const selfLabels = [
-        user?.username,
-        user?.fullName,
-        user?.full_name,
-        actor?.name,
-        actor?.actingFor?.username,
-        actor?.actingFor?.full_name,
-      ]
-        .filter(Boolean)
-        .map((v) => String(v).trim().toLowerCase());
-      if (!counterLabel || selfLabels.includes(counterLabel.toLowerCase())) {
-        const err = new Error('Segregation of duties: someone other than the person who counted physical stock must approve the quick adjustment.');
-        err.status = 403;
-        err.data = { own_request: true };
-        throw err;
-      }
-    }
-  }
-
-  const legacyStoreId = Number(store.workshop_id || 1);
-  const today = new Date().toISOString().slice(0, 10);
-  const note = String(body.note || 'Site store quick stock adjustment').trim();
-  let countResult = null;
-  let reorderResult = null;
-
-  await db.tx(async (txDb) => {
-    await txDb.get("SELECT pg_advisory_xact_lock(hashtext('workshopone:stores'))");
-    if (hasCountedQty) {
-      const countedQty = Number(body.counted_qty);
-      if (!Number.isFinite(countedQty) || countedQty < 0) {
-        const err = new Error('Counted / opening balance quantity must be 0 or greater.');
-        err.status = 400;
-        throw err;
-      }
-      const balRow = await txDb.get(
-        `SELECT COALESCE(SUM(${quantitySql}), 0) AS bal FROM stock_moves WHERE physical_store_id = ? AND section = ? AND item_key = ?`,
-        Number(id), section, itemKey
-      );
-      const bookQty = Math.round(Number((balRow && balRow.bal) || 0) * 100) / 100;
-      const delta = Math.round((countedQty - bookQty) * 100) / 100;
-
-      const ins = await txDb.get(`
-        INSERT INTO store_counts (store_id, physical_store_id, section, item_key, item_name, count_date, book_qty, counted_qty, delta, note, counted_by)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        RETURNING id
-      `, legacyStoreId, Number(id), section, itemKey, itemName || itemKey, today, bookQty, countedQty, delta, note, countedByUserId || (user ? user.id : null));
-
-      if (delta !== 0) {
-        await txDb.run(`
-          INSERT INTO stock_moves (store_id, physical_store_id, section, kind, item_key, item_name, qty, txn_date, ref, note, source_table, source_id, counts)
-          VALUES (?, ?, ?, 'adjust', ?, ?, ?, ?, ?, ?, 'store_counts', ?, 1)
-        `, legacyStoreId, Number(id), section, itemKey, itemName || itemKey, delta, today, `COUNT-${ins.id}`, note, ins.id);
-      }
-      countResult = { book_qty: bookQty, counted_qty: countedQty, delta };
-    }
-
-    if (body.reorder_level !== undefined && body.reorder_level !== null && body.reorder_level !== '') {
-      const level = Math.max(0, Number(body.reorder_level) || 0);
-      const existing = await txDb.get(
-        'SELECT id FROM store_reorder WHERE physical_store_id = ? AND section = ? AND item_key = ?',
-        Number(id), section, itemKey
-      );
-      if (existing) {
-        await txDb.run(
-          'UPDATE store_reorder SET level = ?, set_by = ?, set_at = CURRENT_TIMESTAMP WHERE id = ?',
-          level, user ? user.id : null, existing.id
-        );
-      } else {
-        await txDb.run(`
-          INSERT INTO store_reorder (store_id, physical_store_id, section, item_key, level, set_by, set_at)
-          VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-          ON CONFLICT (store_id, section, item_key) DO UPDATE SET
-            physical_store_id = EXCLUDED.physical_store_id,
-            level = EXCLUDED.level,
-            set_by = EXCLUDED.set_by,
-            set_at = CURRENT_TIMESTAMP
-        `, legacyStoreId, Number(id), section, itemKey, level, user ? user.id : null);
-      }
-      reorderResult = { reorder_level: level };
-    }
+  return StockCountService.quickAdjustStoreLocation(user, id, body, {
+    resolveAccess,
+    getStoreLocationById,
+    workshopDb,
+    coreDb,
+    quantitySql,
+    ADJUST_SECTIONS,
   });
-
-  return { ok: true, store_id: Number(id), section, item_key: itemKey, count: countResult, reorder: reorderResult };
 }
 
 async function createStoreLocation(body = {}) {

@@ -10,6 +10,7 @@ const outsourcingPdf = require('../../lib/outsourcing_pdf');
 const storesRepo = require('./storesRepo');
 const { storeScope } = require('../../lib/storesAsync');
 const ValuationService = require('../../services/inventory/ValuationService');
+const StockCountService = require('../../services/inventory/StockCountService');
 
 const num = (v) => (v == null ? 0 : Number(v) || 0);
 const r2 = (v) => Math.round((Number(v) || 0) * 100) / 100;
@@ -1040,154 +1041,13 @@ async function syncOilStockCachePg(actor) {
 }
 
 async function reconcileNegativeItemsPg(items, actor) {
-  const list = Array.isArray(items) ? items : [];
-  if (!list.length) {
-    const e = new Error('Select at least one negative-stock item to reconcile');
-    e.status = 400;
-    throw e;
-  }
-  for (const it of list) {
-    const type = String(it && it.target_type || '').trim();
-    if (!['general_item', 'oil_product', 'shelf'].includes(type)) {
-      const e = new Error(`Unsupported reconciliation target_type: ${type || '(empty)'}`);
-      e.status = 400;
-      throw e;
-    }
-    const counted = Number(it.counted_qty);
-    if (!Number.isFinite(counted) || counted < 0) {
-      const e = new Error('Physical counted quantity must be a number >= 0');
-      e.status = 400;
-      throw e;
-    }
-    const reason = String(it.reason || '').trim();
-    if (reason.length < 3) {
-      const e = new Error('Reconciliation reason (at least 3 characters) is required');
-      e.status = 400;
-      throw e;
-    }
-  }
-
-  const ws = await workshopDb(actor);
-  const s = ws.schema;
-  const today = slToday();
-  const defWs = await coreDb().get('SELECT id FROM core.workshops WHERE is_default = TRUE ORDER BY id LIMIT 1').catch(() => null);
-  const defaultStore = Number(defWs?.id || actor?.activeWorkshopId || actor?.workshop_id || 1);
-  const results = [];
-
-  await ws.withTransaction(async (tx) => {
-    const shelfBalance = async (section, itemKey, storeId) => {
-      const r = await tx.get(
-        `SELECT COALESCE(SUM(CASE WHEN kind IN ('in','opening','adjust') THEN COALESCE(qty, 0) ELSE -COALESCE(qty, 0) END), 0)::double precision AS bal
-           FROM ${s}.stock_moves
-          WHERE section = ? AND item_key = ? AND store_id = ? AND COALESCE(counts, 1) = 1`,
-        [section, itemKey, storeId]
-      );
-      return n2(r?.bal || 0);
-    };
-
-    const recordShelfAdjustment = async (section, itemKey, itemName, storeId, bookQty, countedQty, note) => {
-      const delta = n2(countedQty - bookQty);
-      if (Math.abs(delta) <= 0.001) return;
-      const scRes = await tx.run(
-        `INSERT INTO ${s}.store_counts
-           (store_id, section, item_key, item_name, count_date, book_qty, counted_qty, delta, note, counted_by)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [storeId, section, itemKey, itemName, today, bookQty, countedQty, delta, note.slice(0, 200), actor ? actor.id : null],
-        { returning: 'id' }
-      );
-      const scId = Number(scRes.lastInsertRowid);
-      await tx.run(
-        `INSERT INTO ${s}.stock_moves
-           (section, item_key, item_name, kind, qty, txn_date, source_table, source_id, counts, store_id, note)
-         VALUES (?, ?, ?, 'adjust', ?, ?, 'store_counts', ?, 1, ?, ?)`,
-        [section, itemKey, itemName, delta, today, scId, storeId, note.slice(0, 200)]
-      );
-    };
-
-    for (const it of list) {
-      const type = String(it.target_type).trim();
-      const counted = n2(it.counted_qty);
-      const reason = String(it.reason).trim().slice(0, 180);
-      const storeId = Number(it.store_id) || defaultStore;
-      const note = `NEG-RECON: ${reason}`;
-
-      if (type === 'general_item') {
-        const itemId = Number(it.id);
-        const si = await tx.get(`SELECT * FROM ${s}.store_items WHERE id = ?`, [itemId]);
-        if (!si) { const e = new Error(`Store item #${itemId} not found`); e.status = 404; throw e; }
-
-        const prevRow = await tx.get(`SELECT balance_after FROM ${s}.general_item_txns WHERE store_item_id = ? ORDER BY id DESC LIMIT 1`, [si.id]);
-        const prev = prevRow ? Number(prevRow.balance_after) : Number(si.balance || 0);
-        const delta = n2(counted - prev);
-        await tx.run(
-          `INSERT INTO ${s}.general_item_txns (store_item_id, txn_type, qty, balance_after, unit_price, ref, txn_date, store_id)
-           VALUES (?, 'adjustment', ?, ?, ?, ?, ?, ?)`,
-          [si.id, delta, counted, si.unit_cost || null, note, today, storeId]
-        );
-        await tx.run(`UPDATE ${s}.store_items SET balance = ? WHERE id = ?`, [counted, si.id]);
-
-        const sec = sectionOfCat(si.category);
-        const itemKey = itemKeyOf(sec, si.name);
-        const shelfBal = await shelfBalance(sec, itemKey, storeId);
-        await recordShelfAdjustment(sec, itemKey, si.name, storeId, shelfBal, counted, note);
-
-        results.push({ target_type: type, id: Number(si.id), name: si.name, before: prev, after: counted });
-      } else if (type === 'oil_product') {
-        const prodId = Number(it.id);
-        const p = await tx.get('SELECT * FROM core.products WHERE id = ?', [prodId]);
-        if (!p) { const e = new Error(`Oil product #${prodId} not found`); e.status = 404; throw e; }
-
-        const lastRow = await tx.get(
-          `SELECT id, balance_after, CAST(txn_date AS TEXT) AS txn_date FROM ${s}.stock_ledger WHERE product_id = ? AND COALESCE(voided, FALSE) = FALSE ORDER BY id DESC LIMIT 1`,
-          [p.id]
-        );
-        const prev = lastRow ? Number(lastRow.balance_after) : Number(p.stock_qty || 0);
-        const delta = n2(counted - prev);
-        const effDate = lastRow && lastRow.txn_date && lastRow.txn_date > today ? lastRow.txn_date.slice(0, 10) : today;
-
-        await tx.run(
-          `INSERT INTO ${s}.stock_ledger (product_id, kind, qty, balance_after, unit_price, txn_date, note, store_id)
-           VALUES (?, 'adjustment', ?, ?, ?, ?, ?, ?)`,
-          [p.id, delta, counted, p.unit_price || null, effDate, note, storeId]
-        );
-        await tx.run('UPDATE core.products SET stock_qty = ? WHERE id = ?', [counted, p.id]);
-
-        const oilKey = itemKeyOf('oil', p.name, p.code || p.name);
-        const shelfBal = await shelfBalance('oil', oilKey, storeId);
-        await recordShelfAdjustment('oil', oilKey, p.name, storeId, shelfBal, counted, note);
-
-        results.push({ target_type: type, id: Number(p.id), name: p.name, before: prev, after: counted });
-      } else if (type === 'shelf') {
-        const section = String(it.section || '').toLowerCase();
-        const itemKey = String(it.item_key || '').trim();
-        if (!SECTIONS.includes(section) || !itemKey) {
-          const e = new Error('Shelf reconciliation requires valid section and item_key');
-          e.status = 400;
-          throw e;
-        }
-        const mv = await tx.get(
-          `SELECT item_name FROM ${s}.stock_moves WHERE section = ? AND item_key = ? ORDER BY id DESC LIMIT 1`,
-          [section, itemKey]
-        );
-        const itemName = String(it.item_name || mv?.item_name || itemKey);
-        const book = await shelfBalance(section, itemKey, storeId);
-        await recordShelfAdjustment(section, itemKey, itemName, storeId, book, counted, note);
-        results.push({ target_type: type, section, item_key: itemKey, store_id: storeId, before: book, after: counted });
-      }
-    }
+  return StockCountService.reconcileNegativeItems(items, actor, {
+    workshopDb,
+    coreDb,
+    slToday,
+    sectionOfCat,
+    itemKeyOf,
   });
-
-  if (actor) {
-    await authRepo.auditAsync({
-      userId: actor.id,
-      entity: 'stock_reconciliation',
-      action: 'reconcile_negative',
-      reason: String(list[0].reason || '').trim(),
-      after: { reconciled: results.length, items: results.slice(0, 30) },
-    }).catch(() => {});
-  }
-
-  return { ok: true, reconciled: results.length, results };
 }
 
 async function getGuardPolicy() {

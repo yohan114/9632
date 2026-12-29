@@ -3,6 +3,8 @@
 const { coreDb: rawCoreDb, workshopDb: rawWorkshopDb } = require('../runtime');
 const scope = require('../../lib/scope');
 const { rethrowIfPgSqlError } = require('./pgErrorGuard');
+const IssueService = require('../../services/inventory/IssueService');
+const StockCountService = require('../../services/inventory/StockCountService');
 
 function isPg() {
   return true;
@@ -478,15 +480,42 @@ async function generalStockSuggestions(user, q = '') {
 }
 
 async function createGeneralStockItem(user, body = {}) {
-  const db = await workshopDb(user);
-  return db.get(`
-    INSERT INTO store_items (item_no, name, category, unit, unit_cost, balance, min_stock, is_general)
-    VALUES (?, ?, ?, ?, ?, ?, ?, TRUE)
-    RETURNING *
-  `,
-    body.item_no || body.item_code || null, String(body.name || '').trim(), body.category || null,
-    body.unit || 'pcs', Number(body.unit_cost ?? body.unit_price ?? 0), Number(body.balance || 0), Number(body.min_stock ?? body.min_level ?? 0)
-  );
+  const rawWs = await rawWorkshopDb(user);
+  const s = rawWs.schema;
+  const openingQty = Math.max(0, Number(body.balance || 0));
+  const unitCost = Number(body.unit_cost ?? body.unit_price ?? 0);
+  const minStock = Number(body.min_stock ?? body.min_level ?? 0);
+
+  return rawWs.withTransaction(async (txDb) => {
+    const item = await txDb.get(
+      `INSERT INTO ${s}.store_items (item_no, name, category, unit, unit_cost, balance, min_stock, is_general)
+       VALUES (?, ?, ?, ?, ?, ?, ?, TRUE)
+       RETURNING *`,
+      [
+        body.item_no || body.item_code || null, String(body.name || '').trim(), body.category || null,
+        body.unit || 'pcs', unitCost, openingQty, minStock,
+      ]
+    );
+    const coreTx = txDb.withSchema('core');
+    const physId = await StockCountService.resolvePhysicalStoreId(
+      coreTx,
+      body.physical_store_id || body.store_location_id,
+      (user && (user.activeWorkshopId || user.workshop_id)) || null,
+      user && (user.activeStoreId || user.store_location_id)
+    );
+    const loc = physId ? await coreTx.get('SELECT * FROM core.store_locations WHERE id = ?', [physId]) : null;
+    const txRepo = {
+      client: 'postgres',
+      schema: s,
+      coreDb: () => coreTx,
+      get: (sql, ...args) => txDb.get(sql.replace(/\b(store_items)\b/g, `${s}.$1`), args),
+      all: (sql, ...args) => txDb.all(sql.replace(/\b(store_items)\b/g, `${s}.$1`), args),
+      run: (sql, ...args) => txDb.run(sql.replace(/\b(store_items)\b/g, `${s}.$1`), args),
+    };
+    const stockItem = await IssueService.provisionStoreItemOpening(txRepo, { user }, loc, item, openingQty);
+    if (stockItem) item.stock_item_id = stockItem.id;
+    return item;
+  });
 }
 
 // ===========================================================================
