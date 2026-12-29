@@ -740,6 +740,17 @@ router.get(
     const snapshot = await repo.get('SELECT * FROM job_costs WHERE job_id = ? ORDER BY id DESC LIMIT 1', id);
     const unissued_shelf_parts = mrnItems.filter((m) => m.grn_id && m.remaining_in_store > 0.001);
 
+    const isCwSchema = !repo.schema || String(repo.schema).toLowerCase() === 'cw';
+    let jobWsId = job.workshop_id != null ? Number(job.workshop_id) : null;
+    if (!jobWsId && repo.schema) {
+      const wsRow = await repo.get('SELECT id FROM workshops WHERE LOWER(code) = LOWER(?) LIMIT 1', repo.schema).catch(() => null);
+      if (wsRow && wsRow.id != null) jobWsId = Number(wsRow.id);
+    }
+    const osWsClause = jobWsId
+      ? (isCwSchema ? 'AND (r.workshop_id = ? OR r.workshop_id IS NULL)' : 'AND r.workshop_id = ?')
+      : (isCwSchema ? 'AND r.workshop_id IS NULL' : 'AND FALSE');
+    const osParams = jobWsId ? [id, jobWsId] : [id];
+
     const hydraulicWork = null;
 
     res.json({
@@ -758,7 +769,7 @@ router.get(
       parts,
       mrnItems,
       unissued_shelf_parts,
-      outsourcingRequests: await repo.all(`SELECT r.*, v.name AS vendor_name, u.full_name AS assigned_engineer_name, cr.full_name AS created_by_name, cl.invoice_no AS posted_invoice_no, cl.amount AS posted_invoice_amount FROM outsourcing_requests r LEFT JOIN outsourcing_vendors v ON v.id = r.vendor_id LEFT JOIN users u ON u.id = r.assigned_engineer_id LEFT JOIN users cr ON cr.id = r.created_by LEFT JOIN outsourcing_cost_links cl ON cl.request_id = r.id WHERE r.repair_job_id = ? ORDER BY r.id DESC`, id),
+      outsourcingRequests: await repo.all(`SELECT r.*, v.name AS vendor_name, u.full_name AS assigned_engineer_name, cr.full_name AS created_by_name, cl.invoice_no AS posted_invoice_no, cl.amount AS posted_invoice_amount FROM outsourcing_requests r LEFT JOIN outsourcing_vendors v ON v.id = r.vendor_id LEFT JOIN users u ON u.id = r.assigned_engineer_id LEFT JOIN users cr ON cr.id = r.created_by LEFT JOIN outsourcing_cost_links cl ON cl.request_id = r.id WHERE r.repair_job_id = ? ${osWsClause} ORDER BY r.id DESC`, ...osParams),
       hydraulicWork,
       labour: cost.labourLines,
       labourStored: labour,

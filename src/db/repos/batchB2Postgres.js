@@ -835,6 +835,7 @@ async function vehicleCostingSingleVehicle(user, query = {}) {
     `, assetId, month),
     safeAll(db, `
       SELECT i.id, i.min_no, i.min_no AS slip_no, i.issue_date, i.issue_date AS date,
+             i.mrn_line_id,
              i.description, i.description AS item_name, i.qty, i.qty AS quantity, i.unit,
              COALESCE(i.unit_price, 0)::double precision AS unit_price,
              ROUND((COALESCE(i.qty, 0) * COALESCE(i.unit_price, 0))::numeric, 2) AS total_cost,
@@ -847,7 +848,8 @@ async function vehicleCostingSingleVehicle(user, query = {}) {
        ORDER BY i.issue_date DESC, i.id DESC
     `, assetId, month),
     safeAll(db, `
-      SELECT jp.id, jc.job_no, jp.description, jp.qty,
+      SELECT jp.id, jp.source_type, jp.source_id, jp.mrn_line_id,
+             jc.job_no, jp.description, jp.qty,
              COALESCE(jp.unit_price, 0)::double precision AS unit_cost,
              ROUND((COALESCE(jp.qty, 0) * COALESCE(jp.unit_price, 0))::numeric, 2) AS total_cost,
              jc.status AS job_status
@@ -935,8 +937,15 @@ async function vehicleCostingSingleVehicle(user, query = {}) {
   const billingRevenueTotal = r2(billingLines.reduce((s, r) => s + Number(r.net_amount || r.base_amount || 0), 0));
   const totalHiringRevenue = r2(directRevenueTotal + billingRevenueTotal);
 
+  const storeIssueIds = new Set(storeIssues.map((r) => Number(r.id)).filter(Boolean));
+  const storeIssueMrnLines = new Set(storeIssues.map((r) => Number(r.mrn_line_id)).filter(Boolean));
+  const nonDupJobParts = jobParts.filter((jp) => {
+    if (jp.source_type === 'issue' && jp.source_id != null && storeIssueIds.has(Number(jp.source_id))) return false;
+    if (jp.source_type === 'grn' && jp.mrn_line_id != null && storeIssueMrnLines.has(Number(jp.mrn_line_id))) return false;
+    return true;
+  });
   const storeIssuesTotal = r2(storeIssues.reduce((s, r) => s + Number(r.total_cost || 0), 0));
-  const jobPartsTotal = r2(jobParts.reduce((s, r) => s + Number(r.total_cost || 0), 0));
+  const jobPartsTotal = r2(nonDupJobParts.reduce((s, r) => s + Number(r.total_cost || 0), 0));
   const jobLabourTotal = r2(jobLabour.reduce((s, r) => s + Number(r.total_cost || 0), 0));
   const serviceMaintenanceTotal = r2(
     serviceOils.reduce((s, r) => s + Number(r.total_cost || 0), 0)

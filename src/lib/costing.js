@@ -126,13 +126,39 @@ async function computeJobCostAsync(repo, jobId) {
   const field = job.field && job.field_km > 0 && job.field_km_rate != null ? money.multiply(job.field_km, job.field_km_rate) : 0;
   const travel = labourLines.filter((l) => l.travel);
 
-  const ccomRow = await repo.get(
-    `SELECT COALESCE(SUM(ocl.amount), 0) AS ccom_cost
-       FROM outsourcing_cost_links ocl
-       JOIN outsourcing_requests orq ON orq.id = ocl.request_id
-      WHERE orq.repair_job_id = ? AND ocl.posted_to_parent = TRUE`,
-    jobId
-  );
+  let jobWsId = job.workshop_id != null ? Number(job.workshop_id) : null;
+  if (!jobWsId && repo.schema) {
+    try {
+      const wsRow = await repo.get('SELECT id FROM workshops WHERE LOWER(code) = LOWER(?) LIMIT 1', repo.schema);
+      if (wsRow && wsRow.id != null) jobWsId = Number(wsRow.id);
+    } catch (_) {}
+  }
+  const isCwSchema = !repo.schema || String(repo.schema).toLowerCase() === 'cw';
+  const ccomWsClause = jobWsId
+    ? (isCwSchema ? 'AND (orq.workshop_id = ? OR orq.workshop_id IS NULL)' : 'AND orq.workshop_id = ?')
+    : (isCwSchema ? 'AND orq.workshop_id IS NULL' : 'AND FALSE');
+  const ccomParams = jobWsId ? [jobId, jobWsId] : [jobId];
+  let ccomRow;
+  try {
+    ccomRow = await repo.get(
+      `SELECT COALESCE(SUM(ocl.amount), 0) AS ccom_cost
+         FROM outsourcing_cost_links ocl
+         JOIN outsourcing_requests orq ON orq.id = ocl.request_id
+        WHERE orq.repair_job_id = ? AND ocl.posted_to_parent = TRUE ${ccomWsClause}`,
+      ...ccomParams
+    );
+  } catch (err) {
+    if (repo.client === 'postgres' || !/no such column/i.test(String(err && err.message))) {
+      throw err;
+    }
+    ccomRow = await repo.get(
+      `SELECT COALESCE(SUM(ocl.amount), 0) AS ccom_cost
+         FROM outsourcing_cost_links ocl
+         JOIN outsourcing_requests orq ON orq.id = ocl.request_id
+        WHERE orq.repair_job_id = ? AND ocl.posted_to_parent = TRUE`,
+      jobId
+    );
+  }
   const ccomCost = Number(ccomRow && ccomRow.ccom_cost) || 0;
 
   const labour = money.fromCents(labourCents);
@@ -257,10 +283,19 @@ async function closureReadinessAsync(repo, jobId) {
   return { ready: items.length === 0, missing: items.map((i) => i.text), items };
 }
 
-async function refreshJobTotalsAsync(repo, jobId) {
+async function persistJobCostSnapshotAsync(repo, jobId, c) {
+  await repo.run('DELETE FROM job_costs WHERE job_id = ?', jobId);
+  await repo.run(
+    `INSERT INTO job_costs (job_id, labour_cost, material_cost, oil_cost, general_cost, external_cost, total_cost, snapshot_json)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    jobId, c.labour_cost, c.material_cost, c.oil_cost, c.general_cost, c.external_cost, c.total_cost, JSON.stringify(c)
+  );
+}
+
+async function refreshJobTotalsAsync(repo, jobId, { skipSnapshotSync = false } = {}) {
   return repo.tx(async (repo) => {
     const c = await reconciledCostAsync(repo, jobId, { fresh: true });
-    const job = await repo.get('SELECT asset_id FROM job_cards WHERE id = ?', jobId);
+    const job = await repo.get('SELECT asset_id, status FROM job_cards WHERE id = ?', jobId);
     const prevMonths = (await repo.all(
       'SELECT DISTINCT substr(CAST(work_date AS TEXT),1,7) ym FROM job_labour WHERE job_id = ? AND work_date IS NOT NULL', jobId
     )).map((r) => r.ym);
@@ -308,6 +343,17 @@ async function refreshJobTotalsAsync(repo, jobId) {
             );
           }
         }
+      }
+    }
+    if (!skipSnapshotSync && job && job.status === 'CLOSED') {
+      try {
+        await persistJobCostSnapshotAsync(repo, jobId, c);
+      } catch (err) {
+        if (repo.client === 'postgres' || !/no such column|has no column/i.test(String(err && err.message))) {
+          throw err;
+        }
+        await repo.run('DELETE FROM job_costs WHERE job_id = ?', jobId);
+        await repo.run('INSERT INTO job_costs (job_id, snapshot_json) VALUES (?, ?)', jobId, JSON.stringify(c));
       }
     }
     return c;
@@ -395,12 +441,8 @@ async function vehicleMonthsForJobAsync(repo, jobId, assetId) {
 
 async function snapshotJobCostAsync(repo, jobId) {
   return repo.tx(async (repo) => {
-    const c = await refreshJobTotalsAsync(repo, jobId);
-    await repo.run(
-      `INSERT INTO job_costs (job_id, labour_cost, material_cost, oil_cost, general_cost, external_cost, total_cost, snapshot_json)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      jobId, c.labour_cost, c.material_cost, c.oil_cost, c.general_cost, c.external_cost, c.total_cost, JSON.stringify(c)
-    );
+    const c = await refreshJobTotalsAsync(repo, jobId, { skipSnapshotSync: true });
+    await persistJobCostSnapshotAsync(repo, jobId, c);
     return c;
   });
 }

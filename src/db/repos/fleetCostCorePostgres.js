@@ -224,7 +224,11 @@ async function loadPeriodFinancials(user, {
              ROUND(COALESCE(SUM(COALESCE(jc.oil_cost, j.oil_cost, 0)), 0)::numeric, 2)::double precision AS oil_rs,
              ROUND(COALESCE(SUM(COALESCE(jc.external_cost, j.external_cost, 0)), 0)::numeric, 2)::double precision AS external_rs
         FROM ${s}.job_cards j
-        LEFT JOIN ${s}.job_costs jc ON jc.job_id = j.id
+        LEFT JOIN (
+          SELECT DISTINCT ON (job_id) job_id, labour_cost, material_cost, oil_cost, general_cost, external_cost, total_cost
+            FROM ${s}.job_costs
+           ORDER BY job_id, id DESC
+        ) jc ON jc.job_id = j.id
        WHERE j.asset_id IS NOT NULL
          AND COALESCE(j.status, '') <> 'REJECTED'
          AND NOT (j.type = 'service' AND EXISTS (
@@ -841,7 +845,11 @@ async function buildCostTeardownVehiclePg(req, assetId) {
              COALESCE(jc.external_cost, j.external_cost, 0)::double precision AS external_cost,
              COALESCE(jc.total_cost, j.total_cost, 0)::double precision AS total_cost
         FROM ${s}.job_cards j
-        LEFT JOIN ${s}.job_costs jc ON jc.job_id = j.id
+        LEFT JOIN (
+          SELECT DISTINCT ON (job_id) job_id, labour_cost, material_cost, oil_cost, general_cost, external_cost, total_cost
+            FROM ${s}.job_costs
+           ORDER BY job_id, id DESC
+        ) jc ON jc.job_id = j.id
        WHERE j.asset_id = ? AND COALESCE(j.status, '') <> 'REJECTED'
          AND LEFT(COALESCE(CAST(j.completed_at AS TEXT), CAST(j.closed_at AS TEXT), CAST(j.started_at AS TEXT), CAST(j.requested_at AS TEXT), CAST(j.created_at AS TEXT)), 10) >= ?
          AND LEFT(COALESCE(CAST(j.completed_at AS TEXT), CAST(j.closed_at AS TEXT), CAST(j.started_at AS TEXT), CAST(j.requested_at AS TEXT), CAST(j.created_at AS TEXT)), 10) <= ?
