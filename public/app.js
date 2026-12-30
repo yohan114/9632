@@ -48,8 +48,8 @@ async function executeApiRequest({ path, opts = {}, method = 'GET', idempotencyK
     'X-WO-Idle-Ms': String(idleMs()),
     ...(opts.headers || {}),
   };
-  if (typeof ME !== 'undefined' && ME && ME.storeLocationId) {
-    headers['X-Store-Location-Id'] = String(ME.storeLocationId);
+  if (typeof ME !== 'undefined' && ME) {
+    if (ME.storeLocationId) headers['X-Store-Location-Id'] = String(ME.storeLocationId);
     if (ME.activeWorkshopId) headers['X-Workshop-Id'] = String(ME.activeWorkshopId);
     if (ME.activeProjectId) headers['X-Project-Id'] = String(ME.activeProjectId);
   }

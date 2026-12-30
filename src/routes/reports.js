@@ -361,7 +361,7 @@ router.get('/ongoing-jobs.html', requireModule('reports', 'view'), asyncHandler(
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
   res.send(`<!doctype html><html><head><meta charset="utf-8"><title>Ongoing Jobs (${out.count})</title>
 <style>body{font-family:Arial,sans-serif;font-size:11.5px;margin:14px}table{width:100%;border-collapse:collapse}th,td{border:1px solid #bbb;padding:4px 6px}th{background:#f1f5f9;text-align:left}.num{text-align:right}@media print{.noprint{display:none}}</style>
-</head><body><div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px"><h2 style="margin:0">Ongoing Jobs &amp; Delays (${out.count})</h2><button class="noprint" onclick="window.print()">🖨 Print / PDF</button></div>
+</head><body><div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px"><h2 style="margin:0">Ongoing Jobs &amp; Delays (${out.count})</h2><button class="noprint" data-print>🖨 Print / PDF</button><script src="/js/dom-actions.js"></script></div>
 <table><thead><tr><th>Job No</th><th>Vehicle</th><th>Description</th><th>Status</th><th>Opened</th><th class="num">Days</th><th>Last Worked</th><th class="num">Total Cost</th></tr></thead><tbody>${trs}</tbody></table></body></html>`);
 }));
 
@@ -377,12 +377,15 @@ router.get('/jobs-summary.html', requireModule('reports', 'view'), asyncHandler(
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
   res.send(`<!doctype html><html><head><meta charset="utf-8"><title>Jobs Attended (${out.count})</title>
 <style>body{font-family:Arial,sans-serif;font-size:11.5px;margin:14px}table{width:100%;border-collapse:collapse}th,td{border:1px solid #bbb;padding:4px 6px}th{background:#f1f5f9;text-align:left}.num{text-align:right}@media print{.noprint{display:none}}</style>
-</head><body><div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px"><h2 style="margin:0">Jobs Attended${out.from ? ` (from ${esc(out.from)})` : ''} — ${out.count} job(s)</h2><button class="noprint" onclick="window.print()">🖨 Print / PDF</button></div>
+</head><body><div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px"><h2 style="margin:0">Jobs Attended${out.from ? ` (from ${esc(out.from)})` : ''} — ${out.count} job(s)</h2><button class="noprint" data-print>🖨 Print / PDF</button><script src="/js/dom-actions.js"></script></div>
 <table><thead><tr><th>Job No</th><th>Vehicle</th><th>Description</th><th>Status</th><th>Opened</th><th>Last Attended</th><th class="num">Labour</th><th class="num">Parts</th><th class="num">Total Cost</th></tr></thead><tbody>${trs}</tbody></table></body></html>`);
 }));
 
 router.get('/job/:id/costsheet', canViewJobCost, asyncHandler(async (req, res) => {
-  const sheet = await reportsExtrasPg.jobCostsheetPg(req, toInt(req.params.id));
+  const jobId = toInt(req.params.id);
+  const no = await scope.jobRefusalAsync(req.user, jobId);
+  if (no) return res.status(no.status || 403).json(no);
+  const sheet = await reportsExtrasPg.jobCostsheetPg(req, jobId);
   if (!sheet) return res.status(404).json({ error: 'Job not found' });
   res.json(sheet);
 }));

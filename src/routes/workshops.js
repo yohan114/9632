@@ -4,6 +4,7 @@
 
 const express = require('express');
 const { requireAuth, requireCap } = require('../lib/auth');
+const { requireModule } = require('../lib/permissions');
 const { asyncHandler, require_, toInt } = require('../lib/http');
 const audit = require('../lib/audit');
 const operationsRepo = require('../db/repos/operationsRepo');
@@ -47,11 +48,11 @@ router.patch('/:id', requireCap('workshops.manage'), asyncHandler(async (req, re
   res.json(updated);
 }));
 
-router.get('/mechanics', asyncHandler(async (req, res) => {
+router.get('/mechanics', requireModule('labour', 'view'), asyncHandler(async (req, res) => {
   res.json(await batchAPg.listWorkshopMechanics(req.user));
 }));
 
-router.get('/mechanics/:id/history', asyncHandler(async (req, res) => {
+router.get('/mechanics/:id/history', requireModule('labour', 'view'), asyncHandler(async (req, res) => {
   res.json(await batchAPg.mechanicHistory(req.user, toInt(req.params.id)));
 }));
 

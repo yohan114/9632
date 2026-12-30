@@ -7,6 +7,7 @@ const { requireAuth, requireCap, hasCap } = require('../lib/auth');
 const { isAdmin, activeDelegations } = require('../lib/access_async');
 const { asyncHandler, require_, toInt, toNum } = require('../lib/http');
 const mechanics = require('../lib/mechanics');
+const scope = require('../lib/scope');
 const jobstate = require('../lib/jobstate');
 const closeLib = require('../lib/job_close');
 const approvalLimits = require('../lib/approval_limits');
@@ -81,7 +82,13 @@ router.param('id', (req, res, next, id) => {
   })(req, res, next);
 });
 
-const mustOwn = (_req, _res, next) => next();
+const mustOwn = asyncHandler(async (req, res, next) => {
+  const id = toInt(req.params.id);
+  if (!id) return next();
+  const refusal = await actionJobRefusal(req.jobRepo, req.user, id);
+  if (refusal) return res.status(refusal.status || 403).json(refusal);
+  return next();
+});
 
 function sendMutation(res, result) {
   if (result.replayed) res.setHeader('Idempotent-Replayed', 'true');
@@ -419,9 +426,26 @@ function actionWorkshopReach(_repo, user) {
 }
 
 async function actionJobRefusal(repo, user, id) {
-  const job = await repo.get('SELECT type FROM job_cards WHERE id = ?', id);
-  if (job?.type === 'fabrication' && !isAdmin(user) && !hasCap(user, 'fabrication.view', 'fabrication.issue_target')) {
+  const job = await repo.get('SELECT workshop_id, type FROM job_cards WHERE id = ?', id);
+  if (!job) return null;
+  if (job.type === 'fabrication' && !isAdmin(user) && !hasCap(user, 'fabrication.view', 'fabrication.issue_target')) {
     return { error: 'Job not found', status: 404 };
+  }
+  if (job.workshop_id != null && !isAdmin(user) && !hasCap(user, 'workshops.all') && !user?.isAllSitesMode) {
+    const jobWsId = Number(job.workshop_id);
+    const reach = actionWorkshopReach(repo, user);
+    const allowedIds = reach || (
+      Array.isArray(user?.workshop_ids) && user.workshop_ids.length
+        ? user.workshop_ids.map(Number).filter(Boolean)
+        : (user?.workshop_id ? [Number(user.workshop_id)] : null)
+    );
+    if (allowedIds && !allowedIds.includes(jobWsId)) {
+      let refusal = { error: 'This job card belongs to another workshop.', other_workshop: { id: jobWsId, name: null } };
+      try { refusal = await scope.refusalAsync('job card', jobWsId); } catch (_) {}
+      return { ...refusal, status: 403 };
+    }
+    const scopeNo = await scope.jobRefusalAsync(user, id);
+    if (scopeNo) return scopeNo;
   }
   return null;
 }
@@ -976,10 +1000,9 @@ router.post('/bulk-transition', requireAuth, asyncHandler(async (req, res) => {
     const succeeded = [];
     const failed = [];
     for (const id of ids) {
-      const job = await repo.get('SELECT job_no, type FROM job_cards WHERE id = ?', id);
-      const refusal = job?.type === 'fabrication' && !hasCap(req.user, 'fabrication.view', 'fabrication.issue_target') && !isAdmin(req.user)
-        ? { error: 'Job not found' } : null;
-      const result = refusal ? { status: 403, body: refusal } : await changeState(repo, req, id, target, reason, 'bulk_transition');
+      const job = await repo.get('SELECT job_no, type, workshop_id FROM job_cards WHERE id = ?', id);
+      const refusal = await actionJobRefusal(repo, req.user, id);
+      const result = refusal ? { status: refusal.status || 403, body: refusal } : await changeState(repo, req, id, target, reason, 'bulk_transition');
       if (result.status === 200) succeeded.push({ id, job_no: job.job_no, prev_status: result.previousStatus, new_status: target });
       else failed.push({ id, job_no: job?.job_no, ...result.body });
     }

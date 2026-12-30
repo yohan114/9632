@@ -176,7 +176,7 @@ const POLICIES = [
 
   // --- Assets & Controls ---
   { method: 'GET', pattern: /^\/api\/assets(\/.*)?$/, permission: 'report.financial.view' },
-  { method: 'POST', pattern: /^\/api\/assets(\/.*)?$/, permission: 'report.financial.view' },
+  { method: 'POST', pattern: /^\/api\/assets(\/.*)?$/, permission: 'journal.create' },
   { method: 'GET', pattern: /^\/api\/tax-codes$/, permission: 'report.financial.view' },
   { method: 'GET', pattern: /^\/api\/receivables\/ageing$/, permission: 'report.financial.view' },
 
@@ -238,7 +238,7 @@ const POLICIES = [
   { method: 'POST', pattern: /^\/api\/labour-bills\/\d+\/certify$/, permission: 'labourbill.certify' },
   { method: 'POST', pattern: /^\/api\/labour-bills\/\d+\/approve-om$/, permission: 'labourbill.approve.om' },
   { method: 'POST', pattern: /^\/api\/labour-bills\/\d+\/approve-ho$/, permission: 'labourbill.approve.ho' },
-  { method: 'POST', pattern: /^\/api\/labour-bills\/\d+\/reject$/, permission: 'labourbill.view' },
+  { method: 'POST', pattern: /^\/api\/labour-bills\/\d+\/reject$/, permission: ['labourbill.approve.om', 'labourbill.approve.ho'] },
   { method: 'POST', pattern: /^\/api\/labour-bills\/\d+\/pay$/, permission: 'labourbill.pay' },
 ];
 
@@ -364,10 +364,11 @@ function authorizeEndpoint(req, res, next) {
     return next();
   }
 
-  // Check required permission
-  if (!hasPermission(req.user, match.permission)) {
+  // Check required permission (single permission or any-of array)
+  const requiredPerms = Array.isArray(match.permission) ? match.permission : [match.permission];
+  if (!requiredPerms.some((perm) => hasPermission(req.user, perm))) {
     return res.status(403).json({
-      error: `Permission required: ${match.permission}`,
+      error: `Permission required: ${requiredPerms.join(' or ')}`,
       code: 'FORBIDDEN_PERMISSION_REQUIRED',
     });
   }
