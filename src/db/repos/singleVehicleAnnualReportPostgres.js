@@ -1,6 +1,8 @@
 'use strict';
 
 const { coreDb, workshopDb } = require('../runtime');
+const money = require('../../lib/money');
+const CanonicalCostingService = require('../../services/costing/CanonicalCostingService');
 const { rethrowIfPgSqlError } = require('./pgErrorGuard');
 
 const num = (v) => (v == null ? 0 : Number(v) || 0);
@@ -504,6 +506,17 @@ async function buildSingleVehicleAnnualReportPg(user, query = {}) {
     g.total = r2(g.total + num(sv.grand_total));
   }
 
+  const useCanonical = CanonicalCostingService.isCanonicalCostingEnabled();
+  let canonicalVmcByYm = null;
+  if (useCanonical) {
+    const vmcOut = await CanonicalCostingService.getVehicleMonthlyCosts(core, {
+      schemas: 'all',
+      assetId,
+      year,
+    });
+    canonicalVmcByYm = new Map(vmcOut.rows.map((r) => [r.ym, r]));
+  }
+
   const MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
   const monthly = [];
   let unfuelledBilledMonths = 0;
@@ -575,13 +588,42 @@ async function buildSingleVehicleAnnualReportPg(user, query = {}) {
     // Costs (Zero Double-Count)
     const jc = jcByYm.get(ym) || { cnt: 0, labour: 0, parts: 0, oil: 0, total: 0 };
     const sv = svcByYm.get(ym) || { cnt: 0, total: 0 };
-    const directStore = r2(num(dirIssMap.get(ym)?.cost_lkr) + num(genMap.get(ym)?.cost_lkr));
-    const directOil = r2(num(dirOilMap.get(ym)?.cost_lkr));
-    const tyreBatt = r2(num(tbMap.get(ym)?.cost_lkr));
     const hydraulic = r2(num(hydMap.get(ym)?.effective_cost_lkr));
     const driverOther = r2(num(drvMap.get(ym)?.cost_lkr));
-    const maintenanceTotal = r2(jc.total + sv.total + directStore + directOil + tyreBatt + hydraulic);
-    const totalCost = r2(maintenanceTotal + fuelCost + driverOther);
+
+    let repairCostMonth;
+    let serviceCostMonth;
+    let directStore;
+    let directOil;
+    let tyreBatt;
+    let effFuelCost;
+    let maintenanceTotal;
+    let totalCost;
+
+    if (useCanonical) {
+      const vmc = canonicalVmcByYm.get(ym) || {
+        fuel_cost: 0, oil_cost: 0, filter_cost: 0, battery_cost: 0, parts_cost: 0,
+        labour_cost: 0, service_cost: 0, tyre_cost: 0, external_cost: 0, general_cost: 0,
+        other_cost: 0, total_cost: 0,
+      };
+      repairCostMonth = money.add(vmc.labour_cost, vmc.parts_cost, vmc.external_cost, vmc.other_cost);
+      serviceCostMonth = money.round(vmc.service_cost);
+      directStore = money.add(vmc.general_cost, vmc.filter_cost);
+      directOil = money.round(vmc.oil_cost);
+      tyreBatt = money.add(vmc.tyre_cost, vmc.battery_cost);
+      effFuelCost = money.round(vmc.fuel_cost);
+      maintenanceTotal = money.add(repairCostMonth, serviceCostMonth, directStore, directOil, tyreBatt, hydraulic);
+      totalCost = money.add(maintenanceTotal, effFuelCost, driverOther);
+    } else {
+      repairCostMonth = jc.total;
+      serviceCostMonth = sv.total;
+      directStore = r2(num(dirIssMap.get(ym)?.cost_lkr) + num(genMap.get(ym)?.cost_lkr));
+      directOil = r2(num(dirOilMap.get(ym)?.cost_lkr));
+      tyreBatt = r2(num(tbMap.get(ym)?.cost_lkr));
+      effFuelCost = fuelCost;
+      maintenanceTotal = r2(jc.total + sv.total + directStore + directOil + tyreBatt + hydraulic);
+      totalCost = r2(maintenanceTotal + effFuelCost + driverOther);
+    }
 
     const activeRev = revenueBasis === 'billed' ? billedRevenue : earnedRevenue;
     const netProfitEarned = r2(earnedRevenue - totalCost);
@@ -601,7 +643,7 @@ async function buildSingleVehicleAnnualReportPg(user, query = {}) {
       billable_units: billableUnits,
       actual_billed_units: billActualUnits,
       fuel_litres: fuelLitres,
-      fuel_cost: fuelCost,
+      fuel_cost: effFuelCost,
       earned_revenue: earnedRevenue,
       fuel_cap_applied: fuelCapApplied,
       billed_revenue: billedRevenue,
@@ -609,8 +651,8 @@ async function buildSingleVehicleAnnualReportPg(user, query = {}) {
       draft_billed_revenue: draftBilledRevenue,
       active_billed_revenue: activeBilledRevenue,
       standby_topup: standbyTopup,
-      repair_cost: jc.total,
-      service_cost: sv.total,
+      repair_cost: repairCostMonth,
+      service_cost: serviceCostMonth,
       direct_store_cost: directStore,
       direct_oil_cost: directOil,
       tyre_battery_cost: tyreBatt,
@@ -771,6 +813,7 @@ async function buildSingleVehicleAnnualReportPg(user, query = {}) {
       net_profit_per_unit_earned: totalWorkingUnits > 0 ? r2(netProfitEarned / totalWorkingUnits) : 0,
     },
     sanity_audit: sanityAudit,
+    ...(useCanonical ? { costing_source: 'canonical' } : {}),
     monthly,
     job_cards: jobCards.slice(0, 100),
     service_jobs: serviceJobs.slice(0, 100),

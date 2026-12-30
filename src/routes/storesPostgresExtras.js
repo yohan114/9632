@@ -24,6 +24,7 @@ const { sendPdf } = require('../lib/pdf_generator');
 const storesRepo = require('../db/repos/storesRepo');
 const StockCountService = require('../services/inventory/StockCountService');
 const DisposalService = require('../services/inventory/DisposalService');
+const CanonicalCostingService = require('../services/costing/CanonicalCostingService');
 const {
   renderMrnDocumentHtmlPg,
   renderGrnDocumentHtmlPg,
@@ -932,15 +933,18 @@ function registerStoresPostgresExtras(router, helpers) {
     const assetId = idOf(req.query.asset_id);
     if (!assetId) fail(400, 'asset_id is required');
     const months = Math.min(Math.max(toInt(req.query.months, 6) || 6, 1), 24);
-    const [asset, monthlyDesc, categories] = await Promise.all([
+    const useCanonical = CanonicalCostingService.isCanonicalCostingEnabled() && repo && repo.rawDb;
+    const [asset, monthlyResult, categories] = await Promise.all([
       repo.get('SELECT id, code, registration, ec_code FROM core.assets WHERE id = ?', assetId),
-      repo.all(`
-        SELECT year, month, parts_cost, fuel_cost, oil_cost, filter_cost, battery_cost, labour_cost, total_cost
-          FROM vehicle_monthly_costs
-         WHERE asset_id = ?
-         ORDER BY year DESC, month DESC
-         LIMIT ?
-      `, assetId, months),
+      useCanonical
+        ? CanonicalCostingService.getVehicleMonthlyCosts(repo.rawDb, { schemas: 'all', assetId })
+        : repo.all(`
+            SELECT year, month, parts_cost, fuel_cost, oil_cost, filter_cost, battery_cost, labour_cost, total_cost
+              FROM vehicle_monthly_costs
+             WHERE asset_id = ?
+             ORDER BY year DESC, month DESC
+             LIMIT ?
+          `, assetId, months),
       repo.all(`
         SELECT COALESCE(NULLIF(TRIM(i.category), ''), 'Uncategorised') AS category,
                ROUND(COALESCE(SUM(i.qty * COALESCE(i.unit_price, 0)), 0)::numeric, 2)::double precision AS total,
@@ -952,7 +956,11 @@ function registerStoresPostgresExtras(router, helpers) {
          ORDER BY total DESC
       `, assetId),
     ]);
-    return { asset: asset || null, monthly: monthlyDesc.reverse(), categories };
+    if (useCanonical) {
+      const monthly = (monthlyResult.rows || []).slice(-months);
+      return { asset: asset || null, monthly, categories, costing_source: 'canonical' };
+    }
+    return { asset: asset || null, monthly: monthlyResult.reverse(), categories };
   }));
 }
 

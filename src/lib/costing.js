@@ -7,9 +7,21 @@
 const mechanics = require('./mechanics');
 const lubricants = require('./lubricants');
 const money = require('./money');
+const CanonicalCostingService = require('../services/costing/CanonicalCostingService');
 
 const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
 const todayISO = () => new Date().toISOString().slice(0, 10);
+
+function isPgCostingRepo(repo) {
+  return Boolean(
+    repo
+    && repo.client === 'postgres'
+    && repo.rawDb
+    && typeof repo.rawDb.get === 'function'
+    && typeof repo.schema === 'string'
+    && !['core', 'public', 'hydraulic'].includes(repo.schema.toLowerCase())
+  );
+}
 
 const MISSING_KINDS = [
   'received', 'shelf', 'part_price', 'oil_price', 'general_price',
@@ -63,6 +75,9 @@ async function fabricationCostExtraAsync(repo, jobId, c) {
 }
 
 async function computeJobCostAsync(repo, jobId) {
+  if (isPgCostingRepo(repo)) {
+    return CanonicalCostingService.computeJobCost(repo.rawDb, repo.schema, jobId);
+  }
   const job = await repo.get('SELECT * FROM job_cards WHERE id = ?', jobId);
   if (!job) { const e = new Error('Job not found'); e.status = 404; throw e; }
   const jobDate = (job.requested_at || todayISO()).slice(0, 10);
@@ -183,6 +198,9 @@ async function computeJobCostAsync(repo, jobId) {
 }
 
 async function reconciledCostAsync(repo, jobId, { fresh = false } = {}) {
+  if (isPgCostingRepo(repo)) {
+    return CanonicalCostingService.getJobCost(repo.rawDb, repo.schema, jobId, { fresh });
+  }
   const job = await repo.get('SELECT status, is_historical, recorded_cost, total_cost FROM job_cards WHERE id = ?', jobId);
   if (!fresh && job?.status === 'CLOSED') {
     const snapshot = (await repo.get('SELECT snapshot_json FROM job_costs WHERE job_id = ? ORDER BY id DESC LIMIT 1', jobId))?.snapshot_json;
@@ -284,6 +302,9 @@ async function closureReadinessAsync(repo, jobId) {
 }
 
 async function persistJobCostSnapshotAsync(repo, jobId, c) {
+  if (isPgCostingRepo(repo)) {
+    return CanonicalCostingService.persistJobCostSnapshot(repo.rawDb, repo.schema, jobId, c);
+  }
   await repo.run('DELETE FROM job_costs WHERE job_id = ?', jobId);
   await repo.run(
     `INSERT INTO job_costs (job_id, labour_cost, material_cost, oil_cost, general_cost, external_cost, total_cost, snapshot_json)
@@ -293,6 +314,12 @@ async function persistJobCostSnapshotAsync(repo, jobId, c) {
 }
 
 async function refreshJobTotalsAsync(repo, jobId, { skipSnapshotSync = false } = {}) {
+  if (isPgCostingRepo(repo)) {
+    return CanonicalCostingService.syncJobCost(repo.rawDb, repo.schema, jobId, {
+      inExistingTx: !repo.rawDb.pool,
+      skipSnapshotSync,
+    });
+  }
   return repo.tx(async (repo) => {
     const c = await reconciledCostAsync(repo, jobId, { fresh: true });
     const job = await repo.get('SELECT asset_id, status FROM job_cards WHERE id = ?', jobId);
@@ -362,6 +389,11 @@ async function refreshJobTotalsAsync(repo, jobId, { skipSnapshotSync = false } =
 
 async function recalcVehicleMonthAsync(repo, assetId, year, month) {
   if (!assetId || !year || !month) return null;
+  if (isPgCostingRepo(repo)) {
+    const res = await CanonicalCostingService.recalcVehicleMonth(repo.rawDb, repo.schema, assetId, year, month);
+    if (!res || res.skipped) return null;
+    return { ...res, labour: res.labour_cost, parts: res.parts_cost, oil: res.oil_cost, fuel: res.fuel_cost };
+  }
   const ym = `${year}-${String(month).padStart(2, '0')}`;
   const labour = round2((await repo.get(
     `SELECT COALESCE(SUM(jl.amount),0) v FROM job_labour jl JOIN job_cards j ON j.id = jl.job_id
@@ -430,6 +462,9 @@ async function recalcVehicleMonthAsync(repo, assetId, year, month) {
 
 async function vehicleMonthsForJobAsync(repo, jobId, assetId) {
   if (!assetId) return [];
+  if (isPgCostingRepo(repo)) {
+    return CanonicalCostingService.vehicleMonthsForJob(repo.rawDb, repo.schema, jobId, assetId);
+  }
   const months = new Set();
   for (const r of await repo.all('SELECT DISTINCT substr(CAST(work_date AS TEXT),1,7) ym FROM job_labour WHERE job_id = ? AND work_date IS NOT NULL', jobId)) months.add(r.ym);
   for (const r of await repo.all('SELECT DISTINCT substr(CAST(issue_date AS TEXT),1,7) ym FROM issues WHERE job_id = ? AND issue_date IS NOT NULL', jobId)) months.add(r.ym);
@@ -440,6 +475,18 @@ async function vehicleMonthsForJobAsync(repo, jobId, assetId) {
 }
 
 async function snapshotJobCostAsync(repo, jobId) {
+  if (isPgCostingRepo(repo)) {
+    return repo.tx(async (txRepo) => {
+      const c = await CanonicalCostingService.syncJobCost(txRepo.rawDb, txRepo.schema, jobId, {
+        inExistingTx: true,
+        skipSnapshotSync: true,
+      });
+      await CanonicalCostingService.persistJobCostSnapshot(txRepo.rawDb, txRepo.schema, jobId, c, {
+        alreadyLocked: true,
+      });
+      return c;
+    });
+  }
   return repo.tx(async (repo) => {
     const c = await refreshJobTotalsAsync(repo, jobId, { skipSnapshotSync: true });
     await persistJobCostSnapshotAsync(repo, jobId, c);

@@ -348,6 +348,7 @@ async function computeJobCost(tx, schema, jobId, opts = {}) {
   const validSchema = assertWorkshopSchema(schema);
   const s = qSchema(validSchema);
   const unratedFallbackRate = opts.unratedFallbackRate != null ? Number(opts.unratedFallbackRate) : null;
+  const preserveJobLabour = Boolean(opts.preserveJobLabour);
 
   const job = await tx.get(
     `SELECT j.*,
@@ -377,6 +378,28 @@ async function computeJobCost(tx, schema, jobId, opts = {}) {
         amount: flat,
         work_date: jobDate,
         flat: true,
+      });
+    }
+  } else if (preserveJobLabour) {
+    const existingLabour = await tx.all(
+      `SELECT id, work_date, mechanic, COALESCE(hours, 0)::double precision AS hours,
+              rate::double precision AS rate, COALESCE(amount, 0)::double precision AS amount
+         FROM ${s}.job_labour
+        WHERE job_id = ?
+        ORDER BY work_date ASC, id ASC`,
+      [jobId]
+    );
+    for (const jl of existingLabour) {
+      const wd = formatDateOnly(jl.work_date) || jobDate;
+      const amt = money.round(jl.amount);
+      labourCents += money.toCents(amt);
+      labourLines.push({
+        mechanic: jl.mechanic,
+        hours: Number(jl.hours) || 0,
+        rate: jl.rate != null ? Number(jl.rate) : null,
+        amount: amt,
+        work_date: wd,
+        travel: false,
       });
     }
   } else {
@@ -1162,6 +1185,7 @@ async function syncJobCost(dbOrTx, schema, jobId, opts = {}) {
     clearNonClosedSnapshot = false,
     clearReason = 'reopen_cleared',
     skipVmcSync = false,
+    preserveJobLabour = false,
     includeFuel,
     planSha256 = null,
   } = opts;
@@ -1180,16 +1204,18 @@ async function syncJobCost(dbOrTx, schema, jobId, opts = {}) {
 
     const prevMonths = job.asset_id ? await vehicleMonthsForJob(tx, validSchema, jobId, job.asset_id) : [];
 
-    const cost = await computeJobCost(tx, validSchema, jobId);
+    const cost = await computeJobCost(tx, validSchema, jobId, { preserveJobLabour });
 
-    // 1. Rebuild job_labour atomically inside lock
-    await tx.run(`DELETE FROM ${s}.job_labour WHERE job_id = ?`, [jobId]);
-    for (const l of cost.labourLines) {
-      await tx.run(
-        `INSERT INTO ${s}.job_labour (job_id, mechanic, hours, rate, amount, work_date)
-         VALUES (?, ?, ?, ?, ?, ?)`,
-        [jobId, l.mechanic, l.hours, l.rate, l.amount, l.work_date]
-      );
+    // 1. Rebuild job_labour atomically inside lock (unless caller preserved existing job_labour rows)
+    if (!preserveJobLabour) {
+      await tx.run(`DELETE FROM ${s}.job_labour WHERE job_id = ?`, [jobId]);
+      for (const l of cost.labourLines) {
+        await tx.run(
+          `INSERT INTO ${s}.job_labour (job_id, mechanic, hours, rate, amount, work_date)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+          [jobId, l.mechanic, l.hours, l.rate, l.amount, l.work_date]
+        );
+      }
     }
 
     // 2. Update job_cards denormalized totals
@@ -1243,6 +1269,50 @@ async function syncJobCost(dbOrTx, schema, jobId, opts = {}) {
       snapshot: snapshotResult,
       refreshed_vmc_months: refreshedVmc,
     };
+  };
+
+  if (!inExistingTx && typeof dbOrTx.withTransaction === 'function') {
+    return dbOrTx.withTransaction(runInside);
+  }
+  return runInside(dbOrTx);
+}
+
+/**
+ * Rebuild `<schema>.job_labour` and sync all jobs touched in one YYYY-MM month
+ * using CanonicalCostingService (replaces legacy partial month labour sync).
+ */
+async function syncMonthLabour(dbOrTx, schema, ym, { inExistingTx = false } = {}) {
+  const validSchema = assertWorkshopSchema(schema);
+  const s = qSchema(validSchema);
+  if (!ym || !/^\d{4}-\d{2}$/.test(String(ym).slice(0, 7))) {
+    return { ym: String(ym || ''), rows_inserted: 0, jobs_refreshed: 0 };
+  }
+  const monthKey = String(ym).slice(0, 7);
+
+  const runInside = async (tx) => {
+    const [oldJobs, dwJobs] = await Promise.all([
+      tx.all(
+        `SELECT DISTINCT job_id::bigint AS job_id
+           FROM ${s}.job_labour
+          WHERE TO_CHAR(work_date, 'YYYY-MM') = ? AND job_id IS NOT NULL`,
+        [monthKey]
+      ),
+      tx.all(
+        `SELECT DISTINCT job_id::bigint AS job_id
+           FROM ${s}.job_daily_work
+          WHERE TO_CHAR(work_date, 'YYYY-MM') = ?
+            AND COALESCE(is_external, FALSE) = FALSE
+            AND job_id IS NOT NULL`,
+        [monthKey]
+      ),
+    ]);
+    const jobIds = [...new Set([...oldJobs, ...dwJobs].map((r) => Number(r.job_id)).filter((n) => n > 0))].sort((a, b) => a - b);
+    let rowsInserted = 0;
+    for (const jid of jobIds) {
+      const synced = await syncJobCost(tx, validSchema, jid, { inExistingTx: true });
+      rowsInserted += (synced.labourLines || []).filter((l) => String(l.work_date || '').slice(0, 7) === monthKey).length;
+    }
+    return { ym: monthKey, rows_inserted: rowsInserted, jobs_refreshed: jobIds.length };
   };
 
   if (!inExistingTx && typeof dbOrTx.withTransaction === 'function') {
@@ -1474,6 +1544,7 @@ module.exports = {
   computeVehicleMonth,
   recalcVehicleMonth,
   syncJobCost,
+  syncMonthLabour,
   getVehicleMonthlyCosts,
   getFleetPeriodCosts,
 };

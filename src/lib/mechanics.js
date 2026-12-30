@@ -70,6 +70,12 @@ async function resolveMechanicAsync(repo, raw, { source = null } = {}) {
 
 async function syncJobLabourForMonthAsync(repo, ym) {
   if (!ym || !/^\d{4}-\d{2}$/.test(ym)) return;
+  if (repo && repo.client === 'postgres' && repo.rawDb && typeof repo.schema === 'string') {
+    const CanonicalCostingService = require('../services/costing/CanonicalCostingService');
+    return CanonicalCostingService.syncMonthLabour(repo.rawDb, repo.schema, ym, {
+      inExistingTx: !repo.rawDb.pool,
+    });
+  }
   await repo.run('DELETE FROM job_labour WHERE substr(CAST(work_date AS TEXT), 1, 7) = ?', ym);
   const dwRows = await repo.all(
     `SELECT w.id, w.job_id, w.work_date, w.mechanic, w.hours, w.is_external

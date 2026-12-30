@@ -11,6 +11,7 @@ const storesRepo = require('./storesRepo');
 const { storeScope } = require('../../lib/storesAsync');
 const ValuationService = require('../../services/inventory/ValuationService');
 const StockCountService = require('../../services/inventory/StockCountService');
+const CanonicalCostingService = require('../../services/costing/CanonicalCostingService');
 
 const num = (v) => (v == null ? 0 : Number(v) || 0);
 const r2 = (v) => Math.round((Number(v) || 0) * 100) / 100;
@@ -594,26 +595,8 @@ async function postCost(user, id, body = {}) {
   await core.withTransaction(async (tx) => {
     if (existing.repair_job_id && s) {
       costType = 'job_cards_external_cost';
-      const job = await tx.get(`SELECT external_cost, total_cost FROM ${s}.job_cards WHERE id = ?`, [Number(existing.repair_job_id)]);
-      if (job) {
-        const newExt = r2(num(job.external_cost) + amount);
-        const newTot = r2(num(job.total_cost) + amount);
-        await tx.run(
-          `UPDATE ${s}.job_cards SET external_cost = ?, total_cost = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
-          [newExt, newTot, Number(existing.repair_job_id)]
-        );
-      }
     } else if (existing.service_record_id && s) {
       costType = 'service_jobs_outside_estimate';
-      const srv = await tx.get(`SELECT outside_estimate, grand_total FROM ${s}.service_jobs WHERE id = ?`, [Number(existing.service_record_id)]);
-      if (srv) {
-        const newEst = r2(num(srv.outside_estimate) + amount);
-        const newGrand = r2(num(srv.grand_total) + amount);
-        await tx.run(
-          `UPDATE ${s}.service_jobs SET outside_estimate = ?, grand_total = ? WHERE id = ?`,
-          [newEst, newGrand, Number(existing.service_record_id)]
-        );
-      }
     }
 
     const clRes = await tx.run(
@@ -624,6 +607,42 @@ async function postCost(user, id, body = {}) {
       { returning: 'id' }
     );
     costLinkId = Number(clRes.lastInsertRowid);
+
+    if (existing.repair_job_id && s) {
+      if (core && core.client === 'postgres') {
+        await CanonicalCostingService.syncJobCost(tx, s, Number(existing.repair_job_id), { inExistingTx: true });
+      } else {
+        const job = await tx.get(`SELECT external_cost, total_cost FROM ${s}.job_cards WHERE id = ?`, [Number(existing.repair_job_id)]);
+        if (job) {
+          const newExt = r2(num(job.external_cost) + amount);
+          const newTot = r2(num(job.total_cost) + amount);
+          await tx.run(
+            `UPDATE ${s}.job_cards SET external_cost = ?, total_cost = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+            [newExt, newTot, Number(existing.repair_job_id)]
+          );
+        }
+      }
+    } else if (existing.service_record_id && s) {
+      const srv = await tx.get(
+        `SELECT asset_id, CAST(service_date AS TEXT) AS service_date, outside_estimate, grand_total
+           FROM ${s}.service_jobs WHERE id = ?${core && core.client === 'postgres' ? ' FOR UPDATE' : ''}`,
+        [Number(existing.service_record_id)]
+      );
+      if (srv) {
+        const newEst = r2(num(srv.outside_estimate) + amount);
+        const newGrand = r2(num(srv.grand_total) + amount);
+        await tx.run(
+          `UPDATE ${s}.service_jobs SET outside_estimate = ?, grand_total = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+          [newEst, newGrand, Number(existing.service_record_id)]
+        );
+        if (core && core.client === 'postgres') {
+          const ym = CanonicalCostingService.extractYearMonth(srv.service_date);
+          if (srv.asset_id && ym && ym.valid) {
+            await CanonicalCostingService.recalcVehicleMonth(tx, s, Number(srv.asset_id), ym.year, ym.month);
+          }
+        }
+      }
+    }
 
     await tx.run(
       `UPDATE core.outsourcing_requests SET status = 'closed', version = version + 1, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,

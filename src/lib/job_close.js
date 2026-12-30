@@ -132,6 +132,13 @@ async function applyReopenAsync(repo, job, { userId, reason }) {
       WHERE id = ?`,
     job.id
   );
+  if (repo && repo.client === 'postgres' && repo.rawDb && typeof repo.schema === 'string') {
+    const CanonicalCostingService = require('../services/costing/CanonicalCostingService');
+    await CanonicalCostingService.clearJobCostSnapshot(repo.rawDb, repo.schema, job.id, {
+      reason: 'reopen_cleared',
+      alreadyLocked: true,
+    });
+  }
   if (job.asset_id) await repo.run("UPDATE assets SET status = 'under_repair' WHERE id = ? AND status <> 'decommissioned'", job.asset_id);
 }
 

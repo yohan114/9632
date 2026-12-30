@@ -7,7 +7,12 @@
  */
 
 const mechanics = require('../../lib/mechanics');
+const CanonicalCostingService = require('../../services/costing/CanonicalCostingService');
 const { rethrowIfPgSqlError } = require('./pgErrorGuard');
+
+function isPgAdapter(db) {
+  return Boolean(db && db.client === 'postgres' && typeof db.get === 'function' && typeof db.query === 'function');
+}
 
 const r2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
 const normMech = (str) => mechanics.normalizeMechanic(str);
@@ -169,6 +174,22 @@ async function refreshJobCardsTotalsPg(db, jobIds, schemaOverride = null) {
   const ids = [...new Set((jobIds || []).map((x) => Number(x)).filter((n) => Number.isFinite(n) && n > 0))];
   if (!ids.length) return 0;
 
+  if (isPgAdapter(db)) {
+    for (const jid of ids) {
+      try {
+        await CanonicalCostingService.syncJobCost(db, s, jid, {
+          inExistingTx: !db.pool,
+          preserveJobLabour: true,
+        });
+      } catch (err) {
+        if (err && err.code === 'JOB_NOT_FOUND') continue;
+        rethrowIfPgSqlError(err);
+        throw err;
+      }
+    }
+    return ids.length;
+  }
+
   const execRun = async (sql, params) => {
     if (typeof db.run === 'function') {
       return db.run(sql, params);
@@ -233,6 +254,11 @@ async function syncJobLabourForMonthPg(rawWorkshopDb, ym) {
   }
   const monthKey = String(ym).slice(0, 7);
   const s = (rawWorkshopDb && rawWorkshopDb.schema) || 'cw';
+  if (isPgAdapter(rawWorkshopDb)) {
+    return CanonicalCostingService.syncMonthLabour(rawWorkshopDb, s, monthKey, {
+      inExistingTx: !rawWorkshopDb.pool,
+    });
+  }
   const ctx = await loadLabourRateContextPg(rawWorkshopDb, s);
 
   const affectedJobIds = new Set();

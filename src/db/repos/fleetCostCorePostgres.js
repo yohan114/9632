@@ -14,6 +14,8 @@
  */
 
 const { coreDb, workshopDb } = require('../runtime');
+const money = require('../../lib/money');
+const CanonicalCostingService = require('../../services/costing/CanonicalCostingService');
 const { rethrowIfPgSqlError } = require('./pgErrorGuard');
 
 const num = (v) => (v == null ? 0 : Number(v) || 0);
@@ -342,6 +344,7 @@ async function loadPeriodFinancials(user, {
     issues_rs: 0,
     oil_rs: 0,
     external_rs: 0,
+    other_job_rs: 0,
     job_count: 0,
     service_rs: 0,
     svc_count: 0,
@@ -372,6 +375,106 @@ async function loadPeriodFinancials(user, {
     }
     return [byAsset.get(id)];
   };
+
+  const useCanonical = CanonicalCostingService.isCanonicalCostingEnabled();
+  if (useCanonical) {
+    const assetProjectById = new Map(
+      assets.map((a) => [Number(a.id), Number(a.current_project_id || a.home_project_id || 0)])
+    );
+    const vmcRes = await CanonicalCostingService.getVehicleMonthlyCosts(core, {
+      schemas: 'all',
+      fromYm: ymFrom,
+      toYm: ymTo,
+      assetId: fAid || null,
+    });
+    const schemas = vmcRes.schemas || [s];
+
+    // Count jobs & services across all provisioned workshop schemas for accurate KPI counts
+    const [multiJobCounts, multiSvcCounts] = await Promise.all([
+      Promise.all(schemas.map((sc) => safeAll(core, `
+        SELECT j.asset_id,
+               LEFT(COALESCE(CAST(j.completed_at AS TEXT), CAST(j.closed_at AS TEXT), CAST(j.started_at AS TEXT), CAST(j.requested_at AS TEXT), CAST(j.created_at AS TEXT)), 7) AS ym,
+               COUNT(*)::int AS job_count
+          FROM "${sc}".job_cards j
+         WHERE j.asset_id IS NOT NULL
+           AND COALESCE(j.status, '') <> 'REJECTED'
+           AND LEFT(COALESCE(CAST(j.completed_at AS TEXT), CAST(j.closed_at AS TEXT), CAST(j.started_at AS TEXT), CAST(j.requested_at AS TEXT), CAST(j.created_at AS TEXT)), 10) >= ?
+           AND LEFT(COALESCE(CAST(j.completed_at AS TEXT), CAST(j.closed_at AS TEXT), CAST(j.started_at AS TEXT), CAST(j.requested_at AS TEXT), CAST(j.created_at AS TEXT)), 10) <= ?
+           ${fPid ? 'AND j.project_id = ?' : ''}
+           ${fAid ? 'AND j.asset_id = ?' : ''}
+         GROUP BY 1, 2
+      `, [dFrom, dTo, ...(fPid ? [fPid] : []), ...(fAid ? [fAid] : [])]))),
+      Promise.all(schemas.map((sc) => safeAll(core, `
+        SELECT sv.asset_id,
+               LEFT(CAST(sv.service_date AS TEXT), 7) AS ym,
+               COUNT(*)::int AS svc_count
+          FROM "${sc}".service_jobs sv
+         WHERE sv.asset_id IS NOT NULL
+           AND COALESCE(sv.status, 'ACTIVE') <> 'VOIDED'
+           AND LEFT(CAST(sv.service_date AS TEXT), 10) >= ? AND LEFT(CAST(sv.service_date AS TEXT), 10) <= ?
+           ${fPid ? 'AND sv.project_id = ?' : ''}
+           ${fAid ? 'AND sv.asset_id = ?' : ''}
+         GROUP BY 1, 2
+      `, [dFrom, dTo, ...(fPid ? [fPid] : []), ...(fAid ? [fAid] : [])]))),
+    ]);
+
+    for (const r of fleetBills) {
+      for (const acc of touch(r.asset_id, r.ym)) {
+        acc.rental_rev_rs = money.add(acc.rental_rev_rs, num(r.rental_cents) / 100);
+        acc.fuel_recharge_rs = money.add(acc.fuel_recharge_rs, num(r.fuel_recharge_cents) / 100);
+        acc.billable_units += num(r.billable_units);
+      }
+    }
+    for (const r of directRevs) {
+      for (const acc of touch(r.asset_id, r.ym)) {
+        acc.direct_rev_rs = money.add(acc.direct_rev_rs, num(r.total_revenue));
+      }
+    }
+    // Keep fuel litres & slip counts from fuelRows (fuel cost comes from canonical VMC below)
+    for (const r of fuelRows) {
+      for (const acc of touch(r.asset_id, r.ym)) {
+        acc.fuel_litres += num(r.litres);
+        acc.fuel_slips += num(r.slips);
+      }
+    }
+    for (const v of vmcRes.rows) {
+      if (fPid && assetProjectById.get(Number(v.asset_id)) !== fPid) continue;
+      for (const acc of touch(v.asset_id, v.ym)) {
+        acc.labour_rs = money.add(acc.labour_rs, v.labour_cost);
+        acc.parts_rs = money.add(acc.parts_rs, v.parts_cost, v.general_cost, v.filter_cost);
+        acc.oil_rs = money.add(acc.oil_rs, v.oil_cost);
+        acc.external_rs = money.add(acc.external_rs, v.external_cost);
+        acc.other_job_rs = money.add(acc.other_job_rs, v.other_cost);
+        acc.service_rs = money.add(acc.service_rs, v.service_cost);
+        acc.tb_rs = money.add(acc.tb_rs, v.tyre_cost, v.battery_cost);
+        acc.fuel_cost_rs = money.add(acc.fuel_cost_rs, v.fuel_cost);
+      }
+    }
+    for (const list of multiJobCounts) {
+      for (const r of list) {
+        for (const acc of touch(r.asset_id, r.ym)) acc.job_count += num(r.job_count);
+      }
+    }
+    for (const list of multiSvcCounts) {
+      for (const r of list) {
+        for (const acc of touch(r.asset_id, r.ym)) acc.svc_count += num(r.svc_count);
+      }
+    }
+    for (const r of driverRows) {
+      for (const acc of touch(r.asset_id, r.ym)) {
+        acc.driver_rs = money.add(acc.driver_rs, num(r.driver_rs));
+      }
+    }
+    for (const r of hydRows) {
+      for (const acc of touch(r.asset_id, r.ym)) {
+        acc.hyd_billed_rs = money.add(acc.hyd_billed_rs, num(r.billed_total));
+        acc.hyd_verified_rs = money.add(acc.hyd_verified_rs, num(r.verified_total));
+        acc.hyd_pending_rs = money.add(acc.hyd_pending_rs, num(r.pending_total));
+        acc.hyd_count += num(r.inv_count);
+      }
+    }
+    return { assets, projects, sections, byAsset, byMonth, byAssetMonth, txAssetIds, emptyAcc, costing_source: 'canonical' };
+  }
 
   for (const r of fleetBills) {
     for (const acc of touch(r.asset_id, r.ym)) {
@@ -444,26 +547,27 @@ function finalizeTeardownRow(acc, opts = {}) {
   const incTb = opts.includeTyreBattery !== false;
   const incDrv = opts.includeDriverWages !== false;
   const effectiveParts = acc.parts_rs > 0 ? acc.parts_rs : acc.issues_rs;
-  const generalRepair = r2(acc.labour_rs + effectiveParts + acc.oil_rs + acc.external_rs + acc.ccom_rs);
+  const generalRepair = money.add(acc.labour_rs, effectiveParts, acc.oil_rs, acc.external_rs, acc.ccom_rs, acc.other_job_rs || 0);
   const hoseRepair = r2(opts.hoseBasis === 'billed' ? acc.hyd_billed_rs : (acc.hyd_verified_rs > 0 ? acc.hyd_verified_rs : acc.hyd_billed_rs));
   const serviceCost = incSvc ? r2(acc.service_rs) : 0;
   const tbCost = incTb ? r2(acc.tb_rs) : 0;
   const driverCost = incDrv ? r2(acc.driver_rs) : 0;
-  const otherMaint = r2(tbCost + driverCost);
-  const totalMaint = r2(generalRepair + hoseRepair + serviceCost + otherMaint);
+  const otherMaint = money.add(tbCost, driverCost);
+  const totalMaint = money.add(generalRepair, hoseRepair, serviceCost, otherMaint);
   const fuelCost = r2(acc.fuel_cost_rs);
   const fuelLitres = r2(acc.fuel_litres);
-  const hiringRevenue = r2(acc.rental_rev_rs + acc.fuel_recharge_rs + acc.direct_rev_rs);
-  const netProfitExclFuel = r2(hiringRevenue - totalMaint);
-  const netProfitInclFuel = r2(hiringRevenue - totalMaint - fuelCost);
+  const hiringRevenue = money.add(acc.rental_rev_rs, acc.fuel_recharge_rs, acc.direct_rev_rs);
+  const netProfitExclFuel = money.add(hiringRevenue, -totalMaint);
+  const netProfitInclFuel = money.add(hiringRevenue, -totalMaint, -fuelCost);
   const marginExclFuel = hiringRevenue > 0 ? Math.round((netProfitExclFuel / hiringRevenue) * 1000) / 10 : 0;
-  const totalCostInclFuel = r2(totalMaint + fuelCost);
+  const totalCostInclFuel = money.add(totalMaint, fuelCost);
 
   return {
     labour_cost: r2(acc.labour_rs),
     parts_cost: r2(effectiveParts),
     oil_cost: r2(acc.oil_rs),
-    external_cost: r2(acc.external_rs + acc.ccom_rs),
+    external_cost: money.add(acc.external_rs, acc.ccom_rs),
+    other_job_cost: r2(acc.other_job_rs || 0),
     general_repair_cost: generalRepair,
     hose_repair_cost: hoseRepair,
     hose_verified_cost: r2(acc.hyd_verified_rs),

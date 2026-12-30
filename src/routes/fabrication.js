@@ -20,6 +20,7 @@ const fs = require('fs');
 const { workshopDb } = require('../db/runtime');
 const authRepo = require('../db/repos/authRepo');
 const b2Pg = require('../db/repos/batchB2Postgres');
+const CanonicalCostingService = require('../services/costing/CanonicalCostingService');
 const { requireCap } = require('../lib/auth');
 const { isAdmin } = require('../lib/access_async');
 const config = require('../config');
@@ -301,6 +302,7 @@ router.post('/costing/:jobId/approve', requireCap('fabrication.cost.approve'), a
       WHERE id = ?`,
     [req.user.id, sheet.id]
   );
+  await CanonicalCostingService.syncJobCost(ws, s, jobId);
   await authRepo.auditAsync({
     userId: req.user.id,
     entity: 'fabrication_costing_sheet',

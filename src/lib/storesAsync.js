@@ -268,7 +268,13 @@ function price(value) {
 
 async function refreshCosts(repo, jobs, issues) {
   const uniqueJobs = [...new Set(jobs.filter(Boolean).map(Number).filter((n) => n > 0))].sort((a, b) => a - b);
-  for (const id of uniqueJobs) await refreshJobTotalsAsync(repo, id);
+  const refreshedAssetMonths = new Set();
+  for (const id of uniqueJobs) {
+    const synced = await refreshJobTotalsAsync(repo, id);
+    if (synced && Array.isArray(synced.refreshed_vmc_months) && synced.refreshed_vmc_months.length) {
+      for (const ym of synced.refreshed_vmc_months) refreshedAssetMonths.add(`${id}:${ym}`);
+    }
+  }
   const buckets = new Map();
   for (const { asset_id, issue_date } of issues) {
     if (!asset_id || !issue_date) continue;

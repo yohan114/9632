@@ -7,6 +7,8 @@ const mechanics = require('../../lib/mechanics');
 const { loadLabourRateContextPg, syncJobLabourForMonthPg, refreshJobCardsTotalsPg } = require('./dailyWorkLabourPostgres');
 const monthlyCostPg = require('./monthlyCostReportPostgres');
 const ValuationService = require('../../services/inventory/ValuationService');
+const CanonicalCostingService = require('../../services/costing/CanonicalCostingService');
+const money = require('../../lib/money');
 
 const { rethrowIfPgSqlError } = require('./pgErrorGuard');
 
@@ -22,10 +24,72 @@ async function safeAll(db, sql, params = []) {
 
 async function monthlyRollupPg(req) {
   const ws = await workshopDb(req.user);
+  const core = coreDb();
   const s = ws.schema;
   const wsId = await scope.reportWsAsync(req.user, req.query && req.query.workshop_id);
   const wsFilter = wsId ? ' AND j.workshop_id = ?' : '';
   const wsParams = wsId ? [Number(wsId)] : [];
+
+  if (CanonicalCostingService.isCanonicalCostingEnabled()) {
+    const vmcRes = await CanonicalCostingService.getVehicleMonthlyCosts(core, {
+      schemas: wsId ? [s] : 'all',
+    });
+    const schemas = vmcRes.schemas || [s];
+    const [jobCountsPerSchema, lpMonthly] = await Promise.all([
+      Promise.all(schemas.map((sc) => safeAll(core, `
+        SELECT SUBSTRING(CAST(j.requested_at AS TEXT) FROM 1 FOR 7) AS month, COUNT(*)::int AS jobs
+          FROM "${sc}".job_cards j
+         WHERE j.requested_at IS NOT NULL${wsFilter}
+         GROUP BY SUBSTRING(CAST(j.requested_at AS TEXT) FROM 1 FOR 7)
+      `, wsParams))),
+      safeAll(ws, `
+        SELECT TO_CHAR(COALESCE(g.grn_date, g.invoice_date, g.delivery_date), 'YYYY-MM') AS month,
+               ROUND(COALESCE(SUM(COALESCE(g.qty, 0) * COALESCE(g.unit_price, 0)), 0)::numeric, 2)::double precision AS lp_total
+          FROM ${s}.grn g
+         WHERE LOWER(COALESCE(g.purchase_source_norm, g.purchase_source, '')) LIKE '%local%'
+           AND COALESCE(g.grn_date, g.invoice_date, g.delivery_date) IS NOT NULL
+         GROUP BY TO_CHAR(COALESCE(g.grn_date, g.invoice_date, g.delivery_date), 'YYYY-MM')
+      `),
+    ]);
+    const jobsByMonth = new Map();
+    for (const list of jobCountsPerSchema) {
+      for (const r of list) jobsByMonth.set(r.month, (jobsByMonth.get(r.month) || 0) + num(r.jobs));
+    }
+    const lpByMonth = new Map(lpMonthly.map((r) => [r.month, r2(r.lp_total)]));
+    const byYm = new Map();
+    for (const r of vmcRes.rows) {
+      let acc = byYm.get(r.ym);
+      if (!acc) {
+        acc = { month: r.ym, labour: 0, head_office: 0, oil: 0, service: 0, fuel: 0, battery: 0, tyre: 0, filter: 0, external: 0, general: 0, other: 0, total: 0 };
+        byYm.set(r.ym, acc);
+      }
+      acc.labour = money.add(acc.labour, r.labour_cost);
+      acc.head_office = money.add(acc.head_office, r.parts_cost);
+      acc.oil = money.add(acc.oil, r.oil_cost);
+      acc.service = money.add(acc.service, r.service_cost);
+      acc.fuel = money.add(acc.fuel, r.fuel_cost);
+      acc.battery = money.add(acc.battery, r.battery_cost);
+      acc.tyre = money.add(acc.tyre, r.tyre_cost);
+      acc.filter = money.add(acc.filter, r.filter_cost);
+      acc.external = money.add(acc.external, r.external_cost);
+      acc.general = money.add(acc.general, r.general_cost);
+      acc.other = money.add(acc.other, r.other_cost);
+      acc.total = money.add(acc.total, r.total_cost);
+    }
+    const months = [...byYm.values()]
+      .sort((a, b) => b.month.localeCompare(a.month))
+      .slice(0, 36)
+      .map((m) => ({
+        ...m,
+        local_purchase: lpByMonth.get(m.month) || 0,
+        jobs: jobsByMonth.get(m.month) || 0,
+      }));
+    const tm = new Date().toISOString().slice(0, 7);
+    const this_month = months.find((x) => x.month === tm) || {
+      month: tm, labour: 0, head_office: 0, local_purchase: 0, oil: 0, jobs: 0, service: 0, total: 0,
+    };
+    return { this_month, months, costing_source: 'canonical' };
+  }
 
   const [rows, jobCounts, svcMonthly, lpMonthly] = await Promise.all([
     safeAll(ws, `
@@ -89,8 +153,51 @@ async function monthlyRollupPg(req) {
 
 async function monthlyAssetsPg(req, month) {
   const ws = await workshopDb(req.user);
+  const core = coreDb();
   const s = ws.schema;
   const [yr, mo] = month.split('-').map((n) => parseInt(n, 10));
+
+  if (CanonicalCostingService.isCanonicalCostingEnabled()) {
+    const vmcRes = await CanonicalCostingService.getVehicleMonthlyCosts(core, {
+      schemas: 'all',
+      year: yr,
+      month: mo,
+    });
+    const assetIds = [...new Set(vmcRes.rows.map((r) => r.asset_id))];
+    const assetRows = assetIds.length
+      ? await safeAll(core, `SELECT id, code, registration, ec_code, brand, type FROM core.assets WHERE id = ANY(?::bigint[])`, [assetIds])
+      : [];
+    const byId = new Map(assetRows.map((a) => [Number(a.id), a]));
+    const assets = vmcRes.rows
+      .map((r) => {
+        const a = byId.get(r.asset_id) || {};
+        return {
+          asset_id: r.asset_id,
+          code: a.code || null,
+          registration: a.registration || null,
+          ec_code: a.ec_code || null,
+          brand: a.brand || null,
+          type: a.type || null,
+          labour: r.labour_cost,
+          parts: r.parts_cost,
+          head_office: r.parts_cost,
+          local_purchase: 0,
+          oil: r.oil_cost,
+          fuel: r.fuel_cost,
+          service: r.service_cost,
+          battery: r.battery_cost,
+          tyre: r.tyre_cost,
+          filter: r.filter_cost,
+          external: r.external_cost,
+          general: r.general_cost,
+          other: r.other_cost,
+          total: r.total_cost,
+        };
+      })
+      .sort((a, b) => b.total - a.total);
+    return { month, assets, costing_source: 'canonical' };
+  }
+
   const rows = await safeAll(ws, `
     SELECT v.asset_id, a.code, a.registration, a.ec_code, a.brand, a.type,
            COALESCE(v.labour_cost, 0) AS labour,
@@ -121,6 +228,83 @@ async function monthlyAssetDetailPg(req, month, assetId) {
   const ws = await workshopDb(req.user);
   const s = ws.schema;
   const asset = await safeGet(core, 'SELECT id, code, registration, ec_code FROM core.assets WHERE id = ?', [assetId]);
+
+  if (CanonicalCostingService.isCanonicalCostingEnabled()) {
+    const [yr, mo] = month.split('-').map((n) => parseInt(n, 10));
+    const [labour_lines, material_lines, oil_lines, general_lines, vmcRes] = await Promise.all([
+      safeAll(ws, `
+        SELECT jl.work_date, jl.mechanic, jl.hours, jl.rate, jl.amount, j.job_no
+          FROM ${s}.job_labour jl JOIN ${s}.job_cards j ON j.id = jl.job_id
+         WHERE j.asset_id = ? AND TO_CHAR(jl.work_date, 'YYYY-MM') = ?
+         ORDER BY jl.work_date, jl.id
+      `, [assetId, month]),
+      safeAll(ws, `
+        SELECT i.issue_date AS delivery_date, i.description,
+               (i.qty - COALESCE((SELECT SUM(r.qty) FROM ${s}.issue_returns r WHERE r.issue_id = i.id), 0))::double precision AS qty,
+               COALESCE(i.unit_price, 0)::double precision AS unit_price,
+               NULL::text AS supplier,
+               'issue'::text AS source,
+               i.min_no AS mrn_no
+          FROM ${s}.issues i
+         WHERE i.asset_id = ?
+           AND TO_CHAR(i.issue_date, 'YYYY-MM') = ?
+           AND COALESCE(i.voided, FALSE) = FALSE
+           AND i.service_id IS NULL
+           AND LOWER(COALESCE(i.category, '')) NOT LIKE '%lubric%'
+           AND LOWER(COALESCE(i.category, '')) NOT LIKE '%oil%'
+         ORDER BY i.issue_date, i.id
+      `, [assetId, month]),
+      safeAll(ws, `
+        SELECT sl.txn_date, pr.name AS product, pr.unit, ABS(sl.qty) AS qty, COALESCE(sl.unit_price, pr.unit_price, 0) AS unit_price
+          FROM ${s}.stock_ledger sl JOIN core.products pr ON pr.id = sl.product_id
+         WHERE sl.asset_id = ? AND sl.kind = 'issue' AND COALESCE(sl.voided, FALSE) = FALSE
+           AND COALESCE(sl.consumer_type, '') <> 'service' AND sl.service_id IS NULL
+           AND TO_CHAR(sl.txn_date, 'YYYY-MM') = ?
+         ORDER BY sl.txn_date, sl.id
+      `, [assetId, month]),
+      safeAll(ws, `
+        SELECT g.txn_date, si.name AS item, ABS(g.qty) AS qty,
+               CASE WHEN COALESCE(g.unit_price, 0) > 0 THEN g.unit_price ELSE COALESCE(si.unit_cost, 0) END AS unit_price
+          FROM ${s}.general_item_txns g LEFT JOIN ${s}.store_items si ON si.id = g.store_item_id
+         WHERE g.asset_id = ? AND g.txn_type = 'issue' AND TO_CHAR(g.txn_date, 'YYYY-MM') = ?
+           AND (g.source_issue_id IS NULL OR NOT EXISTS (
+             SELECT 1 FROM ${s}.issues i WHERE i.id = g.source_issue_id AND COALESCE(i.voided, FALSE) = FALSE
+           ))
+         ORDER BY g.txn_date, g.id
+      `, [assetId, month]),
+      CanonicalCostingService.getVehicleMonthlyCosts(core, { schemas: 'all', assetId, year: yr, month: mo }),
+    ]);
+    const vmc = vmcRes.rows[0] || null;
+    const labour = vmc ? vmc.labour_cost : r2(labour_lines.reduce((acc, l) => acc + num(l.amount), 0));
+    const materials = vmc ? vmc.parts_cost : r2(material_lines.reduce((acc, l) => acc + num(l.qty) * num(l.unit_price), 0));
+    const oil = vmc ? vmc.oil_cost : r2(oil_lines.reduce((acc, l) => acc + num(l.qty) * num(l.unit_price), 0));
+    const general = vmc ? vmc.general_cost : r2(general_lines.reduce((acc, l) => acc + num(l.qty) * num(l.unit_price), 0));
+    const total = vmc ? vmc.total_cost : money.add(labour, materials, oil, general);
+    return {
+      month,
+      asset: asset || null,
+      labour_lines,
+      material_lines,
+      oil_lines,
+      general_lines,
+      totals: {
+        labour,
+        materials,
+        oil,
+        general,
+        fuel: vmc ? vmc.fuel_cost : 0,
+        service: vmc ? vmc.service_cost : 0,
+        filter: vmc ? vmc.filter_cost : 0,
+        battery: vmc ? vmc.battery_cost : 0,
+        tyre: vmc ? vmc.tyre_cost : 0,
+        external: vmc ? vmc.external_cost : 0,
+        other: vmc ? vmc.other_cost : 0,
+        total,
+      },
+      costing_source: 'canonical',
+    };
+  }
+
   const [labour_lines, material_lines, oil_lines] = await Promise.all([
     safeAll(ws, `
       SELECT jl.work_date, jl.mechanic, jl.hours, jl.rate, jl.amount, j.job_no
@@ -392,7 +576,43 @@ async function dailyProgressPg(req) {
 
 async function vehicleCostCompletePg(req) {
   const ws = await workshopDb(req.user);
+  const core = coreDb();
   const s = ws.schema;
+
+  if (CanonicalCostingService.isCanonicalCostingEnabled()) {
+    const fleet = await CanonicalCostingService.getFleetPeriodCosts(core, { schemas: 'all' });
+    const ids = [...fleet.byAsset.keys()];
+    const assetRows = ids.length
+      ? await safeAll(core, `SELECT id, code, registration, type FROM core.assets WHERE id = ANY(?::bigint[])`, [ids])
+      : [];
+    const byId = new Map(assetRows.map((a) => [Number(a.id), a]));
+    const rows = [...fleet.byAsset.values()]
+      .map((a) => {
+        const meta = byId.get(a.asset_id) || {};
+        return {
+          asset_id: a.asset_id,
+          code: meta.code || null,
+          registration: meta.registration || null,
+          type: meta.type || null,
+          labour: a.labour_cost,
+          parts: a.parts_cost,
+          oil: a.oil_cost,
+          fuel: a.fuel_cost,
+          service: a.service_cost,
+          battery: a.battery_cost,
+          tyre: a.tyre_cost,
+          filter: a.filter_cost,
+          external: a.external_cost,
+          general: a.general_cost,
+          other: a.other_cost,
+          total: a.total_cost,
+        };
+      })
+      .sort((a, b) => b.total - a.total)
+      .slice(0, 300);
+    return { rows, count: rows.length, costing_source: 'canonical' };
+  }
+
   const rows = await safeAll(ws, `
     SELECT a.id AS asset_id, a.code, a.registration, a.type,
            COALESCE(SUM(v.labour_cost), 0) AS labour,
@@ -551,38 +771,44 @@ async function workshopsComparedPg(req) {
   const qm = req.query && req.query.month ? Number(req.query.month) : null;
   const ym = (qy && qm) ? `${qy}-${String(qm).padStart(2, '0')}` : null;
 
-  const [jobs, svcs, hrs, ovs] = await Promise.all([
-    safeAll(ws, `
-      SELECT COALESCE(workshop_id, 1) AS workshop_id,
+  const useCanonical = CanonicalCostingService.isCanonicalCostingEnabled();
+  const targetSchemas = useCanonical
+    ? await CanonicalCostingService.resolveTargetSchemas(core, 'all')
+    : [s];
+
+  const [jobsNested, svcsNested, hrsNested, ovs] = await Promise.all([
+    Promise.all(targetSchemas.map((sc) => safeAll(core, `
+      SELECT COALESCE(j.workshop_id, (SELECT w.id FROM core.workshops w WHERE LOWER(w.code) = LOWER(?) LIMIT 1), 1) AS workshop_id,
              COUNT(*)::int AS jobs,
-             COALESCE(SUM(CASE WHEN status = 'CLOSED' THEN 1 ELSE 0 END), 0)::int AS jobs_closed,
-             COALESCE(SUM(labour_cost), 0)::double precision AS labour,
-             COALESCE(SUM(material_cost), 0)::double precision AS spare_parts,
-             COALESCE(SUM(oil_cost), 0)::double precision AS lubricants,
-             COALESCE(SUM(general_cost + other_cost), 0)::double precision AS other_material,
-             COALESCE(SUM(total_cost), 0)::double precision AS total_cost
-        FROM ${s}.job_cards
-       WHERE COALESCE(status, '') <> 'REJECTED'
-         ${ym ? 'AND LEFT(COALESCE(CAST(completed_at AS TEXT), CAST(closed_at AS TEXT), CAST(requested_at AS TEXT), CAST(created_at AS TEXT)), 7) = ?' : ''}
-       GROUP BY COALESCE(workshop_id, 1)
-    `, ym ? [ym] : []),
-    safeAll(ws, `
-      SELECT COALESCE(workshop_id, 1) AS workshop_id,
+             COALESCE(SUM(CASE WHEN j.status = 'CLOSED' THEN 1 ELSE 0 END), 0)::int AS jobs_closed,
+             COALESCE(SUM(COALESCE(jc.labour_cost, j.labour_cost, 0)), 0)::double precision AS labour,
+             COALESCE(SUM(COALESCE(jc.material_cost, j.material_cost, 0)), 0)::double precision AS spare_parts,
+             COALESCE(SUM(COALESCE(jc.oil_cost, j.oil_cost, 0)), 0)::double precision AS lubricants,
+             COALESCE(SUM(COALESCE(jc.general_cost, j.general_cost, 0) + COALESCE(jc.external_cost, j.external_cost, 0) + COALESCE(jc.other_cost, j.other_cost, 0)), 0)::double precision AS other_material,
+             COALESCE(SUM(COALESCE(jc.total_cost, j.total_cost, 0)), 0)::double precision AS total_cost
+        FROM "${sc}".job_cards j
+        LEFT JOIN "${sc}".job_costs jc ON jc.job_id = j.id
+       WHERE COALESCE(j.status, '') <> 'REJECTED'
+         ${ym ? 'AND LEFT(COALESCE(CAST(j.completed_at AS TEXT), CAST(j.closed_at AS TEXT), CAST(j.requested_at AS TEXT), CAST(j.created_at AS TEXT)), 7) = ?' : ''}
+       GROUP BY 1
+    `, ym ? [sc, ym] : [sc]))),
+    Promise.all(targetSchemas.map((sc) => safeAll(core, `
+      SELECT COALESCE(sv.workshop_id, (SELECT w.id FROM core.workshops w WHERE LOWER(w.code) = LOWER(?) LIMIT 1), 1) AS workshop_id,
              COUNT(*)::int AS services,
-             COALESCE(SUM(grand_total), 0)::double precision AS service_cost
-        FROM ${s}.service_jobs
-       WHERE COALESCE(status, 'ACTIVE') <> 'VOIDED'
-         ${ym ? 'AND LEFT(CAST(service_date AS TEXT), 7) = ?' : ''}
-       GROUP BY COALESCE(workshop_id, 1)
-    `, ym ? [ym] : []),
-    safeAll(ws, `
-      SELECT COALESCE(j.workshop_id, 1) AS workshop_id,
+             COALESCE(SUM(sv.grand_total), 0)::double precision AS service_cost
+        FROM "${sc}".service_jobs sv
+       WHERE COALESCE(sv.status, 'ACTIVE') <> 'VOIDED'
+         ${ym ? 'AND LEFT(CAST(sv.service_date AS TEXT), 7) = ?' : ''}
+       GROUP BY 1
+    `, ym ? [sc, ym] : [sc]))),
+    Promise.all(targetSchemas.map((sc) => safeAll(core, `
+      SELECT COALESCE(j.workshop_id, (SELECT w.id FROM core.workshops w WHERE LOWER(w.code) = LOWER(?) LIMIT 1), 1) AS workshop_id,
              COALESCE(SUM(w.hours), 0)::double precision AS hours_booked
-        FROM ${s}.job_daily_work w
-        LEFT JOIN ${s}.job_cards j ON j.id = w.job_id
+        FROM "${sc}".job_daily_work w
+        LEFT JOIN "${sc}".job_cards j ON j.id = w.job_id
        ${ym ? 'WHERE LEFT(CAST(w.work_date AS TEXT), 7) = ?' : ''}
-       GROUP BY COALESCE(j.workshop_id, 1)
-    `, ym ? [ym] : []),
+       GROUP BY 1
+    `, ym ? [sc, ym] : [sc]))),
     safeAll(core, `
       SELECT workshop_id,
              COALESCE(SUM(COALESCE(electricity_cost,0)+COALESCE(internet_bill,0)+COALESCE(telephone_allowance,0)+COALESCE(travelling_allowance,0)+COALESCE(other_expenses,0)), 0)::double precision AS overheads
@@ -592,9 +818,38 @@ async function workshopsComparedPg(req) {
     `, ym ? [ym] : []),
   ]);
 
-  const byWs = new Map(jobs.map((r) => [num(r.workshop_id), r]));
-  const svcByWs = new Map(svcs.map((r) => [num(r.workshop_id), r]));
-  const hrsByWs = new Map(hrs.map((r) => [num(r.workshop_id), num(r.hours_booked)]));
+  const byWs = new Map();
+  for (const grp of jobsNested) {
+    for (const r of grp) {
+      const wid = num(r.workshop_id);
+      const cur = byWs.get(wid) || { jobs: 0, jobs_closed: 0, labour: 0, spare_parts: 0, lubricants: 0, other_material: 0, total_cost: 0 };
+      cur.jobs += num(r.jobs);
+      cur.jobs_closed += num(r.jobs_closed);
+      cur.labour = money.add(cur.labour, r.labour);
+      cur.spare_parts = money.add(cur.spare_parts, r.spare_parts);
+      cur.lubricants = money.add(cur.lubricants, r.lubricants);
+      cur.other_material = money.add(cur.other_material, r.other_material);
+      cur.total_cost = money.add(cur.total_cost, r.total_cost);
+      byWs.set(wid, cur);
+    }
+  }
+  const svcByWs = new Map();
+  for (const grp of svcsNested) {
+    for (const r of grp) {
+      const wid = num(r.workshop_id);
+      const cur = svcByWs.get(wid) || { services: 0, service_cost: 0 };
+      cur.services += num(r.services);
+      cur.service_cost = money.add(cur.service_cost, r.service_cost);
+      svcByWs.set(wid, cur);
+    }
+  }
+  const hrsByWs = new Map();
+  for (const grp of hrsNested) {
+    for (const r of grp) {
+      const wid = num(r.workshop_id);
+      hrsByWs.set(wid, r2((hrsByWs.get(wid) || 0) + num(r.hours_booked)));
+    }
+  }
   const ovByWs = new Map(ovs.map((r) => [num(r.workshop_id), num(r.overheads)]));
 
   const rows = list.map((w) => {
@@ -602,7 +857,7 @@ async function workshopsComparedPg(req) {
     const j = byWs.get(wid) || {};
     const sv = svcByWs.get(wid) || {};
     const ov = r2(ovByWs.get(wid) || 0);
-    const tot = r2(num(j.total_cost) + num(sv.service_cost) + ov);
+    const tot = money.add(num(j.total_cost), num(sv.service_cost), ov);
     return {
       id: wid,
       code: w.code,
@@ -621,7 +876,7 @@ async function workshopsComparedPg(req) {
       hours_booked: r2(hrsByWs.get(wid) || 0),
     };
   });
-  return { workshops: rows, rows, year: qy, month: qm };
+  return { workshops: rows, rows, year: qy, month: qm, ...(useCanonical ? { costing_source: 'canonical' } : {}) };
 }
 
 async function computeOverheadVehiclesSummaryPg(wsId, year, month) {
@@ -1784,12 +2039,18 @@ async function saveServiceOutsidePg(req, items = []) {
   const ws = await workshopDb(req.user);
   const s = ws.schema;
   let saved = 0;
+  const vmcRefresh = new Map();
+  const markVmc = (assetId, dt) => {
+    const aid = Number(assetId);
+    const ym = CanonicalCostingService.extractYearMonth(dt);
+    if (aid && ym && ym.valid) vmcRefresh.set(`${aid}:${ym.year}:${ym.month}`, { aid, year: ym.year, month: ym.month });
+  };
   for (const it of (Array.isArray(items) ? items : [])) {
     const id = Number(it && it.id);
     if (!id) continue;
     const existing = await safeGet(
       ws,
-      `SELECT id, parts_subtotal, labour_charge, sundry_amount, external_service_charge, outside_estimate, CAST(service_date AS TEXT) AS service_date
+      `SELECT id, asset_id, parts_subtotal, labour_charge, sundry_amount, external_service_charge, outside_estimate, CAST(service_date AS TEXT) AS service_date
          FROM ${s}.service_jobs WHERE id = ?`,
       [id]
     );
@@ -1797,14 +2058,16 @@ async function saveServiceOutsidePg(req, items = []) {
 
     const sets = [];
     const params = [];
+    let nextDate = existing.service_date;
     if (it.outside !== undefined) {
       const val = (it.outside == null || it.outside === '') ? null : Math.max(0, num(it.outside));
       sets.push('outside_estimate = ?');
       params.push(val);
     }
     if (it.service_date !== undefined && /^\d{4}-\d{2}-\d{2}/.test(String(it.service_date))) {
+      nextDate = String(it.service_date).slice(0, 10);
       sets.push('service_date = ?');
-      params.push(String(it.service_date).slice(0, 10));
+      params.push(nextDate);
     }
     if (it.labour_charge !== undefined && it.labour_charge !== '' && it.labour_charge !== null) {
       const lab = Math.max(0, r2(num(it.labour_charge)));
@@ -1815,8 +2078,13 @@ async function saveServiceOutsidePg(req, items = []) {
     if (sets.length) {
       sets.push('updated_at = CURRENT_TIMESTAMP');
       await ws.run(`UPDATE ${s}.service_jobs SET ${sets.join(', ')} WHERE id = ?`, [...params, id]);
+      markVmc(existing.asset_id, existing.service_date);
+      markVmc(existing.asset_id, nextDate);
       saved++;
     }
+  }
+  for (const m of vmcRefresh.values()) {
+    await CanonicalCostingService.recalcVehicleMonth(ws, s, m.aid, m.year, m.month).catch(() => {});
   }
   return { ok: true, saved };
 }
@@ -2109,10 +2377,27 @@ async function patchSheetLinePg(req, body = {}) {
 
   if (!id) throw Object.assign(new Error('Valid row id is required'), { status: 400 });
 
+  const syncVmcDates = async (assetId, dates = [], jobId = null) => {
+    const jid = Number(jobId);
+    if (jid > 0) {
+      await CanonicalCostingService.syncJobCost(ws, s, jid).catch(() => {});
+    }
+    const aid = Number(assetId);
+    if (!aid) return;
+    const seen = new Set();
+    for (const dt of dates) {
+      const ym = CanonicalCostingService.extractYearMonth(dt);
+      if (!ym || !ym.valid) continue;
+      if (seen.has(ym.ym)) continue;
+      seen.add(ym.ym);
+      await CanonicalCostingService.recalcVehicleMonth(ws, s, aid, ym.year, ym.month).catch(() => {});
+    }
+  };
+
   if (sh === 'service') {
     const before = await safeGet(
       ws,
-      `SELECT id, CAST(service_date AS TEXT) AS service_date,
+      `SELECT id, asset_id, job_card_id, CAST(service_date AS TEXT) AS service_date,
               COALESCE(parts_subtotal, 0)::double precision AS parts_subtotal,
               COALESCE(labour_charge, 0)::double precision AS labour_charge,
               COALESCE(sundry_amount, 0)::double precision AS sundry_amount,
@@ -2125,9 +2410,11 @@ async function patchSheetLinePg(req, body = {}) {
     if (!before) return null;
     const sets = [];
     const params = [];
+    let nextSd = before.service_date;
     if (body.service_date !== undefined) {
       const sd = String(body.service_date || '').slice(0, 10);
       if (!/^\d{4}-\d{2}-\d{2}$/.test(sd)) throw Object.assign(new Error('service_date must be YYYY-MM-DD'), { status: 400 });
+      nextSd = sd;
       sets.push('service_date = ?'); params.push(sd);
     }
     if (body.labour_charge !== undefined) {
@@ -2153,22 +2440,25 @@ async function patchSheetLinePg(req, body = {}) {
         WHERE id = ?`,
       [id]
     );
+    await syncVmcDates(before.asset_id, [before.service_date, nextSd], before.job_card_id);
     return { ok: true, sheet: sh, id, before };
   }
 
   if (sh === 'battery' || sh === 'tyre') {
     const before = await safeGet(
       ws,
-      `SELECT id, kind, CAST(issue_date AS TEXT) AS issue_date, qty::double precision AS qty, unit_price::double precision AS unit_price
+      `SELECT id, asset_id, job_id, kind, CAST(issue_date AS TEXT) AS issue_date, qty::double precision AS qty, unit_price::double precision AS unit_price
          FROM ${s}.tyre_battery_issues WHERE id = ?`,
       [id]
     );
     if (!before) return null;
     const sets = [];
     const params = [];
+    let nextDt = before.issue_date;
     if (body.issue_date !== undefined) {
       const d = String(body.issue_date || '').slice(0, 10);
       if (!/^\d{4}-\d{2}-\d{2}$/.test(d)) throw Object.assign(new Error('issue_date must be YYYY-MM-DD'), { status: 400 });
+      nextDt = d;
       sets.push('issue_date = ?'); params.push(d);
     }
     if (body.qty !== undefined) {
@@ -2180,22 +2470,25 @@ async function patchSheetLinePg(req, body = {}) {
     }
     if (!sets.length) throw Object.assign(new Error('No editable fields supplied'), { status: 400 });
     await ws.run(`UPDATE ${s}.tyre_battery_issues SET ${sets.join(', ')} WHERE id = ?`, [...params, id]);
+    await syncVmcDates(before.asset_id, [before.issue_date, nextDt], before.job_id);
     return { ok: true, sheet: sh, id, before };
   }
 
   if (sh === 'oils') {
     const before = await safeGet(
       ws,
-      `SELECT id, CAST(txn_date AS TEXT) AS txn_date, qty::double precision AS qty, unit_price::double precision AS unit_price
+      `SELECT id, asset_id, job_id, CAST(txn_date AS TEXT) AS txn_date, qty::double precision AS qty, unit_price::double precision AS unit_price
          FROM ${s}.stock_ledger WHERE id = ?`,
       [id]
     );
     if (!before) return null;
     const sets = [];
     const params = [];
+    let nextDt = before.txn_date;
     if (body.txn_date !== undefined) {
       const d = String(body.txn_date || '').slice(0, 10);
       if (!/^\d{4}-\d{2}-\d{2}$/.test(d)) throw Object.assign(new Error('txn_date must be YYYY-MM-DD'), { status: 400 });
+      nextDt = d;
       sets.push('txn_date = ?'); params.push(d);
     }
     if (body.qty !== undefined) {
@@ -2209,6 +2502,7 @@ async function patchSheetLinePg(req, body = {}) {
     }
     if (!sets.length) throw Object.assign(new Error('No editable fields supplied'), { status: 400 });
     await ws.run(`UPDATE ${s}.stock_ledger SET ${sets.join(', ')} WHERE id = ?`, [...params, id]);
+    await syncVmcDates(before.asset_id, [before.txn_date, nextDt], before.job_id);
     return { ok: true, sheet: sh, id, before };
   }
 
@@ -2217,7 +2511,7 @@ async function patchSheetLinePg(req, body = {}) {
     if (kind === 'issue') {
       const before = await safeGet(
         ws,
-        `SELECT id, CAST(issue_date AS TEXT) AS issue_date, qty::double precision AS qty, unit_price::double precision AS unit_price
+        `SELECT id, asset_id, job_id, CAST(issue_date AS TEXT) AS issue_date, qty::double precision AS qty, unit_price::double precision AS unit_price
            FROM ${s}.issues WHERE id = ?`,
         [id]
       );
@@ -2230,23 +2524,30 @@ async function patchSheetLinePg(req, body = {}) {
       const newUp = body.unit_price !== undefined ? ((body.unit_price === '' || body.unit_price === null) ? null : Math.max(0, r2(num(body.unit_price)))) : before.unit_price;
       const lineTot = newUp != null ? r2(newQty * newUp) : null;
       await ws.run(
-        `UPDATE ${s}.issues SET issue_date = ?, qty = ?, unit_price = ?, total_cost = ?, line_total = ? WHERE id = ?`,
-        [newDate, newQty, newUp, lineTot, lineTot, id]
+        `UPDATE ${s}.issues SET issue_date = ?, qty = ?, unit_price = ?, line_total = ? WHERE id = ?`,
+        [newDate, newQty, newUp, lineTot, id]
       );
+      await ws.run(
+        `UPDATE ${s}.job_parts SET qty = ?, unit_price = ? WHERE source_type = 'issue' AND source_id = ?`,
+        [newQty, newUp, id]
+      );
+      await syncVmcDates(before.asset_id, [before.issue_date, newDate], before.job_id);
       return { ok: true, sheet: sh, source_kind: 'issue', id, before };
     }
     const before = await safeGet(
       ws,
-      `SELECT id, CAST(txn_date AS TEXT) AS txn_date, qty::double precision AS qty, unit_price::double precision AS unit_price
+      `SELECT id, asset_id, job_id, CAST(txn_date AS TEXT) AS txn_date, qty::double precision AS qty, unit_price::double precision AS unit_price
          FROM ${s}.general_item_txns WHERE id = ?`,
       [id]
     );
     if (!before) return null;
     const sets = [];
     const params = [];
+    let nextDt = before.txn_date;
     if (body.txn_date !== undefined) {
       const d = String(body.txn_date || '').slice(0, 10);
       if (!/^\d{4}-\d{2}-\d{2}$/.test(d)) throw Object.assign(new Error('txn_date must be YYYY-MM-DD'), { status: 400 });
+      nextDt = d;
       sets.push('txn_date = ?'); params.push(d);
     }
     if (body.qty !== undefined) {
@@ -2260,6 +2561,7 @@ async function patchSheetLinePg(req, body = {}) {
     }
     if (!sets.length) throw Object.assign(new Error('No editable fields supplied'), { status: 400 });
     await ws.run(`UPDATE ${s}.general_item_txns SET ${sets.join(', ')} WHERE id = ?`, [...params, id]);
+    await syncVmcDates(before.asset_id, [before.txn_date, nextDt], before.job_id);
     return { ok: true, sheet: sh, source_kind: 'git', id, before };
   }
 

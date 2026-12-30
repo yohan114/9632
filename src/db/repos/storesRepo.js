@@ -33,7 +33,7 @@ function repository(db, schema) {
       ? match : `${clause} ${table(name)}`,
   );
   const repo = {
-    schema, client: db.client, table, now: () => db.now(),
+    schema, client: db.client, rawDb: db, table, now: () => db.now(),
     coreDb: () => db.withSchema('core'),
     forWorkshop: (name) => repository(db.withSchema(name), name),
     get: (sql, ...args) => readOne(db, qualify(sql), args),

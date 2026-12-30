@@ -2,6 +2,7 @@
 
 const { coreDb, workshopDb } = require('../runtime');
 const jobstate = require('../../lib/jobstate');
+const CanonicalCostingService = require('../../services/costing/CanonicalCostingService');
 const { rethrowIfPgSqlError } = require('./pgErrorGuard');
 
 const num = (v) => (v == null ? 0 : Number(v) || 0);
@@ -179,6 +180,8 @@ async function getDashboardOverview(user) {
   const today = new Date().toISOString().slice(0, 10);
   const yr = Number(today.slice(0, 4));
   const mo = Number(today.slice(5, 7));
+  const ym = `${yr}-${String(mo).padStart(2, '0')}`;
+  const useCanonical = CanonicalCostingService.isCanonicalCostingEnabled();
 
   const [
     activeJobsRow,
@@ -192,14 +195,17 @@ async function getDashboardOverview(user) {
     safeGet(ws, `SELECT COUNT(*)::int AS n FROM ${s}.job_cards WHERE ${jobstate.openSql()}`, [], { n: 0 }),
     safeGet(ws, `SELECT COUNT(*)::int AS n FROM ${s}.job_requests WHERE LOWER(COALESCE(approval_status,'')) IN ('requested','pending','submitted')`, [], { n: 0 }),
     safeGet(ws, `SELECT COUNT(DISTINCT asset_id)::int AS n FROM ${s}.job_cards WHERE asset_id IS NOT NULL AND ${jobstate.openSql()}`, [], { n: 0 }),
-    safeGet(ws, `SELECT COALESCE(SUM(COALESCE(line_total, qty * COALESCE(unit_price, 0))), 0) AS total FROM ${s}.issues WHERE CAST(issue_date AS TEXT) LIKE ?`, [`${today}%`], { total: 0 }),
-    safeGet(ws, `SELECT COALESCE(SUM(total_cost), 0) AS total FROM ${s}.vehicle_monthly_costs WHERE year = ? AND month = ?`, [yr, mo], { total: 0 }),
+    safeGet(ws, `SELECT COALESCE(SUM(COALESCE(line_total, qty * COALESCE(unit_price, 0))), 0) AS total FROM ${s}.issues WHERE COALESCE(voided, FALSE) = FALSE AND CAST(issue_date AS TEXT) LIKE ?`, [`${today}%`], { total: 0 }),
+    useCanonical
+      ? CanonicalCostingService.getFleetPeriodCosts(core, { schemas: 'all', fromYm: ym, toYm: ym }).then((f) => ({ total: f.totals.total_cost }))
+      : safeGet(ws, `SELECT COALESCE(SUM(total_cost), 0) AS total FROM ${s}.vehicle_monthly_costs WHERE year = ? AND month = ?`, [yr, mo], { total: 0 }),
     safeAll(ws, `SELECT COALESCE(status, 'unknown') AS status, COUNT(*)::int AS count FROM ${s}.job_cards GROUP BY status ORDER BY count DESC`),
     safeAll(core, `SELECT a.id, a.entity, a.entity_id, a.action, a.created_at, u.username, u.full_name
       FROM core.audit_log a LEFT JOIN core.users u ON u.id = a.user_id ORDER BY a.id DESC LIMIT 15`),
   ]);
 
   return {
+    ...(useCanonical ? { costing_source: 'canonical' } : {}),
     active_jobs: num(activeJobsRow.n),
     pending_requests: num(pendingReqRow.n),
     vehicles_in_workshop: num(vehiclesInWsRow.n),

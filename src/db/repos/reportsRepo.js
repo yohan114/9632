@@ -2,6 +2,8 @@
 
 const { runtimeDb, coreDb, workshopDb } = require('../runtime');
 const config = require('../../config');
+const money = require('../../lib/money');
+const CanonicalCostingService = require('../../services/costing/CanonicalCostingService');
 const { rethrowIfPgSqlError } = require('./pgErrorGuard');
 
 const isPg = () => true;
@@ -308,8 +310,45 @@ async function needsAttentionSummary(user, opts = {}) {
 
 async function costByProject(user, opts = {}) {
   const db = await workshopDb(user);
+  const core = coreDb();
   const s = db.schema;
   const f = wsFilterClause('j.workshop_id', opts.ws);
+  if (CanonicalCostingService.isCanonicalCostingEnabled()) {
+    const schemas = opts.ws == null ? await CanonicalCostingService.resolveTargetSchemas(core, 'all') : [s];
+    const nested = await Promise.all(schemas.map((sc) => core.all(`
+      SELECT j.project_id, COALESCE(p.name, '(unassigned)') AS project,
+             COALESCE(SUM(COALESCE(jc.labour_cost, j.labour_cost, 0)), 0)::double precision AS labour,
+             COALESCE(SUM(COALESCE(jc.material_cost, j.material_cost, 0)), 0)::double precision AS material,
+             COALESCE(SUM(COALESCE(jc.oil_cost, j.oil_cost, 0)), 0)::double precision AS oil,
+             COALESCE(SUM(COALESCE(jc.general_cost, j.general_cost, 0)), 0)::double precision AS general,
+             COALESCE(SUM(COALESCE(jc.external_cost, j.external_cost, 0)), 0)::double precision AS external,
+             COALESCE(SUM(COALESCE(jc.other_cost, j.other_cost, 0)), 0)::double precision AS other,
+             COALESCE(SUM(COALESCE(jc.total_cost, j.total_cost, 0)), 0)::double precision AS total,
+             COUNT(*)::int AS job_count
+        FROM "${sc}".job_cards j
+        LEFT JOIN "${sc}".job_costs jc ON jc.job_id = j.id
+        LEFT JOIN core.projects p ON p.id = j.project_id
+       WHERE COALESCE(j.status, '') <> 'REJECTED'${f.sql}
+       GROUP BY j.project_id, p.name
+    `, f.params)));
+    const merged = new Map();
+    for (const rows of nested) {
+      for (const r of rows) {
+        const key = `${r.project_id ?? 'null'}:${r.project}`;
+        const acc = merged.get(key) || { project_id: r.project_id, project: r.project, labour: 0, material: 0, oil: 0, general: 0, external: 0, other: 0, total: 0, job_count: 0 };
+        acc.labour = money.add(acc.labour, r.labour);
+        acc.material = money.add(acc.material, r.material);
+        acc.oil = money.add(acc.oil, r.oil);
+        acc.general = money.add(acc.general, r.general);
+        acc.external = money.add(acc.external, r.external);
+        acc.other = money.add(acc.other, r.other);
+        acc.total = money.add(acc.total, r.total);
+        acc.job_count += Number(r.job_count || 0);
+        merged.set(key, acc);
+      }
+    }
+    return [...merged.values()].sort((a, b) => b.total - a.total);
+  }
   return db.all(`
     SELECT j.project_id, COALESCE(p.name, '(unassigned)') AS project,
            COALESCE(SUM(j.labour_cost), 0)::double precision AS labour,
@@ -330,8 +369,45 @@ async function costByProject(user, opts = {}) {
 
 async function costByAsset(user, opts = {}) {
   const db = await workshopDb(user);
+  const core = coreDb();
   const s = db.schema;
   const f = wsFilterClause('j.workshop_id', opts.ws);
+  if (CanonicalCostingService.isCanonicalCostingEnabled()) {
+    const schemas = opts.ws == null ? await CanonicalCostingService.resolveTargetSchemas(core, 'all') : [s];
+    const nested = await Promise.all(schemas.map((sc) => core.all(`
+      SELECT j.asset_id, a.code AS asset_code,
+             COALESCE(SUM(COALESCE(jc.labour_cost, j.labour_cost, 0)), 0)::double precision AS labour,
+             COALESCE(SUM(COALESCE(jc.material_cost, j.material_cost, 0)), 0)::double precision AS material,
+             COALESCE(SUM(COALESCE(jc.oil_cost, j.oil_cost, 0)), 0)::double precision AS oil,
+             COALESCE(SUM(COALESCE(jc.general_cost, j.general_cost, 0)), 0)::double precision AS general,
+             COALESCE(SUM(COALESCE(jc.external_cost, j.external_cost, 0)), 0)::double precision AS external,
+             COALESCE(SUM(COALESCE(jc.other_cost, j.other_cost, 0)), 0)::double precision AS other,
+             COALESCE(SUM(COALESCE(jc.total_cost, j.total_cost, 0)), 0)::double precision AS total,
+             COUNT(*)::int AS job_count
+        FROM "${sc}".job_cards j
+        LEFT JOIN "${sc}".job_costs jc ON jc.job_id = j.id
+        LEFT JOIN core.assets a ON a.id = j.asset_id
+       WHERE COALESCE(j.status, '') <> 'REJECTED'${f.sql}
+       GROUP BY j.asset_id, a.code
+    `, f.params)));
+    const merged = new Map();
+    for (const rows of nested) {
+      for (const r of rows) {
+        const key = `${r.asset_id ?? 'null'}:${r.asset_code ?? ''}`;
+        const acc = merged.get(key) || { asset_id: r.asset_id, asset_code: r.asset_code, labour: 0, material: 0, oil: 0, general: 0, external: 0, other: 0, total: 0, job_count: 0 };
+        acc.labour = money.add(acc.labour, r.labour);
+        acc.material = money.add(acc.material, r.material);
+        acc.oil = money.add(acc.oil, r.oil);
+        acc.general = money.add(acc.general, r.general);
+        acc.external = money.add(acc.external, r.external);
+        acc.other = money.add(acc.other, r.other);
+        acc.total = money.add(acc.total, r.total);
+        acc.job_count += Number(r.job_count || 0);
+        merged.set(key, acc);
+      }
+    }
+    return [...merged.values()].sort((a, b) => b.total - a.total);
+  }
   return db.all(`
     SELECT j.asset_id, a.code AS asset_code,
            COALESCE(SUM(j.labour_cost), 0)::double precision AS labour,
@@ -352,8 +428,43 @@ async function costByAsset(user, opts = {}) {
 
 async function costBySite(user, opts = {}) {
   const db = await workshopDb(user);
+  const core = coreDb();
   const s = db.schema;
   const f = wsFilterClause('j.workshop_id', opts.ws);
+  if (CanonicalCostingService.isCanonicalCostingEnabled()) {
+    const schemas = opts.ws == null ? await CanonicalCostingService.resolveTargetSchemas(core, 'all') : [s];
+    const nested = await Promise.all(schemas.map((sc) => core.all(`
+      SELECT COALESCE(NULLIF(TRIM(j.site), ''), '(no site)') AS site,
+             COALESCE(SUM(COALESCE(jc.labour_cost, j.labour_cost, 0)), 0)::double precision AS labour,
+             COALESCE(SUM(COALESCE(jc.material_cost, j.material_cost, 0)), 0)::double precision AS material,
+             COALESCE(SUM(COALESCE(jc.oil_cost, j.oil_cost, 0)), 0)::double precision AS oil,
+             COALESCE(SUM(COALESCE(jc.general_cost, j.general_cost, 0)), 0)::double precision AS general,
+             COALESCE(SUM(COALESCE(jc.external_cost, j.external_cost, 0)), 0)::double precision AS external,
+             COALESCE(SUM(COALESCE(jc.other_cost, j.other_cost, 0)), 0)::double precision AS other,
+             COALESCE(SUM(COALESCE(jc.total_cost, j.total_cost, 0)), 0)::double precision AS total,
+             COUNT(*)::int AS jobs
+        FROM "${sc}".job_cards j
+        LEFT JOIN "${sc}".job_costs jc ON jc.job_id = j.id
+       WHERE COALESCE(j.status, '') <> 'REJECTED'${f.sql}
+       GROUP BY COALESCE(NULLIF(TRIM(j.site), ''), '(no site)')
+    `, f.params)));
+    const merged = new Map();
+    for (const rows of nested) {
+      for (const r of rows) {
+        const acc = merged.get(r.site) || { site: r.site, labour: 0, material: 0, oil: 0, general: 0, external: 0, other: 0, total: 0, jobs: 0 };
+        acc.labour = money.add(acc.labour, r.labour);
+        acc.material = money.add(acc.material, r.material);
+        acc.oil = money.add(acc.oil, r.oil);
+        acc.general = money.add(acc.general, r.general);
+        acc.external = money.add(acc.external, r.external);
+        acc.other = money.add(acc.other, r.other);
+        acc.total = money.add(acc.total, r.total);
+        acc.jobs += Number(r.jobs || 0);
+        merged.set(r.site, acc);
+      }
+    }
+    return [...merged.values()].sort((a, b) => b.total - a.total);
+  }
   return db.all(`
     SELECT COALESCE(NULLIF(TRIM(j.site), ''), '(no site)') AS site,
            COALESCE(SUM(j.labour_cost), 0)::double precision AS labour,

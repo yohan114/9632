@@ -16,6 +16,7 @@ const {
   refreshJobCardsTotalsPg,
   syncJobLabourForMonthPg,
 } = require('./dailyWorkLabourPostgres');
+const CanonicalCostingService = require('../../services/costing/CanonicalCostingService');
 
 const isPg = () => true;
 const r2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
@@ -1629,6 +1630,9 @@ async function updateFieldJob(user, id, body = {}) {
   if (sets.length) {
     sets.push('updated_at = NOW()');
     await db.run(`UPDATE ${s}.job_cards SET ${sets.join(', ')} WHERE id = ?`, [...params, jid]);
+    if (body.field !== undefined || body.field_km !== undefined || body.field_km_rate !== undefined) {
+      await CanonicalCostingService.syncJobCost(db, s, jid);
+    }
   }
   return db.get(`SELECT * FROM ${s}.job_cards WHERE id = ?`, [jid]);
 }
