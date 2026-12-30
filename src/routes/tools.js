@@ -15,7 +15,11 @@ router.use(requireAuth);
 router.use(scopedIdempotencyGuard('tools'));
 
 const clean = (v, max = 255) => (v == null ? '' : String(v).trim().slice(0, max));
-const esc = (v) => String(v == null ? '' : v).replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+const esc = (v) => String(v == null ? '' : v).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const safePngSignature = (sig) => {
+  const s = String(sig || '').trim();
+  return /^data:image\/png;base64,[A-Za-z0-9+/=\s]+$/.test(s) ? esc(s) : null;
+};
 const money = (v) => (v == null || v === '' ? '0.00' : Number(v).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }));
 
 // ---- TOOLS INVENTORY & CATALOGUE ------------------------------------------
@@ -185,7 +189,7 @@ function renderScrapCertificateHtml(sr, forPdf = false) {
   </div>`}
   <div class="sheet">
     <div class="hd">
-      <div class="co">EASTERN CONCRETE (PVT) LTD.</div>
+      <div class="co">EDWARD &amp; CHRISTIE (PVT) LTD.</div>
       <div class="ti">TOOL CONDEMNATION &amp; SCRAP NOTE</div>
     </div>
     <div class="addr-sub">Central Workshop · Badalgama &amp; Sites · Heavy Machinery &amp; Vehicle Division</div>
@@ -260,7 +264,7 @@ function renderScrapCertificateHtml(sr, forPdf = false) {
             </div>
           </td>
           <td style="height:70px;vertical-align:bottom">
-            ${sr.engineer_signature ? `<img class="sig-img" src="${sr.engineer_signature}">` : ''}
+            ${safePngSignature(sr.engineer_signature) ? `<img class="sig-img" src="${safePngSignature(sr.engineer_signature)}">` : ''}
             <div style="border-top:1px dotted #888;padding-top:4px">
               <b>${esc(sr.engineer_name || 'Pending Approval')}</b><br>
               <span style="font-size:10px;color:#555"><b>${esc(sr.engineer_role || 'Mechanical Engineer / Asst. Engineer')}</b></span><br>

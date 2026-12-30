@@ -37,13 +37,57 @@ function isMainStoreUser(user) {
   return false;
 }
 
+function allowedWorkshopIds(user, userStores = []) {
+  const ids = new Set();
+  if (user && Array.isArray(user.workshop_ids)) {
+    for (const id of user.workshop_ids) {
+      const n = Number(id);
+      if (Number.isInteger(n) && n > 0) ids.add(n);
+    }
+  }
+  if (user && user.workshop_id != null) {
+    const n = Number(user.workshop_id);
+    if (Number.isInteger(n) && n > 0) ids.add(n);
+  }
+  for (const s of Array.isArray(userStores) ? userStores : []) {
+    if (Boolean(s.can_view) && s.store_active !== 0 && s.store_active !== false && s.workshop_id != null) {
+      const n = Number(s.workshop_id);
+      if (Number.isInteger(n) && n > 0) ids.add(n);
+    }
+  }
+  return ids;
+}
+
 function activeContextMiddleware(req, res, next) {
   if (req.user) {
     const userStores = Array.isArray(req.user.storeLocations) ? req.user.storeLocations : [];
     const hasMainStoreGrant = (req.user.roles || []).includes('main_storekeeper')
       && userStores.some((s) => s.store_type === 'MAIN_STORE' && Boolean(s.can_view) && s.store_active !== 0 && s.store_active !== false);
     const isMainStore = isMainStoreUser(req.user) || hasMainStoreGrant;
-    const rawWs = req.headers && (req.headers['x-workshop-id'] || (req.query && req.query.workshop_id));
+    const rawWsHeader = req.headers && req.headers['x-workshop-id'];
+    const rawWsQuery = req.query && req.query.workshop_id;
+    const rawWs = (rawWsHeader !== undefined && String(rawWsHeader).trim() !== '') ? rawWsHeader : rawWsQuery;
+    const rawWsTrimmed = rawWs !== undefined && rawWs !== null ? String(rawWs).trim() : '';
+    const parsedWs = rawWsTrimmed && /^\d+$/.test(rawWsTrimmed) ? Number(rawWsTrimmed) : null;
+    const requestedWorkshopId = (parsedWs && Number.isInteger(parsedWs) && parsedWs > 0) ? parsedWs : null;
+
+    if (requestedWorkshopId) {
+      const caps = req.user.caps || req.user.capabilities || [];
+      let hasAllWorkshops = isMainStore || (req.user.roles || []).includes('admin') || caps.includes('workshops.all');
+      if (!hasAllWorkshops) {
+        try {
+          const auth = require('./auth');
+          if (auth.hasCap(req.user, 'workshops.all')) hasAllWorkshops = true;
+        } catch (_) {}
+      }
+      if (!hasAllWorkshops && !allowedWorkshopIds(req.user, userStores).has(requestedWorkshopId)) {
+        return res.status(403).json({
+          error: 'Forbidden: you do not have access to the requested workshop.',
+          code: 'FORBIDDEN_WORKSHOP_SCOPE',
+        });
+      }
+    }
+
     const rawStore = req.headers && (req.headers['x-store-location-id'] || (req.query && req.query.store_location_id));
     const requestedStoreId = (rawStore && Number(rawStore)) ? Number(rawStore) : null;
     const canUseRequested = requestedStoreId && (
@@ -57,8 +101,8 @@ function activeContextMiddleware(req, res, next) {
     const matchedStore = activeStoreId
       ? (userStores.find((s) => Number(s.store_location_id) === Number(activeStoreId)) || null)
       : null;
-    const activeWorkshopId = (rawWs && Number(rawWs))
-      ? Number(rawWs)
+    const activeWorkshopId = requestedWorkshopId
+      ? requestedWorkshopId
       : (matchedStore?.workshop_id || req.user.workshop_id || null);
     const isAllSitesMode = isMainStore && (!activeStoreExplicit || activeStoreId === 1);
     const ctx = {
@@ -85,5 +129,6 @@ function activeContextMiddleware(req, res, next) {
 
 module.exports = {
   isMainStoreUser,
+  allowedWorkshopIds,
   activeContextMiddleware,
 };

@@ -6,6 +6,9 @@
 
 const express = require('express');
 const fs = require('fs');
+const path = require('path');
+const config = require('../config');
+const { coreDb } = require('../db/runtime');
 const vdocsPg = require('../db/repos/vehicleDocumentsPostgres');
 const { requireCap, hasCap } = require('../lib/auth');
 const { asyncHandler, toInt } = require('../lib/http');
@@ -220,12 +223,40 @@ router.get('/attachments/:attachmentId/download', requireCap('vehicle_docs.downl
   const attachmentId = toInt(req.params.attachmentId);
   const att = await vdocsPg.getAttachment(attachmentId);
   if (!att) return res.status(404).json({ error: 'Attachment not found' });
-  if (!att.exists_on_disk) return res.status(404).json({ error: 'Physical file is missing from storage' });
 
+  const uploadBase = path.resolve(config.uploadDir);
+  const resolvedPath = att.absolute_path ? path.resolve(att.absolute_path) : '';
+  if (!resolvedPath || !resolvedPath.startsWith(uploadBase + path.sep) || !att.exists_on_disk) {
+    return res.status(404).json({ error: 'Physical file is missing from storage' });
+  }
+
+  if (req.user && !req.user.isAllSitesMode && req.user.activeProjectId) {
+    const asset = att.version_id
+      ? await coreDb().get(
+        `SELECT a.current_project_id, a.home_project_id
+           FROM core.vehicle_doc_versions v
+           JOIN core.vehicle_documents d ON d.id = v.document_id
+           JOIN core.assets a ON a.id = d.asset_id
+          WHERE v.id = ?`,
+        [Number(att.version_id)]
+      )
+      : null;
+    if (asset) {
+      const isCurrent = Number(asset.current_project_id) === Number(req.user.activeProjectId);
+      const isHome = Number(asset.home_project_id) === Number(req.user.activeProjectId);
+      if (!isCurrent && !isHome) {
+        return res.status(403).json({ error: 'Forbidden: Document belongs to a vehicle outside your project site' });
+      }
+    }
+  }
+
+  const safeFilename = String(att.original_filename || 'attachment').replace(/[\r\n"\\]/g, '_');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Content-Security-Policy', 'sandbox');
   res.setHeader('Content-Type', att.mime_type || 'application/pdf');
   res.setHeader('Content-Length', att.file_size);
-  res.setHeader('Content-Disposition', `inline; filename="${encodeURIComponent(att.original_filename)}"`);
-  const stream = fs.createReadStream(att.absolute_path);
+  res.setHeader('Content-Disposition', `inline; filename="${encodeURIComponent(safeFilename)}"`);
+  const stream = fs.createReadStream(resolvedPath);
   stream.on('error', () => {
     if (!res.headersSent) res.status(404).json({ error: 'Unable to read attachment file from storage' });
     else res.end();

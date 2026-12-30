@@ -54,7 +54,7 @@ const postOptions = {
   headers: {
     'Content-Type': 'application/json',
     'Content-Length': Buffer.byteLength(payload),
-    'X-System-Secret': config.sessionSecret
+    'X-System-Secret': process.env.MAINTENANCE_SECRET || process.env.MAINTENANCE_BROADCAST_SECRET || ''
   }
 };
 

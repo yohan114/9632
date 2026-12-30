@@ -1,5 +1,6 @@
 'use strict';
 
+const crypto = require('crypto');
 const fs = require('fs');
 const http = require('http');
 const path = require('path');
@@ -117,7 +118,7 @@ app.get('/uploads/*', requireAuth, asyncHandler(async (req, res) => {
   const uploadBase = path.resolve(config.uploadDir);
   const fullPath = path.resolve(uploadBase, relPath);
 
-  if (!fullPath.startsWith(uploadBase) || !fs.existsSync(fullPath)) {
+  if (!fullPath.startsWith(uploadBase + path.sep) || !fs.existsSync(fullPath)) {
     return res.status(404).json({ error: 'File not found' });
   }
 
@@ -270,14 +271,23 @@ app.get('/api/system/maintenance-status', (_req, res) => {
   });
 });
 
+function timingSafeSecretEqual(provided, expected) {
+  if (typeof provided !== 'string' || typeof expected !== 'string' || !provided || !expected) return false;
+  const a = crypto.createHash('sha256').update(provided, 'utf8').digest();
+  const b = crypto.createHash('sha256').update(expected, 'utf8').digest();
+  return crypto.timingSafeEqual(a, b);
+}
+
 // Maintenance broadcast endpoint: callable with explicitly provisioned system secret (from CLI) or admin session
 app.post('/api/system/maintenance-broadcast', (req, res) => {
   const secretHeader = req.headers['x-system-secret'];
-  const provisionedSecret = process.env.MAINTENANCE_BROADCAST_SECRET ||
-    (process.env.SESSION_SECRET && process.env.SESSION_SECRET !== 'unused-session-tokens-are-random' ? process.env.SESSION_SECRET : null);
+  const provisionedSecret = process.env.MAINTENANCE_SECRET || process.env.MAINTENANCE_BROADCAST_SECRET || null;
 
-  // With that secret unset, header-based authorization must fail
-  const isSecretValid = Boolean(provisionedSecret && secretHeader && secretHeader === provisionedSecret);
+  // With that secret unset, header-based authorization must fail (no SESSION_SECRET fallback)
+  const isSecretValid = timingSafeSecretEqual(
+    typeof secretHeader === 'string' ? secretHeader : '',
+    provisionedSecret
+  );
   const isUserAuthorized = Boolean(req.user && hasCap(req.user, 'system.status'));
 
   if (!isSecretValid && !isUserAuthorized) {
@@ -559,7 +569,7 @@ if (hydraulic) {
   app.get('/hydraulic/*', redirectHydraulicToUnifiedShell);
 }
 const BUILD = Date.now();
-const getBuildToken = () => {
+const computeBuildToken = () => {
   try {
     let latest = BUILD;
     const roots = [
@@ -585,6 +595,14 @@ const getBuildToken = () => {
     return BUILD;
   }
 };
+let memoizedProdBuildToken = process.env.NODE_ENV === 'production' ? computeBuildToken() : null;
+const getBuildToken = () => {
+  if (process.env.NODE_ENV === 'production') {
+    if (memoizedProdBuildToken == null) memoizedProdBuildToken = computeBuildToken();
+    return memoizedProdBuildToken;
+  }
+  return computeBuildToken();
+};
 // EVERY script and stylesheet gets the token, not just app.js and styles.css.
 //
 // It used to cover only those two, and the files under /js/ were left to the browser's own
@@ -599,7 +617,7 @@ const getBuildToken = () => {
 const sendUnifiedShell = (res) => {
   const token = getBuildToken();
   const html = fs.readFileSync(path.join(publicDir, 'app-shell.html'), 'utf8')
-    .replace(/(\/hydraulic\/hyd-module\.(?:js|css))(\?v=[^"']*)?/g, `$1?v=${token}`);
+    .replace(/(\/(?:hydraulic\/hyd-module\.(?:js|css)|js\/app-shell-boot\.js))(\?v=[^"']*)?/g, `$1?v=${token}`);
   res.type('html').set('Cache-Control', 'no-cache, no-store, must-revalidate').set('Pragma', 'no-cache').send(html);
 };
 const sendIndex = (res) => {
@@ -821,3 +839,5 @@ module.exports.ready = bootReady;
 module.exports.httpServer = httpServer;
 module.exports.io = io;
 module.exports.hydraulic = hydraulic;
+module.exports.timingSafeSecretEqual = timingSafeSecretEqual;
+module.exports.getBuildToken = getBuildToken;
