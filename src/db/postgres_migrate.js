@@ -295,6 +295,11 @@ async function migratePostgres(adapter = createAdapter()) {
       await tx.query('INSERT INTO public.schema_migrations (version) VALUES ($1)', [mig.version]);
       appliedMigrations.push(mig.version);
     }
+
+    // Idempotently backfill built-in roles, section clearance defaults, and capability baselines
+    // without overwriting existing admin customizations or explicit revocations (granted = FALSE).
+    const { ensureRoleDefaultsPg } = require('../lib/access_async');
+    await ensureRoleDefaultsPg(tx);
   });
   return { statements: statements.length, version, client: adapter.client, appliedMigrations };
 }

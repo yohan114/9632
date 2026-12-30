@@ -6,6 +6,135 @@ const { formatDateOnly } = require('../db/adapter');
 const capabilities = require('./capabilities');
 const permissions = require('./permissions');
 
+const BUILT_IN_ROLES = [
+  { name: 'admin', label: 'Administrator', description: 'Full unrestricted access across every module, workshop, store, and security control' },
+  { name: 'storekeeper', label: 'Workshop Storekeeper', description: 'Operates workshop store inventory, MRNs, GRNs, issues, oils, filters, batteries, and tools' },
+  { name: 'main_storekeeper', label: 'Main Stores Storekeeper', description: 'Operates Central Main Stores and oversees multi-store stock transfers and replenishments' },
+  { name: 'site_storekeeper', label: 'Site Storekeeper', description: 'Operates an assigned project site store for receipts, issues, MRNs, and fuel logs' },
+  { name: 'fabrication_officer', label: 'Fabrication Officer', description: 'Manages fabrication job cards, drawings, labour logs, and fabrication costing sheets' },
+  { name: 'transport_manager', label: 'Transport Manager', description: 'Certifies job requests, oversees fleet operations, fuel requests, hire allocations, and running charts' },
+  { name: 'assistant_transport_manager', label: 'Transport Assistant Manager', description: 'Raises job requests, manages fleet documents, projects, fuel requests, and running charts' },
+  { name: 'transport_assistant_manager', label: 'Transport Assistant Manager (Site)', description: 'Site transport assistant manager for job requests, fleet documents, fuel requests, and running charts' },
+  { name: 'transport_assistant', label: 'Transport Assistant', description: 'Assists with transport fuel requests, running charts, and fleet status visibility' },
+  { name: 'operational_manager', label: 'Operational Manager', description: 'Approves job requests, MRNs, attendance sign-offs, purchasing, fuel, hire, and fleet analytics' },
+  { name: 'manager', label: 'Manager', description: 'Executive workshop and operations manager with approvals, costing, and governance oversight' },
+  { name: 'workshop', label: 'Workshop / Mechanic Supervisor', description: 'Supervises workshop floor repairs, opens job cards, logs daily work, and certifies MRNs' },
+  { name: 'fuel_officer', label: 'Fuel Officer / Bowser Clerk', description: 'Manages site fuel dispensing, tank deliveries, dips, and pump readings' },
+  { name: 'pump_operator', label: 'Site Pump Operator', description: 'Site-locked pump operator: issues fuel against approved requests, adds tank deliveries, and submits change requests' },
+  { name: 'fuel_requester', label: 'Site Fuel Requester', description: 'Site-scoped requester: raises transport fuel and running chart requests' },
+  { name: 'accountant', label: 'Cost Accountant / Finance', description: 'Financial costing, hire billing, fuel prices, hydraulic ledger, and profitability reports' },
+  { name: 'hydraulic_cashier', label: 'Hydraulic Shop Cashier', description: 'Hydraulic hose invoicing, receipts, inventory adjustments, and bench jobs (wholesale costs masked)' },
+  { name: 'hydraulic_ho_accounts', label: 'Hydraulic HO Accounts', description: 'Head Office Accounts approval for hydraulic labour bills, general ledger, and financial reconciliation' },
+  { name: 'hydraulic_ws_accounts', label: 'Hydraulic Workshop Accounts', description: 'Workshop Accounts settlement and payment of approved hydraulic labour bills and receipts' },
+  { name: 'hydraulic_executive', label: 'Hydraulic Executive (DGM / Chairman)', description: 'Read-only executive oversight across Hydraulic billing, job profit, labour bills, and ledger' },
+  { name: 'purchase_head_office', label: 'Purchasing Officer — Head Office', description: 'Handles Head Office procurement channel, POs, and vendor master records' },
+  { name: 'purchase_local', label: 'Purchasing Officer — Local', description: 'Handles Local purchasing channel and local vendor purchase orders' },
+  { name: 'viewer', label: 'Viewer', description: 'Read-only access across operational, fleet, store, and reporting views' },
+  { name: 'engineer', label: 'Mechanical / Workshop Engineer', description: 'Reviews and approves outsourced repairs, certifies services, and oversees workshop engineering' },
+  { name: 'assistant_engineer', label: 'Assistant Engineer', description: 'Assists with engineering approvals, job cards, field repairs, and outsourced service reviews' },
+];
+
+// Option 1 SoD hygiene for fresh baseline seeding: prevent SOD-JOB-01 (jobs.create + jobs.close)
+// on freshly seeded default templates while never overwriting existing production role_capabilities rows.
+const FRESH_SEED_CAP_EXCLUSIONS = new Map([
+  ['workshop', new Set(['jobs.close'])],
+  ['manager', new Set(['jobs.create'])],
+]);
+
+function defaultCapsForRole(roleName) {
+  if (roleName === 'admin') return capabilities.CAP_KEYS.slice();
+  const excluded = FRESH_SEED_CAP_EXCLUSIONS.get(roleName);
+  return capabilities.capsForRole(roleName).filter((cap) => !excluded || !excluded.has(cap));
+}
+
+/**
+ * Idempotently backfill built-in roles, role_permissions, and role_capabilities in PostgreSQL 16+.
+ * Uses ON CONFLICT DO NOTHING so existing admin edits and explicit revocations (granted = FALSE / level = 'none')
+ * are never overwritten on restart, deploy, or re-migration.
+ */
+async function ensureRoleDefaultsPg(db = coreDb()) {
+  const roleNames = BUILT_IN_ROLES.map((r) => r.name);
+  const roleLabels = BUILT_IN_ROLES.map((r) => r.label);
+  const roleDescriptions = BUILT_IN_ROLES.map((r) => r.description);
+
+  const permRoles = [];
+  const permModules = [];
+  const permLevels = [];
+  for (const [role, matrix] of Object.entries(permissions.DEFAULT_MATRIX)) {
+    for (const mod of permissions.MODULE_KEYS) {
+      permRoles.push(role);
+      permModules.push(mod);
+      permLevels.push(matrix[mod] || 'none');
+    }
+  }
+
+  const capRoles = [];
+  const capKeys = [];
+  for (const role of Object.keys(permissions.DEFAULT_MATRIX)) {
+    for (const cap of defaultCapsForRole(role)) {
+      capRoles.push(role);
+      capKeys.push(cap);
+    }
+  }
+
+  if (db.client === 'postgres') {
+    await db.query("SELECT setval(pg_get_serial_sequence('core.roles', 'id'), COALESCE(MAX(id), 1), COUNT(*) > 0) FROM core.roles");
+    const rRes = await db.run(
+      `INSERT INTO core.roles (name, label, description, is_system, active, created_at)
+       SELECT n, l, d, TRUE, TRUE, CURRENT_TIMESTAMP
+         FROM UNNEST(?::text[], ?::text[], ?::text[]) AS t(n, l, d)
+       ON CONFLICT (name) DO NOTHING`,
+      [roleNames, roleLabels, roleDescriptions]
+    );
+    const pRes = await db.run(
+      `INSERT INTO core.role_permissions (role, module, level)
+       SELECT r, m, l
+         FROM UNNEST(?::text[], ?::text[], ?::text[]) AS t(r, m, l)
+       ON CONFLICT (role, module) DO NOTHING`,
+      [permRoles, permModules, permLevels]
+    );
+    const cRes = await db.run(
+      `INSERT INTO core.role_capabilities (role, capability, granted, updated_at)
+       SELECT r, c, TRUE, CURRENT_TIMESTAMP
+         FROM UNNEST(?::text[], ?::text[]) AS t(r, c)
+       ON CONFLICT (role, capability) DO NOTHING`,
+      [capRoles, capKeys]
+    );
+    return {
+      rolesInserted: Number(rRes?.changes || 0),
+      permissionsInserted: Number(pRes?.changes || 0),
+      capabilitiesInserted: Number(cRes?.changes || 0),
+    };
+  }
+
+  let rolesInserted = 0;
+  let permissionsInserted = 0;
+  let capabilitiesInserted = 0;
+  for (const r of BUILT_IN_ROLES) {
+    const res = await db.run(
+      `INSERT INTO core.roles (name, label, description, is_system, active, created_at)
+       VALUES (?, ?, ?, TRUE, TRUE, CURRENT_TIMESTAMP) ON CONFLICT (name) DO NOTHING`,
+      [r.name, r.label, r.description]
+    );
+    rolesInserted += Number(res?.changes || 0);
+  }
+  for (let i = 0; i < permRoles.length; i++) {
+    const res = await db.run(
+      'INSERT INTO core.role_permissions (role, module, level) VALUES (?, ?, ?) ON CONFLICT (role, module) DO NOTHING',
+      [permRoles[i], permModules[i], permLevels[i]]
+    );
+    permissionsInserted += Number(res?.changes || 0);
+  }
+  for (let i = 0; i < capRoles.length; i++) {
+    const res = await db.run(
+      'INSERT INTO core.role_capabilities (role, capability, granted, updated_at) VALUES (?, ?, TRUE, CURRENT_TIMESTAMP) ON CONFLICT (role, capability) DO NOTHING',
+      [capRoles[i], capKeys[i]]
+    );
+    capabilitiesInserted += Number(res?.changes || 0);
+  }
+  return { rolesInserted, permissionsInserted, capabilitiesInserted };
+}
+
 const coreDb = () => repo.coreDb();
 const bad = (status, msg) => { const e = new Error(msg); e.status = status; throw e; };
 const isAdmin = (user) => !!user?.roles?.includes('admin');
@@ -336,6 +465,7 @@ async function revokeDelegation(db, actor, delegationId, reason = 'Cancelled ear
 }
 
 module.exports = {
+  BUILT_IN_ROLES, FRESH_SEED_CAP_EXCLUSIONS, defaultCapsForRole, ensureRoleDefaultsPg,
   coreDb, bad, isAdmin, roleRow, getUserAccess, capsForRoles, levelsForRoles, getMatrix, setPermission, setCapability,
   setUserPermission, removeUserPermission, setUserCapability, removeUserCapability, clearUserOverrides, assertNotSelf, assertCanGrantCaps, assertCanSetLevel,
   assertCanAssignRoles, rolesForPerson, assertCanManageUser, activeAdminIds, recordAudit,

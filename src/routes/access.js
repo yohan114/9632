@@ -649,6 +649,39 @@ const FUNCTIONAL_SECTIONS = [
       operator: { modules: { finance: 'view' }, caps: ['fleet.profitability.view', 'fleet.profitability.view_all'] },
       manager: { modules: { finance: 'full' }, caps: ['fleet.profitability.view', 'fleet.profitability.view_all', 'fleet.profitability.export', 'finance.period.close'] }
     }
+  },
+  {
+    id: 'hydraulic', name: 'Hydraulic Hose Shop & Smart Billing', icon: '🔩', domain: 'Operations',
+    description: 'Hydraulic hose invoices, receipts, rate-card stock, bench jobs, labour bills, procurement, and GL ledger',
+    modules: ['hydraulic', 'hydraulic_billing', 'hydraulic_inventory', 'hydraulic_jobs', 'hydraulic_labour_bills', 'hydraulic_procurement', 'hydraulic_ledger'],
+    presets: {
+      none: { modules: { hydraulic: 'none', hydraulic_billing: 'none', hydraulic_inventory: 'none', hydraulic_jobs: 'none', hydraulic_labour_bills: 'none', hydraulic_procurement: 'none', hydraulic_ledger: 'none' }, caps: [] },
+      view: { modules: { hydraulic: 'view', hydraulic_billing: 'view', hydraulic_inventory: 'view', hydraulic_jobs: 'view', hydraulic_labour_bills: 'view', hydraulic_procurement: 'view', hydraulic_ledger: 'view' }, caps: ['hydraulic.view', 'hydraulic.invoice.read', 'hydraulic.receipt.read', 'hydraulic.inventory.read', 'hydraulic.journal.read', 'hydraulic.report.operational', 'hydraulic.report.financial', 'hydraulic.labourbill.view'] },
+      operator: { modules: { hydraulic: 'edit', hydraulic_billing: 'edit', hydraulic_inventory: 'edit', hydraulic_jobs: 'edit', hydraulic_labour_bills: 'view', hydraulic_procurement: 'none', hydraulic_ledger: 'view' }, caps: ['hydraulic.view', 'hydraulic.invoice.read', 'hydraulic.invoice.create', 'hydraulic.invoice.finalize', 'hydraulic.invoice.revise', 'hydraulic.receipt.read', 'hydraulic.receipt.create', 'hydraulic.refund.request', 'hydraulic.inventory.read', 'hydraulic.inventory.adjust', 'hydraulic.customer.manage', 'hydraulic.job.manage', 'hydraulic.journal.read', 'hydraulic.report.operational', 'hydraulic.report.financial', 'hydraulic.labourbill.view'] },
+      manager: { modules: { hydraulic: 'full', hydraulic_billing: 'full', hydraulic_inventory: 'full', hydraulic_jobs: 'full', hydraulic_labour_bills: 'full', hydraulic_procurement: 'full', hydraulic_ledger: 'full' }, caps: ['hydraulic.view', 'hydraulic.invoice.read', 'hydraulic.invoice.create', 'hydraulic.invoice.finalize', 'hydraulic.invoice.revise', 'hydraulic.invoice.cancel', 'hydraulic.invoice.reclassify', 'hydraulic.receipt.read', 'hydraulic.receipt.create', 'hydraulic.receipt.correct', 'hydraulic.refund.request', 'hydraulic.refund.approve', 'hydraulic.refund.execute', 'hydraulic.inventory.read', 'hydraulic.inventory.adjust', 'hydraulic.inventory.cost.view', 'hydraulic.pricing.manage', 'hydraulic.customer.manage', 'hydraulic.supplier.manage', 'hydraulic.job.manage', 'hydraulic.procurement.manage', 'hydraulic.journal.read', 'hydraulic.journal.create', 'hydraulic.journal.reverse', 'hydraulic.period.close', 'hydraulic.period.reopen', 'hydraulic.report.operational', 'hydraulic.report.financial', 'hydraulic.report.export', 'hydraulic.report.reconcile', 'hydraulic.labourbill.view', 'hydraulic.labourbill.approve_om', 'hydraulic.labourbill.admin', 'hydraulic.audit.view'] }
+    }
+  },
+  {
+    id: 'running_charts', name: 'Running Charts & Consumption', icon: '📈', domain: 'Operations',
+    description: 'Daily running chart Excel/CSV imports, meter/hour corrections, batch sign-off, and consumption audit',
+    modules: ['running_charts'],
+    presets: {
+      none: { modules: { running_charts: 'none' }, caps: [] },
+      view: { modules: { running_charts: 'view' }, caps: ['running_charts.view', 'running_charts.export'] },
+      operator: { modules: { running_charts: 'edit' }, caps: ['running_charts.view', 'running_charts.import', 'running_charts.correct', 'running_charts.export'] },
+      manager: { modules: { running_charts: 'full' }, caps: ['running_charts.view', 'running_charts.import', 'running_charts.correct', 'running_charts.verify', 'running_charts.export'] }
+    }
+  },
+  {
+    id: 'attendance', name: 'Attendance & Wages', icon: '✅', domain: 'Operations',
+    description: 'Daily mechanic attendance marking, overtime policy settings, workday sign-off, and unlock control',
+    modules: ['attendance'],
+    presets: {
+      none: { modules: { attendance: 'none' }, caps: [] },
+      view: { modules: { attendance: 'view' }, caps: [] },
+      operator: { modules: { attendance: 'edit' }, caps: ['attendance.record'] },
+      manager: { modules: { attendance: 'full' }, caps: ['attendance.record', 'attendance.signoff', 'attendance.unlock', 'attendance.settings'] }
+    }
   }
 ];
 
@@ -1764,7 +1797,7 @@ router.get('/history', requireCap('access.manage'), asyncHandler(async (req, res
            a.action, a.before_json, a.after_json, a.reason, a.created_at
       FROM core.audit_log a
       LEFT JOIN core.users u ON u.id = a.user_id
-     WHERE a.entity IN ('user_permission', 'user_capability', 'role_permission', 'role_capability', 'role')
+     WHERE a.entity IN ('user', 'user_permission', 'user_capability', 'user_workshops', 'store_location_access', 'role_permission', 'role_capability', 'role')
      ORDER BY a.id DESC
      LIMIT ?
   `, [limit]);
