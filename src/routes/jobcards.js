@@ -1605,8 +1605,23 @@ router.patch(
     if (!job) return jobError(404, 'Job not found');
     { const g = await jobstate.checkAddAsync(repo, job, 'price', { user: req.user }); if (!g.ok) return jobResult(g.body, g.status); }
     const b = req.body;
-    if (b.unit_price !== undefined) await repo.run('UPDATE job_parts SET unit_price = ? WHERE id = ? AND job_id = ?', b.unit_price === '' || b.unit_price === null ? null : toNum(b.unit_price), partId, id);
-    if (b.qty !== undefined) await repo.run('UPDATE job_parts SET qty = ? WHERE id = ? AND job_id = ?', toNum(b.qty, 1), partId, id);
+    const prevPart = await repo.get('SELECT * FROM job_parts WHERE id = ? AND job_id = ?', partId, id);
+    if (!prevPart) return jobError(404, 'Item not found on this job');
+    const nextPrice = b.unit_price !== undefined
+      ? (b.unit_price === '' || b.unit_price === null ? null : toNum(b.unit_price))
+      : prevPart.unit_price;
+    const nextQty = b.qty !== undefined ? toNum(b.qty, 1) : prevPart.qty;
+    if (b.unit_price !== undefined) await repo.run('UPDATE job_parts SET unit_price = ? WHERE id = ? AND job_id = ?', nextPrice, partId, id);
+    if (b.qty !== undefined) await repo.run('UPDATE job_parts SET qty = ? WHERE id = ? AND job_id = ?', nextQty, partId, id);
+    // Keep linked issues row in sync so vehicle_monthly_costs and job_parts never diverge
+    // Note: issues.total_cost is GENERATED ALWAYS AS (qty * COALESCE(unit_price, 0)) STORED in PostgreSQL.
+    if (prevPart.source_type === 'issue' && prevPart.source_id && (b.unit_price !== undefined || b.qty !== undefined)) {
+      const lineTotal = nextPrice != null ? Math.round(Number(nextQty || 0) * Number(nextPrice) * 100) / 100 : null;
+      await repo.run(
+        'UPDATE issues SET qty = ?, unit_price = ?, line_total = ? WHERE id = ? AND COALESCE(voided, FALSE) = FALSE',
+        nextQty, nextPrice, lineTotal, prevPart.source_id
+      );
+    }
     await costing.refreshJobTotalsAsync(repo, id);
     const part = await repo.get('SELECT * FROM job_parts WHERE id = ? AND job_id = ?', partId, id);
     return part ? jobResult(part) : jobError(404, 'Item not found on this job');

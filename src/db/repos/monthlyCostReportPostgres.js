@@ -13,6 +13,8 @@ const workshops = require('../../lib/workshops');
 const jobstate = require('../../lib/jobstate');
 const mechanics = require('../../lib/mechanics');
 const { loadLabourRateContextPg, toIsoDate } = require('./dailyWorkLabourPostgres');
+const CanonicalCostingService = require('../../services/costing/CanonicalCostingService');
+const money = require('../../lib/money');
 const { rethrowIfPgSqlError } = require('./pgErrorGuard');
 
 const COMPANY = 'Edward and Christie (Pvt) Ltd — Badalgama W/S';
@@ -405,7 +407,8 @@ async function buildMonthlyCostDataPg(req, year, month, { computeOverheadVehicle
   const allPendingIds = [...new Set([...pendingIds, ...fabPendingIds])];
   const sparesIds = sparesRaw.map((j) => Number(j.id));
 
-  const [pendPartsRows, pendOilRows, pendGenRows, fabPendIssuesRows, sparesPartsRows] = await Promise.all([
+  const useCanonical = CanonicalCostingService.isCanonicalCostingEnabled();
+  const [pendPartsRows, pendShelfIssuesRows, pendOilRows, pendGenRows, fabPendIssuesRows, sparesPartsRows] = await Promise.all([
     allPendingIds.length ? safeAll(ws, `
       SELECT jp.job_id, jp.description, COALESCE(jp.qty, 0)::double precision AS qty,
              COALESCE(jp.unit_price, 0)::double precision AS unit_price
@@ -415,6 +418,25 @@ async function buildMonthlyCostDataPg(req, year, month, { computeOverheadVehicle
        WHERE jp.job_id = ANY(?::bigint[])
          AND TO_CHAR(m.req_date, 'YYYY-MM') = ?
     `, [allPendingIds, ym]) : Promise.resolve([]),
+    (useCanonical && pendingIds.length) ? safeAll(ws, `
+      SELECT i.job_id, i.description, COALESCE(i.qty, 0)::double precision AS qty,
+             COALESCE(i.unit_price, 0)::double precision AS unit_price,
+             CAST(i.issue_date AS TEXT) AS issue_date
+        FROM ${s}.issues i
+       WHERE i.job_id = ANY(?::bigint[])
+         AND COALESCE(i.voided, FALSE) = FALSE
+         AND TO_CHAR(i.issue_date, 'YYYY-MM') = ?
+         AND NOT EXISTS (
+           SELECT 1
+             FROM ${s}.job_parts jp
+             JOIN ${s}.mrn_lines ml ON ml.id = jp.mrn_line_id
+             JOIN ${s}.mrn m ON m.id = ml.mrn_id
+            WHERE jp.job_id = i.job_id
+              AND TO_CHAR(m.req_date, 'YYYY-MM') = ?
+              AND ((jp.source_type = 'issue' AND jp.source_id = i.id)
+                OR (i.mrn_line_id IS NOT NULL AND jp.mrn_line_id = i.mrn_line_id))
+         )
+    `, [pendingIds, ym, ym]) : Promise.resolve([]),
     pendingIds.length ? safeAll(ws, `
       SELECT sl.job_id,
              ROUND(COALESCE(SUM(ABS(sl.qty) * COALESCE(sl.unit_price, pr.unit_price, 0)), 0)::numeric, 2)::double precision AS v
@@ -471,23 +493,64 @@ async function buildMonthlyCostDataPg(req, year, month, { computeOverheadVehicle
   for (const p of pendPartsRows) {
     const jid = Number(p.job_id);
     const v = num(p.qty) * num(p.unit_price);
-    if (isReportOilDesc(p.description)) {
+    const isOil = useCanonical
+      ? ((await CanonicalCostingService.isLubricantName(core, p.description, `${ym}-01`)) || isReportOilDesc(p.description))
+      : isReportOilDesc(p.description);
+    if (isOil) {
       pendOilPartsByJob.set(jid, (pendOilPartsByJob.get(jid) || 0) + v);
     } else {
       pendMatByJob.set(jid, (pendMatByJob.get(jid) || 0) + v);
+    }
+  }
+  if (useCanonical && pendShelfIssuesRows.length) {
+    for (const p of pendShelfIssuesRows) {
+      const jid = Number(p.job_id);
+      const v = money.multiply(num(p.qty), num(p.unit_price));
+      const isOil = (await CanonicalCostingService.isLubricantName(core, p.description, p.issue_date || `${ym}-01`)) || isReportOilDesc(p.description);
+      if (isOil) {
+        pendOilPartsByJob.set(jid, money.add(pendOilPartsByJob.get(jid) || 0, v));
+      } else {
+        pendMatByJob.set(jid, money.add(pendMatByJob.get(jid) || 0, v));
+      }
     }
   }
   const pendOilSlByJob = new Map(pendOilRows.map((x) => [Number(x.job_id), num(x.v)]));
   const pendGenByJob = new Map(pendGenRows.map((x) => [Number(x.job_id), num(x.v)]));
 
   // Format Closed Jobs
+  let closedSnapMap = null;
+  if (useCanonical && closedRaw.length) {
+    const closedIds = closedRaw.map((j) => Number(j.id));
+    const snaps = await safeAll(ws, `
+      SELECT job_id::bigint AS job_id,
+             labour_cost::double precision AS labour_cost,
+             material_cost::double precision AS material_cost,
+             oil_cost::double precision AS oil_cost,
+             general_cost::double precision AS general_cost,
+             external_cost::double precision AS external_cost,
+             other_cost::double precision AS other_cost,
+             total_cost::double precision AS total_cost
+        FROM ${s}.job_costs
+       WHERE job_id = ANY(?::bigint[])
+       ORDER BY id DESC
+    `, [closedIds]);
+    closedSnapMap = new Map();
+    for (const sn of snaps) {
+      if (!closedSnapMap.has(Number(sn.job_id))) closedSnapMap.set(Number(sn.job_id), sn);
+    }
+  }
+
   const closedJobs = closedRaw.map((j) => {
-    const lab = r2(num(j.flat_labour) > 0 ? j.flat_labour : j.labour);
-    const mat = r2(j.material);
-    const oil = r2(j.oil);
-    const gen = r2(j.general);
-    const other = r2(j.other);
-    const tot = r2(lab + mat + oil + gen + other);
+    const snap = closedSnapMap ? closedSnapMap.get(Number(j.id)) : null;
+    const lab = useCanonical && snap ? r2(snap.labour_cost) : r2(num(j.flat_labour) > 0 ? j.flat_labour : j.labour);
+    const mat = useCanonical && snap ? r2(snap.material_cost) : r2(j.material);
+    const oil = useCanonical && snap ? r2(snap.oil_cost) : r2(j.oil);
+    const gen = useCanonical && snap ? r2(snap.general_cost) : r2(j.general);
+    const ext = useCanonical && snap ? r2(snap.external_cost) : r2(j.external_cost);
+    const other = useCanonical && snap ? r2(snap.other_cost) : r2(j.other);
+    const tot = useCanonical
+      ? money.add(lab, mat, oil, gen, ext, other)
+      : r2(lab + mat + oil + gen + other);
     const outEst = r2(num(j.outside_estimate) || num(j.entry_outside_all));
     return {
       id: num(j.id),
@@ -520,8 +583,8 @@ async function buildMonthlyCostDataPg(req, year, month, { computeOverheadVehicle
       general: gen,
       general_cost: gen,
       other,
-      external: r2(j.external_cost),
-      external_cost: r2(j.external_cost),
+      external: ext,
+      external_cost: ext,
       outside_estimate: outEst,
       total: tot,
       total_cost: tot,
@@ -1536,6 +1599,7 @@ async function buildMonthlyCostDataPg(req, year, month, { computeOverheadVehicle
   }));
 
   return {
+    ...(useCanonical ? { costing_source: 'canonical' } : {}),
     year,
     month,
     ym,

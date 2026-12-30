@@ -26,6 +26,7 @@ const tb = require('../../lib/tyre_battery');
 const ItemMasterService = require('./ItemMasterService');
 const StockLedgerService = require('./StockLedgerService');
 const OilService = require('./OilService');
+const CanonicalCostingService = require('../costing/CanonicalCostingService');
 
 const clean = (v) => (v == null ? null : String(v).trim() || null);
 const isUnitKind = (kind) => kind === 'tyre' || kind === 'battery';
@@ -413,6 +414,13 @@ async function issueTbFromMrn(ws, req, body = {}) {
           });
           canonicalTxnId = posted && posted.transaction ? posted.transaction.id : null;
         }
+      }
+    }
+
+    if (line.asset_id) {
+      const tbYm = CanonicalCostingService.extractYearMonth(issueDate);
+      if (tbYm && tbYm.valid) {
+        await CanonicalCostingService.recalcVehicleMonth(txDb, s, Number(line.asset_id), tbYm.year, tbYm.month);
       }
     }
 

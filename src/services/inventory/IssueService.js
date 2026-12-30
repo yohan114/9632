@@ -628,7 +628,7 @@ async function createStockIssue(repo, req, access, deps) {
     });
   }
 
-  if (jobId && createdIssues.length) await refreshCosts(repo, [jobId], createdIssues);
+  if (createdIssues.length) await refreshCosts(repo, jobId ? [jobId] : [], createdIssues);
   await repo.audit(req.user, 'stock_issue', minId, 'create', { min_no: minNo, job_id: jobId, count: done.length });
   return { ok: true, id: minId, min_id: minId, min_no: minNo, issued: done, count: done.length, warnings, skipped };
 }
@@ -780,7 +780,7 @@ async function createMin(repo, req, access, deps) {
     if (savedIss) createdIssues.push(savedIss);
   }
 
-  if (jobId && createdIssues.length) await refreshCosts(repo, [jobId], createdIssues);
+  if (createdIssues.length) await refreshCosts(repo, jobId ? [jobId] : [], createdIssues);
   await repo.audit(req.user, 'min_notes', minId, 'create', { min_no: minNo, items: itemsList.length, total: sumCost, status: initialStatus });
   return {
     ok: true,

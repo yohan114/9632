@@ -5,6 +5,8 @@ const scope = require('../../lib/scope');
 const { rethrowIfPgSqlError } = require('./pgErrorGuard');
 const IssueService = require('../../services/inventory/IssueService');
 const StockCountService = require('../../services/inventory/StockCountService');
+const CanonicalCostingService = require('../../services/costing/CanonicalCostingService');
+const money = require('../../lib/money');
 
 function isPg() {
   return true;
@@ -637,7 +639,9 @@ async function vehicleCostingFleetSummary(user, query = {}) {
     const hiringRevenue = r2(acc.rental_rev_rs + acc.direct_rev_rs);
     const effectiveParts = acc.parts_rs > 0 ? acc.parts_rs : acc.issues_rs;
     const serviceCost = r2(acc.service_rs);
-    const workshopRepair = r2(acc.labour_rs + effectiveParts + acc.oil_rs + acc.external_rs + acc.ccom_rs + serviceCost);
+    const workshopRepair = data.costing_source === 'canonical'
+      ? money.add(acc.labour_rs, effectiveParts, acc.oil_rs, acc.external_rs, acc.ccom_rs, acc.other_job_rs || 0, serviceCost, acc.tb_rs || 0)
+      : r2(acc.labour_rs + effectiveParts + acc.oil_rs + acc.external_rs + acc.ccom_rs + serviceCost);
     const hydBilled = r2(acc.hyd_billed_rs);
     const hydVerified = r2(acc.hyd_verified_rs);
     const hydPending = r2(acc.hyd_pending_rs);
@@ -727,6 +731,7 @@ async function vehicleCostingFleetSummary(user, query = {}) {
   };
 
   return {
+    ...(data.costing_source === 'canonical' ? { costing_source: 'canonical' } : {}),
     month,
     project_id: filterPid,
     project_name: selectedProject ? selectedProject.name : null,
@@ -1039,12 +1044,34 @@ async function vehicleCostingSingleVehicle(user, query = {}) {
     invoices: formattedHyd,
   };
 
-  const combinedRepairCost = r2(workshopRepairCost + hydraulicHose.verified_total);
-  const totalExpenses = r2(combinedRepairCost + totalDieselCost + totalDriverOtherCosts);
-  const netProfit = r2(totalHiringRevenue - totalExpenses);
+  const useCanonical = CanonicalCostingService.isCanonicalCostingEnabled();
+  let canonicalVmc = null;
+  if (useCanonical) {
+    const [yrNum, moNum] = month.split('-').map(Number);
+    const vmcOut = await CanonicalCostingService.getVehicleMonthlyCosts(rawCoreDb(), {
+      schemas: 'all',
+      assetId,
+      year: yrNum,
+      month: moNum,
+    });
+    canonicalVmc = vmcOut.rows[0] || {
+      fuel_cost: 0, oil_cost: 0, filter_cost: 0, battery_cost: 0, parts_cost: 0,
+      labour_cost: 0, service_cost: 0, tyre_cost: 0, external_cost: 0, general_cost: 0,
+      other_cost: 0, total_cost: 0,
+    };
+  }
+
+  const effectiveWorkshopRepairCost = useCanonical
+    ? money.fromCents(money.toCents(canonicalVmc.total_cost) - money.toCents(canonicalVmc.fuel_cost))
+    : workshopRepairCost;
+  const effectiveDieselCost = useCanonical ? money.round(canonicalVmc.fuel_cost) : totalDieselCost;
+  const combinedRepairCost = money.add(effectiveWorkshopRepairCost, hydraulicHose.verified_total);
+  const totalExpenses = money.add(combinedRepairCost, effectiveDieselCost, totalDriverOtherCosts);
+  const netProfit = money.add(totalHiringRevenue, -totalExpenses);
   const profitMarginPct = totalHiringRevenue > 0 ? Math.round((netProfit / totalHiringRevenue) * 1000) / 10 : 0;
 
   return {
+    ...(useCanonical ? { costing_source: 'canonical', canonical_vmc: canonicalVmc } : {}),
     asset: {
       id: asset.id,
       code: asset.code,
@@ -1061,7 +1088,7 @@ async function vehicleCostingSingleVehicle(user, query = {}) {
     summary: {
       hiring_revenue: totalHiringRevenue,
       monthly_hiring_revenue: totalHiringRevenue,
-      workshop_repair_cost: workshopRepairCost,
+      workshop_repair_cost: effectiveWorkshopRepairCost,
       repair_cost: combinedRepairCost,
       monthly_vehicle_repair_cost: combinedRepairCost,
       hydraulic_hose_cost: hydraulicHose.total,
@@ -1072,8 +1099,8 @@ async function vehicleCostingSingleVehicle(user, query = {}) {
       hydraulic_hose_savings: hydraulicHose.market_savings,
       hydraulic_hose_included_in_repair: hydraulicHose.included_in_total_repair_cost,
       hydraulic_hose_overlap_warning: false,
-      diesel_cost: totalDieselCost,
-      monthly_diesel_cost: totalDieselCost,
+      diesel_cost: effectiveDieselCost,
+      monthly_diesel_cost: effectiveDieselCost,
       diesel_litres: totalDieselLitres,
       monthly_diesel_litres: totalDieselLitres,
       driver_other_cost: totalDriverOtherCosts,
@@ -1091,11 +1118,11 @@ async function vehicleCostingSingleVehicle(user, query = {}) {
     breakdown: {
       hiring_revenue: { total: totalHiringRevenue, direct_revenue_lines: directRevenueLines, billing_lines: billingLines },
       repair_costs: {
-        total: workshopRepairCost,
-        store_issues_subtotal: storeIssuesTotal,
-        job_parts_subtotal: jobPartsTotal,
-        job_labour_subtotal: jobLabourTotal,
-        service_maintenance_subtotal: serviceMaintenanceTotal,
+        total: effectiveWorkshopRepairCost,
+        store_issues_subtotal: useCanonical ? money.add(canonicalVmc.parts_cost, canonicalVmc.general_cost, canonicalVmc.filter_cost) : storeIssuesTotal,
+        job_parts_subtotal: useCanonical ? money.add(canonicalVmc.external_cost, canonicalVmc.other_cost) : jobPartsTotal,
+        job_labour_subtotal: useCanonical ? canonicalVmc.labour_cost : jobLabourTotal,
+        service_maintenance_subtotal: useCanonical ? money.add(canonicalVmc.service_cost, canonicalVmc.oil_cost, canonicalVmc.tyre_cost, canonicalVmc.battery_cost) : serviceMaintenanceTotal,
         store_issues: storeIssues,
         job_parts: jobParts,
         job_labour: jobLabour,
@@ -1103,7 +1130,7 @@ async function vehicleCostingSingleVehicle(user, query = {}) {
         service_filters: serviceFilters,
       },
       hydraulic_hose: hydraulicHose,
-      diesel_costs: { total_cost: totalDieselCost, total_litres: totalDieselLitres, issues: fuelIssues },
+      diesel_costs: { total_cost: effectiveDieselCost, total_litres: totalDieselLitres, issues: fuelIssues },
       driver_and_other_costs: {
         total: totalDriverOtherCosts,
         driver_salary_subtotal: totalDriverSalary,
@@ -1114,7 +1141,7 @@ async function vehicleCostingSingleVehicle(user, query = {}) {
       downtime: {
         breakdown_days: 0,
         lost_hire_revenue: 0,
-        workshop_repair_cost: workshopRepairCost,
+        workshop_repair_cost: effectiveWorkshopRepairCost,
         total_breakdown_impact: combinedRepairCost,
         availability_percent: 100,
         records: [],

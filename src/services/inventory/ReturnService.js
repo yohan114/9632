@@ -137,7 +137,7 @@ async function returnIssue(repo, req, access, issueIdRaw, deps = {}) {
   if (issue.mrn_line_id) {
     await repo.run('UPDATE mrn_lines SET qty_issued = GREATEST(0, COALESCE(qty_issued, 0) - ?) WHERE id = ?', qty, issue.mrn_line_id);
   }
-  if (ownPart?.job_id) await refreshCosts(repo, [ownPart.job_id], [issue]);
+  if (ownPart?.job_id || issue.asset_id) await refreshCosts(repo, ownPart?.job_id ? [ownPart.job_id] : [], [issue]);
   await repo.audit(req.user, 'issue_returns', rid, 'create', { issue_id: issue.id, qty, date });
 
   return { ok: true, id: rid, qty, left: r2(left - qty), issue_id: issue.id };

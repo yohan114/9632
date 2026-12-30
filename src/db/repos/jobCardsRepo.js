@@ -40,7 +40,7 @@ function repository(db, schema) {
   const tx = (fn) => db.withTransaction((connection) => fn(repository(connection, schema)));
   const forUpdate = ' FOR UPDATE';
   const now = () => db.now();
-  const repo = { all, get, run, tx, now, table, schema, forUpdate, client: db.client,
+  const repo = { all, get, run, tx, now, table, schema, forUpdate, client: db.client, rawDb: db,
     audit: ({ userId, entity, entityId, action, before, after, reason }) => run(`INSERT INTO audit_log
       (user_id, entity, entity_id, action, before_json, after_json, reason) VALUES (?, ?, ?, ?, ?, ?, ?)`,
     userId ?? null, entity, entityId ?? null, action, before == null ? null : JSON.stringify(before),

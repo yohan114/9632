@@ -26,6 +26,7 @@ const emitter = require('../../lib/emitter');
 const ItemMasterService = require('./ItemMasterService');
 const StockLedgerService = require('./StockLedgerService');
 const StockCountService = require('./StockCountService');
+const CanonicalCostingService = require('../costing/CanonicalCostingService');
 
 const isPgRepo = (repo) => Boolean(repo && repo.client === 'postgres' && typeof repo.coreDb === 'function');
 const r2 = (v) => Math.round((Number(v) || 0) * 100) / 100;
@@ -410,6 +411,15 @@ async function postOilLedgerEntry(req, res, repo, notify) {
           actor: req.user,
         });
         canonicalTxn = posted && posted.transaction ? posted.transaction : null;
+      }
+    }
+
+    if (coreTx) {
+      const targetJobId = toInt(b.job_id);
+      if (targetJobId) {
+        await CanonicalCostingService.syncJobCost(coreTx, schema, targetJobId, { inExistingTx: true }).catch(() => {});
+      } else if (assetId && yr && mo) {
+        await CanonicalCostingService.recalcVehicleMonth(coreTx, schema, assetId, yr, mo).catch(() => {});
       }
     }
 

@@ -4,6 +4,25 @@ const { coreDb: rawCoreDb, workshopDb: rawWorkshopDb } = require('../runtime');
 const scope = require('../../lib/scope');
 const { rethrowIfPgSqlError } = require('./pgErrorGuard');
 const ServiceConsumptionService = require('../../services/inventory/ServiceConsumptionService');
+const CanonicalCostingService = require('../../services/costing/CanonicalCostingService');
+
+async function refreshServiceCostingPg(txRaw, schema, entries = [], jobCardId = null) {
+  if (!txRaw || !schema) return;
+  const seen = new Set();
+  for (const { assetId, serviceDate } of entries) {
+    const aid = Number(assetId);
+    const ym = CanonicalCostingService.extractYearMonth(serviceDate);
+    if (!aid || !ym || !ym.valid) continue;
+    const key = `${aid}:${ym.year}:${ym.month}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    await CanonicalCostingService.recalcVehicleMonth(txRaw, schema, aid, ym.year, ym.month);
+  }
+  const jid = Number(jobCardId);
+  if (jid > 0) {
+    await CanonicalCostingService.syncJobCost(txRaw, schema, jid, { inExistingTx: true }).catch(() => {});
+  }
+}
 
 function isPg() {
   return true;
@@ -1024,6 +1043,7 @@ async function createService(user, body = {}) {
       user,
       { body, physical_store_id: physStoreId }
     );
+    await refreshServiceCostingPg(tx.raw, tx.schema, [{ assetId: row.asset_id, serviceDate: row.service_date }], row.job_card_id);
     return { sid: id, stockResult: stockRes };
   });
   const full = await getService(user, sid);
@@ -1110,6 +1130,15 @@ async function updateService(user, id, body = {}) {
       await ServiceConsumptionService.applyServiceConsumption(
         tx.raw, tx.coreDb(), tx.schema, savedRow, insertedLines, user, { body }
       );
+      await refreshServiceCostingPg(
+        tx.raw,
+        tx.schema,
+        [
+          { assetId: existing.asset_id, serviceDate: existing.service_date },
+          { assetId: savedRow.asset_id, serviceDate: savedRow.service_date },
+        ],
+        savedRow.job_card_id || existing.job_card_id
+      );
       return true;
     }
 
@@ -1165,6 +1194,15 @@ async function updateService(user, id, body = {}) {
         );
       }
     }
+    await refreshServiceCostingPg(
+      tx.raw,
+      tx.schema,
+      [
+        { assetId: existing.asset_id, serviceDate: existing.service_date },
+        { assetId: savedRow.asset_id, serviceDate: savedRow.service_date },
+      ],
+      savedRow.job_card_id || existing.job_card_id
+    );
     return true;
   });
   if (!updated) return null;
@@ -1464,7 +1502,7 @@ async function deleteService(user, id, reason = '') {
   const db = await workshopDb(user);
   const sid = Number(id);
   const result = await db.tx(async (tx) => {
-    const existing = await tx.get('SELECT id, status FROM service_jobs WHERE id = ? FOR UPDATE', sid);
+    const existing = await tx.get('SELECT id, status, asset_id, service_date, job_card_id FROM service_jobs WHERE id = ? FOR UPDATE', sid);
     if (!existing) return null;
     if (existing.status === 'VOIDED') {
       return { ok: true, id: sid, already_voided: true, reversed_count: 0 };
@@ -1476,6 +1514,7 @@ async function deleteService(user, id, reason = '') {
       "UPDATE service_jobs SET status = 'VOIDED', voided_at = CURRENT_TIMESTAMP, voided_by = ?, void_reason = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
       user ? user.id : null, reason || 'Voided', sid
     );
+    await refreshServiceCostingPg(tx.raw, tx.schema, [{ assetId: existing.asset_id, serviceDate: existing.service_date }], existing.job_card_id);
     return { ok: true, id: sid, reversed_count: rev.reversed_count };
   });
   return result;
