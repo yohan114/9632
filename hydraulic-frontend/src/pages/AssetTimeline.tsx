@@ -12,8 +12,8 @@ function entryLink(entry: AssetTimelineEntry) {
   const id = encodeURIComponent(entry.id);
   switch (entry.kind) {
     case 'job': return `#/jobs/${id}`;
-    case 'issue': return `#/stores/issues/${id}`;
-    case 'oil': return `#/oil/ledger/${id}`;
+    case 'issue': return `/#/stores?tab=flow&sub=issues&id=${id}`;
+    case 'oil': return `/#/oil?tab=ledger&id=${id}`;
     case 'fuel': return `#/fuel/issues/${id}`;
     case 'battery': return entry.battery_id ? `#/batteries/${entry.battery_id}` : undefined;
     case 'hydraulic': return `#/hydraulic/invoices/${id}`;

@@ -6,10 +6,12 @@ const express = require('express');
 const filtersPg = require('../db/repos/filtersPostgres');
 const { asyncHandler, toInt } = require('../lib/http');
 const { requireCap, hasCap } = require('../lib/auth');
+const { scopedIdempotencyGuard } = require('../lib/idempotency');
 const permissions = require('../lib/permissions');
 const { sendXlsx } = require('../lib/export');
 
 const router = express.Router();
+router.use(scopedIdempotencyGuard('filters'));
 
 const MAX_ATTACHMENT = 15 * 1024 * 1024;
 const PDF_MAGIC = Buffer.from('%PDF-');

@@ -4,12 +4,9 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { HomeDashboardPage } from '../../pages/HomeDashboardPage';
 import { NeedsAttentionPage } from '../../pages/NeedsAttentionPage';
 import { JobCardsPage } from '../../pages/JobCardsPage';
-import { StoresPage } from '../../pages/StoresPage';
-import { OilPage } from '../../pages/OilPage';
 import { AssetRegistryPage } from '../../pages/AssetRegistryPage';
 import { BatteryPage } from '../../pages/BatteryPage';
 import { FuelPage } from '../../pages/FuelPage';
-import { AdminPage } from '../../pages/AdminPage';
 import { AttendancePage } from '../../pages/AttendancePage';
 import { MechanicsKpiPage } from '../../pages/MechanicsKpiPage';
 import { FieldPage } from '../../pages/FieldPage';
@@ -20,7 +17,7 @@ import { UnifiedAuthProvider, useUnifiedAuth, type ShellRole } from './UnifiedAu
 
 const queryClient = new QueryClient({ defaultOptions: { queries: { retry: 1, refetchOnWindowFocus: false } } });
 type Icon = React.ComponentType<{ className?: string }>;
-interface NavigationItem { label: string; hash: string; icon: Icon; roles: ShellRole[] }
+interface NavigationItem { label: string; hash: string; externalHref?: string; icon: Icon; roles: ShellRole[] }
 const roles: ShellRole[] = ['admin', 'store', 'asst', 'transport', 'ops', 'mech', 'viewer'];
 const nav: NavigationItem[] = [
   { label: 'Home', hash: 'dashboard', icon: Home, roles },
@@ -29,16 +26,16 @@ const nav: NavigationItem[] = [
   { label: 'Field Operations', hash: 'field', icon: MapPin, roles: ['admin', 'ops', 'transport', 'asst', 'mech', 'viewer'] },
   { label: 'Attendance', hash: 'attendance', icon: Clock, roles: ['admin', 'ops', 'mech', 'asst', 'viewer'] },
   { label: 'Mechanics KPIs', hash: 'mechanics-kpi', icon: BarChart3, roles: ['admin', 'ops', 'viewer'] },
-  { label: 'Stores', hash: 'stores', icon: Boxes, roles: ['admin', 'store', 'asst', 'ops', 'viewer'] },
-  { label: 'Oil & Lubricants', hash: 'oil', icon: Droplets, roles: ['admin', 'ops', 'store', 'mech', 'viewer'] },
+  { label: 'Stores', hash: 'stores', externalHref: '/#/stores', icon: Boxes, roles: ['admin', 'store', 'asst', 'ops', 'viewer'] },
+  { label: 'Oil & Lubricants', hash: 'oil', externalHref: '/#/oil', icon: Droplets, roles: ['admin', 'ops', 'store', 'mech', 'viewer'] },
   { label: 'Fuel', hash: 'fuel', icon: Fuel, roles: ['admin', 'transport', 'ops', 'store', 'viewer'] },
   { label: 'Assets', hash: 'assets', icon: Gauge, roles: ['admin', 'ops', 'transport', 'mech', 'viewer'] },
   { label: 'Batteries', hash: 'batteries', icon: Gauge, roles },
   { label: 'Reports', hash: 'reports', icon: Activity, roles: ['admin', 'ops', 'transport', 'viewer'] },
   { label: 'Hydraulic Shop', hash: 'hydraulic', icon: BriefcaseBusiness, roles: ['admin', 'ops', 'store', 'viewer'] },
   { label: 'Invoices', hash: 'hydraulic/invoices', icon: FileText, roles: ['admin', 'ops', 'viewer'] },
-  { label: 'Access Control', hash: 'admin/users', icon: Users, roles: ['admin'] },
-  { label: 'Settings', hash: 'admin/system', icon: Settings, roles: ['admin'] },
+  { label: 'Access Control', hash: 'admin/users', externalHref: '/#/access?tab=people', icon: Users, roles: ['admin'] },
+  { label: 'Settings', hash: 'admin/system', externalHref: '/#/access?tab=security', icon: Settings, roles: ['admin'] },
 ];
 
 const CLASSIC_SCREENS: Array<{ label: string; hash: string }> = [
@@ -77,10 +74,44 @@ function isReportsRoute(route: string): boolean {
   return route === 'reports' || route.startsWith('reports/') || route === 'teardown' || route === 'progress' || route === 'jobreview';
 }
 
+/**
+ * Canonical WorkshopOne redirects for consolidated Stores, Oil, and Access Control routes.
+ * Eliminates duplicate React replicas while preserving deep links and query parameters.
+ */
+export function canonicalRedirectFor(route: string, queryStr: string): string | null {
+  const clean = route.replace(/^\/+|\/+$/g, '');
+  if (clean === 'stores' || clean.startsWith('stores/')) {
+    const issueMatch = /^stores\/issues\/(\d+)$/.exec(clean);
+    if (issueMatch) return `/#/stores?tab=flow&sub=issues&id=${issueMatch[1]}`;
+    return `/#/stores${queryStr}`;
+  }
+  if (clean === 'oil' || clean.startsWith('oil/')) {
+    const ledgerMatch = /^oil\/ledger\/(\d+)$/.exec(clean);
+    if (ledgerMatch) return `/#/oil?tab=ledger&id=${ledgerMatch[1]}`;
+    const sp = new URLSearchParams(queryStr.replace(/^\?/, ''));
+    if (sp.get('tab') === 'capacities') return '/#/lubecapacities';
+    return `/#/oil${queryStr}`;
+  }
+  if (isAdminRoute(clean)) {
+    if (clean === 'admin/roles') return '/#/access?tab=roles';
+    if (clean === 'admin/approvals') return '/#/access?tab=governance&view=stand_ins';
+    if (clean === 'admin/audit') return '/#/access?tab=auditlogs';
+    if (clean === 'admin/security' || clean === 'admin/system' || clean === 'settings') return '/#/access?tab=security';
+    if (clean === 'access') return `/#/access${queryStr}`;
+    return '/#/access?tab=people';
+  }
+  return null;
+}
+
 function routeFromHash(): string {
   const hash = window.location.hash.replace(/^#\/?/, '');
   const route = hash.split('?')[0];
   return route || 'dashboard';
+}
+function queryFromHash(): string {
+  const hash = window.location.hash || '';
+  const idx = hash.indexOf('?');
+  return idx >= 0 ? hash.slice(idx) : '';
 }
 function useHashRoute() {
   const [route, setRoute] = useState(routeFromHash);
@@ -112,13 +143,24 @@ const ShellBody: React.FC = () => {
 
   useEffect(() => { document.documentElement.classList.toggle('dark', dark); localStorage.setItem('wo-theme', dark ? 'dark' : 'light'); }, [dark]);
   useEffect(() => { setDrawerOpen(false); }, [route]);
+
+  const queryStr = queryFromHash();
+  const canonicalTarget = canonicalRedirectFor(route, queryStr);
+
   useEffect(() => {
-    const isReactRoute = route === '' || route === 'dashboard' || route === 'attention' || route === 'jobs' || route === 'jobs/new' || /^jobs\/\d+$/.test(route) || route === 'stores' || route.startsWith('stores/') || route === 'oil' || route.startsWith('oil/') || route === 'fuel' || route.startsWith('fuel/') || /^assets(?:\/\d+)?$/.test(route) || /^batteries(?:\/(?:asset\/)?\d+)?$/.test(route) || route === 'attendance' || route === 'mechanics-kpi' || route === 'mechanicskpi' || route === 'field' || isReportsRoute(route) || isAdminRoute(route) || isHydraulicRoute(route);
-    if (!isReactRoute && route) window.location.replace(`/legacy/#/${route}${window.location.hash.includes('?') ? window.location.hash.slice(window.location.hash.indexOf('?')) : ''}`);
-  }, [route]);
+    if (canonicalTarget) {
+      window.location.replace(canonicalTarget);
+      return;
+    }
+    const isReactRoute = route === '' || route === 'dashboard' || route === 'attention' || route === 'jobs' || route === 'jobs/new' || /^jobs\/\d+$/.test(route) || route === 'fuel' || route.startsWith('fuel/') || /^assets(?:\/\d+)?$/.test(route) || /^batteries(?:\/(?:asset\/)?\d+)?$/.test(route) || route === 'attendance' || route === 'mechanics-kpi' || route === 'mechanicskpi' || route === 'field' || isReportsRoute(route) || isHydraulicRoute(route);
+    if (!isReactRoute && route) window.location.replace(`/legacy/#/${route}${queryStr}`);
+  }, [route, canonicalTarget, queryStr]);
+
   useEffect(() => { const onKey = (event: KeyboardEvent) => { if (event.key === 'Escape') setDrawerOpen(false); }; window.addEventListener('keydown', onKey); return () => window.removeEventListener('keydown', onKey); }, []);
   if (loading) return <div className="grid min-h-screen place-items-center text-slate-500">Loading your WorkshopOne session…</div>;
   if (!me) return <main className="grid min-h-screen place-items-center bg-slate-100 p-5 dark:bg-slate-950"><section className="max-w-md rounded-2xl bg-white p-8 text-center shadow dark:bg-slate-900"><ShieldCheck className="mx-auto h-10 w-10 text-indigo-600"/><h1 className="mt-4 text-xl font-bold">WorkshopOne sign-in required</h1><p className="mt-2 text-sm text-slate-500">{error || 'Your shared session could not be read.'}</p><a className="mt-5 inline-block rounded-lg bg-indigo-600 px-4 py-2 text-white" href="/">Go to sign in</a></section></main>;
+  if (canonicalTarget) return <div className="grid min-h-screen place-items-center text-sm text-slate-500">Opening WorkshopOne…</div>;
+
   const items = nav.filter((item) => {
     if (item.hash === 'fuel') return role === 'admin' || Boolean(me.caps?.some((cap) => cap.startsWith('fuel.')));
     if (item.hash === 'assets' || item.hash === 'batteries') return role === 'admin' || Boolean(me.caps?.some((cap) => cap.startsWith(`${item.hash}.`)));
@@ -139,60 +181,46 @@ const ShellBody: React.FC = () => {
       ? 'Hydraulic Shop'
       : isReportsRoute(route)
         ? 'Reports'
-        : route === 'admin/system' || route === 'settings'
-          ? 'Settings'
-          : isAdminRoute(route)
-            ? 'Access Control'
-            : route === 'mechanicskpi'
-              ? 'Mechanics KPIs'
-              : nav.find((item) => route === item.hash || route.startsWith(`${item.hash}/`))?.label || 'WorkshopOne';
+        : route === 'mechanicskpi'
+          ? 'Mechanics KPIs'
+          : nav.find((item) => route === item.hash || route.startsWith(`${item.hash}/`))?.label || 'WorkshopOne';
   const content = route === 'attention'
     ? <NeedsAttentionPage />
     : route === 'jobs' || route === 'jobs/new' || /^jobs\/\d+$/.test(route)
       ? <JobCardsPage route={route} />
-      : route === 'stores' || route.startsWith('stores/')
-        ? <StoresPage key={route} issueId={Number(/^stores\/issues\/(\d+)$/.exec(route)?.[1]) || undefined} />
-        : route === 'oil' || route.startsWith('oil/')
-          ? <OilPage key={route} ledgerId={Number(/^oil\/ledger\/(\d+)$/.exec(route)?.[1]) || undefined} />
-          : route === 'fuel' || route.startsWith('fuel/')
-            ? <FuelPage route={route} />
-            : /^assets(?:\/\d+)?$/.test(route)
-              ? <AssetRegistryPage route={route} />
-              : /^batteries(?:\/(?:asset\/)?\d+)?$/.test(route)
-                ? <BatteryPage route={route} />
-                : route === 'attendance'
-                  ? <AttendancePage />
-                  : route === 'mechanics-kpi' || route === 'mechanicskpi'
-                    ? <MechanicsKpiPage />
-                    : route === 'field'
-                      ? <FieldPage />
-                      : isReportsRoute(route)
-                        ? <ReportsPage route={route} />
-                        : isAdminRoute(route)
-                          ? <AdminPage route={route} />
-                          : isHydraulicRoute(route)
-                            ? <HydraulicWorkspace route={route} onToast={pushToast} />
-                            : <HomeDashboardPage />;
+      : route === 'fuel' || route.startsWith('fuel/')
+        ? <FuelPage route={route} />
+        : /^assets(?:\/\d+)?$/.test(route)
+          ? <AssetRegistryPage route={route} />
+          : /^batteries(?:\/(?:asset\/)?\d+)?$/.test(route)
+            ? <BatteryPage route={route} />
+            : route === 'attendance'
+              ? <AttendancePage />
+              : route === 'mechanics-kpi' || route === 'mechanicskpi'
+                ? <MechanicsKpiPage />
+                : route === 'field'
+                  ? <FieldPage />
+                  : isReportsRoute(route)
+                    ? <ReportsPage route={route} />
+                    : isHydraulicRoute(route)
+                      ? <HydraulicWorkspace route={route} onToast={pushToast} />
+                      : <HomeDashboardPage />;
   return <div className="min-h-screen bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
     {drawerOpen && <button aria-label="Close navigation" className="fixed inset-0 z-30 bg-slate-950/50 lg:hidden" onClick={() => setDrawerOpen(false)} />}
     <aside className={`fixed inset-y-0 left-0 z-40 flex w-72 flex-col border-r border-slate-200 bg-white transition-transform dark:border-slate-800 dark:bg-slate-900 lg:translate-x-0 ${drawerOpen ? 'translate-x-0' : '-translate-x-full'}`}>
       <div className="flex h-16 items-center justify-between border-b border-slate-200 px-5 dark:border-slate-800"><a href="/app/#/dashboard" className="font-bold tracking-tight">Workshop<span className="text-indigo-600">One</span></a><button className="rounded-lg p-2 lg:hidden" aria-label="Close drawer" onClick={() => setDrawerOpen(false)}><X className="h-5 w-5" /></button></div>
       <nav aria-label="Main navigation" className="flex-1 space-y-1 overflow-y-auto p-3">{items.map((item) => {
         const IconComponent = item.icon;
-        const active = item.hash === 'hydraulic'
+        const active = !item.externalHref && (item.hash === 'hydraulic'
           ? isHydraulicRoute(route) && !isHydraulicInvoicesRoute(route)
           : item.hash === 'hydraulic/invoices'
             ? isHydraulicInvoicesRoute(route)
             : item.hash === 'reports'
               ? isReportsRoute(route)
-              : item.hash === 'admin/users'
-                ? isAdminRoute(route) && route !== 'admin/system' && route !== 'settings'
-                : item.hash === 'admin/system'
-                  ? route === 'admin/system' || route === 'settings'
-                  : item.hash === 'mechanics-kpi'
-                    ? route === 'mechanics-kpi' || route === 'mechanicskpi'
-                    : route === item.hash || route.startsWith(`${item.hash}/`);
-        return <a key={item.hash} href={`/app/#/${item.hash}`} aria-current={active ? 'page' : undefined} className={`flex items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-medium ${active ? 'bg-indigo-50 text-indigo-800 dark:bg-indigo-950 dark:text-indigo-200' : 'text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800'}`}><IconComponent className="h-4 w-4"/>{item.label}</a>;
+              : item.hash === 'mechanics-kpi'
+                ? route === 'mechanics-kpi' || route === 'mechanicskpi'
+                : route === item.hash || route.startsWith(`${item.hash}/`));
+        return <a key={item.hash} href={item.externalHref || `/app/#/${item.hash}`} aria-current={active ? 'page' : undefined} className={`flex items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-medium ${active ? 'bg-indigo-50 text-indigo-800 dark:bg-indigo-950 dark:text-indigo-200' : 'text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800'}`}><IconComponent className="h-4 w-4"/>{item.label}</a>;
       })}
         <div className="pt-2">
           <button

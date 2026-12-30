@@ -24,41 +24,45 @@ function live(method) {
 // In-memory reference cache for high-frequency dropdown feeds (mechanics, assets, oil catalogue).
 // 60-second TTL; automatically invalidated on any state mutation (POST, PUT, PATCH, DELETE).
 const REF_CACHE_PATHS = new Set(['/mechanics', '/assets', '/aliases/refs', '/oil/products']);
+const AUTH_IDEMPOTENCY_EXEMPT = new Set(['/auth/login', '/auth/logout', '/auth/mfa/verify']);
 const refCache = new Map();
 function clearRefCache() { refCache.clear(); }
 
-async function api(path, opts = {}) {
+async function executeApiRequest({ path, opts = {}, method = 'GET', idempotencyKey = null, signal } = {}) {
   if (isScreenLocked && path !== '/auth/login' && path !== '/auth/logout' && path !== '/auth/me') {
     showIdleLockScreen();
     const err = new Error('Session is locked. Please enter your password to unlock.');
     err.status = 423;
     throw err;
   }
-  const method = (opts.method || 'GET').toUpperCase();
-  const isRefPath = method === 'GET' && REF_CACHE_PATHS.has(path.split('?')[0]);
-  const refCacheKey = isRefPath
-    ? `${(typeof ME !== 'undefined' && ME && ME.storeLocationId) || '0'}::${path}`
-    : null;
-  if (isRefPath) {
-    const hit = refCache.get(refCacheKey);
-    if (hit && Date.now() - hit.time < 60000) return JSON.parse(JSON.stringify(hit.data));
-  }
   const baseUrl = (window.WORKSHOPONE_API_BASE || '').replace(/\/+$/, '');
   const url = (baseUrl ? baseUrl : '') + '/api' + path;
-  const headers = { ...(opts.body ? { 'Content-Type': 'application/json' } : {}), 'X-WO-Idle-Ms': String(idleMs()), ...(opts.headers || {}) };
+  const binary = Boolean(
+    opts.rawBody === true
+    || (typeof FormData !== 'undefined' && opts.body instanceof FormData)
+    || (typeof Blob !== 'undefined' && opts.body instanceof Blob)
+    || (opts.body instanceof ArrayBuffer || ArrayBuffer.isView(opts.body))
+  );
+  const headers = {
+    ...(opts.body && !binary ? { 'Content-Type': 'application/json' } : {}),
+    'X-WO-Idle-Ms': String(idleMs()),
+    ...(opts.headers || {}),
+  };
   if (typeof ME !== 'undefined' && ME && ME.storeLocationId) {
     headers['X-Store-Location-Id'] = String(ME.storeLocationId);
     if (ME.activeWorkshopId) headers['X-Workshop-Id'] = String(ME.activeWorkshopId);
     if (ME.activeProjectId) headers['X-Project-Id'] = String(ME.activeProjectId);
   }
-  if (opts.idempotencyKey) {
-    headers['Idempotency-Key'] = opts.idempotencyKey;
+  const effectiveIdem = idempotencyKey || opts.idempotencyKey;
+  if (effectiveIdem && !headers['Idempotency-Key'] && !headers['idempotency-key']) {
+    headers['Idempotency-Key'] = effectiveIdem;
   }
   const res = await fetch(url, {
-    method: opts.method || 'GET',
+    method,
     headers,
-    body: opts.body ? JSON.stringify(opts.body) : undefined,
-    credentials: 'include',
+    body: opts.body === undefined ? undefined : (binary || typeof opts.body === 'string' ? opts.body : JSON.stringify(opts.body)),
+    credentials: opts.credentials || 'include',
+    signal,
   });
   // The session is over (expired, idle, or signed out from another device): back to sign-in,
   // instead of every panel on the page showing "Authentication required".
@@ -76,6 +80,33 @@ async function api(path, opts = {}) {
     if (res.status === 428 && data && data.mfaSetupRequired && ME) { ME.mfaSetupRequired = true; forceMfaSetup(); }
     throw e;
   }
+  return data;
+}
+
+if (typeof window !== 'undefined' && window.WOFetchIdempotency && typeof window.WOFetchIdempotency.setExecutor === 'function') {
+  window.WOFetchIdempotency.setExecutor(executeApiRequest);
+}
+
+async function api(path, opts = {}) {
+  const method = (opts.method || 'GET').toUpperCase();
+  const basePath = String(path || '').split('?')[0];
+  if (
+    (method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE')
+    && !AUTH_IDEMPOTENCY_EXEMPT.has(basePath)
+    && typeof window !== 'undefined'
+    && typeof window.apiMutate === 'function'
+  ) {
+    return window.apiMutate(path, { ...opts, method });
+  }
+  const isRefPath = method === 'GET' && REF_CACHE_PATHS.has(basePath);
+  const refCacheKey = isRefPath
+    ? `${(typeof ME !== 'undefined' && ME && ME.storeLocationId) || '0'}::${path}`
+    : null;
+  if (isRefPath) {
+    const hit = refCache.get(refCacheKey);
+    if (hit && Date.now() - hit.time < 60000) return JSON.parse(JSON.stringify(hit.data));
+  }
+  const data = await executeApiRequest({ path, opts, method, idempotencyKey: opts.idempotencyKey || null, signal: opts.signal });
   if (isRefPath) refCache.set(refCacheKey, { time: Date.now(), data });
   return data;
 }
@@ -4687,18 +4718,12 @@ function importAttendanceExcelModal(onImported) {
       if (!selectedFile) return null;
       const fd = new FormData();
       fd.append('file', selectedFile);
-      const baseUrl = (window.WORKSHOPONE_API_BASE || '').replace(/\/+$/, '');
-      const headers = { 'X-WO-Idle-Ms': String(idleMs()) };
-      if (typeof ME !== 'undefined' && ME && ME.activeWorkshopId) headers['X-Workshop-Id'] = String(ME.activeWorkshopId);
-      const res = await fetch(`${baseUrl}/api/attendance/import-xlsx?dry_run=${dryRun ? '1' : '0'}`, {
+      return apiMutate(`/attendance/import-xlsx?dry_run=${dryRun ? '1' : '0'}`, {
         method: 'POST',
         credentials: 'same-origin',
-        headers,
         body: fd,
+        retries: 0,
       });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-      return data;
     };
 
     fileInp.onchange = () => {
@@ -9912,7 +9937,7 @@ async function newGrnModal(onDone) {
 routes.stores = async (c, parts = []) => {
   const sp = new URLSearchParams(location.hash.split('?')[1] || '');
   const pathPart = location.hash.replace('#/', '').split('?')[0].split('/')[1];
-  let tab = sp.get('tab') || (pathPart === 'trace' ? 'trace' : (parts && parts[0] === 'trace' ? 'trace' : 'monitor'));
+  let tab = sp.get('tab') || (pathPart === 'trace' ? 'trace' : (parts && parts[0] === 'trace' ? 'trace' : (parts && parts[0] === 'issues' ? 'issues' : 'monitor')));
   if (sp.get('sub') === 'trace') tab = 'trace';
 
   // If someone lands on legacy catalogue/categories/reorder/general/items tab, redirect to generalstock
@@ -15556,7 +15581,7 @@ async function receiveModal(mrn, lineId, desc, remaining, onDone) {
         }
 
         try {
-          await api('/stores/grn', {
+          await apiMutate('/stores/grn', {
             method: 'POST',
             body: {
               mrn_id: mrn.id, mrn_line_id: lineId, description: desc, qty: f.qty,
@@ -15568,7 +15593,6 @@ async function receiveModal(mrn, lineId, desc, remaining, onDone) {
               supplier: f.supplier, grn_no: f.grn_no, invoice_no: f.invoice_no, delivery_date: f.delivery_date,
               attachments: recAtt.getAttachments(),
             },
-            idempotencyKey: 'grn_rec_' + mrn.id + '_' + lineId + '_' + Date.now(),
           });
           toast(shortQty > 0 ? `Receipt recorded · ${shortQty} deficit remains open in pipeline` : 'Receipt recorded');
           close(); onDone();
@@ -16080,8 +16104,7 @@ function mtnSignModal(t, action, onDone) {
         }
       }
       try {
-        const idempKey = 'mtn_' + action + '_' + id + '_' + Date.now();
-        const res = await api(`/stores/mtn/${id}/${action}`, { method: 'POST', body: payload, idempotencyKey: idempKey });
+        const res = await apiMutate(`/stores/mtn/${id}/${action}`, { method: 'POST', body: payload });
         if (action === 'accept' && res && res.discrepancies && res.discrepancies.length) {
           toast(`MTN accepted · ${res.discrepancies.length} short delivery discrepancy logged`);
         } else {
@@ -16479,8 +16502,7 @@ async function newMrnModal(opts = {}) {
       };
       if (!payload.lines.length) return toast('Add at least one item', 'err');
       try {
-        const idempKey = 'mrn_create_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7);
-        const r = await api('/stores/mrn', { method: 'POST', body: payload, idempotencyKey: idempKey });
+        const r = await apiMutate('/stores/mrn', { method: 'POST', body: payload });
         close();
         if (r.unresolved) toast('MRN ' + r.mrn.mrn_no + ' created — vehicle "' + r.unresolved.raw + '" queued in the Alias Queue', 'err');
         else toast('MRN ' + r.mrn.mrn_no + ' created');
@@ -18955,10 +18977,14 @@ async function renderOilSection(c) {
   }
 }
 
-routes.oil = async () => {
+routes.oil = async (c, parts = []) => {
   const sp = new URLSearchParams(location.hash.split('?')[1] || '');
-  const sub = sp.get('tab') || 'products';
-  location.replace('#/stocktake?tab=oil' + (sub !== 'products' ? '&sub=' + sub : ''));
+  const sub = sp.get('tab') || (parts && parts[0] === 'ledger' ? 'ledger' : 'products');
+  if (sub === 'capacities') {
+    location.replace('#/lubecapacities');
+    return;
+  }
+  location.replace('#/stocktake?tab=oil' + (sub !== 'products' ? '&sub=' + encodeURIComponent(sub) : ''));
 };
 
 // oilTopupModal was the second door for handing a lubricant out. Retired 2026-08-21 — Stores →
@@ -21212,12 +21238,12 @@ async function serviceDetail(c, id) {
       for (const f of files) {
         if (f.size > 15 * 1024 * 1024) { toast(`${f.name} is ${fileSize(f.size)} — the limit is 15 MB`, 'err'); continue; }
         try {
-          const res = await fetch(`/api/filters/services/${id}/attachments?filename=${encodeURIComponent(f.name)}`, {
-            method: 'POST', credentials: 'include',
+          await apiMutate(`/filters/services/${id}/attachments?filename=${encodeURIComponent(f.name)}`, {
+            method: 'POST',
             headers: { 'Content-Type': 'application/pdf' },
             body: f,
+            rawBody: true,
           });
-          if (!res.ok) { const j = await res.json().catch(() => ({})); throw new Error(j.error || `Upload failed (${res.status})`); }
           toast(`Attached ${f.name}`);
         } catch (e) { toast(`${f.name}: ${e.message}`, 'err'); }
       }
@@ -26339,6 +26365,19 @@ routes.access = async (c) => {
   else if (tab === 'security') await renderSecurityHardeningTab(pane);
 };
 routes.users = async () => { location.hash = '#/access?tab=people'; };
+routes.admin = async (_c, parts = []) => {
+  const sub = String((parts && parts[0]) || '').toLowerCase();
+  const map = {
+    users: '#/access?tab=people',
+    roles: '#/access?tab=roles',
+    approvals: '#/access?tab=governance&view=stand_ins',
+    security: '#/access?tab=security',
+    audit: '#/access?tab=auditlogs',
+    system: '#/access?tab=security',
+  };
+  location.replace(map[sub] || '#/access?tab=people');
+};
+routes.settings = async () => { location.replace('#/access?tab=security'); };
 
 // Extracted to public/modules/access_control.js
 
@@ -26759,8 +26798,7 @@ async function mtnModal(existing, onDone) {
         }
         try {
           if (!existing) {
-            const idempKey = 'mtn_create_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7);
-            await api('/stores/mtn', { method: 'POST', body: { ...head, lines: items }, idempotencyKey: idempKey });
+            await apiMutate('/stores/mtn', { method: 'POST', body: { ...head, lines: items } });
           } else {
             await api('/stores/mtn/' + existing.id, { method: 'PATCH', body: head });
             // Additions before removals. The server refuses to empty a note, so swapping the only

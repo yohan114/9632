@@ -5,6 +5,7 @@
 const express = require('express');
 const { requireCap } = require('../lib/auth');
 const { asyncHandler, require_, toInt, toNum } = require('../lib/http');
+const { scopedIdempotencyGuard } = require('../lib/idempotency');
 const emitter = require('../lib/emitter');
 const { coreDb, workshopDb } = require('../db/runtime');
 const authRepo = require('../db/repos/authRepo');
@@ -13,6 +14,7 @@ const PricingService = require('../services/inventory/PricingService');
 const IssueService = require('../services/inventory/IssueService');
 
 const router = express.Router();
+router.use(scopedIdempotencyGuard('general_stock'));
 
 router.get('/items', asyncHandler(async (req, res) => {
   res.json(await b2Pg.generalStockItems(req.user, req.query || {}));

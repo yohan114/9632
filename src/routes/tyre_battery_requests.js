@@ -13,12 +13,14 @@ const jobstate = require('../lib/jobstate');
 const permissions = require('../lib/permissions');
 const { requireModule } = permissions;
 const { asyncHandler, require_, toInt, toNum } = require('../lib/http');
+const { scopedIdempotencyGuard } = require('../lib/idempotency');
 const tb = require('../lib/tyre_battery');
 const OilService = require('../services/inventory/OilService');
 const TyreBatteryStockService = require('../services/inventory/TyreBatteryStockService');
 
 const fail = (status, msg) => { const e = new Error(msg); e.status = status; throw e; };
 const router = express.Router();
+router.use(scopedIdempotencyGuard('tb'));
 
 const KINDS = ['tyre', 'battery'];
 const clean = (v) => (v == null ? null : String(v).trim() || null);
