@@ -6,10 +6,12 @@ const express = require('express');
 const fmmPg = require('../db/repos/filterMechanicsMetersPostgres');
 const { requireCap } = require('../lib/auth');
 const { asyncHandler, require_, toInt } = require('../lib/http');
+const { scopedIdempotencyGuard } = require('../lib/idempotency');
 const emitter = require('../lib/emitter');
 const scope = require('../lib/scope');
 
 const router = express.Router();
+router.use(scopedIdempotencyGuard('filter_stock'));
 
 router.use(asyncHandler(async (req, res, next) => {
   const own = await scope.ownStoreAsync(req.user);

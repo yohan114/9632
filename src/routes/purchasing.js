@@ -7,12 +7,14 @@ const purchasingPg = require('../db/repos/purchasingPostgres');
 const { workshopDb } = require('../db/runtime');
 const { requireAuth, requireCap } = require('../lib/auth');
 const { asyncHandler, toInt } = require('../lib/http');
+const { scopedIdempotencyGuard } = require('../lib/idempotency');
 const emitter = require('../lib/emitter');
 const flow = require('../lib/purchasing_flow');
 const scope = require('../lib/scope');
 const { sendXlsx } = require('../lib/export');
 
 const router = express.Router();
+router.use(scopedIdempotencyGuard('purchasing'));
 
 router.param('id', (req, res, next, id) => {
   return Promise.resolve()

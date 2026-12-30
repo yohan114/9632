@@ -236,11 +236,11 @@ test('ops scripts (offsite-pull.ps1, stage-rehearse.sh, pg-cutover.sh) and runbo
   assert.match(hydDash, /PostgreSQL 16\+/);
   assert.doesNotMatch(hydDash, /SQLite WAL/i);
 
-  const hydAdmin = fs.readFileSync(path.join(ROOT, 'hydraulic-frontend/src/pages/AdminPage.tsx'), 'utf8');
-  assert.match(hydAdmin, /PostgreSQL Backup Health/);
-  assert.doesNotMatch(hydAdmin, /SQLite Snapshots|SQLite Backup Health/i);
+  // Phase 4 decommissioned the duplicate React AdminPage.tsx in favor of canonical Access Control.
+  assert.equal(fs.existsSync(path.join(ROOT, 'hydraulic-frontend/src/pages/AdminPage.tsx')), false);
 
   const accessJs = fs.readFileSync(path.join(ROOT, 'public/modules/access_control.js'), 'utf8');
+  assert.match(accessJs, /PostgreSQL Backup, Restore Verify/i);
   assert.doesNotMatch(accessJs, /online SQLite snapshot|PRAGMA integrity_check/i);
 });
 

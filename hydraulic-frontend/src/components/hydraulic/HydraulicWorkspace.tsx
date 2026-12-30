@@ -291,11 +291,15 @@ export const HydraulicWorkspace: React.FC<{
       me,
       navigate: (hash: string) => {
         const normalized = hash.startsWith('#') ? hash : `#/${hash.replace(/^\/+/, '')}`;
+        if (normalized === '#/access' || normalized.startsWith('#/access?') || normalized.startsWith('#/stores') || normalized.startsWith('#/oil')) {
+          window.location.assign(`/${normalized}`);
+          return;
+        }
         window.location.hash = normalized;
       },
       onSectionChange: (section: string, nextQuery?: string, replace = false) => {
         if (section === 'users') {
-          window.location.hash = '#/access';
+          window.location.assign('/#/access');
           return;
         }
         const key = normalizeSectionKey(section);

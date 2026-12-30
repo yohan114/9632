@@ -6,11 +6,15 @@ const storesRepo = require('../db/repos/storesRepo');
 const { coreDb } = require('../db/runtime');
 const { requireAuth, requireCap } = require('../lib/auth');
 const { asyncHandler, toInt, toNum } = require('../lib/http');
+const { scopedIdempotencyGuard } = require('../lib/idempotency');
 const { fail, storeScope, location, workshopStore, workshopId } = require('../lib/storesAsync');
 const MrnService = require('../services/inventory/MrnService');
 const emitter = require('../lib/emitter');
 
 const router = express.Router();
+router.use(scopedIdempotencyGuard('stock_cockpit', {
+  skip: (req) => req.path === '/create-reorder-mrn',
+}));
 
 router.get('/overview', requireAuth, asyncHandler(async (req, res) => {
   res.json(await ocPg.cockpitOverview(req.user, req.query || {}));

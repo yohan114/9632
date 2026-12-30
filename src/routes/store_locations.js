@@ -7,10 +7,12 @@
 const express = require('express');
 const { requireAuth, requireCap } = require('../lib/auth');
 const { asyncHandler, toInt } = require('../lib/http');
+const { scopedIdempotencyGuard } = require('../lib/idempotency');
 const pgRepo = require('../db/repos/storeLocationsPostgres');
 
 const router = express.Router();
 router.use(requireAuth);
+router.use(scopedIdempotencyGuard('store_locations'));
 
 router.get('/', requireCap('stores.locations.view'), asyncHandler(async (req, res) => {
   const activeOnly = req.query.active_only === 'true' || req.query.activeOnly === 'true';

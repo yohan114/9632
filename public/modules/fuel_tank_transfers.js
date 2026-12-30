@@ -284,14 +284,24 @@
         if (rsn) fd.append('reason', rsn);
         fd.append('requestDoc', docFile);
 
-        const baseUrl = (window.WORKSHOPONE_API_BASE || '').replace(/\/+$/, '');
-        const resp = await fetch(`${baseUrl}/api/fuel/tank-transfers`, {
-          method: 'POST',
-          credentials: 'same-origin',
-          body: fd,
-        });
-        const created = await resp.json().catch(() => ({}));
-        if (!resp.ok) throw new Error(created.error || `Request failed (${resp.status})`);
+        let created;
+        if (typeof window !== 'undefined' && typeof window.apiMutate === 'function') {
+          created = await window.apiMutate('/fuel/tank-transfers', {
+            method: 'POST',
+            credentials: 'same-origin',
+            body: fd,
+            button: btn,
+          });
+        } else {
+          const baseUrl = (window.WORKSHOPONE_API_BASE || '').replace(/\/+$/, '');
+          const resp = await fetch(`${baseUrl}/api/fuel/tank-transfers`, {
+            method: 'POST',
+            credentials: 'same-origin',
+            body: fd,
+          });
+          created = await resp.json().catch(() => ({}));
+          if (!resp.ok) throw new Error(created.error || `Request failed (${resp.status})`);
+        }
         toast(created.status === 'RECEIVED'
           ? `✅ ${created.transfer_no} (${mrnNo}) completed — transferred to destination tank!`
           : created.status === 'IN_TRANSIT'

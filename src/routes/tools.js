@@ -8,9 +8,11 @@ const ToolCustodyService = require('../services/inventory/ToolCustodyService');
 const { requireAuth, requireCap } = require('../lib/auth');
 const { isAdmin } = require('../lib/access_rules');
 const { asyncHandler, require_, toInt } = require('../lib/http');
+const { scopedIdempotencyGuard } = require('../lib/idempotency');
 
 const router = express.Router();
 router.use(requireAuth);
+router.use(scopedIdempotencyGuard('tools'));
 
 const clean = (v, max = 255) => (v == null ? '' : String(v).trim().slice(0, max));
 const esc = (v) => String(v == null ? '' : v).replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
