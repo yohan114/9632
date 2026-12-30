@@ -11,6 +11,7 @@ const config = require('../config');
 const { migratePostgres, seedWorkshopCatalogue } = require('./postgres_migrate');
 const { runtimeDb, coreDb, closeRuntimeDb } = require('./runtime');
 const auth = require('../lib/auth');
+const { ensureRoleDefaultsPg } = require('../lib/access_async');
 
 async function seedPostgres() {
   config.assertPostgresConfig();
@@ -47,27 +48,11 @@ async function seedPostgres() {
         if (code === 'CW') cwId = Number(row.id);
       }
 
-      // 2. Core roles
-      const roles = [
-        ['admin', 'Administrator'],
-        ['storekeeper', 'Workshop Storekeeper'],
-        ['main_storekeeper', 'Main Stores Storekeeper'],
-        ['transport_manager', 'Transport Manager'],
-        ['assistant_transport_manager', 'Transport Assistant Manager'],
-        ['operational_manager', 'Operational Manager'],
-        ['workshop', 'Workshop / Mechanic Supervisor'],
-        ['manager', 'Manager'],
-        ['viewer', 'Viewer'],
-      ];
-      const roleIds = new Map();
-      for (const [name, label] of roles) {
-        await tx.run(
-          'INSERT INTO core.roles (name, label, active) VALUES (?, ?, TRUE) ON CONFLICT (name) DO NOTHING',
-          [name, label]
-        );
-        const r = await tx.get('SELECT id FROM core.roles WHERE name = ?', [name]);
-        if (r) roleIds.set(name, Number(r.id));
-      }
+      // 2. Built-in roles + default role_permissions & role_capabilities (idempotent)
+      await ensureRoleDefaultsPg(tx);
+      const roleIds = new Map(
+        (await tx.all('SELECT id, name FROM core.roles')).map((r) => [r.name, Number(r.id)])
+      );
 
       // 3. Demo users (username == password for local dev; blocked in production until rotated)
       const users = [

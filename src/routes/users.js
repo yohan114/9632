@@ -66,16 +66,16 @@ async function attachStoreLocations(db, user) {
   }
 }
 
-async function setStoreAccess(db, userId, storeId, perms, actor) {
+async function setStoreAccess(db, userId, storeId, perms, actor, { skipAudit = false } = {}) {
   if (!await db.get('SELECT id FROM core.store_locations WHERE id = ?', [storeId])) {
-    throw new Error(`Store location ID ${storeId} not found.`);
+    fail(400, `Store location ID ${storeId} not found.`);
   }
   const values = storeFlags.map((key) => flag(key === 'can_view' && perms[key] === undefined ? true : perms[key]));
   await db.run(`INSERT INTO core.store_location_access (user_id, store_location_id, ${storeFlags.join(', ')})
     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(user_id, store_location_id) DO UPDATE SET ${storeFlags.map((key) => `${key} = excluded.${key}`).join(', ')}`,
   [userId, storeId, ...values]);
-  await auditStoreAccess(actor, userId, storeId, 'grant_access', { perms });
+  if (!skipAudit) await auditStoreAccess(actor, userId, storeId, 'grant_access', { perms });
 }
 
 async function revokeStoreAccess(db, userId, storeId, actor) {
@@ -101,11 +101,12 @@ function checkAdminPassword(pw, username) {
 const router = express.Router();
 
 async function userWithRoles(db, id) {
-  const u = await db.get(`SELECT id, username, full_name, active, created_at, workshop_id, access_until,
-    approval_limit, project_id, bulk_tank_id, COALESCE(hide_stock, 0) AS hide_stock, fuel_role
+  const u = await db.get(`SELECT id, username, full_name, active, created_at, workshop_id, store_location_id,
+    access_until, approval_limit, project_id, bulk_tank_id, COALESCE(hide_stock, 0) AS hide_stock, fuel_role
     FROM core.users WHERE id = ?`, [id]);
   if (!u) return null;
   normalizeUser(u);
+  if (Object.hasOwn(u, 'store_location_id')) u.store_location_id = asNumber(u.store_location_id);
   u.roles = await repo.rolesForUser(id);
   Object.assign(u, await repo.getUserAccess(u));
   await attachStoreLocations(db, u);
@@ -203,20 +204,21 @@ async function activeWorkshop(db, id) {
   return Number(workshop.id);
 }
 
-async function userOverrides(db, userId, sections, caps) {
+async function userOverrides(db, userId, sections, caps, updatedBy = null) {
   const given = (value) => value != null && value !== '';
   for (const [section, level] of Object.entries(sections)) {
     if (!given(level)) continue;
     if (!permissions.MODULE_KEYS.includes(section)) fail(400, `Unknown section ${section}`);
-    await db.run(`INSERT INTO core.user_permissions (user_id, section, level) VALUES (?, ?, ?)
-      ON CONFLICT (user_id, section) DO UPDATE SET level = excluded.level, updated_at = ${db.now()}`, [userId, section, level]);
+    await db.run(`INSERT INTO core.user_permissions (user_id, section, level, updated_by) VALUES (?, ?, ?, ?)
+      ON CONFLICT (user_id, section) DO UPDATE SET level = excluded.level, updated_by = excluded.updated_by, updated_at = ${db.now()}`,
+    [userId, section, level, updatedBy]);
   }
   for (const [capability, granted] of Object.entries(caps)) {
     if (!given(granted)) continue;
     if (!capabilities.isCapability(capability)) fail(400, `Unknown permission: ${capability}`);
-    await db.run(`INSERT INTO core.user_capabilities (user_id, capability, granted) VALUES (?, ?, ?)
-      ON CONFLICT (user_id, capability) DO UPDATE SET granted = excluded.granted, updated_at = ${db.now()}`,
-    [userId, capability, flag(granted)]);
+    await db.run(`INSERT INTO core.user_capabilities (user_id, capability, granted, updated_by) VALUES (?, ?, ?, ?)
+      ON CONFLICT (user_id, capability) DO UPDATE SET granted = excluded.granted, updated_by = excluded.updated_by, updated_at = ${db.now()}`,
+    [userId, capability, flag(granted), updatedBy]);
   }
 }
 
@@ -274,17 +276,28 @@ router.post('/', requireCap('users.manage'), asyncHandler(async (req, res) => {
   await assertCanAssignRoles(db, actor, roles);
 
   const sectionUpdates = b.sections || b.permissions || {};
-  const capUpdates = b.capabilities || b.caps || {};
+  const rawCapUpdates = b.capabilities || b.caps || {};
+  const capUpdates = {};
+  for (const [k, v] of Object.entries(rawCapUpdates)) {
+    if (v === null || v === undefined || v === '') continue;
+    if (v === false || v === 0 || v === '0' || v === 'false') capUpdates[k] = false;
+    else capUpdates[k] = true;
+  }
 
   // Check section clearance limits (grant only what caller holds)
   for (const [sectionKey, lvl] of Object.entries(sectionUpdates)) {
     if (lvl !== null && lvl !== undefined && lvl !== '') {
+      if (!permissions.MODULE_KEYS.includes(sectionKey)) return res.status(400).json({ error: `Unknown section ${sectionKey}` });
       if (!permissions.LEVELS.includes(lvl)) return res.status(400).json({ error: `Invalid level ${lvl}` });
       const mine = actor.permissions?.[sectionKey] || 'none';
       if (!isAdmin(actor) && permissions.rank(lvl) > permissions.rank(mine)) {
         fail(403, `You can only set ${sectionKey} as high as your own clearance (${mine}).`);
       }
     }
+  }
+
+  for (const key of Object.keys(capUpdates)) {
+    if (!capabilities.isCapability(key)) return res.status(400).json({ error: `Unknown permission: ${key}` });
   }
 
   // Apply the same truthiness as the override write, clearance checks, and SoD checks.
@@ -301,7 +314,7 @@ router.post('/', requireCap('users.manage'), asyncHandler(async (req, res) => {
     const prospectiveCaps = new Set(await roleCaps(db, roles));
     for (const [k, v] of Object.entries(capUpdates)) {
       if (v) prospectiveCaps.add(k);
-      else if (v === false || v === 0) prospectiveCaps.delete(k);
+      else if (v === false) prospectiveCaps.delete(k);
     }
     const sodResult = sod.assertNoSodConflicts(Array.from(prospectiveCaps), b.override_reason || b.reason);
     if (sodResult && sodResult.allowedWithException) {
@@ -322,15 +335,24 @@ router.post('/', requireCap('users.manage'), asyncHandler(async (req, res) => {
     accessUntil = d.toISOString();
   }
 
+  // Validate optional approval_limit
+  let approvalLimit = null;
+  if (b.approval_limit !== undefined && b.approval_limit !== null && String(b.approval_limit).trim() !== '') {
+    const parsedLimit = Number(b.approval_limit);
+    if (!Number.isFinite(parsedLimit) || parsedLimit < 0) {
+      return res.status(400).json({ error: 'approval_limit must be a non-negative number' });
+    }
+    approvalLimit = Math.round(parsedLimit * 100) / 100;
+  }
+
   // Auto-resolve workshop_id: from chosen store if linked, or fallback to default (1: Central Workshop)
   const defWs = await db.get('SELECT id FROM core.workshops WHERE id = 1 OR is_default = TRUE ORDER BY (id = 1) DESC, id LIMIT 1');
   let workshopId = defWs ? Number(defWs.id) : null;
   const storeId = toInt(b.store_location_id || b.store_id);
   if (storeId) {
-    try {
-      const sRow = await db.get('SELECT workshop_id FROM core.store_locations WHERE id = ?', [storeId]);
-      if (sRow?.workshop_id) workshopId = Number(sRow.workshop_id);
-    } catch (_) {}
+    const sRow = await db.get('SELECT id, workshop_id FROM core.store_locations WHERE id = ?', [storeId]);
+    if (!sRow) return res.status(400).json({ error: `Store location ID ${storeId} not found.` });
+    if (sRow.workshop_id) workshopId = Number(sRow.workshop_id);
   } else if (b.workshop_id) {
     workshopId = String(b.workshop_id).trim() ? await activeWorkshop(db, b.workshop_id)
       : asNumber(defWs?.id ?? null);
@@ -341,26 +363,11 @@ router.post('/', requireCap('users.manage'), asyncHandler(async (req, res) => {
   const hideStock = b.hide_stock ? 1 : 0;
   const fuelRole = b.fuel_role === '' || b.fuel_role === null || b.fuel_role === undefined ? null : String(b.fuel_role).trim();
 
-  const passwordHash = hashPassword(b.password);
-  const id = await db.withTransaction(async (tx) => {
-    const result = await tx.run(`INSERT INTO core.users
-      (username, password_hash, full_name, active, must_change_password, workshop_id, access_until,
-       project_id, bulk_tank_id, hide_stock, fuel_role)
-      VALUES (?, ?, ?, TRUE, 1, ?, ?, ?, ?, ?, ?) ON CONFLICT (username) DO NOTHING`,
-    [b.username, passwordHash, b.full_name || null, workshopId, accessUntil,
-      projectId, bulkTankId, hideStock, fuelRole], { returning: 'id' });
-    if (!result.changes) fail(409, 'Username exists');
-    const userId = Number(result.lastInsertRowid);
-    await setRoles(tx, userId, roles);
-    await userOverrides(tx, userId, sectionUpdates, capUpdates);
-    return userId;
-  });
-
-  // Assign physical store location access if provided
+  let storePerms = null;
   if (storeId) {
     const defaultCanDispatch = roles.some((r) => ['storekeeper', 'main_storekeeper', 'site_storekeeper'].includes(r));
     const p = b.store_permissions || {};
-    const perms = {
+    storePerms = {
       can_view: p.can_view != null ? (p.can_view ? 1 : 0) : 1,
       can_receive: p.can_receive != null ? (p.can_receive ? 1 : 0) : 1,
       can_issue: p.can_issue != null ? (p.can_issue ? 1 : 0) : 1,
@@ -368,11 +375,36 @@ router.post('/', requireCap('users.manage'), asyncHandler(async (req, res) => {
       can_count: p.can_count != null ? (p.can_count ? 1 : 0) : 1,
       can_request: p.can_request != null ? (p.can_request ? 1 : 0) : 1
     };
-    try {
-      await setStoreAccess(db, id, storeId, perms, req.user);
-    } catch (err) {
-      console.warn('Initial store assignment warning:', err.message);
+  }
+
+  const passwordHash = hashPassword(b.password);
+  const id = await db.withTransaction(async (tx) => {
+    const result = await tx.run(`INSERT INTO core.users
+      (username, password_hash, full_name, active, must_change_password, workshop_id, store_location_id,
+       access_until, approval_limit, project_id, bulk_tank_id, hide_stock, fuel_role)
+      VALUES (?, ?, ?, TRUE, 1, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (username) DO NOTHING`,
+    [b.username, passwordHash, b.full_name || null, workshopId, storeId || null,
+      accessUntil, approvalLimit, projectId, bulkTankId, hideStock, fuelRole], { returning: 'id' });
+    if (!result.changes) fail(409, 'Username exists');
+    const userId = Number(result.lastInsertRowid);
+    await setRoles(tx, userId, roles);
+    await userOverrides(tx, userId, sectionUpdates, capUpdates, req.user.id);
+    if (workshopId) {
+      await tx.run(
+        `INSERT INTO core.user_workshops (user_id, workshop_id, is_primary)
+         VALUES (?, ?, TRUE)
+         ON CONFLICT (user_id, workshop_id) DO UPDATE SET is_primary = TRUE`,
+        [userId, workshopId]
+      );
     }
+    if (storeId && storePerms) {
+      await setStoreAccess(tx, userId, storeId, storePerms, req.user, { skipAudit: true });
+    }
+    return userId;
+  });
+
+  if (storeId && storePerms) {
+    await auditStoreAccess(req.user, id, storeId, 'grant_access', { perms: storePerms });
   }
 
   await repo.auditAsync({
@@ -386,6 +418,7 @@ router.post('/', requireCap('users.manage'), asyncHandler(async (req, res) => {
       workshop_id: workshopId,
       store_location_id: storeId,
       access_until: accessUntil,
+      approval_limit: approvalLimit,
       sections: sectionUpdates,
       capabilities: capUpdates,
       reason: b.override_reason || b.reason || null

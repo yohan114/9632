@@ -365,8 +365,10 @@ async function renderPeopleAccess(c, wantedUserId) {
 
         let capsHtml = '';
         if (sec.capabilities && sec.capabilities.length > 0) {
+          let grantedCapsCount = 0;
           const capItems = sec.capabilities.map((cap) => {
             const hasCap = capEdits[cap.key] !== undefined ? capEdits[cap.key] : cap.effective_granted;
+            if (hasCap) grantedCapsCount++;
             const isCapOverridden = capEdits[cap.key] !== undefined ? (capEdits[cap.key] !== cap.role_granted) : cap.is_override;
             const disabled = isSelf || !canEditTarget ? 'disabled' : '';
             const actvt = ACTVT_MAP[cap.actvt] || { label: cap.actvt || '02', cls: 'badge' };
@@ -385,9 +387,10 @@ async function renderPeopleAccess(c, wantedUserId) {
             </label>`;
           }).join('');
 
-          capsHtml = `<details style="margin-top:8px;border-top:1px dashed var(--border-light, #eee);padding-top:6px">
-            <summary style="cursor:pointer;font-size:11px;font-weight:600;color:var(--text-muted, #666)">
-              Special Capabilities & Approvals (${sec.capabilities.length})
+          capsHtml = `<details data-psec-caps="${esc(sec.key)}" style="margin-top:8px;border-top:1px dashed var(--border-light, #eee);padding-top:6px">
+            <summary style="cursor:pointer;font-size:11px;font-weight:600;color:var(--text-muted, #666);display:flex;align-items:center;justify-content:space-between;gap:8px">
+              <span>Special Capabilities &amp; Approvals (${sec.capabilities.length})</span>
+              <span class="badge ${grantedCapsCount > 0 ? 'green' : ''}" style="font-size:10px">${grantedCapsCount} / ${sec.capabilities.length} active</span>
             </summary>
             <div style="margin-top:6px;padding-left:4px">
               ${capItems}
@@ -612,6 +615,9 @@ async function renderPeopleAccess(c, wantedUserId) {
             <button class="btn sm" style="font-size:11px" data-quick-preset="fuel_suite">⛽ Fuel, Readings &amp; Hire Full</button>
             <button class="btn sm" style="font-size:11px" data-quick-preset="workshop_suite">🔧 Workshop &amp; Stores Full</button>
             <button class="btn sm" style="font-size:11px" data-quick-preset="costing_suite">📊 Costing &amp; Reports Full</button>
+            <div class="spacer"></div>
+            <button type="button" class="btn sm" style="font-size:11px" id="btn-people-expand-caps">▾ Expand All Activities</button>
+            <button type="button" class="btn sm" style="font-size:11px" id="btn-people-collapse-caps">▴ Collapse All</button>
           </div>` : ''}
           ${canManageAccess ? `<div style="margin-top:8px;padding:8px 10px;background:#f8fafc;border-radius:6px;border:1px dashed var(--border, #cbd5e1)">
             <label style="font-size:11px;font-weight:600;margin-bottom:4px;display:flex;align-items:center;gap:6px">
@@ -681,6 +687,15 @@ async function renderPeopleAccess(c, wantedUserId) {
         renderAll();
       };
     });
+
+    const expandCapsBtn = qs('#btn-people-expand-caps', c);
+    if (expandCapsBtn) {
+      expandCapsBtn.onclick = () => { qsa('[data-psec-caps]', c).forEach((d) => { d.open = true; }); };
+    }
+    const collapseCapsBtn = qs('#btn-people-collapse-caps', c);
+    if (collapseCapsBtn) {
+      collapseCapsBtn.onclick = () => { qsa('[data-psec-caps]', c).forEach((d) => { d.open = false; }); };
+    }
 
     const newUserBtn = qs('#btn-people-new-user', c);
     if (newUserBtn) {
@@ -2778,7 +2793,21 @@ async function openNewUserWizard(roles, allStoreLocations, storeOptions, wsd, on
   let allTanks = [];
   try {
     const [smRes, projRes, tankRes] = await Promise.all([
-      api('/access/section-matrix').catch(() => api('/access/capabilities').catch(() => null)),
+      api('/access/section-matrix').catch(async () => {
+        const [cat, board] = await Promise.all([
+          api('/access/capabilities').catch(() => null),
+          api('/access/matrix').catch(() => null),
+        ]);
+        if (!cat && !board) return null;
+        return {
+          domains: (cat && cat.domains) || [],
+          sections: (cat && cat.sections) || [],
+          capabilities: (cat && cat.capabilities) || [],
+          modules: (cat && cat.modules) || (board && board.modules) || [],
+          roles: (cat && cat.roles) || [],
+          matrix: board || null,
+        };
+      }),
       api('/projects?active=1').catch(() => []),
       api('/fuel/tanks').catch(() => ({ tanks: [] })),
     ]);
@@ -2802,8 +2831,11 @@ async function openNewUserWizard(roles, allStoreLocations, storeOptions, wsd, on
     bulk_tank_id: '',
     fuel_role: '',
     hide_stock: false,
+    approval_limit: '',
     access_until: '',
     override_reason: '',
+    searchTerm: '',
+    openSections: new Set(),
     sectionEdits: {},
     capEdits: {},
   };
@@ -2819,6 +2851,32 @@ async function openNewUserWizard(roles, allStoreLocations, storeOptions, wsd, on
     return '';
   };
   state.store_location_id = pickDefaultStore(state.selectedRole);
+
+  // Build canonical sections matching GET /api/access/people/:id (31 sections + parts -> 355 capabilities)
+  const getWizardSections = () => {
+    const canon = (sm && sm.matrix && Array.isArray(sm.matrix.sections) && sm.matrix.sections.length)
+      ? sm.matrix.sections
+      : null;
+    if (canon) {
+      const descByKey = new Map(((sm && sm.sections) || []).map((s) => [s.id || s.key, s.description || '']));
+      return canon.map((s) => ({
+        key: s.key,
+        label: s.label,
+        icon: s.icon || '📦',
+        group: s.group || 'Operations',
+        description: s.description || descByKey.get(s.key) || '',
+        parts: Array.isArray(s.parts) ? s.parts : [],
+      }));
+    }
+    return ((sm && sm.sections) || []).map((s) => ({
+      key: s.id || s.key,
+      label: s.name || s.label,
+      icon: s.icon || '📦',
+      group: s.domain || s.group || 'Operations',
+      description: s.description || '',
+      parts: (Array.isArray(s.modules) ? s.modules.filter((m) => m !== (s.id || s.key)) : []).map((m) => ({ key: m, label: m })),
+    }));
+  };
 
   const getRoleTemplateDefaults = (roleName) => {
     const levels = {};
@@ -2837,12 +2895,24 @@ async function openNewUserWizard(roles, allStoreLocations, storeOptions, wsd, on
     return { levels, caps };
   };
 
+  const countActiveSections = (levels, wizardSections) => {
+    let n = 0;
+    for (const s of wizardSections) {
+      if ((levels[s.key] && levels[s.key] !== 'none') || (s.parts || []).some((pt) => levels[pt.key] && levels[pt.key] !== 'none')) {
+        n++;
+      }
+    }
+    return n;
+  };
+
   modal('New User Provisioning & Access Clearance', '<div id="nu-wizard-container"></div>', (body, close) => {
     const container = qs('#nu-wizard-container', body);
 
     const render = () => {
       const roleDef = roles.find(r => r.name === state.selectedRole) || { name: state.selectedRole, label: state.selectedRole };
       const template = getRoleTemplateDefaults(state.selectedRole);
+      const wizardSections = getWizardSections();
+      const allCapabilities = (sm && sm.capabilities) || [];
 
       let overrideCount = 0;
       for (const [sKey, lvl] of Object.entries(state.sectionEdits)) {
@@ -2904,13 +2974,21 @@ async function openNewUserWizard(roles, allStoreLocations, storeOptions, wsd, on
               ${roles.map(r => {
                 const checked = state.selectedRole === r.name;
                 const isSiteSk = r.name === 'site_storekeeper';
+                const rTpl = getRoleTemplateDefaults(r.name);
+                const rActiveSec = countActiveSections(rTpl.levels, wizardSections);
+                const rCapCount = rTpl.caps.size;
+                const rEmpty = r.name !== 'admin' && rActiveSec === 0 && rCapCount === 0;
+                const countBadge = rEmpty
+                  ? '<span class="badge red" style="font-size:9px;margin-left:4px" title="This role has no default permissions configured">⚠️ 0 activities</span>'
+                  : `<span class="badge ${checked ? 'blue' : ''}" style="font-size:9px;margin-left:4px">${rActiveSec} sec · ${rCapCount} act</span>`;
                 return `
                   <label style="display:flex;align-items:flex-start;gap:8px;padding:8px 10px;border-radius:6px;border:1px solid ${checked ? 'var(--primary,#0066ff)' : 'transparent'};background:${checked ? '#eff6ff' : 'transparent'};cursor:pointer">
                     <input type="radio" name="nu_role" value="${esc(r.name)}" ${checked ? 'checked' : ''} style="margin-top:3px" />
                     <div>
-                      <div style="font-weight:600;font-size:12.5px;color:${checked ? 'var(--primary,#0066ff)' : 'inherit'}">
-                        ${esc(r.label || r.name)}
+                      <div style="font-weight:600;font-size:12.5px;color:${checked ? 'var(--primary,#0066ff)' : 'inherit'};display:flex;align-items:center;flex-wrap:wrap;gap:2px">
+                        <span>${esc(r.label || r.name)}</span>
                         ${isSiteSk ? '<span class="badge green" style="font-size:9.5px;margin-left:4px">Recommended for Sites</span>' : ''}
+                        ${countBadge}
                       </div>
                       <div class="muted" style="font-size:11px">${esc(r.description || 'Standard role template')}</div>
                     </div>
@@ -2921,8 +2999,8 @@ async function openNewUserWizard(roles, allStoreLocations, storeOptions, wsd, on
           </div>
 
           <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:16px">
-            <button class="btn" id="nu_cancel">Cancel</button>
-            <button class="primary" id="nu_step1_next">Next: Store & Site Scope →</button>
+            <button type="button" class="btn" id="nu_cancel">Cancel</button>
+            <button type="button" class="primary" id="nu_step1_next">Next: Store & Site Scope →</button>
           </div>
         `;
       } else if (state.step === 2) {
@@ -2999,17 +3077,26 @@ async function openNewUserWizard(roles, allStoreLocations, storeOptions, wsd, on
             </p>
           </div>
 
-          <div style="margin-bottom:14px;background:#fefce8;border:1px solid #fef08a;border-radius:8px;padding:12px">
-            <label style="display:block;font-weight:600;font-size:12.5px;color:#854d0e;margin-bottom:4px">⏱️ Temporary Access Expiry (Optional)</label>
-            <input class="input" type="datetime-local" id="nu_access_until" value="${esc(state.access_until ? state.access_until.slice(0, 16) : '')}" style="width:260px" />
-            <p class="muted" style="font-size:11.5px;margin:4px 0 0">
-              Leave blank for standard permanent access. Set an expiry date/time for relief cover, temporary contractors, or audited probationary access. Once expired, all actions are automatically revoked.
-            </p>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:14px">
+            <div style="background:#fefce8;border:1px solid #fef08a;border-radius:8px;padding:12px">
+              <label style="display:block;font-weight:600;font-size:12.5px;color:#854d0e;margin-bottom:4px">⏱️ Temporary Access Expiry (Optional)</label>
+              <input class="input" type="datetime-local" id="nu_access_until" value="${esc(state.access_until ? state.access_until.slice(0, 16) : '')}" style="width:100%;box-sizing:border-box" />
+              <p class="muted" style="font-size:11px;margin:4px 0 0">
+                Leave blank for standard permanent access. Set an expiry for relief cover or contractors.
+              </p>
+            </div>
+            <div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:12px">
+              <label style="display:block;font-weight:600;font-size:12.5px;margin-bottom:4px">💰 Personal Approval Limit (Rs, Optional)</label>
+              <input class="input" type="number" min="0" step="1" id="nu_approval_limit" value="${esc(state.approval_limit)}" placeholder="Role template default" style="width:100%;box-sizing:border-box" />
+              <p class="muted" style="font-size:11px;margin:4px 0 0">
+                Leave blank to inherit the role approval limit (personal capability grants without a limit fail closed at Rs 0).
+              </p>
+            </div>
           </div>
 
           <div style="display:flex;justify-content:space-between;margin-top:16px">
-            <button class="btn" id="nu_step2_back">← Back</button>
-            <button class="primary" id="nu_step2_next">Next: Review & Customize Actions →</button>
+            <button type="button" class="btn" id="nu_step2_back">← Back</button>
+            <button type="button" class="primary" id="nu_step2_next">Next: Review & Customize Actions →</button>
           </div>
         `;
       } else if (state.step === 3) {
@@ -3040,44 +3127,77 @@ async function openNewUserWizard(roles, allStoreLocations, storeOptions, wsd, on
           { key: 'full', label: 'Full' },
         ];
 
-        const allSections = (sm && sm.sections) || [];
-        const allCapabilities = (sm && sm.capabilities) || [];
+        let effectiveActiveSections = 0;
+        let effectiveGrantedCaps = 0;
 
         const groupsHtml = GROUPS.map(grp => {
-          const grpSections = allSections.filter(s => (s.domain || s.group || '').toLowerCase() === grp.id.toLowerCase());
+          const grpSections = wizardSections.filter(s => (s.group || '').toLowerCase() === grp.id.toLowerCase());
           if (!grpSections.length) return '';
 
           const sectionsHtml = grpSections.map(sec => {
-            const roleLvl = template.levels[sec.id || sec.key] || 'none';
-            const curLvl = state.sectionEdits[sec.id || sec.key] !== undefined ? state.sectionEdits[sec.id || sec.key] : roleLvl;
+            const secKey = sec.key;
+            const roleLvl = template.levels[secKey] || 'none';
+            const curLvl = state.sectionEdits[secKey] !== undefined ? state.sectionEdits[secKey] : roleLvl;
             const isLvlCustom = curLvl !== roleLvl;
+            const parts = Array.isArray(sec.parts) ? sec.parts : [];
+            const anyPartActive = parts.some((pt) => {
+              const pCur = state.sectionEdits[pt.key] !== undefined ? state.sectionEdits[pt.key] : (template.levels[pt.key] || 'none');
+              return pCur !== 'none';
+            });
+            if (curLvl !== 'none' || anyPartActive) effectiveActiveSections++;
 
             const lvlButtons = LV_BTN.map(b => {
               const isSel = curLvl === b.key;
               const cls = isSel ? 'primary' : 'btn sm';
               const style = isSel ? 'font-weight:700;padding:2px 8px;font-size:11px' : 'opacity:.7;padding:2px 8px;font-size:11px';
-              return `<button type="button" class="${cls}" style="${style}" data-wizard-sec="${esc(sec.id || sec.key)}" data-lvl="${b.key}">${b.label}</button>`;
+              return `<button type="button" class="${cls}" style="${style}" data-wizard-sec="${esc(secKey)}" data-lvl="${b.key}">${b.label}</button>`;
             }).join(' ');
 
-            const secCaps = allCapabilities.filter(c => (c.section || c.module) === (sec.id || sec.key));
+            const partsHtml = parts.length ? `
+              <div style="margin-top:6px;padding:6px 8px;background:#f8fafc;border:1px dashed #cbd5e1;border-radius:5px">
+                <div class="muted" style="font-size:10px;font-weight:700;text-transform:uppercase;margin-bottom:4px">Sub-Sections (${parts.length}):</div>
+                ${parts.map((pt) => {
+                  const pRoleLvl = template.levels[pt.key] || 'none';
+                  const pCurLvl = state.sectionEdits[pt.key] !== undefined ? state.sectionEdits[pt.key] : pRoleLvl;
+                  const pCustom = pCurLvl !== pRoleLvl;
+                  const pBtns = LV_BTN.map((b) => {
+                    const isSel = pCurLvl === b.key;
+                    const cls = isSel ? 'primary' : 'btn sm';
+                    const style = isSel ? 'font-weight:700;padding:1px 6px;font-size:10px' : 'opacity:.7;padding:1px 6px;font-size:10px';
+                    return `<button type="button" class="${cls}" style="${style}" data-wizard-sec="${esc(pt.key)}" data-lvl="${b.key}">${b.label}</button>`;
+                  }).join(' ');
+                  return `<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;padding:3px 0;border-top:1px solid rgba(226,232,240,0.6)">
+                    <span style="font-size:11px;font-weight:500">${esc(pt.label)} ${pCustom ? '<span class="badge amber" style="font-size:9px">Custom</span>' : `<span class="muted" style="font-size:9.5px">(${esc(pRoleLvl.toUpperCase())})</span>`}</span>
+                    <div style="display:flex;gap:3px;flex-wrap:wrap">${pBtns}</div>
+                  </div>`;
+                }).join('')}
+              </div>` : '';
+
+            const sectionKeySet = new Set([secKey, ...parts.map((pt) => pt.key)]);
+            const secCaps = allCapabilities.filter(c => sectionKeySet.has(c.section || c.module));
             let capsHtml = '';
             if (secCaps.length > 0) {
+              let secGrantedCount = 0;
               const capItems = secCaps.map(c => {
                 const roleGranted = template.caps.has(c.key);
                 const isChecked = state.capEdits[c.key] !== undefined ? state.capEdits[c.key] : roleGranted;
+                if (isChecked) {
+                  secGrantedCount++;
+                  effectiveGrantedCaps++;
+                }
                 const isCapCustom = isChecked !== roleGranted;
                 const actvt = ACTVT_MAP[c.actvt] || { label: c.actvt || '02', cls: 'badge' };
                 const dualBadge = c.dualAuth ? `<span class="badge amber" style="font-size:9px">👥 4-Eyes</span> ` : '';
 
                 return `
                   <label style="display:flex;align-items:flex-start;gap:8px;margin:4px 0;font-size:12px;font-weight:normal">
-                    <input type="checkbox" data-wizard-cap="${esc(c.key)}" ${isChecked ? 'checked' : ''} style="margin-top:2px" />
+                    <input type="checkbox" data-wizard-cap="${esc(c.key)}" ${isChecked ? 'checked' : ''} style="width:auto;margin-top:2px" />
                     <div>
                       <div style="display:flex;align-items:center;gap:4px;flex-wrap:wrap">
                         <span class="${actvt.cls}" style="font-size:9px;font-family:monospace">${actvt.label}</span>
                         ${dualBadge}
                         <span style="font-weight:${isChecked ? '600' : '400'}">${esc(c.label)}</span>
-                        ${isCapCustom ? '<span class="badge amber" style="font-size:9px">⚡ Custom Override</span>' : ''}
+                        ${isCapCustom ? '<span class="badge amber" style="font-size:9px">⚡ Custom Override</span>' : `<span class="muted" style="font-size:9.5px">(${roleGranted ? 'Role default' : 'Not in role'})</span>`}
                       </div>
                       <div class="muted" style="font-size:10px;font-family:monospace">${esc(c.key)}</div>
                     </div>
@@ -3085,10 +3205,12 @@ async function openNewUserWizard(roles, allStoreLocations, storeOptions, wsd, on
                 `;
               }).join('');
 
+              const isOpen = state.openSections.has(secKey) ? ' open' : '';
               capsHtml = `
-                <details style="margin-top:6px;border-top:1px dashed #e2e8f0;padding-top:4px">
-                  <summary style="cursor:pointer;font-size:11px;font-weight:600;color:var(--text-muted, #64748b)">
-                    Individual Action Capabilities (${secCaps.length})
+                <details data-wizard-details="${esc(secKey)}"${isOpen} style="margin-top:6px;border-top:1px dashed #e2e8f0;padding-top:4px">
+                  <summary style="cursor:pointer;font-size:11px;font-weight:600;color:var(--text-muted, #64748b);display:flex;align-items:center;justify-content:space-between;gap:6px">
+                    <span>Individual Action Capabilities (${secCaps.length})</span>
+                    <span class="badge ${secGrantedCount > 0 ? 'green' : ''}" style="font-size:9.5px">${secGrantedCount} / ${secCaps.length} active</span>
                   </summary>
                   <div style="margin-top:4px;padding-left:6px">${capItems}</div>
                 </details>
@@ -3097,11 +3219,11 @@ async function openNewUserWizard(roles, allStoreLocations, storeOptions, wsd, on
 
             return `
               <div class="card" style="padding:10px;margin-bottom:8px;border:1px solid #e2e8f0;border-radius:6px;background:#fff">
-                <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px">
+                <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;flex-wrap:wrap;gap:6px">
                   <div style="display:flex;align-items:center;gap:6px">
                     <span style="font-size:16px">${sec.icon || '📦'}</span>
                     <div>
-                      <b style="font-size:13px">${esc(sec.name || sec.label)}</b>
+                      <b style="font-size:13px">${esc(sec.label)}</b>
                       <div class="muted" style="font-size:11px">${esc(sec.description || '')}</div>
                     </div>
                   </div>
@@ -3109,10 +3231,11 @@ async function openNewUserWizard(roles, allStoreLocations, storeOptions, wsd, on
                     ${isLvlCustom ? '<span class="badge amber" style="font-size:10px">⚡ Custom Clearance</span>' : `<span class="badge blue" style="font-size:10px">Template (${roleLvl.toUpperCase()})</span>`}
                   </div>
                 </div>
-                <div style="display:flex;align-items:center;justify-content:space-between;background:#f8fafc;padding:4px 8px;border-radius:4px">
+                <div style="display:flex;align-items:center;justify-content:space-between;background:#f8fafc;padding:4px 8px;border-radius:4px;flex-wrap:wrap;gap:6px">
                   <span class="muted" style="font-size:10.5px;font-weight:600">SECTION CLEARANCE:</span>
-                  <div style="display:flex;gap:3px">${lvlButtons}</div>
+                  <div style="display:flex;gap:3px;flex-wrap:wrap">${lvlButtons}</div>
                 </div>
+                ${partsHtml}
                 ${capsHtml}
               </div>
             `;
@@ -3134,10 +3257,13 @@ async function openNewUserWizard(roles, allStoreLocations, storeOptions, wsd, on
             <div style="font-size:12.5px">
               User: <b>${esc(state.username)}</b> (${esc(state.full_name || '—')}) |
               Template: <span class="badge blue">${esc(roleDef.label || roleDef.name)}</span> |
+              Active: <span class="badge ${effectiveGrantedCaps > 0 || effectiveActiveSections > 0 ? 'green' : 'red'}">${effectiveActiveSections} / ${wizardSections.length} sections · ${effectiveGrantedCaps} / ${allCapabilities.length} activities</span> |
               Overrides: <span class="badge ${overrideCount > 0 ? 'amber' : 'green'}">${overrideCount > 0 ? `${overrideCount} custom` : '0 (Template default)'}</span>
             </div>
-            <div>
-              <button class="btn sm" id="nu_reset_template" title="Discard customizations and revert to role template">↺ Reset to Role Template</button>
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
+              <button type="button" class="btn sm" id="nu_expand_all_caps">▾ Expand All</button>
+              <button type="button" class="btn sm" id="nu_collapse_all_caps">▴ Collapse All</button>
+              <button type="button" class="btn sm" id="nu_reset_template" title="Discard customizations and revert to role template">↺ Reset to Role Template</button>
             </div>
           </div>
 
@@ -3150,7 +3276,7 @@ async function openNewUserWizard(roles, allStoreLocations, storeOptions, wsd, on
           </div>` : ''}
 
           <div style="margin-bottom:10px">
-            <input class="input" id="nu_action_search" placeholder="🔍 Filter sections and actions (e.g. issue, mrn, price, grn)..." style="width:100%;font-size:12px" />
+            <input class="input" id="nu_action_search" value="${esc(state.searchTerm)}" placeholder="🔍 Filter all ${wizardSections.length} sections &amp; ${allCapabilities.length} activities (e.g. issue, mrn, hydraulic, attendance, running_charts)..." style="width:100%;font-size:12px" />
           </div>
 
           <div id="nu_actions_scroll" style="max-height:360px;overflow-y:auto;padding-right:4px">
@@ -3158,8 +3284,8 @@ async function openNewUserWizard(roles, allStoreLocations, storeOptions, wsd, on
           </div>
 
           <div style="display:flex;justify-content:space-between;margin-top:16px">
-            <button class="btn" id="nu_step3_back">← Back to Scope</button>
-            <button class="primary" id="nu_submit_create">Create User & Provision Access</button>
+            <button type="button" class="btn" id="nu_step3_back">← Back to Scope</button>
+            <button type="button" class="primary" id="nu_submit_create">Create User & Provision Access</button>
           </div>
         `;
       }
@@ -3167,54 +3293,112 @@ async function openNewUserWizard(roles, allStoreLocations, storeOptions, wsd, on
       container.innerHTML = contentHtml;
 
       if (state.step === 1) {
+        const captureStep1Inputs = () => {
+          const uEl = qs('#nu_username', container);
+          const fEl = qs('#nu_fullname', container);
+          const pEl = qs('#nu_password', container);
+          if (uEl) state.username = uEl.value.trim();
+          if (fEl) state.full_name = fEl.value.trim();
+          if (pEl) state.password = pEl.value;
+        };
         qs('#nu_cancel', container).onclick = () => close();
         qsa('input[name="nu_role"]', container).forEach(r => {
           r.onchange = () => {
-            state.selectedRole = r.value;
-            state.store_location_id = pickDefaultStore(r.value);
+            captureStep1Inputs();
+            if (state.selectedRole !== r.value) {
+              state.selectedRole = r.value;
+              state.store_location_id = pickDefaultStore(r.value);
+              state.sectionEdits = {};
+              state.capEdits = {};
+              state.override_reason = '';
+            }
             render();
           };
         });
         qs('#nu_step1_next', container).onclick = () => {
-          state.username = qs('#nu_username', container).value.trim();
-          state.full_name = qs('#nu_fullname', container).value.trim();
-          state.password = qs('#nu_password', container).value;
+          captureStep1Inputs();
           if (!state.username) return toast('Username is required', 'err');
           if (!state.password || state.password.length < passwordMinLength()) return toast(passwordHint(), 'err');
           state.step = 2;
           render();
         };
       } else if (state.step === 2) {
-        qs('#nu_step2_back', container).onclick = () => { state.step = 1; render(); };
-        qs('#nu_step2_next', container).onclick = () => {
+        const captureStep2Inputs = () => {
           state.store_location_id = qs('#nu_store_select', container).value;
           if (qs('#nu_workshop_select', container)) state.workshop_id = qs('#nu_workshop_select', container).value;
           if (qs('#nu_project_select', container)) state.project_id = qs('#nu_project_select', container).value;
           if (qs('#nu_tank_select', container)) state.bulk_tank_id = qs('#nu_tank_select', container).value;
           if (qs('#nu_fuel_role', container)) state.fuel_role = qs('#nu_fuel_role', container).value;
           if (qs('#nu_hide_stock', container)) state.hide_stock = qs('#nu_hide_stock', container).checked;
+          if (qs('#nu_approval_limit', container)) state.approval_limit = qs('#nu_approval_limit', container).value.trim();
           state.access_until = qs('#nu_access_until', container).value;
+        };
+        qs('#nu_step2_back', container).onclick = () => { captureStep2Inputs(); state.step = 1; render(); };
+        qs('#nu_step2_next', container).onclick = () => {
+          captureStep2Inputs();
           state.step = 3;
           render();
         };
       } else if (state.step === 3) {
-        qs('#nu_step3_back', container).onclick = () => { state.step = 2; render(); };
+        const captureStep3Inputs = () => {
+          const reasonInput = qs('#nu_override_reason', container);
+          if (reasonInput) state.override_reason = reasonInput.value.trim();
+          const searchEl = qs('#nu_action_search', container);
+          if (searchEl) state.searchTerm = searchEl.value;
+          qsa('[data-wizard-details]', container).forEach((d) => {
+            if (d.open) state.openSections.add(d.dataset.wizardDetails);
+            else state.openSections.delete(d.dataset.wizardDetails);
+          });
+        };
+
+        qs('#nu_step3_back', container).onclick = () => { captureStep3Inputs(); state.step = 2; render(); };
+
+        const applyWizardSearch = () => {
+          const term = (qs('#nu_action_search', container)?.value || '').toLowerCase().trim();
+          state.searchTerm = qs('#nu_action_search', container)?.value || '';
+          qsa('#nu_actions_scroll .card', container).forEach(card => {
+            const text = card.textContent.toLowerCase();
+            card.style.display = (!term || text.includes(term)) ? '' : 'none';
+            const details = qs('details', card);
+            if (details && term && text.includes(term)) details.open = true;
+          });
+        };
 
         const searchInput = qs('#nu_action_search', container);
         if (searchInput) {
-          searchInput.oninput = () => {
-            const term = searchInput.value.toLowerCase().trim();
-            qsa('#nu_actions_scroll .card', container).forEach(card => {
-              const text = card.textContent.toLowerCase();
-              card.style.display = (!term || text.includes(term)) ? '' : 'none';
-              const details = qs('details', card);
-              if (details && term && text.includes(term)) details.open = true;
+          searchInput.oninput = applyWizardSearch;
+          if (state.searchTerm) applyWizardSearch();
+        }
+
+        qsa('[data-wizard-details]', container).forEach((d) => {
+          d.ontoggle = () => {
+            if (d.open) state.openSections.add(d.dataset.wizardDetails);
+            else state.openSections.delete(d.dataset.wizardDetails);
+          };
+        });
+
+        const expAllBtn = qs('#nu_expand_all_caps', container);
+        if (expAllBtn) {
+          expAllBtn.onclick = () => {
+            qsa('[data-wizard-details]', container).forEach((d) => {
+              d.open = true;
+              state.openSections.add(d.dataset.wizardDetails);
+            });
+          };
+        }
+        const colAllBtn = qs('#nu_collapse_all_caps', container);
+        if (colAllBtn) {
+          colAllBtn.onclick = () => {
+            qsa('[data-wizard-details]', container).forEach((d) => {
+              d.open = false;
+              state.openSections.delete(d.dataset.wizardDetails);
             });
           };
         }
 
         qsa('[data-wizard-sec]', container).forEach(btn => {
           btn.onclick = () => {
+            captureStep3Inputs();
             const secKey = btn.dataset.wizardSec;
             const lvl = btn.dataset.lvl;
             state.sectionEdits[secKey] = lvl;
@@ -3224,6 +3408,7 @@ async function openNewUserWizard(roles, allStoreLocations, storeOptions, wsd, on
 
         qsa('[data-wizard-cap]', container).forEach(cb => {
           cb.onchange = () => {
+            captureStep3Inputs();
             const capKey = cb.dataset.wizardCap;
             state.capEdits[capKey] = cb.checked;
             render();
@@ -3233,6 +3418,7 @@ async function openNewUserWizard(roles, allStoreLocations, storeOptions, wsd, on
         const resetBtn = qs('#nu_reset_template', container);
         if (resetBtn) {
           resetBtn.onclick = () => {
+            captureStep3Inputs();
             state.sectionEdits = {};
             state.capEdits = {};
             state.override_reason = '';
@@ -3241,25 +3427,28 @@ async function openNewUserWizard(roles, allStoreLocations, storeOptions, wsd, on
           };
         }
 
-        qs('#nu_submit_create', container).onclick = async () => {
-          const reasonInput = qs('#nu_override_reason', container);
-          if (reasonInput) state.override_reason = reasonInput.value.trim();
-
-          const template = getRoleTemplateDefaults(state.selectedRole);
+        const submitBtn = qs('#nu_submit_create', container);
+        const submitCreate = async (overrideReasonOverride = null) => {
+          captureStep3Inputs();
+          const templateNow = getRoleTemplateDefaults(state.selectedRole);
 
           const sectionsPayload = {};
           for (const [secKey, lvl] of Object.entries(state.sectionEdits)) {
-            if (lvl && lvl !== (template.levels[secKey] || 'none')) {
+            if (lvl && lvl !== (templateNow.levels[secKey] || 'none')) {
               sectionsPayload[secKey] = lvl;
             }
           }
 
           const capsPayload = {};
           for (const [capKey, val] of Object.entries(state.capEdits)) {
-            if (val !== undefined && val !== template.caps.has(capKey)) {
+            if (val !== undefined && val !== templateNow.caps.has(capKey)) {
               capsPayload[capKey] = val;
             }
           }
+
+          const effectiveReason = overrideReasonOverride != null
+            ? String(overrideReasonOverride).trim()
+            : (state.override_reason || null);
 
           const payload = {
             username: state.username,
@@ -3272,21 +3461,67 @@ async function openNewUserWizard(roles, allStoreLocations, storeOptions, wsd, on
             bulk_tank_id: state.bulk_tank_id || null,
             fuel_role: state.fuel_role || null,
             hide_stock: !!state.hide_stock,
+            approval_limit: state.approval_limit === '' ? null : Number(state.approval_limit),
             access_until: state.access_until ? new Date(state.access_until).toISOString() : null,
             sections: sectionsPayload,
             capabilities: capsPayload,
-            override_reason: state.override_reason || null,
+            override_reason: effectiveReason || null,
           };
 
           try {
+            if (submitBtn) {
+              submitBtn.disabled = true;
+              submitBtn.innerText = 'Creating…';
+            }
             const created = await api('/users', { method: 'POST', body: payload });
             close();
-            toast(`User ${state.username} created successfully with customized clearance`);
+            toast(`User ${state.username} created successfully with role clearance`);
             if (onComplete) onComplete(created);
           } catch (err) {
-            toast(err.message, 'err');
+            if (submitBtn) {
+              submitBtn.disabled = false;
+              submitBtn.innerText = 'Create User & Provision Access';
+            }
+            const isSod = err && (
+              err.status === 409 && (
+                (err.data && err.data.code === 'SOD_CONFLICT') ||
+                /Segregation of Duties|SoD Conflict|SOD-/i.test(String(err.message || ''))
+              )
+            );
+            if (isSod) {
+              modal('Emergency Dual Clearance Authorization', `
+                <div style="margin-bottom:12px;padding:10px;background:#fef2f2;border:1px solid #fecaca;border-radius:6px;color:#991b1b;font-size:13px">
+                  <b>⚠️ Segregation of Duties (SoD) Conflict Detected:</b>
+                  <p style="margin:6px 0 0;font-size:12px;white-space:pre-wrap">${esc(err.message)}</p>
+                </div>
+                <p style="font-size:13px;margin:0 0 8px">To authorize emergency dual clearance for this new account under SOX/GRC compliance, provide an approved justification reason (minimum 10 characters):</p>
+                <div style="margin-bottom:12px">
+                  <textarea id="nu-modal-sod-justification" rows="3" style="width:100%;box-sizing:border-box" placeholder="e.g. Approved temporary dual clearance during site storekeeper leave (Ref: SEC-2026-42)">${esc(state.override_reason || '')}</textarea>
+                </div>
+                <div style="display:flex;justify-content:flex-end;gap:8px">
+                  <button type="button" class="btn" id="nu-modal-sod-cancel">Cancel</button>
+                  <button type="button" class="primary" id="nu-modal-sod-submit">Authorize &amp; Create User</button>
+                </div>`,
+                (mbody, closeSod) => {
+                  qs('#nu-modal-sod-cancel', mbody).onclick = closeSod;
+                  qs('#nu-modal-sod-submit', mbody).onclick = async () => {
+                    const reason = (qs('#nu-modal-sod-justification', mbody).value || '').trim();
+                    if (reason.length < 10) {
+                      return toast('Justification reason must be at least 10 characters', 'err');
+                    }
+                    state.override_reason = reason;
+                    closeSod();
+                    await submitCreate(reason);
+                  };
+                }
+              );
+            } else {
+              toast(err.message, 'err');
+            }
           }
         };
+
+        submitBtn.onclick = () => submitCreate();
       }
     };
 

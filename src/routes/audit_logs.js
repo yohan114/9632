@@ -71,8 +71,9 @@ function buildAuditWhere(q, user, forExport = false) {
   }
 
   if (q.userId) {
-    clauses.push('a.user_id = ?');
-    params.push(toInt(q.userId));
+    const uid = toInt(q.userId);
+    clauses.push("(a.user_id = ? OR (a.entity IN ('user', 'user_permission', 'user_capability', 'user_workshops') AND a.entity_id = ?))");
+    params.push(uid, String(uid));
   }
 
   if (q.entity && q.entity !== 'all') {
@@ -224,12 +225,10 @@ router.get('/', ...guardAuditView, asyncHandler(async (req, res) => {
     db.all(`SELECT DISTINCT entity FROM ${auditLog} ${scopeWhere} ORDER BY entity`, scopeParams),
     db.all(`SELECT DISTINCT action FROM ${auditLog} ${scopeWhere} ORDER BY action`, scopeParams),
     db.all(`
-      SELECT DISTINCT u.id, u.username, u.full_name
-        FROM ${auditLog} a
-        JOIN ${users} u ON u.id = a.user_id
-       ${fullAllowed ? '' : `WHERE a.entity IN (${ACCESS_ENTITIES.map(() => '?').join(', ')})`}
-       ORDER BY u.username
-    `, scopeParams),
+      SELECT id, username, full_name
+        FROM ${users}
+       ORDER BY username
+    `),
   ]);
 
   res.json({
