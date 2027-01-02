@@ -3,6 +3,7 @@
 const crypto = require('crypto');
 const { coreDb, workshopDb } = require('../runtime');
 const { rethrowIfPgSqlError } = require('./pgErrorGuard');
+const { todaySlst } = require('./siteSummaryPostgres');
 const {
   resolveUnitBasis,
   resolveFuelNorm,
@@ -76,7 +77,7 @@ async function getVehicleBillProposalPg(user, query = {}) {
 
   const assetId = Number(query.asset_id || query.assetId || 0);
   if (!assetId) throw Object.assign(new Error('asset_id is required'), { status: 400 });
-  const year = /^\d{4}$/.test(String(query.year || '')) ? Number(query.year) : new Date().getFullYear();
+  const year = /^\d{4}$/.test(String(query.year || '')) ? Number(query.year) : Number(todaySlst().slice(0, 4));
   const yearStr = String(year);
   const rawTier = String(query.rate_tier || 'WET').trim().toUpperCase();
   const rateTier = (rawTier === 'DRY' || rawTier === 'WET' || rawTier === 'FULLY_WET') ? rawTier : 'WET';
@@ -338,7 +339,7 @@ async function getVehicleBillProposalPg(user, query = {}) {
 
 async function listRebuilderVehiclesPg(user, query = {}) {
   const core = coreDb();
-  const year = /^\d{4}$/.test(String(query.year || '')) ? Number(query.year) : new Date().getFullYear();
+  const year = /^\d{4}$/.test(String(query.year || '')) ? Number(query.year) : Number(todaySlst().slice(0, 4));
   const yearStr = String(year);
   const projectId = query.project_id ? Number(query.project_id) : null;
   const statusFilter = String(query.status || 'needs_review').toLowerCase();
@@ -468,7 +469,7 @@ async function approveVehicleBillsPg(user, assetIdRaw, body = {}) {
   const core = coreDb();
   const assetId = Number(assetIdRaw);
   if (!assetId) throw Object.assign(new Error('asset_id is required'), { status: 400 });
-  const year = /^\d{4}$/.test(String(body.year || '')) ? Number(body.year) : new Date().getFullYear();
+  const year = /^\d{4}$/.test(String(body.year || '')) ? Number(body.year) : Number(todaySlst().slice(0, 4));
   const monthsInput = Array.isArray(body.months) ? body.months : [];
   if (!monthsInput.length) throw Object.assign(new Error('No months provided to approve'), { status: 400 });
 
@@ -482,24 +483,46 @@ async function approveVehicleBillsPg(user, assetIdRaw, body = {}) {
   let voidedDraftCount = 0;
   let skippedProtected = 0;
   const posted = [];
+  const issuedDateSlst = todaySlst();
+  const orderedMonths = [...monthsInput].sort((a, b) => Number(a?.month || 0) - Number(b?.month || 0));
 
   await core.withTransaction(async (tx) => {
-    for (const m of monthsInput) {
+    for (const m of orderedMonths) {
       const mo = Number(m.month);
       if (!(mo >= 1 && mo <= 12)) continue;
       if (m.skip) continue;
 
+      const { ym, start, end } = monthBounds(year, mo);
       const proj = m.project_id ? projMap.get(Number(m.project_id)) : null;
       const projId = proj ? Number(proj.id) : (m.project_id ? Number(m.project_id) : null);
       const projName = proj ? proj.name : (m.project_name || 'Central Workshop');
       const projCode = proj ? proj.code : (m.project_code || '');
 
-      // HARD GUARD 1: Never touch any Galagedara month or bill
+      await tx.get(
+        'SELECT pg_advisory_xact_lock(hashtext(?), hashtext(?))',
+        ['fleet_bill_asset_period', `${assetId}:${ym}`]
+      );
+
+      // HARD GUARD 0: Enforce fleet_billing_period_locks
+      const periodLock = await tx.get(
+        'SELECT * FROM core.fleet_billing_period_locks WHERE period_key = ? AND project_id IN (0, ?) ORDER BY project_id ASC LIMIT 1',
+        [ym, Number(projId || 0)]
+      );
+      if (periodLock) {
+        const err = new Error(`Billing period ${ym} is locked${periodLock.reason ? `: ${periodLock.reason}` : ''}`);
+        err.status = 409;
+        err.data = { code: 'PERIOD_LOCKED', periodLocked: true, lock: periodLock };
+        throw err;
+      }
+
+      // HARD GUARD 1: Lock active bills FOR UPDATE; never touch Galagedara months or bills
       const existing = await tx.all(
         `SELECT id, status, project_id, project_name
            FROM core.fleet_bills
           WHERE asset_id = ? AND year = ? AND month = ?
-            AND UPPER(COALESCE(status, '')) NOT IN ('VOID', 'VOIDED', 'CANCELLED')`,
+            AND UPPER(COALESCE(status, '')) NOT IN ('VOID', 'VOIDED', 'CANCELLED')
+          ORDER BY id ASC
+          FOR UPDATE`,
         [assetId, year, mo]
       );
       if (existing.some((b) => isGalagedaraProtected(b.project_id, b.project_name)) || (mo >= 5 && isGalagedaraProtected(projId, projName))) {
@@ -543,7 +566,6 @@ async function approveVehicleBillsPg(user, assetIdRaw, body = {}) {
       const fuelCostCents = Math.round(num(m.fuel_cost_lkr) * 100);
       const bdDays = Math.max(0, Math.round(num(m.breakdown_days)));
       const minUnits = m.bill_mode === 'PRORATED_MIN' ? r1(num(m.prorated_min_units)) : 0;
-      const { ym, start, end } = monthBounds(year, mo);
       const id = crypto.randomUUID();
       const invNo = `INV-${year}${String(mo).padStart(2, '0')}-A${assetId}`;
       const billingMode = String(m.rate_tier || 'WET').toUpperCase();
@@ -569,7 +591,7 @@ async function approveVehicleBillsPg(user, assetIdRaw, body = {}) {
                  ?, ?, ?,
                  ?, 0,
                  ?, 0, 0, 0, 0, ?,
-                 'FINAL', CURRENT_DATE, ?, 1, ?, ?, NOW(),
+                 'FINAL', ?::date, ?, 1, ?, ?, NOW(),
                  NOW(), NOW(), 'rebuilder')`,
         [
           id, invNo, year, mo, ym, start, end,
@@ -580,6 +602,7 @@ async function approveVehicleBillsPg(user, assetIdRaw, body = {}) {
           rentalCents, fuelLitres, fuelCostCents,
           bdDays,
           rentalCents, rentalCents,
+          issuedDateSlst,
           `Approved via Smart Bill Rebuilder (${m.bill_mode || 'ACTUAL_ONLY'}, source: ${m.unit_source || 'fuel_derived'})`,
           user ? Number(user.id) : null, user ? Number(user.id) : null,
         ]

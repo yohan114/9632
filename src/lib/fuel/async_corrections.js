@@ -247,29 +247,31 @@ function correctionOperations({ get, all, run, tx }, fuelIssue, { deductStock, r
   }
   
   async function reviewCorrection(correctionId, { action, reviewNote }, actorId = 1) {
-    const corr = (await get('SELECT * FROM fuel_corrections WHERE id = ?', String(correctionId)));
-    if (!corr) throw new Error('Correction record not found');
-    if (corr.status !== 'PENDING') throw new Error(`Correction is already ${corr.status}`);
-  
     const act = String(action || '').toUpperCase();
     if (act !== 'APPROVE' && act !== 'APPROVED' && act !== 'REJECT' && act !== 'REJECTED') {
-      throw new Error('Action must be APPROVE or REJECT');
+      const e = new Error('Action must be APPROVE or REJECT');
+      e.status = 400;
+      throw e;
     }
-  
     const isApprove = act.startsWith('APPROV');
-    const issue = (await get('SELECT * FROM fuel_issues WHERE id = ?', String(corr.fuel_issue_id)));
-  
-    return (await tx(async () => {
+
+    return (await tx(async (txRepo) => {
+      const q = txRepo || { get, all, run };
+      const corr = await q.get('SELECT * FROM fuel_corrections WHERE id = ? FOR UPDATE', String(correctionId));
+      if (!corr) { const e = new Error('Correction record not found'); e.status = 404; throw e; }
+      if (corr.status !== 'PENDING') { const e = new Error(`Correction is already ${corr.status}`); e.status = 409; throw e; }
+
+      const issue = await q.get('SELECT * FROM fuel_issues WHERE id = ? FOR UPDATE', String(corr.fuel_issue_id));
       if (!isApprove) {
-        (await run(`
+        await q.run(`
           UPDATE fuel_corrections
              SET status = 'REJECTED',
                  approved_by = ?,
                  approved_at = CURRENT_TIMESTAMP,
                  review_note = ?
            WHERE id = ?
-        `, actorId, reviewNote || null, corr.id));
-        return (await get('SELECT * FROM fuel_corrections WHERE id = ?', corr.id));
+        `, actorId, reviewNote || null, corr.id);
+        return q.get('SELECT * FROM fuel_corrections WHERE id = ?', corr.id);
       }
   
       // Apply approval to fuel_issues and tank stock
@@ -396,8 +398,8 @@ function correctionOperations({ get, all, run, tx }, fuelIssue, { deductStock, r
           const tankId = issue.source_tank_id || issue.bulk_tank_id;
           const delta = Number(issue.litres) - newLitres;
           if (tankId && Math.abs(delta) > 0.001) {
-            if (delta > 0) (await restoreStock(tankId, delta));
-            else (await deductStock(tankId, Math.abs(delta)));
+            if (delta > 0) (await restoreStock(tankId, delta, { txRepo: q }));
+            else (await deductStock(tankId, Math.abs(delta), { txRepo: q }));
           }
   
           // Sync meter_readings, fuel_meter_readings, and assets meter snapshot (handles downward edits cleanly)

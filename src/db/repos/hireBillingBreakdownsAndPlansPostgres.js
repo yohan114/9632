@@ -1310,10 +1310,41 @@ async function generateSiteBillsPg(user, body = {}) {
   const updatedBills = [];
   const issuedDate = targetStatus === 'FINAL' ? todaySlst() : null;
 
+  let txEarlyReturn = null;
   await db.withTransaction(async (txDb) => {
-    for (const item of plan.items) {
+    const txLockRows = await txDb.all('SELECT * FROM core.fleet_billing_period_locks WHERE period_key = $1', [plan.month]);
+    const txLockByProject = new Map(txLockRows.map((l) => [Number(l.project_id || 0), l]));
+    const txMonthLock = txLockByProject.get(0);
+    if (txMonthLock) {
+      txEarlyReturn = {
+        statusCode: 409,
+        payload: {
+          error: `Billing period ${plan.month} is locked${txMonthLock.reason ? `: ${txMonthLock.reason}` : ''}`,
+          code: 'PERIOD_LOCKED',
+          periodLocked: true,
+          lock: txMonthLock,
+        },
+      };
+      return;
+    }
+    if (plan.project && txLockByProject.has(Number(plan.project.id))) {
+      const siteLock = txLockByProject.get(Number(plan.project.id));
+      txEarlyReturn = {
+        statusCode: 409,
+        payload: {
+          error: `Billing period ${plan.month} for ${plan.project.name} is locked${siteLock.reason ? `: ${siteLock.reason}` : ''}`,
+          code: 'PERIOD_LOCKED',
+          periodLocked: true,
+          lock: siteLock,
+        },
+      };
+      return;
+    }
+
+    const sortedItems = [...plan.items].sort((a, b) => Number(a.assetId || 0) - Number(b.assetId || 0));
+    for (const item of sortedItems) {
       if (filterSet && !filterSet.has(Number(item.assetId))) continue;
-      const siteLock = lockByProject.get(Number(item.projectId || 0));
+      const siteLock = txLockByProject.get(Number(item.projectId || 0));
       if (siteLock) {
         skippedLocked.push({ assetId: item.assetId, assetCode: item.assetCode, projectName: item.projectName, reason: siteLock.reason || 'Locked' });
         continue;
@@ -1325,6 +1356,13 @@ async function generateSiteBillsPg(user, body = {}) {
       if (!item.hasRate) {
         skippedUnrated++;
         continue;
+      }
+
+      if (item.assetId) {
+        await txDb.get(
+          'SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))',
+          ['fleet_bill_asset_period', `${Number(item.assetId)}:${plan.month}`]
+        );
       }
 
       const canRefresh = Boolean(refreshDrafts && item.existingBill && item.existingBill.status === 'DRAFT');
@@ -1339,7 +1377,7 @@ async function generateSiteBillsPg(user, body = {}) {
       const notes = `Site Billing (${item.projectName} · ${plan.month})`;
 
       if (canRefresh) {
-        const existingRow = await txDb.get('SELECT * FROM core.fleet_bills WHERE id = $1', [item.existingBill.id]);
+        const existingRow = await txDb.get('SELECT * FROM core.fleet_bills WHERE id = $1 FOR UPDATE', [item.existingBill.id]);
         if (existingRow && existingRow.status === 'DRAFT') {
           const maxRevRow = await txDb.get('SELECT COALESCE(MAX(revision_number), 0)::int AS m FROM core.fleet_bill_revisions WHERE bill_id = $1', [existingRow.id]);
           const revNo = (maxRevRow ? Number(maxRevRow.m) : 0) + 1;
@@ -1410,6 +1448,20 @@ async function generateSiteBillsPg(user, body = {}) {
         }
       }
 
+      if (item.assetId) {
+        const concurrentDup = await txDb.get(
+          `SELECT id FROM core.fleet_bills
+            WHERE asset_id = $1 AND period_key = $2 AND project_id IS NOT DISTINCT FROM $3
+              AND UPPER(COALESCE(status, '')) NOT IN ('VOID', 'VOIDED', 'CANCELLED')
+            LIMIT 1 FOR UPDATE`,
+          [item.assetId, plan.month, item.projectId || null]
+        );
+        if (concurrentDup) {
+          skippedExisting++;
+          continue;
+        }
+      }
+
       const billId = `bill-site-${plan.month}-p${item.projectId || 0}-a${item.assetId}-${Math.random().toString(36).slice(2, 5)}`;
       await txDb.run(`
         INSERT INTO core.fleet_bills (
@@ -1468,6 +1520,8 @@ async function generateSiteBillsPg(user, body = {}) {
       createdBills.push({ id: billId, assetCode: item.assetCode, grandTotalCents: item.calculation.grandTotalCents });
     }
   });
+
+  if (txEarlyReturn) return txEarlyReturn;
 
   return {
     statusCode: 201,

@@ -8,6 +8,25 @@ function httpError(status, message, data) {
   return Object.assign(new Error(message), { status, data });
 }
 
+const SLST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
+
+/**
+ * Current calendar date (YYYY-MM-DD) in Asia/Colombo (SLST = UTC+05:30, no DST).
+ * Timezone-independent: identical under TZ=UTC and TZ=Asia/Colombo.
+ */
+function slstToday(now = new Date()) {
+  const dt = now instanceof Date ? now : new Date(now);
+  return new Date(dt.getTime() + SLST_OFFSET_MS).toISOString().slice(0, 10);
+}
+
+/**
+ * Current timestamp string (YYYY-MM-DD HH:MM:SS) in Asia/Colombo (UTC+05:30).
+ */
+function slstTimestamp(now = new Date()) {
+  const dt = now instanceof Date ? now : new Date(now);
+  return new Date(dt.getTime() + SLST_OFFSET_MS).toISOString().slice(0, 19).replace('T', ' ');
+}
+
 const isAdminUser = (user) => Boolean(user?.roles?.includes('admin'));
 
 function priceOperations({ get }) {
@@ -20,8 +39,7 @@ function priceOperations({ get }) {
   };
   
   function todayLocalStr(now = new Date()) {
-    // Sri Lanka Standard Time is UTC+5:30 year-round (no DST)
-    return new Date(now.getTime() + 5.5 * 60 * 60 * 1000).toISOString().slice(0, 10);
+    return slstToday(now);
   }
   
   function normalizeFuelType(raw) {
@@ -104,26 +122,79 @@ function stockOperations(repo, prices) {
     `));
   }
   
-  async function deductStock(tankId, litres) {
-    if (!tankId || !litres || litres <= 0) return;
-    const num = Number(litres);
-    (await run(`
-      UPDATE fuel_tanks
-         SET current_litres = GREATEST(0, current_litres - ?),
-             updated_at = CURRENT_TIMESTAMP
-       WHERE id = ?
-    `, num, String(tankId)));
+  async function lockTanksOrdered(tankIds, txRepo = null) {
+    const q = txRepo || repo;
+    const uniqueSorted = [...new Set((tankIds || []).filter(Boolean).map(String))].sort();
+    const locked = new Map();
+    for (const id of uniqueSorted) {
+      const row = await q.get('SELECT * FROM fuel_tanks WHERE id = ? FOR UPDATE', id);
+      if (row) locked.set(id, row);
+    }
+    return locked;
   }
-  
-  async function restoreStock(tankId, litres) {
+
+  async function deductStock(tankId, litres, { allowNegative = false, txRepo = null } = {}) {
     if (!tankId || !litres || litres <= 0) return;
     const num = Number(litres);
-    (await run(`
-      UPDATE fuel_tanks
-         SET current_litres = current_litres + ?,
-             updated_at = CURRENT_TIMESTAMP
-       WHERE id = ?
-    `, num, String(tankId)));
+    if (!Number.isFinite(num) || num <= 0) return;
+
+    const exec = async (q) => {
+      const tank = await q.get(
+        'SELECT id, code, name, current_litres FROM fuel_tanks WHERE id = ? FOR UPDATE',
+        String(tankId)
+      );
+      if (!tank) {
+        throw httpError(404, `Bulk tank not found: ${tankId}`);
+      }
+      const available = Number(tank.current_litres) || 0;
+      if (!allowNegative && available + 1e-6 < num) {
+        const availDisp = Math.round(available * 100) / 100;
+        const reqDisp = Math.round(num * 100) / 100;
+        throw httpError(
+          409,
+          `Insufficient fuel balance in tank ${tank.name || tank.code || tankId}: available ${availDisp} L, requested ${reqDisp} L.`,
+          { code: 'INSUFFICIENT_TANK_BALANCE', tankId: String(tankId), availableLitres: available, requestedLitres: num }
+        );
+      }
+      const nextBalance = Math.round((available - num) * 1000) / 1000;
+      await q.run(`
+        UPDATE fuel_tanks
+           SET current_litres = ?,
+               updated_at = CURRENT_TIMESTAMP
+         WHERE id = ?
+      `, nextBalance, String(tankId));
+      return nextBalance;
+    };
+
+    if (txRepo) return exec(txRepo);
+    return tx((t) => exec(t || repo));
+  }
+
+  async function restoreStock(tankId, litres, { txRepo = null } = {}) {
+    if (!tankId || !litres || litres <= 0) return;
+    const num = Number(litres);
+    if (!Number.isFinite(num) || num <= 0) return;
+
+    const exec = async (q) => {
+      const tank = await q.get(
+        'SELECT id, current_litres FROM fuel_tanks WHERE id = ? FOR UPDATE',
+        String(tankId)
+      );
+      if (!tank) {
+        throw httpError(404, `Bulk tank not found: ${tankId}`);
+      }
+      const nextBalance = Math.round(((Number(tank.current_litres) || 0) + num) * 1000) / 1000;
+      await q.run(`
+        UPDATE fuel_tanks
+           SET current_litres = ?,
+               updated_at = CURRENT_TIMESTAMP
+         WHERE id = ?
+      `, nextBalance, String(tankId));
+      return nextBalance;
+    };
+
+    if (txRepo) return exec(txRepo);
+    return tx((t) => exec(t || repo));
   }
   
   async function hasDipReconcileCols() {
@@ -141,28 +212,30 @@ function stockOperations(repo, prices) {
   }
   
   async function recordDip({ tankId, dipLitres, recordedBy, note, dipType = 'PHYSICAL_DIP', dipDate = null }) {
-    const tank = (await getTank(tankId));
-    if (!tank) { const e = new Error(`Bulk tank not found: ${tankId}`); e.status = 404; throw e; }
-  
     const physical = Number(dipLitres);
     if (isNaN(physical) || physical < 0) { const e = new Error('Physical dip litres must be zero or positive'); e.status = 400; throw e; }
-  
-    const computed = Number(tank.current_litres) || 0;
-    const variance = Math.round((physical - computed) * 1000) / 1000;
+
     const dipId = `dip-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
     const rawType = String(dipType || 'PHYSICAL_DIP').trim().toUpperCase();
     const normType = ['OPENING_STOCK', 'RECONCILIATION', 'PHYSICAL_DIP'].includes(rawType) ? rawType : 'PHYSICAL_DIP';
     const isOpening = normType === 'OPENING_STOCK';
-    const effDate = dipDate ? String(dipDate).trim() : null;
-  
-    return (await tx(async () => {
+    const effDate = dipDate ? String(dipDate).trim().slice(0, 10) : slstToday();
+
+    return (await tx(async (txRepo) => {
+      const q = txRepo || repo;
+      const tank = await q.get('SELECT * FROM fuel_tanks WHERE id = ? FOR UPDATE', String(tankId));
+      if (!tank) { const e = new Error(`Bulk tank not found: ${tankId}`); e.status = 404; throw e; }
+
+      const computed = Number(tank.current_litres) || 0;
+      const variance = Math.round((physical - computed) * 1000) / 1000;
+
       if ((await hasDipReconcileCols())) {
-        (await run(`
+        await q.run(`
           INSERT INTO fuel_tank_dips (
             id, tank_id, dip_litres, computed_balance, variance_litres, dip_date, note, recorded_by,
             dip_type, reconciled, reconciled_at, reconciled_by, reconciled_note
           ) VALUES (
-            ?, ?, ?, ?, ?, COALESCE(?, CURRENT_DATE), ?, ?, ?, ?,
+            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
             CASE WHEN ? = 1 THEN CURRENT_TIMESTAMP::text ELSE NULL END,
             ?, ?
           )
@@ -171,23 +244,23 @@ function stockOperations(repo, prices) {
           normType, isOpening ? 1 : 0, isOpening ? 1 : 0,
           isOpening ? (recordedBy || 1) : null,
           isOpening ? (note || 'Opening stock calibration') : null
-        ));
+        );
       } else {
-        (await run(`
+        await q.run(`
           INSERT INTO fuel_tank_dips (
             id, tank_id, dip_litres, computed_balance, variance_litres, dip_date, note, recorded_by
-          ) VALUES (?, ?, ?, ?, ?, COALESCE(?, CURRENT_DATE), ?, ?)
-        `, dipId, String(tankId), physical, computed, variance, effDate, note || null, recordedBy || 1));
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        `, dipId, String(tankId), physical, computed, variance, effDate, note || null, recordedBy || 1);
       }
-  
+
       // Update tank current litres to physical reading after dip verification
-      (await run(`
+      await q.run(`
         UPDATE fuel_tanks
            SET current_litres = ?,
                updated_at = CURRENT_TIMESTAMP
          WHERE id = ?
-      `, physical, String(tankId)));
-  
+      `, physical, String(tankId));
+
       return {
         id: dipId,
         tank_id: tankId,
@@ -195,6 +268,7 @@ function stockOperations(repo, prices) {
         dip_litres: physical,
         computed_balance: computed,
         variance_litres: variance,
+        dip_date: effDate,
         reconciled: isOpening ? 1 : 0,
       };
     }));
@@ -328,60 +402,62 @@ function stockOperations(repo, prices) {
   }
   
   async function recordBulkDelivery({ tankId, litres, fuelType, supplier, invoiceNumber, costCents, deliveryDate, receivedBy, note }) {
-    const tank = (await getTank(tankId));
-    if (!tank) throw new Error(`Bulk tank not found: ${tankId}`);
-  
     const vol = Number(litres);
-    if (isNaN(vol) || vol <= 0) throw new Error('Delivery volume must be greater than 0 litres');
-  
+    if (isNaN(vol) || vol <= 0) throw httpError(400, 'Delivery volume must be greater than 0 litres');
+
     const deliveryId = `deliv-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
-    const effFuelType = String(fuelType || tank.fuel_type || 'AUTO_DIESEL').trim().toUpperCase();
-    const effDate = deliveryDate ? String(deliveryDate).trim().slice(0, 10) : new Date().toISOString().slice(0, 10);
-  
-    let resolvedCostCents = Number(costCents) > 0 ? Math.round(Number(costCents)) : 0;
-    if (!resolvedCostCents) {
-      let unitCents = 0;
-      try {
-        if (prices && typeof prices.getCurrentPrice === 'function') {
-          unitCents = Number(await prices.getCurrentPrice(effFuelType, effDate)) || 0;
+    const effDate = deliveryDate ? String(deliveryDate).trim().slice(0, 10) : slstToday();
+
+    return (await tx(async (txRepo) => {
+      const q = txRepo || repo;
+      const tank = await q.get('SELECT * FROM fuel_tanks WHERE id = ? FOR UPDATE', String(tankId));
+      if (!tank) throw httpError(404, `Bulk tank not found: ${tankId}`);
+
+      const effFuelType = String(fuelType || tank.fuel_type || 'AUTO_DIESEL').trim().toUpperCase();
+      let resolvedCostCents = Number(costCents) > 0 ? Math.round(Number(costCents)) : 0;
+      if (!resolvedCostCents) {
+        let unitCents = 0;
+        try {
+          if (prices && typeof prices.getCurrentPrice === 'function') {
+            unitCents = Number(await prices.getCurrentPrice(effFuelType, effDate)) || 0;
+          }
+        } catch (_) {}
+        if (!unitCents) {
+          const row = await q.get(
+            `SELECT price_per_litre_cents FROM fuel_prices
+              WHERE UPPER(COALESCE(fuel_type, fuel_kind)) = ?
+              ORDER BY (CASE WHEN effective_date <= ? THEN 0 ELSE 1 END) ASC, effective_date DESC, id DESC LIMIT 1`,
+            effFuelType, effDate
+          );
+          unitCents = Number(row && row.price_per_litre_cents) || 0;
         }
-      } catch (_) {}
-      if (!unitCents) {
-        const row = (await get(
-          `SELECT price_per_litre_cents FROM fuel_prices
-            WHERE UPPER(COALESCE(fuel_type, fuel_kind)) = ?
-            ORDER BY (CASE WHEN effective_date <= ? THEN 0 ELSE 1 END) ASC, effective_date DESC, id DESC LIMIT 1`,
-          effFuelType, effDate
-        ));
-        unitCents = Number(row && row.price_per_litre_cents) || 0;
+        if (unitCents > 0) {
+          resolvedCostCents = Math.round(vol * unitCents);
+        }
       }
-      if (unitCents > 0) {
-        resolvedCostCents = Math.round(vol * unitCents);
-      }
-    }
-  
-    return (await tx(async () => {
-      (await run(`
+
+      await q.run(`
         INSERT INTO fuel_bulk_deliveries (
           id, tank_id, litres, fuel_type, supplier, invoice_number, cost_cents, delivery_date, status, received_by, note
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'DELIVERED', ?, ?)
       `, deliveryId, String(tankId), vol, effFuelType,
          supplier || 'Ceylon Petroleum Corporation (Ceypetco)', invoiceNumber || null,
          resolvedCostCents, effDate,
-         receivedBy || 1, note || null));
-  
-      (await restoreStock(tankId, vol));
-  
+         receivedBy || 1, note || null);
+
+      const newBalance = await restoreStock(tankId, vol, { txRepo: q });
+
       return {
         id: deliveryId,
         tank_id: tankId,
         litres: vol,
+        delivery_date: effDate,
         cost_cents: resolvedCostCents,
-        new_balance: (Number(tank.current_litres) || 0) + vol,
+        new_balance: newBalance,
       };
     }));
   }
-  return { getTank, getAllTanks, deductStock, restoreStock, recordDip, getDipVarianceThreshold, getReconciliationSummary, reconcileDip, bulkSetOpeningStock, recordBulkDelivery };
+  return { getTank, getAllTanks, lockTanksOrdered, deductStock, restoreStock, recordDip, getDipVarianceThreshold, getReconciliationSummary, reconcileDip, bulkSetOpeningStock, recordBulkDelivery };
 }
 
 function scopeOperations({ get, all }) {
@@ -1062,11 +1138,11 @@ function transferOperations(repo, fuelScope, fuelStock, v2Engine) {
     const bowser = (await resolveBowserInput(payload.bowserAssetId || payload.bowser_asset_id, payload.bowserCode || payload.bowser_code));
   
     const id = `ftr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const todaySl = slstToday();
     const transferNo = await generateUniqueDocNo(
       async (candidate) => Boolean(await get('SELECT 1 FROM fuel_tank_transfers WHERE transfer_no = ? LIMIT 1', candidate)),
-      { prefix: 'FTR', year: new Date().getFullYear(), digits: 6 },
+      { prefix: 'FTR', year: Number(todaySl.slice(0, 4)), digits: 6 },
     );
-    const todaySl = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Colombo' }).format(new Date());
     const requestedDate = /^\d{4}-\d{2}-\d{2}$/.test(String(payload.requestedDate || payload.requested_date || ''))
       ? String(payload.requestedDate || payload.requested_date).slice(0, 10)
       : todaySl;
@@ -1128,102 +1204,106 @@ function transferOperations(repo, fuelScope, fuelStock, v2Engine) {
     if (!canApproveTransfer(actor)) {
       throw httpError(403, 'You do not have permission to approve or reject tank transfer requests.');
     }
-  
-    const tr = (await get('SELECT * FROM fuel_tank_transfers WHERE id = ?', String(id)));
-    if (!tr) throw httpError(404, `Tank transfer request not found: ${id}`);
-  
-    if (tr.status === 'IN_TRANSIT' || tr.status === 'RECEIVED') {
-      throw httpError(409, `Cannot review transfer ${tr.transfer_no} once it is ${tr.status}.`);
-    }
-    if (tr.status === 'CANCELLED') {
-      throw httpError(409, `Transfer ${tr.transfer_no} is cancelled.`);
-    }
-  
+
     const isApprove = String(payload.action || '').toUpperCase().startsWith('APPROV');
-    if (!isApprove) {
-      const reason = String(payload.rejectionReason ?? payload.reviewNote ?? payload.review_note ?? '').trim();
-      if (reason.length < 3) {
-        throw httpError(400, 'A rejection reason (at least 3 characters) is required');
+    let auditPayload = null;
+
+    await tx(async (txRepo) => {
+      const q = txRepo || repo;
+      const tr = await q.get('SELECT * FROM fuel_tank_transfers WHERE id = ? FOR UPDATE', String(id));
+      if (!tr) throw httpError(404, `Tank transfer request not found: ${id}`);
+
+      if (tr.status === 'IN_TRANSIT' || tr.status === 'RECEIVED') {
+        throw httpError(409, `Cannot review transfer ${tr.transfer_no} once it is ${tr.status}.`);
       }
-      (await run(`
+      if (tr.status === 'CANCELLED') {
+        throw httpError(409, `Transfer ${tr.transfer_no} is cancelled.`);
+      }
+
+      if (!isApprove) {
+        const reason = String(payload.rejectionReason ?? payload.reviewNote ?? payload.review_note ?? '').trim();
+        if (reason.length < 3) {
+          throw httpError(400, 'A rejection reason (at least 3 characters) is required');
+        }
+        await q.run(`
+          UPDATE fuel_tank_transfers
+             SET status = 'REJECTED',
+                 approved_by = ?,
+                 approved_at = CURRENT_TIMESTAMP,
+                 rejection_reason = ?,
+                 review_note = ?,
+                 updated_at = CURRENT_TIMESTAMP
+           WHERE id = ?
+        `, actorId, reason, reason, tr.id);
+        auditPayload = { action: 'fuel.tank_transfer.rejected', reason };
+        return;
+      }
+
+      if (tr.status !== 'PENDING' && tr.status !== 'APPROVED') {
+        throw httpError(409, `Cannot approve transfer in status '${tr.status}'`);
+      }
+
+      const rawApp = payload.approvedLitres ?? payload.approved_litres;
+      let approvedLitres = tr.approved_litres || tr.requested_litres;
+      if (rawApp !== undefined && rawApp !== null && rawApp !== '') {
+        const n = Number(rawApp);
+        if (!Number.isFinite(n) || n <= 0) {
+          throw httpError(400, 'Approved litres must be greater than 0');
+        }
+        approvedLitres = round1(n);
+      }
+
+      let sourceTankId = tr.source_tank_id;
+      let sourceProjectId = tr.source_project_id;
+      if (payload.sourceTankId && String(payload.sourceTankId) !== String(tr.source_tank_id)) {
+        if (String(payload.sourceTankId) === String(tr.dest_tank_id)) {
+          throw httpError(400, 'Source tank and destination tank must be different');
+        }
+        const newSrc = await q.get('SELECT * FROM fuel_tanks WHERE id = ? AND active = TRUE', String(payload.sourceTankId));
+        if (!newSrc) throw httpError(404, `Selected source tank not found or inactive: ${payload.sourceTankId}`);
+        sourceTankId = newSrc.id;
+        sourceProjectId = newSrc.project_id || null;
+      }
+
+      const bowser = (payload.bowserAssetId !== undefined || payload.bowser_asset_id !== undefined || payload.bowserCode !== undefined || payload.bowser_code !== undefined)
+        ? (await resolveBowserInput(payload.bowserAssetId ?? payload.bowser_asset_id, payload.bowserCode ?? payload.bowser_code))
+        : { assetId: tr.bowser_asset_id, code: tr.bowser_code };
+      const driverName = payload.driverName !== undefined
+        ? (String(payload.driverName || '').trim() || null)
+        : tr.driver_name;
+      const reviewNote = payload.reviewNote !== undefined || payload.review_note !== undefined
+        ? (String(payload.reviewNote ?? payload.review_note ?? '').trim() || null)
+        : tr.review_note;
+
+      await q.run(`
         UPDATE fuel_tank_transfers
-           SET status = 'REJECTED',
+           SET status = 'APPROVED',
+               source_tank_id = ?,
+               source_project_id = ?,
+               approved_litres = ?,
+               bowser_asset_id = ?,
+               bowser_code = ?,
+               driver_name = ?,
+               review_note = ?,
                approved_by = ?,
                approved_at = CURRENT_TIMESTAMP,
-               rejection_reason = ?,
-               review_note = ?,
                updated_at = CURRENT_TIMESTAMP
          WHERE id = ?
-      `, actorId, reason, reason, tr.id));
-      try {
-        (await audit.record({ userId: actorId, entity: 'fuel_tank_transfer', entityId: null, action: 'fuel.tank_transfer.rejected', reason }));
-      } catch (_) {}
-      return (await getTransferById(tr.id, actor));
-    }
-  
-    if (tr.status !== 'PENDING' && tr.status !== 'APPROVED') {
-      throw httpError(409, `Cannot approve transfer in status '${tr.status}'`);
-    }
-  
-    const rawApp = payload.approvedLitres ?? payload.approved_litres;
-    let approvedLitres = tr.approved_litres || tr.requested_litres;
-    if (rawApp !== undefined && rawApp !== null && rawApp !== '') {
-      const n = Number(rawApp);
-      if (!Number.isFinite(n) || n <= 0) {
-        throw httpError(400, 'Approved litres must be greater than 0');
-      }
-      approvedLitres = round1(n);
-    }
-  
-    let sourceTankId = tr.source_tank_id;
-    let sourceProjectId = tr.source_project_id;
-    if (payload.sourceTankId && String(payload.sourceTankId) !== String(tr.source_tank_id)) {
-      if (String(payload.sourceTankId) === String(tr.dest_tank_id)) {
-        throw httpError(400, 'Source tank and destination tank must be different');
-      }
-      const newSrc = (await get('SELECT * FROM fuel_tanks WHERE id = ? AND active = TRUE', String(payload.sourceTankId)));
-      if (!newSrc) throw httpError(404, `Selected source tank not found or inactive: ${payload.sourceTankId}`);
-      sourceTankId = newSrc.id;
-      sourceProjectId = newSrc.project_id || null;
-    }
-  
-    const bowser = (payload.bowserAssetId !== undefined || payload.bowser_asset_id !== undefined || payload.bowserCode !== undefined || payload.bowser_code !== undefined)
-      ? (await resolveBowserInput(payload.bowserAssetId ?? payload.bowser_asset_id, payload.bowserCode ?? payload.bowser_code))
-      : { assetId: tr.bowser_asset_id, code: tr.bowser_code };
-    const driverName = payload.driverName !== undefined
-      ? (String(payload.driverName || '').trim() || null)
-      : tr.driver_name;
-    const reviewNote = payload.reviewNote !== undefined || payload.review_note !== undefined
-      ? (String(payload.reviewNote ?? payload.review_note ?? '').trim() || null)
-      : tr.review_note;
-  
-    (await run(`
-      UPDATE fuel_tank_transfers
-         SET status = 'APPROVED',
-             source_tank_id = ?,
-             source_project_id = ?,
-             approved_litres = ?,
-             bowser_asset_id = ?,
-             bowser_code = ?,
-             driver_name = ?,
-             review_note = ?,
-             approved_by = ?,
-             approved_at = CURRENT_TIMESTAMP,
-             updated_at = CURRENT_TIMESTAMP
-       WHERE id = ?
-    `, sourceTankId, sourceProjectId, approvedLitres, bowser.assetId, bowser.code, driverName, reviewNote, actorId, tr.id));
-  
-    try {
-      (await audit.record({
-        userId: actorId,
-        entity: 'fuel_tank_transfer',
-        entityId: null,
+      `, sourceTankId, sourceProjectId, approvedLitres, bowser.assetId, bowser.code, driverName, reviewNote, actorId, tr.id);
+
+      auditPayload = {
         action: 'fuel.tank_transfer.approved',
         after: { approvedLitres, sourceTankId, bowserCode: bowser.code, driverName, reviewNote },
-      }));
-    } catch (_) {}
-  
-    return (await getTransferById(tr.id, actor));
+      };
+    });
+
+    if (auditPayload) {
+      try {
+        await audit.record({ userId: actorId, entity: 'fuel_tank_transfer', entityId: null, ...auditPayload });
+      } catch (_) {}
+    }
+
+    return (await getTransferById(id, actor));
   }
   
   async function dispatchTransfer(id, payload = {}, actor = null) {
@@ -1263,13 +1343,16 @@ function transferOperations(repo, fuelScope, fuelStock, v2Engine) {
     const sealNo = String(payload.sealNo ?? payload.seal_no ?? '').trim() || null;
     const dispatchNote = String(payload.dispatchNote ?? payload.dispatch_note ?? payload.note ?? '').trim() || null;
   
-    (await tx(async () => {
-      const cur = (await get('SELECT status FROM fuel_tank_transfers WHERE id = ?', tr.id));
+    await tx(async (txRepo) => {
+      const q = txRepo || repo;
+      const cur = await q.get('SELECT * FROM fuel_tank_transfers WHERE id = ? FOR UPDATE', tr.id);
       if (!cur || cur.status !== 'APPROVED') {
         throw httpError(409, `Transfer ${tr.transfer_no} was already processed.`);
       }
-      (await fuelStock.deductStock(tr.source_tank_id, qty));
-      (await run(`
+      // Lock involved tanks in deterministic ascending id order to prevent deadlocks
+      await fuelStock.lockTanksOrdered([cur.source_tank_id, cur.dest_tank_id], q);
+      await fuelStock.deductStock(cur.source_tank_id, qty, { txRepo: q });
+      await q.run(`
         UPDATE fuel_tank_transfers
            SET status = 'IN_TRANSIT',
                dispatched_litres = ?,
@@ -1287,8 +1370,8 @@ function transferOperations(repo, fuelScope, fuelStock, v2Engine) {
         actorId,
         payload.dispatchDate ? String(payload.dispatchDate).slice(0, 19).replace('T', ' ') : null,
         tr.id
-      ));
-    }));
+      );
+    });
   
     try {
       (await audit.record({
@@ -1339,7 +1422,7 @@ function transferOperations(repo, fuelScope, fuelStock, v2Engine) {
     const receiveNote = String(payload.receiveNote ?? payload.receive_note ?? payload.note ?? '').trim() || null;
     const receivedDate = payload.receivedDate
       ? String(payload.receivedDate).trim().slice(0, 10)
-      : new Date().toISOString().slice(0, 10);
+      : slstToday();
   
     const srcTank = (await get('SELECT id, code, name FROM fuel_tanks WHERE id = ?', String(tr.source_tank_id)));
     const supplierLabel = `Internal Transfer — ${(srcTank && srcTank.name) || tr.source_tank_id}${srcTank && srcTank.code ? ` (${srcTank.code})` : ''}`;
@@ -1352,23 +1435,27 @@ function transferOperations(repo, fuelScope, fuelStock, v2Engine) {
   
     const deliveryId = `deliv-ftr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
   
-    (await tx(async () => {
-      const cur = (await get('SELECT status FROM fuel_tank_transfers WHERE id = ?', tr.id));
+    await tx(async (txRepo) => {
+      const q = txRepo || repo;
+      const cur = await q.get('SELECT * FROM fuel_tank_transfers WHERE id = ? FOR UPDATE', tr.id);
       if (!cur || cur.status !== 'IN_TRANSIT') {
         throw httpError(409, `Transfer ${tr.transfer_no} was already received.`);
       }
-  
+
+      // Lock involved tanks in deterministic ascending id order to prevent deadlocks
+      await fuelStock.lockTanksOrdered([cur.source_tank_id, cur.dest_tank_id], q);
+
       // Zero cost_cents prevents double-counting bulk purchase spend across sites
-      (await run(`
+      await q.run(`
         INSERT INTO fuel_bulk_deliveries (
           id, tank_id, litres, fuel_type, supplier, invoice_number, cost_cents, delivery_date, status, received_by, note
         ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, 'DELIVERED', ?, ?)
-      `, deliveryId, String(tr.dest_tank_id), qty, tr.fuel_type || 'AUTO_DIESEL',
-         supplierLabel, tr.transfer_no, receivedDate, actorId, noteParts || 'Internal tank transfer'));
-  
-      (await fuelStock.restoreStock(tr.dest_tank_id, qty));
-  
-      (await run(`
+      `, deliveryId, String(cur.dest_tank_id), qty, cur.fuel_type || 'AUTO_DIESEL',
+         supplierLabel, cur.transfer_no, receivedDate, actorId, noteParts || 'Internal tank transfer');
+
+      await fuelStock.restoreStock(cur.dest_tank_id, qty, { txRepo: q });
+
+      await q.run(`
         UPDATE fuel_tank_transfers
            SET status = 'RECEIVED',
                received_litres = ?,
@@ -1384,8 +1471,8 @@ function transferOperations(repo, fuelScope, fuelStock, v2Engine) {
         qty, varianceLitres, receiveSealNo, receiveNote, deliveryId, actorId,
         payload.receivedAt ? String(payload.receivedAt).slice(0, 19).replace('T', ' ') : null,
         tr.id
-      ));
-    }));
+      );
+    });
   
     try {
       (await audit.record({
@@ -1443,22 +1530,24 @@ function transferOperations(repo, fuelScope, fuelStock, v2Engine) {
   
     const reason = String(payload.reason || '').trim() || 'Cancelled';
   
-    (await tx(async () => {
-      const cur = (await get('SELECT * FROM fuel_tank_transfers WHERE id = ?', tr.id));
+    await tx(async (txRepo) => {
+      const q = txRepo || repo;
+      const cur = await q.get('SELECT * FROM fuel_tank_transfers WHERE id = ? FOR UPDATE', tr.id);
       if (!cur || !['PENDING', 'APPROVED', 'IN_TRANSIT'].includes(cur.status)) {
         throw httpError(409, 'Transfer state changed concurrently');
       }
       if (cur.status === 'IN_TRANSIT' && Number(cur.dispatched_litres) > 0) {
-        (await fuelStock.restoreStock(cur.source_tank_id, Number(cur.dispatched_litres)));
+        await fuelStock.lockTanksOrdered([cur.source_tank_id, cur.dest_tank_id], q);
+        await fuelStock.restoreStock(cur.source_tank_id, Number(cur.dispatched_litres), { txRepo: q });
       }
-      (await run(`
+      await q.run(`
         UPDATE fuel_tank_transfers
            SET status = 'CANCELLED',
                rejection_reason = ?,
                updated_at = CURRENT_TIMESTAMP
          WHERE id = ?
-      `, reason, tr.id));
-    }));
+      `, reason, tr.id);
+    });
   
     try {
       (await audit.record({
@@ -1525,4 +1614,12 @@ function transferOperations(repo, fuelScope, fuelStock, v2Engine) {
   return { getTransferById, listTransfers, createTransferRequest, reviewTransferRequest, dispatchTransfer, receiveTransfer, cancelTransfer, getTransferSummary };
 }
 
-module.exports = { priceOperations, stockOperations, scopeOperations, vehicleOperations, transferOperations };
+module.exports = {
+  slstToday,
+  slstTimestamp,
+  priceOperations,
+  stockOperations,
+  scopeOperations,
+  vehicleOperations,
+  transferOperations,
+};

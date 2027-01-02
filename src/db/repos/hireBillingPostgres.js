@@ -40,16 +40,38 @@ const safeAll = async (db, sql, ...params) => { try { return (await db.all(sql, 
 const safeGet = async (db, sql, ...params) => { try { return (await db.get(sql, ...params)) || null; } catch (err) { rethrowIfPgSqlError(err); return null; } };
 
 function parsePeriod(query = {}) {
-  const now = new Date();
+  const [curYear, curMonth] = siteSummaryPg.todaySlst().split('-').map(Number);
   const rawMonth = query.month != null ? String(query.month).trim() : '';
   const ymMatch = /^(\d{4})-(\d{2})$/.exec(rawMonth);
   if (ymMatch) {
     return { year: Number(ymMatch[1]), month: Number(ymMatch[2]), periodKey: `${ymMatch[1]}-${ymMatch[2]}` };
   }
-  const y = Number(query.year) || now.getFullYear();
-  const m = Number(query.month) || (now.getMonth() + 1);
+  const y = Number(query.year) || curYear;
+  const m = Number(query.month) || curMonth;
   const periodKey = `${y}-${String(m).padStart(2, '0')}`;
   return { year: y, month: m, periodKey };
+}
+
+async function lockAssetPeriodPg(txDb, key) {
+  if (!key) return;
+  await txDb.get(
+    'SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))',
+    ['fleet_bill_asset_period', String(key)]
+  );
+}
+
+async function findPeriodLockPg(txDb, periodKey, projectId = 0) {
+  return txDb.get(
+    'SELECT * FROM core.fleet_billing_period_locks WHERE period_key = $1 AND project_id IN (0, $2) ORDER BY project_id ASC LIMIT 1',
+    [String(periodKey), Number(projectId || 0)]
+  );
+}
+
+function periodLockedError(periodKey, lock) {
+  const err = new Error(`Billing period ${periodKey} is locked${lock && lock.reason ? `: ${lock.reason}` : ''}`);
+  err.status = 409;
+  err.data = { code: 'PERIOD_LOCKED', periodLocked: true, lock: lock || null };
+  return err;
 }
 
 function expandMonths(fromYm, toYm) {
@@ -457,68 +479,68 @@ async function getBill(_user, id) {
 async function reviseBill(user, billId, body = {}) {
   const db = rawCoreDb();
   const bid = String(billId);
-  const bill = await safeGet(db, 'SELECT * FROM core.fleet_bills WHERE id = $1', [bid]);
-  if (!bill) throw Object.assign(new Error('Rental bill not found'), { status: 404 });
-
-  const lock = await safeGet(
-    db,
-    'SELECT * FROM core.fleet_billing_period_locks WHERE period_key = $1 AND project_id IN (0, $2) LIMIT 1',
-    [bill.period_key, Number(bill.project_id || 0)]
-  );
-  if (lock) {
-    return {
-      statusCode: 409,
-      payload: {
-        error: `Billing period ${bill.period_key} is locked${lock.reason ? `: ${lock.reason}` : ''}`,
-        periodLocked: true,
-        lock,
-      },
-    };
-  }
-
-  const {
-    actualUnits = bill.actual_units,
-    rateCents = bill.rate_cents,
-    rateBasis = bill.rate_basis,
-    billingMode = bill.billing_mode,
-    minBillHours = bill.minimum_units,
-    fuelLitres = bill.fuel_litres,
-    fuelPriceCents = null,
-    breakdownDays = bill.breakdown_days,
-    reason = 'Amended rental bill parameters',
-  } = body || {};
-
-  const existingFuelLine = await safeGet(
-    db,
-    "SELECT unit_price_cents FROM core.fleet_bill_line_items WHERE bill_id = $1 AND item_type = 'FUEL' LIMIT 1",
-    [bill.id]
-  );
-  const explicitPrice = fuelPriceCents != null && fuelPriceCents !== '' && Number(fuelPriceCents) > 0 ? Math.round(Number(fuelPriceCents)) : null;
-  const effFuelPriceCents = explicitPrice
-    || (existingFuelLine && Number(existingFuelLine.unit_price_cents) > 0 ? Math.round(Number(existingFuelLine.unit_price_cents)) : null)
-    || (Number(bill.fuel_litres) > 0 && Number(bill.fuel_cost_cents) > 0 ? Math.round(Number(bill.fuel_cost_cents) / Number(bill.fuel_litres)) : null)
-    || await siteSummaryPg.getFuelPriceCentsPg(db, bill.period_end);
-
-  const daysInMonth = new Date(Number(bill.year), Number(bill.month), 0).getDate();
-  const calculation = calc.calculateRentalBill({
-    actualUnits: Number(actualUnits) || 0,
-    rateBasis,
-    rateCents: Number(rateCents) || 0,
-    billingMode,
-    minimumUnits: Number(minBillHours) || 0,
-    breakdownDays: Number(breakdownDays) || 0,
-    workingDaysInMonth: WORKING_DAYS_PER_MONTH,
-    daysInMonth,
-    fuelLitres: Number(fuelLitres) || 0,
-    fuelPriceCents: effFuelPriceCents,
-  });
-
   const actorId = user ? Number(user.id) : 1;
-  const maxRevRow = await safeGet(db, 'SELECT COALESCE(MAX(revision_number), 0)::int AS m FROM core.fleet_bill_revisions WHERE bill_id = $1', [bill.id]);
-  const revNo = (maxRevRow ? Number(maxRevRow.m) : 0) + 1;
-  const revId = `brev-${bill.id}-${revNo}`;
 
-  await db.withTransaction(async (txDb) => {
+  return db.withTransaction(async (txDb) => {
+    const bill = await txDb.get('SELECT * FROM core.fleet_bills WHERE id = $1 FOR UPDATE', [bid]);
+    if (!bill) throw Object.assign(new Error('Rental bill not found'), { status: 404 });
+    if (String(bill.status || '').toUpperCase() === 'VOID') {
+      throw Object.assign(new Error('Cannot revise a voided rental bill'), { status: 409 });
+    }
+
+    const lock = await findPeriodLockPg(txDb, bill.period_key, Number(bill.project_id || 0));
+    if (lock) {
+      return {
+        statusCode: 409,
+        payload: {
+          error: `Billing period ${bill.period_key} is locked${lock.reason ? `: ${lock.reason}` : ''}`,
+          code: 'PERIOD_LOCKED',
+          periodLocked: true,
+          lock,
+        },
+      };
+    }
+
+    const {
+      actualUnits = bill.actual_units,
+      rateCents = bill.rate_cents,
+      rateBasis = bill.rate_basis,
+      billingMode = bill.billing_mode,
+      minBillHours = bill.minimum_units,
+      fuelLitres = bill.fuel_litres,
+      fuelPriceCents = null,
+      breakdownDays = bill.breakdown_days,
+      reason = 'Amended rental bill parameters',
+    } = body || {};
+
+    const existingFuelLine = await txDb.get(
+      "SELECT unit_price_cents FROM core.fleet_bill_line_items WHERE bill_id = $1 AND item_type = 'FUEL' LIMIT 1",
+      [bill.id]
+    );
+    const explicitPrice = fuelPriceCents != null && fuelPriceCents !== '' && Number(fuelPriceCents) > 0 ? Math.round(Number(fuelPriceCents)) : null;
+    const effFuelPriceCents = explicitPrice
+      || (existingFuelLine && Number(existingFuelLine.unit_price_cents) > 0 ? Math.round(Number(existingFuelLine.unit_price_cents)) : null)
+      || (Number(bill.fuel_litres) > 0 && Number(bill.fuel_cost_cents) > 0 ? Math.round(Number(bill.fuel_cost_cents) / Number(bill.fuel_litres)) : null)
+      || await siteSummaryPg.getFuelPriceCentsPg(txDb, bill.period_end);
+
+    const daysInMonth = new Date(Number(bill.year), Number(bill.month), 0).getDate();
+    const calculation = calc.calculateRentalBill({
+      actualUnits: Number(actualUnits) || 0,
+      rateBasis,
+      rateCents: Number(rateCents) || 0,
+      billingMode,
+      minimumUnits: Number(minBillHours) || 0,
+      breakdownDays: Number(breakdownDays) || 0,
+      workingDaysInMonth: WORKING_DAYS_PER_MONTH,
+      daysInMonth,
+      fuelLitres: Number(fuelLitres) || 0,
+      fuelPriceCents: effFuelPriceCents,
+    });
+
+    const maxRevRow = await txDb.get('SELECT COALESCE(MAX(revision_number), 0)::int AS m FROM core.fleet_bill_revisions WHERE bill_id = $1', [bill.id]);
+    const revNo = (maxRevRow ? Number(maxRevRow.m) : 0) + 1;
+    const revId = `brev-${bill.id}-${revNo}`;
+
     await txDb.run(`
       INSERT INTO core.fleet_bill_revisions (
         id, bill_id, revision_number, change_summary, snapshot_json, grand_total_cents, created_by, created_at
@@ -581,45 +603,50 @@ async function reviseBill(user, billId, body = {}) {
         calculation,
       });
     }
-  });
 
-  return {
-    statusCode: 200,
-    assetId: bill.asset_id ? Number(bill.asset_id) : null,
-    payload: { ok: true, id: bill.id, revisionNumber: revNo, fuelPriceCents: effFuelPriceCents, calculation },
-  };
+    return {
+      statusCode: 200,
+      assetId: bill.asset_id ? Number(bill.asset_id) : null,
+      payload: { ok: true, id: bill.id, revisionNumber: revNo, fuelPriceCents: effFuelPriceCents, calculation },
+    };
+  });
 }
 
 async function finaliseBill(user, billId) {
   const db = rawCoreDb();
   const bid = String(billId);
-  const bill = await safeGet(db, 'SELECT * FROM core.fleet_bills WHERE id = $1', [bid]);
-  if (!bill) return null;
-  if (bill.status === 'FINAL') throw Object.assign(new Error('Bill is already finalized'), { status: 400 });
+  const preBill = await safeGet(db, 'SELECT id, asset_id, period_key FROM core.fleet_bills WHERE id = $1', [bid]);
+  if (!preBill) return null;
 
-  const lock = await safeGet(
-    db,
-    'SELECT * FROM core.fleet_billing_period_locks WHERE period_key = $1 AND project_id IN (0, $2) LIMIT 1',
-    [bill.period_key, Number(bill.project_id || 0)]
-  );
-  if (lock) {
-    throw Object.assign(new Error(`Billing period ${bill.period_key} is locked${lock.reason ? `: ${lock.reason}` : ''}`), { status: 409 });
+  let bdStatus = null;
+  if (preBill.asset_id) {
+    bdStatus = await plansPg.getAssetBillingBreakdownStatusPg(Number(preBill.asset_id), preBill.period_key);
   }
 
-  if (bill.asset_id) {
-    const bdStatus = await plansPg.getAssetBillingBreakdownStatusPg(Number(bill.asset_id), bill.period_key);
-    if (bdStatus.billingBlocked || bdStatus.fullMonthDown) {
+  const actorId = user ? Number(user.id) : 1;
+  const issuedDateSlst = siteSummaryPg.todaySlst();
+
+  return db.withTransaction(async (txDb) => {
+    const bill = await txDb.get('SELECT * FROM core.fleet_bills WHERE id = $1 FOR UPDATE', [bid]);
+    if (!bill) return null;
+    if (String(bill.status || '').toUpperCase() === 'VOID') {
+      throw Object.assign(new Error('Cannot finalise a voided rental bill'), { status: 409 });
+    }
+    if (bill.status === 'FINAL' || bill.status === 'PAID') {
+      throw Object.assign(new Error('Bill is already finalized'), { status: 400 });
+    }
+
+    const lock = await findPeriodLockPg(txDb, bill.period_key, Number(bill.project_id || 0));
+    if (lock) throw periodLockedError(bill.period_key, lock);
+
+    if (bdStatus && (bdStatus.billingBlocked || bdStatus.fullMonthDown)) {
       throw Object.assign(new Error(bdStatus.blockReason), { status: 409 });
     }
-  }
 
-  const invNo = bill.invoice_number || `INV-${bill.year}${String(bill.month).padStart(2, '0')}-${Math.floor(1000 + Math.random() * 9000)}`;
-  const actorId = user ? Number(user.id) : 1;
-
-  await db.withTransaction(async (txDb) => {
+    const invNo = bill.invoice_number || `INV-${bill.year}${String(bill.month).padStart(2, '0')}-${Math.floor(1000 + Math.random() * 9000)}`;
     await txDb.run(
-      `UPDATE core.fleet_bills SET status = 'FINAL', invoice_number = $1, issued_date = CURRENT_DATE, approved_by = $2, approved_at = NOW(), updated_at = NOW() WHERE id = $3`,
-      [invNo, actorId, bid]
+      `UPDATE core.fleet_bills SET status = 'FINAL', invoice_number = $1, issued_date = $2::date, approved_by = $3, approved_at = NOW(), updated_at = NOW() WHERE id = $4`,
+      [invNo, issuedDateSlst, actorId, bid]
     );
     await siteSummaryPg.syncBillFinalFinancialEventsPg(txDb, {
       billId: bill.id,
@@ -636,8 +663,8 @@ async function finaliseBill(user, billId) {
         fuelLitres: Number(bill.fuel_litres || 0),
       },
     });
+    return { id: bid, status: 'FINAL', invoice_number: invNo, issued_date: issuedDateSlst };
   });
-  return { id: bid, status: 'FINAL', invoice_number: invNo };
 }
 
 async function finaliseSiteBills(user, body = {}) {
@@ -653,39 +680,47 @@ async function finaliseSiteBills(user, body = {}) {
     throw Object.assign(new Error('Valid projectId is required'), { status: 400 });
   }
 
-  const lockRows = await safeAll(db, 'SELECT * FROM core.fleet_billing_period_locks WHERE period_key = $1', [pk]);
-  const lockByProject = new Map(lockRows.map((l) => [Number(l.project_id || 0), l]));
-  const existingLock = lockByProject.get(0) || (pid > 0 ? lockByProject.get(pid) : null);
-  if (existingLock) {
-    return {
-      statusCode: 409,
-      payload: {
-        error: `Billing period ${pk} is already locked${existingLock.reason ? `: ${existingLock.reason}` : ''}`,
-        periodLocked: true,
-        lock: existingLock,
-      },
-    };
-  }
+  // Preload breakdown status for candidate assets before acquiring row locks
+  const candidateAssets = pid > 0
+    ? await safeAll(db, "SELECT DISTINCT asset_id FROM core.fleet_bills WHERE period_key = $1 AND project_id = $2 AND status = 'DRAFT' AND asset_id IS NOT NULL", [pk, pid])
+    : await safeAll(db, "SELECT DISTINCT asset_id FROM core.fleet_bills WHERE period_key = $1 AND status = 'DRAFT' AND asset_id IS NOT NULL", [pk]);
 
-  const draftBills = pid > 0
-    ? await safeAll(db, "SELECT * FROM core.fleet_bills WHERE period_key = $1 AND project_id = $2 AND status = 'DRAFT' ORDER BY asset_code ASC", [pk, pid])
-    : await safeAll(db, "SELECT * FROM core.fleet_bills WHERE period_key = $1 AND status = 'DRAFT' ORDER BY project_name ASC, asset_code ASC", [pk]);
-
-  const actorId = user ? Number(user.id) : 1;
-  let finalisedCount = 0;
-  const skippedBreakdowns = [];
-  const finalisedIds = [];
-  let lockRecord = null;
-
-  // Check breakdowns up front per distinct asset
   const bdStatusByAsset = new Map();
-  for (const bill of draftBills) {
-    if (bill.asset_id && !bdStatusByAsset.has(Number(bill.asset_id))) {
-      bdStatusByAsset.set(Number(bill.asset_id), await plansPg.getAssetBillingBreakdownStatusPg(Number(bill.asset_id), pk));
+  for (const row of candidateAssets) {
+    const aid = Number(row.asset_id);
+    if (aid && !bdStatusByAsset.has(aid)) {
+      bdStatusByAsset.set(aid, await plansPg.getAssetBillingBreakdownStatusPg(aid, pk));
     }
   }
 
-  await db.withTransaction(async (txDb) => {
+  const actorId = user ? Number(user.id) : 1;
+  const issuedDateSlst = siteSummaryPg.todaySlst();
+
+  return db.withTransaction(async (txDb) => {
+    const lockRows = await txDb.all('SELECT * FROM core.fleet_billing_period_locks WHERE period_key = $1', [pk]);
+    const lockByProject = new Map(lockRows.map((l) => [Number(l.project_id || 0), l]));
+    const existingLock = lockByProject.get(0) || (pid > 0 ? lockByProject.get(pid) : null);
+    if (existingLock) {
+      return {
+        statusCode: 409,
+        payload: {
+          error: `Billing period ${pk} is already locked${existingLock.reason ? `: ${existingLock.reason}` : ''}`,
+          code: 'PERIOD_LOCKED',
+          periodLocked: true,
+          lock: existingLock,
+        },
+      };
+    }
+
+    const draftBills = pid > 0
+      ? await txDb.all("SELECT * FROM core.fleet_bills WHERE period_key = $1 AND project_id = $2 AND status = 'DRAFT' ORDER BY id ASC FOR UPDATE", [pk, pid])
+      : await txDb.all("SELECT * FROM core.fleet_bills WHERE period_key = $1 AND status = 'DRAFT' ORDER BY id ASC FOR UPDATE", [pk]);
+
+    let finalisedCount = 0;
+    const skippedBreakdowns = [];
+    const finalisedIds = [];
+    let lockRecord = null;
+
     for (const bill of draftBills) {
       if (pid === 0 && lockByProject.has(Number(bill.project_id || 0))) continue;
       if (bill.asset_id) {
@@ -704,8 +739,8 @@ async function finaliseSiteBills(user, body = {}) {
       }
 
       await txDb.run(
-        `UPDATE core.fleet_bills SET status = 'FINAL', invoice_number = $1, issued_date = CURRENT_DATE, approved_by = $2, approved_at = NOW(), updated_at = NOW() WHERE id = $3`,
-        [invoiceNo, actorId, bill.id]
+        `UPDATE core.fleet_bills SET status = 'FINAL', invoice_number = $1, issued_date = $2::date, approved_by = $3, approved_at = NOW(), updated_at = NOW() WHERE id = $4`,
+        [invoiceNo, issuedDateSlst, actorId, bill.id]
       );
       await siteSummaryPg.syncBillFinalFinancialEventsPg(txDb, {
         billId: bill.id,
@@ -735,21 +770,21 @@ async function finaliseSiteBills(user, body = {}) {
       `, [pk, pid, actorId, nowIso, lockReason || `Finalised ${finalisedCount} bill(s) for ${pk}`]);
       lockRecord = await txDb.get('SELECT * FROM core.fleet_billing_period_locks WHERE period_key = $1 AND project_id = $2', [pk, pid]);
     }
-  });
 
-  return {
-    statusCode: 200,
-    payload: {
-      ok: true,
-      periodKey: pk,
-      projectId: pid,
-      finalisedCount,
-      finalisedIds,
-      skippedBreakdowns,
-      locked: Boolean(lockRecord),
-      lock: lockRecord,
-    },
-  };
+    return {
+      statusCode: 200,
+      payload: {
+        ok: true,
+        periodKey: pk,
+        projectId: pid,
+        finalisedCount,
+        finalisedIds,
+        skippedBreakdowns,
+        locked: Boolean(lockRecord),
+        lock: lockRecord,
+      },
+    };
+  });
 }
 
 async function generateBill(user, body = {}) {
@@ -798,14 +833,54 @@ async function generateBill(user, body = {}) {
   });
 
   const status = body.finalise ? 'FINAL' : 'DRAFT';
-  const id = `fb-${periodKey}-${resolvedAssetId || 'ext'}-${Date.now().toString(36)}`;
+  const id = `fb-${periodKey}-${resolvedAssetId || 'ext'}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
   const invoiceNumber = status === 'FINAL'
     ? `INV-${year}${String(month).padStart(2, '0')}-${Math.floor(1000 + Math.random() * 9000)}`
     : null;
   const actorId = user ? Number(user.id) : 1;
   const assetCode = (asset && (asset.code || asset.ec_code)) || String(body.assetCode || 'UNKNOWN');
+  const lockKey = resolvedAssetId ? `${resolvedAssetId}:${periodKey}` : `code:${assetCode.toUpperCase()}:${periodKey}`;
 
   await db.withTransaction(async (txDb) => {
+    await lockAssetPeriodPg(txDb, lockKey);
+
+    const periodLock = await findPeriodLockPg(txDb, periodKey, proj ? Number(proj.id) : 0);
+    if (periodLock) throw periodLockedError(periodKey, periodLock);
+
+    const dup = resolvedAssetId
+      ? await txDb.get(
+        `SELECT id, status, invoice_number, project_id
+           FROM core.fleet_bills
+          WHERE asset_id = $1
+            AND period_key = $2
+            AND UPPER(COALESCE(status, '')) NOT IN ('VOID', 'VOIDED', 'CANCELLED')
+          LIMIT 1
+          FOR UPDATE`,
+        [resolvedAssetId, periodKey]
+      )
+      : await txDb.get(
+        `SELECT id, status, invoice_number, project_id
+           FROM core.fleet_bills
+          WHERE UPPER(asset_code) = UPPER($1)
+            AND period_key = $2
+            AND UPPER(COALESCE(status, '')) NOT IN ('VOID', 'VOIDED', 'CANCELLED')
+          LIMIT 1
+          FOR UPDATE`,
+        [assetCode, periodKey]
+      );
+    if (dup) {
+      const err = new Error(`An active rental bill already exists for ${assetCode} in period ${periodKey} (bill ${dup.id}, status ${dup.status}).`);
+      err.status = 409;
+      err.data = {
+        code: 'DUPLICATE_ACTIVE_BILL',
+        existingBillId: dup.id,
+        existingStatus: dup.status,
+        assetId: resolvedAssetId,
+        periodKey,
+      };
+      throw err;
+    }
+
     await txDb.run(`
       INSERT INTO core.fleet_bills
         (id, invoice_number, year, month, period_key, period_start, period_end, asset_id, asset_code, asset_reg_no,
@@ -870,13 +945,21 @@ async function recordBillPayment(user, billId, body = {}) {
   if (!Number.isFinite(amountCents) || amountCents <= 0) {
     throw Object.assign(new Error('Valid positive payment amount is required'), { status: 400 });
   }
-  const bill = await safeGet(db, 'SELECT * FROM core.fleet_bills WHERE id = $1', [bid]);
-  if (!bill) return null;
   const payId = `pay-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
   const payDate = String(body.paidDate || body.paymentDate || body.paid_date || siteSummaryPg.todaySlst()).slice(0, 10);
   const actorId = user ? Number(user.id) : null;
 
-  await db.withTransaction(async (txDb) => {
+  const found = await db.withTransaction(async (txDb) => {
+    const bill = await txDb.get('SELECT * FROM core.fleet_bills WHERE id = $1 FOR UPDATE', [bid]);
+    if (!bill) return false;
+    if (String(bill.status || '').toUpperCase() === 'VOID') {
+      throw Object.assign(new Error('Cannot record payment against a voided rental bill'), { status: 409 });
+    }
+    if (String(bill.status || '').toUpperCase() === 'DRAFT') {
+      const lock = await findPeriodLockPg(txDb, bill.period_key, Number(bill.project_id || 0));
+      if (lock) throw periodLockedError(bill.period_key, lock);
+    }
+
     await txDb.run(`
       INSERT INTO core.fleet_bill_payments (id, bill_id, amount_cents, paid_date, method, reference, note, created_by, created_at)
       VALUES ($1, $2, $3, $4::date, $5, $6, $7, $8, NOW())
@@ -890,7 +973,9 @@ async function recordBillPayment(user, billId, body = {}) {
       'UPDATE core.fleet_bills SET paid_amount_cents = $1, paid_date = $2::date, payment_ref = $3, status = $4, updated_at = NOW() WHERE id = $5',
       [newPaid, payDate, body.reference || bill.payment_ref || null, status, bid]
     );
+    return true;
   });
+  if (!found) return null;
   return getBill(user, bid);
 }
 
@@ -980,14 +1065,15 @@ async function aging(user) {
     d90_cents: 0,
     over90_cents: 0,
   };
-  const now = Date.now();
+  const todayDay = siteSummaryPg.todaySlst();
   const items = [];
   for (const r of rows) {
     const grand = Math.round(Number(r.grand_total_cents || 0));
     const paid = Math.round(Number(r.paid_cents || 0));
     const bal = Math.max(0, grand - paid);
     if (bal <= 0) continue;
-    const days = r.bill_date ? Math.max(0, Math.floor((now - new Date(r.bill_date).getTime()) / 86400000)) : 0;
+    const billDay = r.bill_date ? siteSummaryPg.slstDate10(r.bill_date) : null;
+    const days = billDay ? Math.max(0, siteSummaryPg.daysBetweenInclusive(billDay, todayDay) - 1) : 0;
     let aging_bucket = '0-30';
     if (days <= 30) {
       buckets.b0_30.count += 1; buckets.b0_30.balance_cents += bal; buckets.current_cents += bal; aging_bucket = '0-30';
@@ -1690,11 +1776,14 @@ async function markAssetHired(_user, body = {}) {
     );
     await txDb.run('DELETE FROM core.fleet_rental_rates WHERE asset_id = $1', [asset.id]);
     await txDb.run('UPDATE core.fleet_vehicle_allocations SET active = FALSE, updated_at = NOW() WHERE asset_id = $1 AND COALESCE(locked, FALSE) = FALSE', [asset.id]);
-    await txDb.run('UPDATE core.fleet_asset_assignments SET end_date = CURRENT_DATE, updated_at = NOW() WHERE asset_id = $1 AND end_date IS NULL', [asset.id]);
+    await txDb.run('UPDATE core.fleet_asset_assignments SET end_date = $1::date, updated_at = NOW() WHERE asset_id = $2 AND end_date IS NULL', [siteSummaryPg.todaySlst(), asset.id]);
 
-    const draftBills = await txDb.all("SELECT id, period_key, project_id, notes FROM core.fleet_bills WHERE asset_id = $1 AND status = 'DRAFT'", [asset.id]);
+    const txLocks = await txDb.all('SELECT period_key, COALESCE(project_id, 0)::int AS project_id FROM core.fleet_billing_period_locks');
+    const isTxLocked = (pk, pid) => txLocks.some((l) => l.period_key === pk && (l.project_id === 0 || l.project_id === Number(pid || 0)));
+
+    const draftBills = await txDb.all("SELECT id, period_key, project_id, notes FROM core.fleet_bills WHERE asset_id = $1 AND status = 'DRAFT' ORDER BY id ASC FOR UPDATE", [asset.id]);
     for (const b of draftBills) {
-      if (isLocked(b.period_key, b.project_id)) {
+      if (isTxLocked(b.period_key, b.project_id)) {
         skippedLockedDrafts++;
         continue;
       }
