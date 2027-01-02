@@ -536,15 +536,30 @@ function startPgSchedulers(opts = {}) {
   };
 
   // 1. PostgreSQL Logical Backup Scheduler (off when BACKUP_INTERVAL_MINUTES=0)
-  if (config.backupIntervalMinutes > 0) {
-    scheduleEvery('pg:backup', config.backupIntervalMinutes * 60 * 1000, () => pgBackup.snapshotPg(), {
+  const backupIntervalMinutes = opts.backupIntervalMinutes !== undefined
+    ? Number(opts.backupIntervalMinutes)
+    : config.backupIntervalMinutes;
+  if (backupIntervalMinutes > 0) {
+    scheduleEvery('pg:backup', backupIntervalMinutes * 60 * 1000, () => pgBackup.snapshotPg(), {
       runOnStart: false,
     });
-    // 2. Daily Report Snapshots (hourly when backupIntervalMinutes > 0)
-    scheduleEvery('pg:daily_reports', 60 * 60 * 1000, () => runDailyReportSnapshotsPg(), {
-      runOnStart: true,
-      initialDelayMs: 15000,
+  } else {
+    recordJobState('pg:backup', { enabled: false, intervalMs: 0 });
+  }
+
+  // 2. Daily Report Snapshots — decoupled from BACKUP_INTERVAL_MINUTES (own DAILY_REPORTS_INTERVAL_MINUTES schedule)
+  const dailyReportsIntervalMinutes = opts.dailyReportsIntervalMinutes !== undefined
+    ? Number(opts.dailyReportsIntervalMinutes)
+    : (process.env.DAILY_REPORTS_INTERVAL_MINUTES !== undefined && String(process.env.DAILY_REPORTS_INTERVAL_MINUTES).trim() !== ''
+      ? Number(process.env.DAILY_REPORTS_INTERVAL_MINUTES)
+      : config.dailyReportsIntervalMinutes);
+  if (dailyReportsIntervalMinutes > 0 && (opts.allowInTest || process.env.NODE_ENV !== 'test')) {
+    scheduleEvery('pg:daily_reports', dailyReportsIntervalMinutes * 60 * 1000, () => runDailyReportSnapshotsPg(), {
+      runOnStart: opts.runDailyReportsOnStart !== undefined ? Boolean(opts.runDailyReportsOnStart) : true,
+      initialDelayMs: opts.dailyReportsInitialDelayMs !== undefined ? Number(opts.dailyReportsInitialDelayMs) : 15000,
     });
+  } else {
+    recordJobState('pg:daily_reports', { enabled: false, intervalMs: 0 });
   }
 
   // 3. Vehicle Documents Compliance & Reminder Check (hourly)

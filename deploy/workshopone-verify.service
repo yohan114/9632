@@ -6,20 +6,23 @@
 #   recording PASS/FAIL in backups/backup-status.json for /api/health.
 #
 # Install:
-#   sudo cp /opt/workshopone/app/deploy/workshopone-verify.service /opt/workshopone/app/deploy/workshopone-verify.timer /etc/systemd/system/
+#   sudo cp /opt/workshopone-unified/app/deploy/workshopone-verify.service /opt/workshopone-unified/app/deploy/workshopone-verify.timer /etc/systemd/system/
 #   sudo systemctl daemon-reload && sudo systemctl enable --now workshopone-verify.timer
 # Run once now:   sudo systemctl start workshopone-verify.service && journalctl -u workshopone-verify -n 40 --no-pager
 
 [Unit]
-Description=WorkshopOne — weekly PostgreSQL backup restore verification
-After=workshopone.service postgresql.service
+Description=WorkshopOne Unified — weekly PostgreSQL backup restore verification
+After=workshopone-unified.service postgresql.service
 
 [Service]
 Type=oneshot
 User=workshopone
-WorkingDirectory=/opt/workshopone/app
+Group=workshopone
+WorkingDirectory=/opt/workshopone-unified/app
 Environment=NODE_ENV=production
-EnvironmentFile=-/opt/workshopone/app/.env
-ExecStart=/usr/bin/node scripts/restore.js --verify --latest
+Environment=DB_CLIENT=postgres
+Environment=TZ=Asia/Colombo
+EnvironmentFile=-/opt/workshopone-unified/app/.env
+ExecStart=/usr/bin/node /opt/workshopone-unified/app/scripts/restore.js --verify --latest
 Nice=10
 IOSchedulingClass=idle

@@ -344,7 +344,8 @@ test('server.js, update.sh, workshopone-verify.service, pg-backup-restore.sh, do
   assert.match(updateSh, /core\.users/);
 
   const verifySvc = fs.readFileSync(path.resolve(__dirname, '../deploy/workshopone-verify.service'), 'utf8');
-  assert.match(verifySvc, /EnvironmentFile=-\/opt\/workshopone\/app\/\.env/);
+  assert.match(verifySvc, /WorkingDirectory=\/opt\/workshopone-unified\/app/);
+  assert.match(verifySvc, /EnvironmentFile=-\/opt\/workshopone-unified\/app\/\.env/);
   assert.match(verifySvc, /scripts\/restore\.js --verify --latest/);
 
   const pgSh = fs.readFileSync(path.resolve(__dirname, '../scripts/pg-backup-restore.sh'), 'utf8');

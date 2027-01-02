@@ -128,6 +128,8 @@ const config = {
   backupMirrorDir: process.env.BACKUP_MIRROR_DIR ? path.resolve(ROOT, process.env.BACKUP_MIRROR_DIR) : null,
   backupIntervalMinutes: int('BACKUP_INTERVAL_MINUTES', 30),
   backupRetention: int('BACKUP_RETENTION', 10),
+  backupVerifyMaxAgeHours: int('BACKUP_VERIFY_MAX_AGE_HOURS', 8 * 24),
+  dailyReportsIntervalMinutes: int('DAILY_REPORTS_INTERVAL_MINUTES', 60),
   forecastWindowDays: int('FORECAST_WINDOW_DAYS', 90),
   lowStockDays: int('LOW_STOCK_DAYS', 14),
   anomalyConsumptionFactor: num('ANOMALY_CONSUMPTION_FACTOR', 2.5),

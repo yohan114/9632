@@ -1,0 +1,30 @@
+# Daily off-site DR backup sync via rclone (triggered by workshopone-offsite-sync.timer).
+#
+# Prerequisites on VPS:
+#   1. Configure an rclone remote (e.g. `sudo -u workshopone rclone config`) — never store secrets in git.
+#   2. Set RCLONE_REMOTE (e.g. RCLONE_REMOTE=b2:workshopone-dr/prod) and optionally
+#      KEY_BACKUP_DIR=/opt/workshopone-unified/keys-encrypted in /opt/workshopone-unified/app/.env.
+#   3. Test with dry-run first:
+#        sudo -u workshopone bash /opt/workshopone-unified/app/scripts/offsite-rclone-sync.sh --dry-run
+#
+# Install:
+#   sudo cp /opt/workshopone-unified/app/deploy/workshopone-offsite-sync.service \
+#           /opt/workshopone-unified/app/deploy/workshopone-offsite-sync.timer /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now workshopone-offsite-sync.timer
+
+[Unit]
+Description=WorkshopOne Unified — daily off-site DR backup sync (rclone)
+After=network-online.target workshopone-unified.service postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=workshopone
+Group=workshopone
+WorkingDirectory=/opt/workshopone-unified/app
+Environment=TZ=Asia/Colombo
+EnvironmentFile=-/opt/workshopone-unified/app/.env
+ExecStart=/usr/bin/env bash /opt/workshopone-unified/app/scripts/offsite-rclone-sync.sh
+Nice=15
+IOSchedulingClass=idle

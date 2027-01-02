@@ -1,0 +1,13 @@
+# Runs workshopone-offsite-sync.service daily at 03:30 Asia/Colombo (1 hour after Sunday's restore check).
+# See deploy/workshopone-offsite-sync.service for prerequisites and installation steps.
+
+[Unit]
+Description=WorkshopOne Unified — daily off-site DR backup sync timer
+
+[Timer]
+OnCalendar=*-*-* 03:30:00
+RandomizedDelaySec=15m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

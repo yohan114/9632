@@ -107,7 +107,11 @@ function summary(dir = config.backupDir) {
   // without one means the scheduler, the disk or the database is in trouble.
   const stale = intervalMin > 0 && (!newest || newest.ageMinutes > intervalMin * 3);
   const verifyAgeDays = s.verify && s.verify.at ? (Date.now() - Date.parse(s.verify.at)) / 86400000 : null;
-  const verifyOverdue = verifyAgeDays == null || verifyAgeDays > 8;
+  const rawMaxHours = process.env.BACKUP_VERIFY_MAX_AGE_HOURS !== undefined && String(process.env.BACKUP_VERIFY_MAX_AGE_HOURS).trim() !== ''
+    ? Number(process.env.BACKUP_VERIFY_MAX_AGE_HOURS)
+    : Number(config.backupVerifyMaxAgeHours || 8 * 24);
+  const verifyMaxDays = Number.isFinite(rawMaxHours) && rawMaxHours > 0 ? rawMaxHours / 24 : 8;
+  const verifyOverdue = verifyAgeDays == null || verifyAgeDays < 0 || verifyAgeDays > verifyMaxDays;
 
   const hasUsers = Boolean((newest && newest.hasUsers) || (s.snapshot && s.snapshot.hasUsers));
 
@@ -117,12 +121,13 @@ function summary(dir = config.backupDir) {
     has_users: hasUsers,
     last_snapshot: s.snapshot || null,
     last_verify: s.verify || null,
-    // The restore check runs weekly. Older than 8 days means the timer is not running.
-    verify_overdue: verifyAgeDays == null || verifyAgeDays > 8,
+    verify_max_age_hours: Math.round(verifyMaxDays * 24),
+    // Aligned with workshopone-verify.timer (default 8 days = 192h for weekly Sunday verification).
+    verify_overdue: verifyOverdue,
     // A backup nobody has restored is a hope, not a backup: "ok" also needs a passing restore check
-    // inside the last 8 days, as it did before (security stage 0). A failed check makes it not ok.
+    // inside the configured verify window (default 8 days). A failed check makes it not ok.
     ok: !stale && !!(s.snapshot && s.snapshot.ok) && hasUsers && !(s.snapshot && s.snapshot.mirror && s.snapshot.mirror.ok === false)
-      && !!(s.verify && s.verify.ok) && verifyAgeDays != null && verifyAgeDays <= 8,
+      && !!(s.verify && s.verify.ok) && !verifyOverdue,
   };
 }
 
