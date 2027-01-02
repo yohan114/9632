@@ -20936,49 +20936,103 @@ async function renderNewServiceForm(c, existing) {
     lit.addEventListener('input', () => paintOil(tr));
   });
 
+  const filterScrollWrap = qs('#filterBody', c) && qs('#filterBody', c).closest('.table-wrap');
   qsa('#filterBody tr', c).forEach((tr) => {
     const noIn = qs('.f_no', tr), price = qs('.f_price', tr), menu = qs('.f_menu', tr);
-    let items = [], active = -1, deb;
+    let items = [], active = -1, deb, reqSeq = 0;
 
     const close = () => { menu.style.display = 'none'; active = -1; };
     const note = qs('.f_note', tr);
+    const positionMenu = () => {
+      const rect = noIn.getBoundingClientRect();
+      const vw = window.innerWidth || document.documentElement.clientWidth || 1024;
+      const vh = window.innerHeight || document.documentElement.clientHeight || 768;
+      const menuW = Math.min(340, Math.max(280, vw - 24));
+      const left = Math.max(12, Math.min(rect.left, vw - menuW - 12));
+      const spaceBelow = vh - rect.bottom - 12;
+      const spaceAbove = rect.top - 12;
+      const openUp = spaceBelow < 180 && spaceAbove > spaceBelow;
+      const maxH = Math.max(120, Math.min(250, openUp ? spaceAbove : spaceBelow));
+      menu.style.position = 'fixed';
+      menu.style.zIndex = '240';
+      menu.style.width = menuW + 'px';
+      menu.style.minWidth = menuW + 'px';
+      menu.style.left = left + 'px';
+      menu.style.maxHeight = maxH + 'px';
+      if (openUp) {
+        menu.style.top = 'auto';
+        menu.style.bottom = (vh - rect.top + 2) + 'px';
+      } else {
+        menu.style.bottom = 'auto';
+        menu.style.top = (rect.bottom + 2) + 'px';
+      }
+    };
     const choose = (i) => {
       const it = items[i]; if (!it) return;
       noIn.value = it.filter_no;
       if (it.unit_price != null) price.value = it.unit_price;
+      if (it.stock_item_id) tr.dataset.stockItemId = String(it.stock_item_id);
+      else delete tr.dataset.stockItemId;
+      if (it.filter_stock_id) tr.dataset.filterStockId = String(it.filter_stock_id);
+      else delete tr.dataset.filterStockId;
       if (it.equivalent_of) { tr.dataset.required = it.equivalent_of; note.textContent = `equivalent of ${it.equivalent_of} · ${num(it.in_stock)} in stock`; }
       else { delete tr.dataset.required; note.textContent = it.in_stock != null && !isExternalMode() ? `${num(it.in_stock)} in stock` : ''; }
       close(); recalc(); price.focus();
     };
     const stockBadge = (it) => (it.in_stock == null || isExternalMode() ? ''
       : it.in_stock > 0 ? ` <span class="badge green">${num(it.in_stock)} in stock</span>`
-        : ` <span class="badge ${STK && STK.rule.filter ? 'red' : 'amber'}">none in stock</span>`);
+        : ` <span class="badge ${STK && STK.rule && STK.rule.filter ? 'red' : 'amber'}">none in stock</span>`);
     const paint = () => {
       const firstEq = items.findIndex((it) => it.equivalent_of);
       menu.innerHTML = items.map((it, i) => `${i === firstEq ? `<div class="muted" style="padding:5px 9px;font-size:11px;background:var(--surface-2)">In stock instead — same filter as ${esc(it.equivalent_of)}:</div>` : ''}
         <div class="f_opt" data-i="${i}" style="padding:6px 9px;cursor:pointer;border-bottom:1px solid var(--border);background:${i === active ? 'var(--surface-2)' : 'transparent'}">
           <b>${esc(it.filter_no)}</b>${it.unit_price != null ? ` <span style="float:right">${money(it.unit_price)}</span>` : ' <span class="badge amber" style="float:right">no price</span>'}
-          <div class="muted" style="font-size:11px">${esc(it.category || (it.equivalent_of ? 'equivalent' : '—'))}${it.src ? ' · ' + esc(it.src) : ''}${it.uses ? ' · used ' + it.uses + '×' : ''}${stockBadge(it)}</div></div>`).join('');
+          <div class="muted" style="font-size:11px">${esc(it.category || (it.equivalent_of ? 'equivalent' : '—'))}${it.brand ? ' · ' + esc(it.brand) : ''}${it.src ? ' · ' + esc(it.src) : ''}${it.uses ? ' · used ' + it.uses + '×' : ''}${stockBadge(it)}</div></div>`).join('');
       qsa('.f_opt', menu).forEach((el) => {
         el.onmousedown = (e) => { e.preventDefault(); choose(+el.dataset.i); };
         el.onmouseenter = () => { active = +el.dataset.i; paint(); };
       });
-      menu.style.display = items.length ? 'block' : 'none';
+      if (items.length) {
+        positionMenu();
+        menu.style.display = 'block';
+      } else {
+        menu.style.display = 'none';
+      }
     };
     const rowCat = (qs('.f_cat', tr) || {}).value || '';
     const search = async () => {
+      const seq = ++reqSeq;
       const q = noIn.value.trim();
       try {
         const r = await api('/filters/stock-search?' + stkQuery({ q, category: rowCat, limit: 20 }));
-        items = r.items.concat(r.equivalents.map((e) => ({ ...e, equivalent_of: q })));
-        if (r.equivalents.length) items.sort((a, b) => (b.in_stock > 0) - (a.in_stock > 0));
-      } catch (e) { items = []; }
+        if (seq !== reqSeq) return;
+        const baseItems = Array.isArray(r && r.items) ? r.items : [];
+        const eqItems = Array.isArray(r && r.equivalents) ? r.equivalents : [];
+        items = baseItems.concat(eqItems.map((e) => ({ ...e, equivalent_of: q })));
+        if (eqItems.length) items.sort((a, b) => (b.in_stock > 0) - (a.in_stock > 0));
+      } catch (e) {
+        if (seq !== reqSeq) return;
+        items = [];
+        note.textContent = 'Lookup unavailable';
+      }
       active = items.length ? 0 : -1;
       paint();
     };
 
-    noIn.oninput = () => { delete tr.dataset.required; note.textContent = ''; clearTimeout(deb); deb = setTimeout(search, 140); };
-    noIn.onfocus = () => { if (!noIn.value.trim()) search(); };
+    if (filterScrollWrap) {
+      filterScrollWrap.addEventListener('scroll', () => {
+        if (menu.style.display !== 'none') positionMenu();
+      }, { passive: true });
+    }
+    noIn.oninput = () => {
+      delete tr.dataset.required;
+      delete tr.dataset.stockItemId;
+      delete tr.dataset.filterStockId;
+      note.textContent = '';
+      clearTimeout(deb);
+      deb = setTimeout(search, 140);
+    };
+    noIn.onfocus = () => { search(); };
     noIn.onkeydown = (e) => {
       if (menu.style.display === 'none' || !items.length) return;
       if (e.key === 'ArrowDown') { e.preventDefault(); active = (active + 1) % items.length; paint(); }
@@ -21028,7 +21082,16 @@ async function renderNewServiceForm(c, existing) {
     if (perfBy === 'EXTERNAL_VENDOR' && !vendorName) return toast('Enter the External Vendor name', 'err');
 
     const oils = qsa('#oilBody tr', c).map((tr) => ({ oil_name: qs('.o_name', tr).value, oil_type: qs('.o_type', tr).value, cv: qs('.o_cv', tr).value, qty: qs('.o_lit', tr).value, price: qs('.o_price', tr).value })).filter((o) => Number(o.qty) > 0 || Number(o.price) > 0);
-    const filters = qsa('#filterBody tr', c).map((tr) => ({ category: qs('.f_cat', tr).value, filter_no: qs('.f_no', tr).value.trim(), required_no: tr.dataset.required || '', qty: qs('.f_qty', tr).value, xe: qs('.f_xe', tr).value, price: qs('.f_price', tr).value })).filter((f) => f.filter_no);
+    const filters = qsa('#filterBody tr', c).map((tr) => ({
+      category: qs('.f_cat', tr).value,
+      filter_no: qs('.f_no', tr).value.trim(),
+      required_no: tr.dataset.required || '',
+      qty: qs('.f_qty', tr).value,
+      xe: qs('.f_xe', tr).value,
+      price: qs('.f_price', tr).value,
+      ...(tr.dataset.stockItemId ? { stock_item_id: Number(tr.dataset.stockItemId) } : {}),
+      ...(tr.dataset.filterStockId ? { filter_stock_id: Number(tr.dataset.filterStockId) } : {}),
+    })).filter((f) => f.filter_no);
     const parts = qsa('#partBody tr', c).map((tr) => ({ description: qs('.p_desc', tr).value.trim(), unit: qs('.p_unit', tr).value, rate: qs('.p_rate', tr).value, qty: qs('.p_qty', tr).value, amount: qs('.p_amount', tr).value })).filter((p) => p.description);
 
     const labMode = qs('#svc_lab_mode', c).value;

@@ -26,6 +26,7 @@
 
 const { hasCap } = require('../../lib/auth');
 const { isAdmin } = require('../../lib/access_rules');
+const { normF } = require('../../lib/filter_no');
 const lubricants = require('../../lib/lubricants');
 const ItemMasterService = require('./ItemMasterService');
 const StockLedgerService = require('./StockLedgerService');
@@ -35,9 +36,51 @@ const r2 = (v) => Math.round((Number(v) || 0) * 100) / 100;
 const num = (v, fb = 0) => { const n = Number(v); return Number.isFinite(n) ? n : fb; };
 const clean = (v) => (v == null ? null : String(v).trim() || null);
 const normKey = (v) => String(v || '').trim().toUpperCase().replace(/[^A-Z0-9]+/g, '');
+const SQL_PART_NO_NORM_F = `UPPER(REGEXP_REPLACE(REGEXP_REPLACE(COALESCE(part_no, ''), '\\([^)]*\\)', '', 'g'), '[^A-Za-z0-9]+', '', 'g'))`;
+const SQL_PART_NO_NORM_K = `UPPER(REGEXP_REPLACE(COALESCE(part_no, ''), '[^A-Za-z0-9]+', '', 'g'))`;
 
 const SKIP_FILTER_ACTIONS = new Set(['E', 'CLEAN', 'INSPECT', 'SKIP', 'OK']);
 const SKIP_OIL_ACTIONS = new Set(['V', 'CHECK', 'OK', 'SKIP']);
+
+/**
+ * Single authoritative store_location_id resolver shared across service stock lookup,
+ * stock context, service creation/edit, and service stock consumption.
+ */
+async function resolveServiceStoreLocationId(coreTx, { service = null, body = null, query = null, user = null, schema = 'cw' } = {}) {
+  const explicitFromInput =
+    (body && (body.physical_store_id || body.store_location_id)) ||
+    (query && (query.physical_store_id || query.store_location_id)) ||
+    (service && service.physical_store_id) ||
+    (user && !user.isAllSitesMode && user.activeStoreId ? user.activeStoreId : null);
+  const legacyStoreId =
+    (service && (service.store_id || service.workshop_id)) ||
+    (body && body.workshop_id) ||
+    (user && (user.activeWorkshopId || user.workshop_id)) ||
+    null;
+  return OilService.resolveStoreLocationId(coreTx, {
+    explicitStoreId: explicitFromInput,
+    legacyStoreId,
+    schema,
+  });
+}
+
+async function findFilterStockRow(wsTx, schema, filterNo, { explicitFilterStockId = null, forUpdate = false } = {}) {
+  const lock = forUpdate ? ' FOR UPDATE' : '';
+  const fid = Number(explicitFilterStockId || 0);
+  if (Number.isSafeInteger(fid) && fid > 0) {
+    return wsTx.get(`SELECT * FROM ${schema}.filter_stock WHERE id = ?${lock}`, [fid]);
+  }
+  const nF = normF(filterNo);
+  const nK = normKey(filterNo);
+  if (!nF && !nK) return null;
+  return wsTx.get(
+    `SELECT * FROM ${schema}.filter_stock
+      WHERE (${SQL_PART_NO_NORM_F} = ? OR ${SQL_PART_NO_NORM_K} = ?)
+      ORDER BY (stock_item_id IS NOT NULL) DESC, COALESCE(qty_in_stock, 0) DESC, id ASC
+      LIMIT 1${lock}`,
+    [nF || nK, nK || nF]
+  );
+}
 
 function httpError(status, message, data = null) {
   const err = new Error(message);
@@ -322,11 +365,12 @@ async function receiveFilterStockWithLedger(ws, user, id, body = {}) {
  * Find matching catalogued `core.products` lubricant for a `service_oils` line.
  * Returns null if free-text/unmatched (never fabricates phantom products).
  */
-async function matchCataloguedOilProduct(coreTx, line) {
+async function matchCataloguedOilProduct(coreTx, line, { forUpdate = true } = {}) {
+  const lock = forUpdate ? ' FOR UPDATE' : '';
   const explicitPid = Number(line.product_id || 0);
   if (Number.isSafeInteger(explicitPid) && explicitPid > 0) {
     const p = await coreTx.get(
-      `SELECT * FROM core.products WHERE id = ? AND COALESCE(category, '') <> 'fuel' FOR UPDATE`,
+      `SELECT * FROM core.products WHERE id = ? AND COALESCE(category, '') <> 'fuel'${lock}`,
       [explicitPid]
     );
     if (p) return p;
@@ -343,7 +387,7 @@ async function matchCataloguedOilProduct(coreTx, line) {
       );
       if (alias && alias.product_id) {
         const p = await coreTx.get(
-          `SELECT * FROM core.products WHERE id = ? AND COALESCE(category, '') <> 'fuel' FOR UPDATE`,
+          `SELECT * FROM core.products WHERE id = ? AND COALESCE(category, '') <> 'fuel'${lock}`,
           [Number(alias.product_id)]
         );
         if (p) return p;
@@ -355,7 +399,7 @@ async function matchCataloguedOilProduct(coreTx, line) {
       `SELECT * FROM core.products
         WHERE COALESCE(category, '') <> 'fuel'
           AND (LOWER(TRIM(COALESCE(code, ''))) = LOWER(TRIM(?)) OR LOWER(TRIM(name)) = LOWER(TRIM(?)))
-        ORDER BY id ASC LIMIT 1 FOR UPDATE`,
+        ORDER BY id ASC LIMIT 1${lock}`,
       [label, label]
     );
     if (exact) return exact;
@@ -365,11 +409,222 @@ async function matchCataloguedOilProduct(coreTx, line) {
 }
 
 /**
+ * Read-only resolution of canonical `stock_item_id` for a persisted `service_filters` row
+ * (never provisions new master items or acquires locks).
+ */
+async function resolveFilterStockItemReadOnly(coreTx, wsTx, schema, line) {
+  if (!line) return null;
+  const explicitSi = Number(line.stock_item_id || 0);
+  if (Number.isSafeInteger(explicitSi) && explicitSi > 0) {
+    const found = await ItemMasterService.getById(coreTx, explicitSi);
+    if (found && found.active) return Number(found.id);
+  }
+  const fsRow = await findFilterStockRow(wsTx, schema, line.filter_no, {
+    explicitFilterStockId: line.filter_stock_id,
+    forUpdate: false,
+  });
+  if (fsRow) {
+    if (fsRow.stock_item_id) return Number(fsRow.stock_item_id);
+    const bySrc = await coreTx.get(
+      `SELECT id FROM core.stock_items WHERE source_table = ? AND source_id = ? AND active IS TRUE LIMIT 1`,
+      [`${schema}.filter_stock`, Number(fsRow.id)]
+    );
+    if (bySrc) return Number(bySrc.id);
+  }
+  const pn = clean(line.filter_no);
+  if (pn) {
+    const byPn = await ItemMasterService.resolveItem(coreTx, { partNumber: pn });
+    if (byPn && byPn.item && byPn.item.item_type === 'filter') return Number(byPn.item.id);
+  }
+  return null;
+}
+
+/**
+ * Read-only resolution of canonical `stock_item_id` for a persisted `service_oils` row.
+ */
+async function resolveOilStockItemReadOnly(coreTx, line) {
+  const product = await matchCataloguedOilProduct(coreTx, line, { forUpdate: false });
+  if (!product) return null;
+  if (product.stock_item_id) return Number(product.stock_item_id);
+  const byAlias = await ItemMasterService.resolveItem(coreTx, { productId: Number(product.id) });
+  if (byAlias && byAlias.item) return Number(byAlias.item.id);
+  const bySrc = await coreTx.get(
+    `SELECT id FROM core.stock_items WHERE source_table = 'products' AND source_id = ? AND active IS TRUE LIMIT 1`,
+    [Number(product.id)]
+  );
+  return bySrc ? Number(bySrc.id) : null;
+}
+
+/**
+ * Snapshot BOTH persisted line quantities AND currently active (unreversed) canonical
+ * `ISSUE_OUT` posted quantities per `stock_item_id` BEFORE calling `reverseServiceConsumption()`.
+ *
+ * For pre-cutover historical services (created before the store's canonical `OPENING_BALANCE`
+ * cutover), lines already accounted for in the opening balance have:
+ *   legacyConsumedQty = max(0, prevLineQty - prevCanonicalPostedQty)
+ * Calling this BEFORE reversal ensures post-cutover lines added during an earlier edit still
+ * show `prevCanonicalPostedQty > 0` and are NEVER misclassified as legacy on subsequent edits.
+ */
+async function snapshotServiceConsumptionBaseline(wsTx, coreTx, schema, existingService, user = null, opts = {}) {
+  const empty = {
+    storeLocationId: null,
+    isPreCutoverService: false,
+    prevFilterLineQty: new Map(),
+    prevOilLineQty: new Map(),
+    prevCanonicalFilterQty: new Map(),
+    prevCanonicalOilQty: new Map(),
+    legacyConsumedFilterQty: new Map(),
+    legacyConsumedOilQty: new Map(),
+  };
+  if (!existingService || !existingService.id) return empty;
+  const prevPbt = String(existingService.performed_by_type || 'INTERNAL_WORKSHOP').trim().toUpperCase();
+  if (prevPbt === 'EXTERNAL_VENDOR') return empty;
+
+  const sid = Number(existingService.id);
+  const storeLocationId = await resolveServiceStoreLocationId(coreTx, {
+    service: existingService,
+    body: opts.body || null,
+    query: opts.query || null,
+    user,
+    schema,
+  });
+
+  // 1. Active unreversed canonical ISSUE_OUT totals (MUST be read BEFORE reverseServiceConsumption)
+  const activeTxns = await coreTx.all(
+    `SELECT t.stock_item_id, t.source_table,
+            COALESCE(SUM(ABS(t.qty_delta)), 0)::double precision AS posted_qty
+       FROM core.stock_transactions t
+      WHERE t.ref_type = 'service_job'
+        AND t.ref_id = ?
+        AND t.source_table IN (?, ?)
+        AND t.txn_type = 'ISSUE_OUT'
+        AND NOT EXISTS (
+          SELECT 1 FROM core.stock_transactions r WHERE r.reversal_of_txn_id = t.id
+        )
+      GROUP BY t.stock_item_id, t.source_table`,
+    [sid, `${schema}.service_filters`, `${schema}.service_oils`]
+  );
+  const prevCanonicalFilterQty = new Map();
+  const prevCanonicalOilQty = new Map();
+  for (const row of activeTxns || []) {
+    const itemId = Number(row.stock_item_id);
+    const q = r2(num(row.posted_qty, 0));
+    if (!(itemId > 0) || !(q > 0)) continue;
+    if (row.source_table === `${schema}.service_filters`) {
+      prevCanonicalFilterQty.set(itemId, r2((prevCanonicalFilterQty.get(itemId) || 0) + q));
+    } else if (row.source_table === `${schema}.service_oils`) {
+      prevCanonicalOilQty.set(itemId, r2((prevCanonicalOilQty.get(itemId) || 0) + q));
+    }
+  }
+
+  // 2. Currently persisted child lines (MUST be read BEFORE DELETE FROM service_filters/service_oils)
+  const [existingFilters, existingOils] = await Promise.all([
+    wsTx.all(`SELECT * FROM ${schema}.service_filters WHERE service_id = ? ORDER BY id ASC`, [sid]),
+    wsTx.all(`SELECT * FROM ${schema}.service_oils WHERE service_id = ? ORDER BY id ASC`, [sid]),
+  ]);
+
+  const prevFilterLineQty = new Map();
+  for (const f of existingFilters || []) {
+    const qty = num(f.qty, 0);
+    if (!(qty > 0)) continue;
+    const action = String(f.action_type || '').trim().toUpperCase();
+    if (action && SKIP_FILTER_ACTIONS.has(action)) continue;
+    const itemId = await resolveFilterStockItemReadOnly(coreTx, wsTx, schema, f);
+    if (itemId) {
+      prevFilterLineQty.set(itemId, r2((prevFilterLineQty.get(itemId) || 0) + qty));
+    }
+  }
+
+  const prevOilLineQty = new Map();
+  for (const o of existingOils || []) {
+    const qty = num(o.qty, 0);
+    if (!(qty > 0)) continue;
+    const action = String(o.action_type || '').trim().toUpperCase();
+    if (action && SKIP_OIL_ACTIONS.has(action)) continue;
+    const itemId = await resolveOilStockItemReadOnly(coreTx, o);
+    if (itemId) {
+      prevOilLineQty.set(itemId, r2((prevOilLineQty.get(itemId) || 0) + qty));
+    }
+  }
+
+  // 3. Determine whether this service predates canonical OPENING_BALANCE cutover.
+  let isPreCutoverService = false;
+  if (existingService.created_at) {
+    const svcCreatedMs = new Date(existingService.created_at).getTime();
+    if (Number.isFinite(svcCreatedMs)) {
+      const cutoverRow = await coreTx.get(
+        `SELECT MIN(CASE WHEN ref_type = 'phase1_reconcile' THEN created_at END) AS phase1_at,
+                MIN(created_at) AS any_ob_at
+           FROM core.stock_transactions
+          WHERE txn_type = 'OPENING_BALANCE'
+            AND (?::bigint IS NULL OR store_id = ?::bigint OR ref_type = 'phase1_reconcile')`,
+        [storeLocationId || null, storeLocationId || null]
+      );
+      const cutoverTs = (cutoverRow && (cutoverRow.phase1_at || cutoverRow.any_ob_at)) || null;
+      if (cutoverTs) {
+        const cutoverMs = new Date(cutoverTs).getTime();
+        if (Number.isFinite(cutoverMs) && svcCreatedMs < cutoverMs) {
+          isPreCutoverService = true;
+        }
+      }
+    }
+  }
+
+  if (
+    !isPreCutoverService
+    && (prevFilterLineQty.size > 0 || prevOilLineQty.size > 0)
+    && prevCanonicalFilterQty.size === 0
+    && prevCanonicalOilQty.size === 0
+  ) {
+    const legacyMove = await wsTx.get(
+      `SELECT 1 AS x
+         FROM ${schema}.stock_moves
+        WHERE COALESCE(counts, 1) = 1
+          AND ((source_table = 'service_filters' AND source_id IN (SELECT id FROM ${schema}.service_filters WHERE service_id = ?))
+            OR (source_table = 'service_oils' AND source_id IN (SELECT id FROM ${schema}.service_oils WHERE service_id = ?)))
+        LIMIT 1`,
+      [sid, sid]
+    );
+    if (legacyMove) isPreCutoverService = true;
+  }
+
+  // 4. Compute pre-cutover baseline already folded into OPENING_BALANCE per stock_item_id
+  const legacyConsumedFilterQty = new Map();
+  const legacyConsumedOilQty = new Map();
+  if (isPreCutoverService) {
+    for (const [itemId, lineQty] of prevFilterLineQty.entries()) {
+      const canonQty = prevCanonicalFilterQty.get(itemId) || 0;
+      const legacy = r2(Math.max(0, lineQty - canonQty));
+      if (legacy > 0.0001) legacyConsumedFilterQty.set(itemId, legacy);
+    }
+    for (const [itemId, lineQty] of prevOilLineQty.entries()) {
+      const canonQty = prevCanonicalOilQty.get(itemId) || 0;
+      const legacy = r2(Math.max(0, lineQty - canonQty));
+      if (legacy > 0.0001) legacyConsumedOilQty.set(itemId, legacy);
+    }
+  }
+
+  return {
+    storeLocationId,
+    isPreCutoverService,
+    prevFilterLineQty,
+    prevOilLineQty,
+    prevCanonicalFilterQty,
+    prevCanonicalOilQty,
+    legacyConsumedFilterQty,
+    legacyConsumedOilQty,
+  };
+}
+
+/**
  * Apply canonical + legacy stock deductions for a `service_jobs` record inside an active transaction.
  *
  * - `EXTERNAL_VENDOR`: skips ALL stock deductions explicitly.
  * - `INTERNAL_WORKSHOP`: deducts catalogued `filter_stock` / `core.stock_items` (`item_type = 'filter'`)
  *   and `core.products` (`oil`) items; unmatched free-text lines are cleanly skipped (Guardrail #2).
+ * - When `opts.baseline` carries `legacyConsumedFilterQty` / `legacyConsumedOilQty` from a
+ *   pre-cutover historical service edit, only positive incremental deltas above the pre-cutover
+ *   baseline are deducted (preventing false 409s and silent double-deduction).
  */
 async function applyServiceConsumption(wsTx, coreTx, schema, service, { filters = [], oils = [] } = {}, user = null, opts = {}) {
   const performedByType = String(service.performed_by_type || 'INTERNAL_WORKSHOP').trim().toUpperCase();
@@ -383,9 +638,13 @@ async function applyServiceConsumption(wsTx, coreTx, schema, service, { filters 
   }
 
   const serviceId = Number(service.id);
-  const storeLocationId = await OilService.resolveStoreLocationId(coreTx, {
-    explicitStoreId: service.physical_store_id || opts.physical_store_id,
-    legacyStoreId: service.store_id || service.workshop_id || (user && (user.activeWorkshopId || user.workshop_id)),
+  const storeLocationId = await resolveServiceStoreLocationId(coreTx, {
+    service,
+    body: {
+      ...(opts.body || {}),
+      ...(opts.physical_store_id ? { physical_store_id: opts.physical_store_id } : {}),
+    },
+    user,
     schema,
   });
   if (!storeLocationId) {
@@ -400,6 +659,13 @@ async function applyServiceConsumption(wsTx, coreTx, schema, service, { filters 
   const override = parseNegativeOverride(opts.body || {}, user);
   const revTag = opts.revTag ? `:r${opts.revTag}` : '';
   const txnDate = clean(service.service_date) || new Date().toISOString().slice(0, 10);
+  const baseline = opts.baseline || null;
+  const remainingLegacyFilter = new Map(
+    baseline && baseline.legacyConsumedFilterQty instanceof Map ? baseline.legacyConsumedFilterQty : []
+  );
+  const remainingLegacyOil = new Map(
+    baseline && baseline.legacyConsumedOilQty instanceof Map ? baseline.legacyConsumedOilQty : []
+  );
   const deductions = [];
   const skippedUnmatched = [];
 
@@ -411,21 +677,14 @@ async function applyServiceConsumption(wsTx, coreTx, schema, service, { filters 
     if (action && SKIP_FILTER_ACTIONS.has(action)) continue;
 
     const filterNo = clean(f.filter_no);
-    const norm = normKey(filterNo);
+    const norm = normF(filterNo) || normKey(filterNo);
     const explicitFilterStockId = Number(f.filter_stock_id || 0);
     const explicitStockItemId = Number(f.stock_item_id || 0);
 
-    let fsRow = null;
-    if (Number.isSafeInteger(explicitFilterStockId) && explicitFilterStockId > 0) {
-      fsRow = await wsTx.get(`SELECT * FROM ${schema}.filter_stock WHERE id = ? FOR UPDATE`, [explicitFilterStockId]);
-    } else if (norm) {
-      fsRow = await wsTx.get(
-        `SELECT * FROM ${schema}.filter_stock
-          WHERE UPPER(REGEXP_REPLACE(COALESCE(part_no, ''), '[^A-Za-z0-9]+', '', 'g')) = ?
-          ORDER BY id ASC LIMIT 1 FOR UPDATE`,
-        [norm]
-      );
-    }
+    const fsRow = await findFilterStockRow(wsTx, schema, filterNo, {
+      explicitFilterStockId,
+      forUpdate: true,
+    });
 
     let stockItem = null;
     if (fsRow) {
@@ -451,6 +710,22 @@ async function applyServiceConsumption(wsTx, coreTx, schema, service, { filters 
     const unitCost = Math.max(0, num(f.price, 0) || num(fsRow && fsRow.unit_cost, 0) || num(stockItem && stockItem.default_wac_unit_cost, 0));
 
     if (stockItem) {
+      const legacyAvail = remainingLegacyFilter.get(stockItem.id) || 0;
+      const creditUsed = legacyAvail > 0 ? Math.min(qty, legacyAvail) : 0;
+      if (creditUsed > 0) {
+        remainingLegacyFilter.set(stockItem.id, r2(legacyAvail - creditUsed));
+      }
+      const deductQty = r2(qty - creditUsed);
+      if (!(deductQty > 0.0001)) {
+        if (lineId > 0) {
+          await wsTx.run(
+            `UPDATE ${schema}.service_filters SET physical_store_id = ? WHERE id = ?`,
+            [storeLocationId, lineId]
+          );
+        }
+        continue;
+      }
+
       if (fsRow) {
         await ensureFilterLegacyOpeningSeed(coreTx, schema, storeLocationId, stockItem, prevLegacyQty, unitCost, user);
       }
@@ -458,7 +733,7 @@ async function applyServiceConsumption(wsTx, coreTx, schema, service, { filters 
         storeLocationId,
         stockItemId: stockItem.id,
         txnType: 'ISSUE_OUT',
-        qtyDelta: -qty,
+        qtyDelta: -deductQty,
         unitCost,
         refType: 'service_job',
         refId: serviceId,
@@ -476,7 +751,7 @@ async function applyServiceConsumption(wsTx, coreTx, schema, service, { filters 
 
       // Same-tx legacy shadow mirrors
       if (fsRow) {
-        const nextFsQty = r2(prevLegacyQty - qty);
+        const nextFsQty = r2(prevLegacyQty - deductQty);
         await wsTx.run(
           `UPDATE ${schema}.filter_stock SET qty_in_stock = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
           [nextFsQty, Number(fsRow.id)]
@@ -486,7 +761,7 @@ async function applyServiceConsumption(wsTx, coreTx, schema, service, { filters 
            VALUES (?, 'issue', ?, ?, ?, ?, ?, ?, ?)`,
           [
             Number(fsRow.id),
-            -qty,
+            -deductQty,
             nextFsQty,
             service.asset_id ? Number(service.asset_id) : null,
             service.job_card_id ? Number(service.job_card_id) : null,
@@ -503,7 +778,7 @@ async function applyServiceConsumption(wsTx, coreTx, schema, service, { filters 
         [
           filterItemKey(filterNo, f.category),
           filterNo || stockItem.name,
-          qty,
+          deductQty,
           unitCost || null,
           txnDate,
           service.asset_id ? Number(service.asset_id) : null,
@@ -528,7 +803,7 @@ async function applyServiceConsumption(wsTx, coreTx, schema, service, { filters 
         line_id: lineId,
         stock_item_id: stockItem.id,
         filter_stock_id: fsRow ? Number(fsRow.id) : null,
-        qty,
+        qty: deductQty,
         txn_id: posted && posted.transaction ? posted.transaction.id : null,
       });
     }
@@ -553,6 +828,16 @@ async function applyServiceConsumption(wsTx, coreTx, schema, service, { filters 
     const stockItem = await OilService.resolveOrProvisionOilStockItem(coreTx, product, user);
     if (!stockItem) continue;
 
+    const legacyAvail = remainingLegacyOil.get(stockItem.id) || 0;
+    const creditUsed = legacyAvail > 0 ? Math.min(qty, legacyAvail) : 0;
+    if (creditUsed > 0) {
+      remainingLegacyOil.set(stockItem.id, r2(legacyAvail - creditUsed));
+    }
+    const deductQty = r2(qty - creditUsed);
+    if (!(deductQty > 0.0001)) {
+      continue;
+    }
+
     const latestLeg = await wsTx.get(
       `SELECT balance_after::double precision AS balance_after FROM ${schema}.stock_ledger WHERE product_id = ? ORDER BY id DESC LIMIT 1`,
       [productId]
@@ -568,7 +853,7 @@ async function applyServiceConsumption(wsTx, coreTx, schema, service, { filters 
       storeLocationId,
       stockItemId: stockItem.id,
       txnType: 'ISSUE_OUT',
-      qtyDelta: -qty,
+      qtyDelta: -deductQty,
       unitCost,
       refType: 'service_job',
       refId: serviceId,
@@ -585,14 +870,14 @@ async function applyServiceConsumption(wsTx, coreTx, schema, service, { filters 
     });
 
     // Same-tx legacy shadow mirrors: stock_ledger + core.products.stock_qty + stock_moves
-    const nextOilBal = r2(prevOilBal - qty);
+    const nextOilBal = r2(prevOilBal - deductQty);
     await wsTx.run(
       `INSERT INTO ${schema}.stock_ledger
          (product_id, kind, qty, balance_after, unit_price, asset_id, project_id, job_id, consumer, consumer_type, txn_date, note, store_id, physical_store_id, service_id)
        VALUES (?, 'issue', ?, ?, ?, ?, ?, ?, ?, 'service', ?, ?, ?, ?, ?)`,
       [
         productId,
-        -qty,
+        -deductQty,
         nextOilBal,
         unitCost || null,
         service.asset_id ? Number(service.asset_id) : null,
@@ -613,7 +898,7 @@ async function applyServiceConsumption(wsTx, coreTx, schema, service, { filters 
       [
         oilItemKey(product.code, product.name),
         product.name,
-        qty,
+        deductQty,
         unitCost || null,
         txnDate,
         service.asset_id ? Number(service.asset_id) : null,
@@ -631,7 +916,7 @@ async function applyServiceConsumption(wsTx, coreTx, schema, service, { filters 
       line_id: lineId,
       stock_item_id: stockItem.id,
       product_id: productId,
-      qty,
+      qty: deductQty,
       txn_id: posted && posted.transaction ? posted.transaction.id : null,
     });
   }
@@ -786,7 +1071,10 @@ async function reverseServiceConsumption(wsTx, coreTx, schema, serviceId, user =
 }
 
 module.exports = {
+  resolveServiceStoreLocationId,
+  findFilterStockRow,
   resolveOrProvisionFilterStockItem,
+  snapshotServiceConsumptionBaseline,
   createFilterStockWithLedger,
   receiveFilterStockWithLedger,
   applyServiceConsumption,
