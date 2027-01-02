@@ -16,10 +16,14 @@ const rebuilderPg = require('../db/repos/smartBillRebuilderPostgres');
 const authRepo = require('../db/repos/authRepo');
 const { requireAuth, requireCap } = require('../lib/auth');
 const { asyncHandler } = require('../lib/http');
+const { scopedIdempotencyGuard } = require('../lib/idempotency');
 const siteSummaryDoc = require('../lib/billing/site_summary_document');
 const { sendPdf } = require('../lib/pdf_generator');
 const { sendXlsx } = require('../lib/export');
 const emitter = require('../lib/emitter');
+
+router.use(requireAuth);
+router.use(scopedIdempotencyGuard('hire_billing'));
 
 // ---------------------------------------------------------------------------
 // 0. Costing Options

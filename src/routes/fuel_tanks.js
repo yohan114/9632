@@ -63,9 +63,15 @@ router.post(
   }),
   fuelRepo.write('post:/opening-stock', async (req, res, repo) => {
     const items = Array.isArray(req.body && req.body.items) ? req.body.items : [];
+    const scope = await repo.fuelScope.getFuelScope(req.user);
+    if (scope.scoped && scope.unassigned) {
+      return res.status(403).json({
+        error: 'No fuel site or tank assigned to your account. Contact an Administrator before setting opening stock.',
+      });
+    }
     for (const it of items) {
       const tankId = it && (it.tankId || it.tank_id);
-      if (tankId) (await repo.fuelScope.assertTankInScope(req.user, tankId, 'set opening stock for this tank'));
+      await repo.fuelScope.assertTankInScope(req.user, tankId, 'set opening stock for this tank');
     }
     const actorId = req.user ? req.user.id : 1;
     const result = (await repo.fuelStock.bulkSetOpeningStock(items, actorId));
@@ -159,7 +165,31 @@ router.post(
     }
 
     const tankCode = String(code).trim().toUpperCase();
-    const existing = await repo.get('SELECT id FROM fuel_tanks WHERE code = ?', tankCode);
+    const existingById = id ? await repo.get('SELECT * FROM fuel_tanks WHERE id = ?', String(id)) : null;
+    const existingByCode = await repo.get('SELECT * FROM fuel_tanks WHERE UPPER(code) = UPPER(?)', tankCode);
+    const existing = existingById || existingByCode;
+
+    const scope = await repo.fuelScope.getFuelScope(req.user);
+    if (scope.scoped) {
+      if (scope.unassigned) {
+        return res.status(403).json({
+          error: 'No fuel site or tank assigned to your account. Contact an Administrator before managing fuel tanks.',
+        });
+      }
+      if (existing) {
+        await repo.fuelScope.assertTankInScope(req.user, existing.id, 'modify this fuel tank');
+      } else {
+        // Scoped users locked to specific tank(s) cannot create arbitrary new tanks
+        await repo.fuelScope.assertTankInScope(req.user, id ? String(id) : null, 'create or modify this fuel tank');
+      }
+      if (projectId != null && projectId !== '') {
+        await repo.fuelScope.assertProjectInScope(req.user, projectId, 'assign a fuel tank to this site');
+      }
+    }
+
+    const effectiveProjectId = (projectId != null && projectId !== '')
+      ? projectId
+      : (scope.scoped && !existing && scope.projectId != null ? scope.projectId : null);
     const tankId = existing?.id || id || `tank-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
     const cap = Number(capacityLitres) || 0;
     const curr = Number(currentLitres) || 0;
@@ -183,7 +213,7 @@ router.post(
         updated_at = CURRENT_TIMESTAMP
     `, tankId, tankCode, String(name).trim(),
        tankType || 'FIXED', ft, cap, curr, location || null,
-       projectId || null, bowserAssetId || null, meterType || 'HOURS',
+       effectiveProjectId, bowserAssetId || null, meterType || 'HOURS',
        calibrationChartJson || null));
 
     try {

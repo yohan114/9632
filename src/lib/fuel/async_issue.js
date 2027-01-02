@@ -3,6 +3,7 @@
 const { attachVehicleLabels } = require('../vehicle_label');
 const { syncAssetMeterSnapshotAsync, recomputeAssetMeterSnapshotAsync } = require('../asset_meters');
 const { generateUniqueDocNo } = require('./v2_helpers');
+const { slstToday, slstTimestamp } = require('./async_operations');
 const CROSS_CHECK_OVER_PCT = 0.15;
 const CROSS_CHECK_UNDER_PCT = 0.35;
 
@@ -90,7 +91,9 @@ function issueOperations(repo, { deductStock, restoreStock }, { resolveVehicle }
     issueLitres,
     meterReading = null,
     meterFaulty = undefined,
+    txRepo = null,
   } = {}) {
+    const q = txRepo || repo;
     if (isSiteTransfer && !fuelRequestId) {
       return { bypass: true, request: null, effectiveTankId: sourceTankId || null, crossCheck: null };
     }
@@ -102,7 +105,7 @@ function issueOperations(repo, { deductStock, restoreStock }, { resolveVehicle }
       );
     }
   
-    const fr = (await get('SELECT * FROM fuel_requests WHERE id = ?', String(fuelRequestId)));
+    const fr = await q.get('SELECT * FROM fuel_requests WHERE id = ? FOR UPDATE', String(fuelRequestId));
     if (!fr) {
       throw httpError(404, `Transport Fuel Request not found: ${fuelRequestId}`);
     }
@@ -125,10 +128,10 @@ function issueOperations(repo, { deductStock, restoreStock }, { resolveVehicle }
       throw httpError(409, `Request ${fr.request_no} is in status '${fr.status}' and is not open for issue.`);
     }
   
-    const existingActive = (await get(
+    const existingActive = await q.get(
       'SELECT id, issue_no FROM fuel_issues WHERE fuel_request_id = ? AND COALESCE(is_voided, FALSE) = FALSE LIMIT 1',
       fr.id
-    ));
+    );
     if (existingActive) {
       throw httpError(
         409,
@@ -231,12 +234,12 @@ function issueOperations(repo, { deductStock, restoreStock }, { resolveVehicle }
     const isSiteTransfer = allowUnlinkedSiteTransfer || (allowSiteTransfer && resolvedCode.toUpperCase().startsWith('SITE-'));
     const effectiveReqId = fuelRequestId || requestId || null;
   
-    const dateStr = issueDate ? String(issueDate).slice(0, 19).replace('T', ' ') : new Date().toISOString().slice(0, 19).replace('T', ' ');
+    const dateStr = issueDate ? String(issueDate).trim().slice(0, 19).replace('T', ' ') : slstTimestamp();
     const issueId = `fi-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
 
-    return (await tx(async () => {
-      // 0. Enforce "No Request, No Issue" gate & compute cross-check against request + recommended norms
-      
+    return (await tx(async (txRepo) => {
+      const q = txRepo || repo;
+      // 0. Enforce "No Request, No Issue" gate (locks fuel_requests FOR UPDATE) & compute cross-check
       const explicitFaultyArg = meterFaulty !== undefined ? meterFaulty : meter_faulty;
       const gate = (await validateRequestForIssue({
         fuelRequestId: effectiveReqId,
@@ -247,6 +250,7 @@ function issueOperations(repo, { deductStock, restoreStock }, { resolveVehicle }
         issueLitres: vol,
         meterReading,
         meterFaulty: explicitFaultyArg,
+        txRepo: q,
       }));
   
       const fr = gate.request;
@@ -300,11 +304,17 @@ function issueOperations(repo, { deductStock, restoreStock }, { resolveVehicle }
   
       // 1. Insert fuel issue record (populate both WorkshopOne and Fuel-System-V2 alias columns)
       const issueNo = await generateUniqueDocNo(
-        async (candidate) => Boolean(await get('SELECT 1 FROM fuel_issues WHERE issue_no = ? LIMIT 1', candidate)),
+        async (candidate) => Boolean(await q.get('SELECT 1 FROM fuel_issues WHERE issue_no = ? LIMIT 1', candidate)),
         { prefix: 'FI', year: dateStr.slice(0, 4), digits: 6 },
       );
       const projId = targetProjectId || gate.effectiveProjectId || sourceProjectId || null;
-      (await run(`
+
+      // 1a. Lock and deduct source tank stock first so insufficient balance (409) rejects cleanly
+      if (effTankId) {
+        await deductStock(effTankId, vol, { txRepo: q });
+      }
+
+      await q.run(`
         INSERT INTO fuel_issues (
           id, issue_no, asset_id, asset_code, vehicle_ref, fuel_type, fuel_kind, litres,
           fuel_price_cents, price_per_litre_cents, unit_price, total_cost_cents, cost_cents, total_price,
@@ -340,59 +350,56 @@ function issueOperations(repo, { deductStock, restoreStock }, { resolveVehicle }
          flag(fr && fr.is_full_tank),
          cc ? cc.varianceLitres : null, cc ? cc.variancePct : null,
          cc ? cc.tripVarianceLitres : null, cc ? cc.crossCheckStatus : null,
-         effNotes));
+         effNotes);
   
       // 1b. Mark linked Transport Fuel Request FULFILLED (1 request = 1 issue)
       if (fr) {
-        (await run(`
+        const updReq = await q.run(`
           UPDATE fuel_requests
              SET status = 'FULFILLED',
                  actual_issued_litres = ?,
                  fuel_issue_id = ?,
                  fulfilled_by = ?,
                  fulfilled_at = CURRENT_TIMESTAMP
-           WHERE id = ?
-        `, vol, issueId, actorId, fr.id));
-      }
-  
-      // 2. Consume stock from source tank once
-      if (effTankId) {
-        (await deductStock(effTankId, vol));
+           WHERE id = ? AND status = 'APPROVED'
+        `, vol, issueId, actorId, fr.id);
+        if (!updReq || updReq.changes !== 1) {
+          throw errStatus(409, `Request ${fr.request_no} was already fulfilled concurrently (1 request = 1 issue).`);
+        }
       }
   
       // 3. Record meter reading if provided
       if (effMeter && Number(effMeter) > 0) {
         const mVal = Number(effMeter);
         const readingId = `fmr-fi-${issueId}`;
-        (await run(`
+        await q.run(`
           INSERT INTO fuel_meter_readings (
             id, asset_id, asset_code, meter_reading, meter_type, reading_date, source, recorded_by
           ) VALUES (?, ?, ?, ?, ?, ?, 'FUEL_ISSUE', ?)
-        `, readingId, assetId, resolvedCode, mVal, effMeterType, dateStr, actorId));
+        `, readingId, assetId, resolvedCode, mVal, effMeterType, dateStr, actorId);
   
         if (assetId) {
           try {
-            (await run(`
+            await q.run(`
               INSERT INTO meter_readings (asset_id, reading, meter_type, reading_date, recorded_by, source, notes)
               VALUES (?, ?, ?, ?, ?, 'FUEL_ISSUE', ?)
-            `, assetId, mVal, effMeterType, dateStr.slice(0, 10), actorId, `Fuel Issue ${issueNo} (${vol}L)`));
-            (await syncAssetMeterSnapshotAsync(repo, {
+            `, assetId, mVal, effMeterType, dateStr.slice(0, 10), actorId, `Fuel Issue ${issueNo} (${vol}L)`);
+            await syncAssetMeterSnapshotAsync(q, {
               assetId,
               value: mVal,
               unit: effMeterType === 'KM' || effMeterType === 'HOURS' ? effMeterType : null,
               dateStr: dateStr || null,
-            }));
+            });
           } catch (_) {}
         }
       }
   
-      // 4. Emit financial ledger posting event (COST_FUEL)
+      // 4. Emit financial ledger posting event (COST_FUEL) using verbatim calendar date
       const eventKey = `FIN-FUEL-${issueId}`;
-      const dt = new Date(dateStr);
-      const yr = dt.getFullYear();
-      const mo = dt.getMonth() + 1;
+      const businessDay = dateStr.slice(0, 10);
+      const [yr, mo] = businessDay.split('-').map(Number);
   
-      (await run(`
+      await q.run(`
         INSERT INTO fleet_financial_events (
           id, event_key, event_type, asset_id, asset_code, project_id, business_date,
           year, month, amount_cents, quantity, unit, source_system, source_table, source_id
@@ -401,7 +408,7 @@ function issueOperations(repo, { deductStock, restoreStock }, { resolveVehicle }
           ?, ?, ?, ?, 'LITRES', 'WORKSHOPONE', 'fuel_issues', ?
         )
       `, eventKey, eventKey, assetId, resolvedCode, projId,
-         dateStr.slice(0, 10), yr, mo, totalCost, vol, issueId));
+         businessDay, yr, mo, totalCost, vol, issueId);
   
       // 5. Keep vehicle_monthly_costs.fuel_cost synchronized live
       if (assetId) {
@@ -595,14 +602,15 @@ function issueOperations(repo, { deductStock, restoreStock }, { resolveVehicle }
     const errStatus = (status, msg) => { const e = new Error(msg); e.status = status; return e; };
     if (!issueId) throw errStatus(400, 'Issue ID is required');
     if (!reason) throw errStatus(400, 'Documented reason is required to void an issue');
-  
-    const issue = (await get('SELECT * FROM fuel_issues WHERE id = ?', String(issueId)));
-    if (!issue) throw errStatus(404, `Fuel issue not found: ${issueId}`);
-    if (issue.is_voided) throw errStatus(409, 'This fuel issue is already voided');
-  
-    return (await tx(async () => {
+
+    return (await tx(async (txRepo) => {
+      const q = txRepo || repo;
+      const issue = await q.get('SELECT * FROM fuel_issues WHERE id = ? FOR UPDATE', String(issueId));
+      if (!issue) throw errStatus(404, `Fuel issue not found: ${issueId}`);
+      if (issue.is_voided) throw errStatus(409, 'This fuel issue is already voided');
+
       // 1. Mark as voided
-      (await run(`
+      await q.run(`
         UPDATE fuel_issues
            SET is_voided = TRUE,
                voided = TRUE,
@@ -611,22 +619,23 @@ function issueOperations(repo, { deductStock, restoreStock }, { resolveVehicle }
                voided_by = ?,
                updated_at = CURRENT_TIMESTAMP
          WHERE id = ?
-      `, reason, actorId, String(issueId)));
-  
-      // 2. Restore tank stock if it was drawn from a tank
+      `, reason, actorId, String(issueId));
+
+      // 2. Restore tank stock if it was drawn from a tank (FOR UPDATE inside restoreStock)
       const tankId = issue.source_tank_id || issue.bulk_tank_id;
       if (tankId && Number(issue.litres) > 0) {
-        (await restoreStock(tankId, Number(issue.litres)));
+        await restoreStock(tankId, Number(issue.litres), { txRepo: q });
       }
-  
+
       // 2b. Reopen linked Transport Fuel Request back to APPROVED if no other active issue exists
       if (issue.fuel_request_id) {
-        const otherActive = (await get(
+        await q.get('SELECT id, status FROM fuel_requests WHERE id = ? FOR UPDATE', issue.fuel_request_id);
+        const otherActive = await q.get(
           'SELECT 1 FROM fuel_issues WHERE fuel_request_id = ? AND COALESCE(is_voided, FALSE) = FALSE AND id != ? LIMIT 1',
           issue.fuel_request_id, String(issueId)
-        ));
+        );
         if (!otherActive) {
-          (await run(`
+          await q.run(`
             UPDATE fuel_requests
                SET status = 'APPROVED',
                    actual_issued_litres = NULL,
@@ -634,14 +643,15 @@ function issueOperations(repo, { deductStock, restoreStock }, { resolveVehicle }
                    fulfilled_by = NULL,
                    fulfilled_at = NULL
              WHERE id = ? AND status = 'FULFILLED'
-          `, issue.fuel_request_id));
+          `, issue.fuel_request_id);
         }
       }
-  
-      // 3. Post reversal in financial ledger
+
+      // 3. Post reversal in financial ledger using Asia/Colombo calendar date
       const reversalId = `FIN-REV-FUEL-${issueId}`;
-      const dt = new Date();
-      (await run(`
+      const revDay = slstToday();
+      const [revYr, revMo] = revDay.split('-').map(Number);
+      await q.run(`
         INSERT INTO fleet_financial_events (
           id, event_key, event_type, asset_id, asset_code, project_id, business_date,
           year, month, amount_cents, quantity, unit, source_system, source_table, source_id,
@@ -652,25 +662,20 @@ function issueOperations(repo, { deductStock, restoreStock }, { resolveVehicle }
           TRUE, ?
         )
       `, reversalId, reversalId, issue.asset_id, issue.asset_code, issue.target_project_id || issue.source_project_id || null,
-         new Date().toISOString().slice(0, 10), dt.getFullYear(), dt.getMonth() + 1,
+         revDay, revYr, revMo,
          -Math.abs(Number(issue.total_cost_cents)), -Math.abs(Number(issue.litres)),
-         issueId, `FIN-FUEL-${issueId}`));
-  
+         issueId, `FIN-FUEL-${issueId}`);
+
       // 3b. Remove meter ledger entries recorded by this voided issue & recompute asset meter snapshot
       if (issue.asset_id) {
-        (await removeIssueMeterLedgers(issue));
+        await removeIssueMeterLedgers(issue);
       }
-  
+
       // 4. Recompute vehicle_monthly_costs.fuel_cost after voiding
       if (issue.asset_id) {
-        try { (await recalcFuelVehicleMonth(issue.asset_id, issue.issue_date)); } catch (_) {}
+        try { await recalcFuelVehicleMonth(issue.asset_id, issue.issue_date); } catch (_) {}
       }
-  
-      // 5. Re-sync monthly auto-allocation after voiding (removes AUTO_FUEL row if no fuel remains)
-      if (issue.asset_id) {
-  
-      }
-  
+
       return { id: issueId, is_voided: 1, void_reason: reason };
     }));
   }

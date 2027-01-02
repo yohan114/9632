@@ -2272,10 +2272,43 @@ async function generateSiteSummaryBillsPg(user, body = {}) {
   const createdBills = [];
   const updatedBills = [];
 
+  let txEarlyReturn = null;
   await db.withTransaction(async (txDb) => {
+    // Re-read period locks transactionally so a concurrent lock cannot be bypassed
+    const txLockRows = await txDb.all(
+      'SELECT id, period_key, COALESCE(project_id, 0) AS project_id, locked_by, locked_at, reason FROM core.fleet_billing_period_locks WHERE period_key = $1',
+      [result.month]
+    );
+    const txLockByProject = new Map(txLockRows.map((l) => [Number(l.project_id || 0), l]));
+    const txMonthLock = txLockByProject.get(0) || null;
+    if (txMonthLock) {
+      txEarlyReturn = {
+        statusCode: 409,
+        payload: {
+          error: `Billing period ${result.month} is locked${txMonthLock.reason ? `: ${txMonthLock.reason}` : ''}`,
+          code: 'PERIOD_LOCKED',
+          periodLocked: true,
+          lock: txMonthLock,
+        },
+      };
+      return;
+    }
+
     for (const s of result.summaries) {
-      const siteLock = lockByProject.get(Number(s.projectId || 0)) || null;
+      const siteLock = txLockByProject.get(Number(s.projectId || 0)) || null;
       if (siteLock) {
+        if (!result.isAll) {
+          txEarlyReturn = {
+            statusCode: 409,
+            payload: {
+              error: `Billing period ${result.month} for ${s.siteName || 'this site'} is locked${siteLock.reason ? `: ${siteLock.reason}` : ''}`,
+              code: 'PERIOD_LOCKED',
+              periodLocked: true,
+              lock: siteLock,
+            },
+          };
+          return;
+        }
         skippedLocked.push({
           projectId: s.projectId,
           siteCode: s.siteCode,
@@ -2286,8 +2319,15 @@ async function generateSiteSummaryBillsPg(user, body = {}) {
       }
 
       const proj = { id: s.projectId, name: s.siteName, code: s.siteCode };
-      for (const l of s.lines) {
+      const sortedLines = [...s.lines].sort((a, b) => Number(a.assetId || 0) - Number(b.assetId || 0));
+      for (const l of sortedLines) {
         if (filterSet && !filterSet.has(Number(l.assetId))) continue;
+        if (l.assetId) {
+          await txDb.get(
+            'SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))',
+            ['fleet_bill_asset_period', `${Number(l.assetId)}:${period.periodKey}`]
+          );
+        }
         const canRefreshThisDraft = Boolean(shouldRefreshDrafts && l.existingBill && l.existingBill.status === 'DRAFT');
         if (l.existingBill && !canRefreshThisDraft) {
           skippedExisting++;
@@ -2342,7 +2382,7 @@ async function generateSiteSummaryBillsPg(user, body = {}) {
         const issuedDate = targetStatus === 'FINAL' ? todaySlst() : null;
 
         if (canRefreshThisDraft) {
-          const existingRow = await txDb.get('SELECT * FROM core.fleet_bills WHERE id = $1', [l.existingBill.id]);
+          const existingRow = await txDb.get('SELECT * FROM core.fleet_bills WHERE id = $1 FOR UPDATE', [l.existingBill.id]);
           if (existingRow && existingRow.status === 'DRAFT') {
             const existingFuelLine = await txDb.get(
               "SELECT unit_price_cents FROM core.fleet_bill_line_items WHERE bill_id = $1 AND item_type = 'FUEL' LIMIT 1",
@@ -2460,6 +2500,21 @@ async function generateSiteSummaryBillsPg(user, body = {}) {
           }
         }
 
+        // Prevent concurrent duplicate bill creation for the same (asset_id, period_key, project_id)
+        if (asset.id) {
+          const concurrentDup = await txDb.get(
+            `SELECT id FROM core.fleet_bills
+              WHERE asset_id = $1 AND period_key = $2 AND project_id IS NOT DISTINCT FROM $3
+                AND UPPER(COALESCE(status, '')) NOT IN ('VOID', 'VOIDED', 'CANCELLED')
+              LIMIT 1 FOR UPDATE`,
+            [asset.id, period.periodKey, proj.id]
+          );
+          if (concurrentDup) {
+            skippedExisting++;
+            continue;
+          }
+        }
+
         const billId = `bill-sum-${result.month}-p${s.projectId}-a${l.assetId}-${Math.random().toString(36).slice(2, 5)}`;
         await txDb.run(`
           INSERT INTO core.fleet_bills (
@@ -2524,6 +2579,8 @@ async function generateSiteSummaryBillsPg(user, body = {}) {
       }
     }
   });
+
+  if (txEarlyReturn) return txEarlyReturn;
 
   return {
     statusCode: 201,

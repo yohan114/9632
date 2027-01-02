@@ -43,22 +43,27 @@ const { previewFuelRepricePg, applyFuelRepricePg } = require('../lib/fuel/async_
 const { requireAuth, requireCap, hasCap } = require('../lib/auth');
 const { asyncHandler } = require('../lib/http');
 const v2Engine = require('../lib/fuel/v2_helpers');
+const { slstToday } = require('../lib/fuel/async_operations');
 const { validate, z } = require('../middleware/validate');
 const transferCreateValidation = validate({ body: z.object({ sourceTankId: z.string().trim().min(1).nullable().optional(), fromTankId: z.string().trim().min(1).nullable().optional(), destTankId: z.string().trim().min(1).nullable().optional(), toTankId: z.string().trim().min(1).nullable().optional(), targetTankId: z.string().trim().min(1).nullable().optional(), requestedLitres: z.coerce.number().positive().nullable().optional(), litres: z.coerce.number().positive().nullable().optional(), requestedDate: z.string().date().nullable().optional() }).passthrough() });
 const emitter = require('../lib/emitter');
 const { attachVehicleLabels, resolveVehicleIdentity } = require('../lib/vehicle_label');
 
 function currentMonthStr() {
-  const d = new Date();
-  return new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 7);
+  return slstToday().slice(0, 7);
 }
 
 router.get(
   '/',
   requireAuth,
   fuelRepo.requireFuelAccess({ sections: 'fuel', level: 'view', caps: ['fuel.view', 'fuel.console.view', 'fuel.issue'] }),
-  fuelRepo.read(async (_req, res, repo) => {
-    const tanks = await repo.all('SELECT * FROM fuel_tanks ORDER BY code');
+  fuelRepo.read(async (req, res, repo) => {
+    const scope = await repo.fuelScope.getFuelScope(req.user);
+    const raw = await repo.all('SELECT * FROM fuel_tanks ORDER BY code');
+    const filtered = scope.scoped
+      ? raw.filter((t) => scope.allowedTankIds && scope.allowedTankIds.includes(String(t.id)))
+      : raw;
+    const tanks = filtered.map((t) => repo.fuelScope.maskTankForUser(t, scope));
     res.json({ tanks });
   })
 );
@@ -939,7 +944,7 @@ router.post(
 
     const litres = Number(body.litres != null ? body.litres : body.litresDelivered);
     const fuelType = body.fuelType || 'AUTO_DIESEL';
-    const delDate = body.deliveryDate || new Date().toISOString().slice(0, 10);
+    const delDate = body.deliveryDate ? String(body.deliveryDate).trim().slice(0, 10) : slstToday();
     const unitCents = body.pricePerLitreCents
       ? Math.round(Number(body.pricePerLitreCents))
       : (await repo.fuelIssue.getCurrentPrice(fuelType, delDate));
@@ -1140,10 +1145,19 @@ router.get(
   fuelRepo.read(async (req, res, repo) => {
     const tr = await repo.tankTransfers.getTransferById(req.params.id, req.user);
     if (!tr || !tr.request_doc_path) return res.status(404).json({ error: 'Request attachment not found' });
+    const scope = await repo.fuelScope.getFuelScope(req.user);
+    if (scope.scoped) {
+      const allowed = new Set((scope.allowedTankIds || []).map(String));
+      if (!allowed.has(String(tr.source_tank_id)) && !allowed.has(String(tr.dest_tank_id))) {
+        await repo.fuelScope.assertTankInScope(req.user, tr.source_tank_id, 'view this tank transfer attachment');
+      }
+    }
     const safeFile = path.basename(String(tr.request_doc_path));
     const fullPath = path.join(TRANSFER_DOC_DIR, safeFile);
     if (!fs.existsSync(fullPath)) return res.status(404).json({ error: 'Attachment file missing on server' });
     const safeName = String(tr.request_doc_name || safeFile).replace(/["\r\n]/g, '_');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Security-Policy', 'sandbox');
     res.setHeader('Content-Type', tr.request_doc_mime || 'application/octet-stream');
     res.setHeader('Content-Disposition', `inline; filename="${safeName}"`);
     return fs.createReadStream(fullPath).pipe(res);
@@ -1941,7 +1955,7 @@ router.get(
   fuelRepo.requireFuelAccess({ sections: 'fuel', level: 'view', caps: ['fuel.view', 'fuel.console.view', 'fuel.reports.view'] }),
   fuelRepo.read(async (req, res, repo) => {
     const scope = (await repo.fuelScope.getFuelScope(req.user));
-    const today = new Date().toISOString().slice(0, 10);
+    const today = slstToday();
     const curMonthStart = today.slice(0, 7) + '-01';
 
     let issueScopeSql = '';
