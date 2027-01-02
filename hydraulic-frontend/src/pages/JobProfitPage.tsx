@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { apiRequest } from '../api/client';
-import { formatLKR, formatDate } from '../utils/format';
+import { formatLKR, formatDate, getColomboMonthRange } from '../utils/format';
 import { notify } from '../utils/notify';
 import {
   TrendingUp,
@@ -50,13 +50,11 @@ export const JobProfitPage: React.FC = () => {
     loadProfitData();
   }, [loadProfitData]);
 
-  // Quick month filter
+  // Quick month filter (Asia/Colombo calendar boundaries — avoids UTC midnight shift)
   const handleSetThisMonth = () => {
-    const now = new Date();
-    const first = new Date(now.getFullYear(), now.getMonth(), 1).toISOString().slice(0, 10);
-    const last = new Date(now.getFullYear(), now.getMonth() + 1, 0).toISOString().slice(0, 10);
-    setFromDate(first);
-    setToDate(last);
+    const { from, to } = getColomboMonthRange();
+    setFromDate(from);
+    setToDate(to);
   };
 
   const handleClearDates = () => {

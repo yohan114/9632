@@ -15,6 +15,23 @@ function runPaymentWork(fn) {
     return connection.withTransaction(fn);
 }
 
+function normalizedCustomerName(inv) {
+    return String((inv && inv.BilledToName) || '').trim().toLowerCase();
+}
+
+function sameInvoiceCustomer(sourceInv, targetInv) {
+    const srcCid = sourceInv && sourceInv.CustomerID != null && Number(sourceInv.CustomerID) > 0
+        ? Number(sourceInv.CustomerID) : null;
+    const tgtCid = targetInv && targetInv.CustomerID != null && Number(targetInv.CustomerID) > 0
+        ? Number(targetInv.CustomerID) : null;
+    if (srcCid != null || tgtCid != null) {
+        return srcCid != null && tgtCid != null && srcCid === tgtCid;
+    }
+    const srcName = normalizedCustomerName(sourceInv);
+    const tgtName = normalizedCustomerName(targetInv);
+    return Boolean(srcName && tgtName && srcName === tgtName);
+}
+
 async function sumLivePayments(invoiceId, queryFn = (s, p) => connection.query(s, p)) {
     const rows = await queryFn(
         `SELECT COALESCE(SUM(Amount), 0) AS total_paid FROM Payments WHERE InvoiceID = ? AND VoidedAt IS NULL`,
@@ -91,10 +108,21 @@ router.post('/api/invoices/:id/payments', async (req, res) => {
             workFn: async (tx) => {
                 // Lock the invoice row FIRST so concurrent payments strictly serialize and cannot overpay
                 const invoice = await tx.query(
-                    'SELECT GrandTotal, AmountPaid, Status, IsInternal, COALESCE(IsWarranty, 0) AS IsWarranty FROM Invoices WHERE InvoiceID = ? FOR UPDATE',
+                    'SELECT GrandTotal, AmountPaid, Status, IsInternal, COALESCE(IsWarranty, 0) AS IsWarranty, CustomerID, BilledToName FROM Invoices WHERE InvoiceID = ? FOR UPDATE',
                     [id]
                 );
                 if (invoice.length === 0) { const e = new Error('Invoice not found'); e.httpStatus = 404; throw e; }
+                if (body.customerId !== undefined && body.customerId !== null && String(body.customerId).trim() !== '') {
+                    const reqCid = Number(body.customerId);
+                    const invCid = invoice[0].CustomerID != null && Number(invoice[0].CustomerID) > 0
+                        ? Number(invoice[0].CustomerID) : null;
+                    if (!Number.isFinite(reqCid) || invCid == null || reqCid !== invCid) {
+                        const e = new Error('Payment customer does not match the target invoice customer.');
+                        e.httpStatus = 409;
+                        e.code = 'CROSS_CUSTOMER_PAYMENT';
+                        throw e;
+                    }
+                }
                 if (Number(invoice[0].IsWarranty) === 1) {
                     const e = new Error('Payments cannot be recorded against zero-charge Warranty Repair invoices.');
                     e.httpStatus = 409;
@@ -223,11 +251,23 @@ router.post('/api/payments/:id/reallocate', async (req, res) => {
             if (targetInv.Status !== 'Finalized') { const e = new Error('Target invoice must be Finalized.'); e.httpStatus = 400; throw e; }
             if (Number(targetInv.IsWarranty) === 1) { const e = new Error('Cannot reallocate payment to a zero-charge Warranty Repair invoice.'); e.httpStatus = 409; throw e; }
             if (Number(targetInv.IsInternal) === 1) { const e = new Error('Cannot reallocate payment to internal work.'); e.httpStatus = 409; throw e; }
+            if (!sameInvoiceCustomer(sourceInv, targetInv)) {
+                const e = new Error('Cannot reallocate payment across different customers. Void or refund the payment on the source customer instead.');
+                e.httpStatus = 409;
+                e.code = 'CROSS_CUSTOMER_REALLOCATION';
+                throw e;
+            }
 
             const moveAmount = money.round2(payment.Amount);
             const amount = body.amount != null ? money.round2(Number(body.amount)) : moveAmount;
             if (!(amount > 0) || amount > moveAmount + 0.005) {
                 const e = new Error('Reallocation amount exceeds payment amount.'); e.httpStatus = 400; throw e;
+            }
+            if (Math.abs(amount - moveAmount) > 0.005) {
+                const e = new Error('Reallocation must match the full payment amount to keep receipt allocations and GL aligned.');
+                e.httpStatus = 400;
+                e.code = 'PARTIAL_REALLOCATION_UNSUPPORTED';
+                throw e;
             }
 
             const tgtLiveBefore = await sumLivePayments(targetInvoiceId, (s, p) => tx.query(s, p));
@@ -280,7 +320,7 @@ router.post('/api/payments/:id/reallocate', async (req, res) => {
 
         res.json(result);
     } catch (err) {
-        res.status(err.httpStatus || 500).json({ error: err.message });
+        res.status(err.httpStatus || 500).json({ error: err.message, code: err.code });
     }
 });
 
