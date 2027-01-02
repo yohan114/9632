@@ -33,6 +33,9 @@ async function accountsAsync(tx = null) {
 }
 
 async function nextEntryNoAsync(tx, period) {
+  if (tx && tx.supportsAdvisoryLock) {
+    await tx.query('SELECT pg_advisory_xact_lock(hashtext(?))', [`hydraulic:journal_entry_no:${String(period)}`]);
+  }
   const rows = await tx.query('SELECT EntryNo FROM JournalEntries WHERE Period = ?', [period]);
   let maxSeq = 0;
   for (const r of rows) {
@@ -82,6 +85,12 @@ async function postEntryAsync(entry, tx = null) {
     }
 
     if (entry.sourceType && entry.sourceID != null && !entry.reversalOf) {
+      if (c && c.supportsAdvisoryLock) {
+        await c.query(
+          'SELECT pg_advisory_xact_lock(hashtext(?))',
+          [`hydraulic:journal_source:${String(entry.sourceType)}:${String(entry.sourceID)}`]
+        );
+      }
       const dupRows = await c.query(`
         SELECT JournalID, EntryNo FROM JournalEntries
         WHERE SourceType = ? AND SourceID = ? AND ReversalOf IS NULL
@@ -168,12 +177,16 @@ async function logAuditReversalAsync(params = {}, tx = null) {
 async function reverseEntryAsync(journalId, opts = {}, tx = null) {
   const jid = Number(journalId);
   const runWork = async (c) => {
-    const origRows = await c.query('SELECT * FROM JournalEntries WHERE JournalID = ?', [jid]);
+    const origRows = await c.query('SELECT * FROM JournalEntries WHERE JournalID = ? FOR UPDATE', [jid]);
     const original = origRows[0];
     if (!original) throw new LedgerError(`Journal ${jid} not found`, 404);
 
     const already = await c.query('SELECT JournalID FROM JournalEntries WHERE ReversalOf = ?', [jid]);
-    if (already[0]) throw new LedgerError(`Journal ${original.EntryNo} has already been reversed`);
+    if (already[0]) {
+      const err = new LedgerError(`Journal ${original.EntryNo} has already been reversed`, 409);
+      err.code = 'ALREADY_REVERSED';
+      throw err;
+    }
 
     const lines = await c.query(`
       SELECT a.Code AS accountCode, l.Debit, l.Credit, l.Memo, l.CustomerID, l.SupplierID
@@ -360,6 +373,7 @@ async function reversalLogsAsync({ sourceId = null, limit = 50 } = {}) {
 
 module.exports = {
   LedgerError,
+  nextEntryNoAsync,
   postEntryAsync, reverseEntryAsync, logAuditReversalAsync,
   accountTotalsAsync, accountLedgerAsync, monthlyProfitAndLossAsync,
   isPostedAsync, periodStatusAsync, reversalLogsAsync,

@@ -36,12 +36,27 @@ async function getAccountBalanceAsync(code, conn = null) {
 
 async function reconcileInventoryAsync(conn = null) {
   const c = conn || require('../db');
-  const [rows, glBalance] = await Promise.all([
-    c.query('SELECT ROUND(COALESCE(SUM(Qty * COALESCE(Cost, 0)), 0), 2) AS stockValuation, COUNT(*) AS itemCount FROM Inventory WHERE Qty > 0'),
+  const [rows, negativeRows, glBalance] = await Promise.all([
+    c.query(`
+      SELECT ROUND(COALESCE(SUM(Qty * COALESCE(Cost, 0)), 0), 2) AS stockValuation,
+             COALESCE(SUM(CASE WHEN Qty <> 0 THEN 1 ELSE 0 END), 0) AS itemCount,
+             COALESCE(SUM(CASE WHEN Qty < 0 THEN 1 ELSE 0 END), 0) AS negativeItemCount,
+             ROUND(COALESCE(SUM(CASE WHEN Qty < 0 THEN Qty * COALESCE(Cost, 0) ELSE 0 END), 0), 2) AS negativeValuation
+        FROM Inventory
+    `),
+    c.query(`
+      SELECT InventoryID, UniqueID, ProductName, Qty, COALESCE(Cost, 0) AS Cost,
+             ROUND(Qty * COALESCE(Cost, 0), 2) AS Valuation
+        FROM Inventory
+       WHERE Qty < 0
+       ORDER BY Qty ASC, InventoryID ASC
+    `),
     getAccountBalanceAsync('1300', c),
   ]);
   const r = rows[0] || {};
   const stockValuation = money.round2(r.stockValuation ?? r.stockvaluation ?? 0);
+  const negativeItemCount = Number(r.negativeItemCount ?? r.negativeitemcount ?? 0);
+  const negativeValuation = money.round2(r.negativeValuation ?? r.negativevaluation ?? 0);
   const difference = money.round2(stockValuation - glBalance);
   const isReconciled = Math.abs(difference) < 0.01;
   return {
@@ -57,6 +72,10 @@ async function reconcileInventoryAsync(conn = null) {
     variance: difference,
     isReconciled,
     itemCount: Number(r.itemCount ?? r.itemcount ?? 0),
+    hasNegativeStock: negativeItemCount > 0,
+    negativeItemCount,
+    negativeValuation,
+    negativeItems: Array.isArray(negativeRows) ? negativeRows : [],
   };
 }
 

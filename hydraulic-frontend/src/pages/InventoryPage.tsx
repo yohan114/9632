@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
-import { apiRequest } from '../api/client';
+import { apiRequest, apiMutate } from '../api/client';
 import { useAuth } from '../context/AuthContext';
 import { InventoryItem, Supplier } from '../types/models';
 import { formatLKR, round2 } from '../utils/format';
@@ -197,30 +197,35 @@ export const InventoryPage: React.FC = () => {
     setPurchaseCost(item.Cost || 0);
   };
 
-  // Submit Restock / Quick Purchase
+  // Submit Restock / Quick Purchase via canonical GRN + GL purchase endpoint
   const handleSubmitRestock = async () => {
-    if (!purchaseItem || purchaseQty <= 0) return;
+    if (!purchaseItem) return;
+    const qtyToAdd = round2(purchaseQty);
+    if (!(qtyToAdd > 0)) {
+      notify('Restock quantity must be greater than zero.');
+      return;
+    }
+    const effectiveUnitPrice = round2(purchaseCost > 0 ? purchaseCost : (purchaseItem.Cost || 0));
+    if (!(effectiveUnitPrice > 0)) {
+      notify('A positive landed unit cost is required to record a stock purchase.');
+      return;
+    }
     setPurchaseSubmitting(true);
     try {
-      // In this system, restock updates the Qty directly via PUT or purchase inflow
-      const newQty = purchaseItem.Qty + purchaseQty;
-      await apiRequest(`/inventory/${purchaseItem.InventoryID}`, {
-        method: 'PUT',
-        body: JSON.stringify({
-          productName: purchaseItem.ProductName,
-          specificationCode: purchaseItem.SpecificationCode,
-          size: purchaseItem.Size,
-          description: purchaseItem.Description,
-          length: purchaseItem.Length,
-          qty: newQty,
-          unit: purchaseItem.Unit,
-          price: purchaseItem.Price,
-          cost: purchaseCost > 0 ? purchaseCost : purchaseItem.Cost,
-          supplierId: purchaseItem.SupplierID,
-          reorderLevel: purchaseItem.ReorderLevel,
-        }),
-      });
-      notify(`Restocked ${purchaseQty} ${purchaseItem.Unit} for ${purchaseItem.ProductName}! New Stock: ${newQty}`);
+      const res = await apiMutate<{ success: boolean; newQty?: number; grnId?: number; grnNo?: string }>(
+        `/inventory/${purchaseItem.InventoryID}/purchase`,
+        {
+          body: JSON.stringify({
+            qty: qtyToAdd,
+            unitPrice: effectiveUnitPrice,
+            supplierId: purchaseItem.SupplierID || null,
+            notes: `Quick restock via Inventory (${purchaseItem.UniqueID || purchaseItem.ProductName})`,
+          }),
+        }
+      );
+      const newQty = res && res.newQty != null ? res.newQty : round2(purchaseItem.Qty + qtyToAdd);
+      const grnSuffix = res && res.grnNo ? ` [${res.grnNo}]` : '';
+      notify(`Restocked ${qtyToAdd} ${purchaseItem.Unit} for ${purchaseItem.ProductName}${grnSuffix}! New Stock: ${newQty}`);
       setPurchaseItem(null);
       await loadInventory();
     } catch (err: any) {
@@ -755,12 +760,13 @@ export const InventoryPage: React.FC = () => {
                 />
               </div>
 
-              {isAdmin && (
+              {(isAdmin || isManager || !(Number(purchaseItem.Cost || 0) > 0)) && (
                 <div>
                   <label className="block font-semibold text-slate-700 mb-1">Batch Landed Unit Cost (LKR):</label>
                   <input
                     type="number"
                     step="0.01"
+                    min="0.01"
                     value={purchaseCost}
                     onChange={(e) => setPurchaseCost(parseFloat(e.target.value) || 0)}
                     className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-sm font-semibold text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500"
