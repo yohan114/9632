@@ -26,7 +26,17 @@ const DEFAULT_SEED_USERNAMES = [
   'store', 'transport', 'ops', 'mech', 'viewer', 'asst',
   'wstore', 'mstore', 'workshop', 'fuel', 'accounts', 'test',
 ];
-const PG_DUMP_EXTS = ['.dump', '.backup', '.sql', '.sql.gz', '.pgdump'];
+const PG_DUMP_EXTS = ['.dump', '.backup', '.pgdump', '.sql', '.sql.gz'];
+const DEFAULT_VERIFY_MAX_AGE_HOURS = 8 * 24; // 192h (8 days) — aligned with weekly workshopone-verify.timer (+24h grace)
+
+function resolveVerifyMaxAgeHours(opts = {}) {
+  const candidate = opts.verifyMaxAgeHours !== undefined
+    ? Number(opts.verifyMaxAgeHours)
+    : (process.env.BACKUP_VERIFY_MAX_AGE_HOURS !== undefined && String(process.env.BACKUP_VERIFY_MAX_AGE_HOURS).trim() !== ''
+      ? Number(process.env.BACKUP_VERIFY_MAX_AGE_HOURS)
+      : Number(config.backupVerifyMaxAgeHours || DEFAULT_VERIFY_MAX_AGE_HOURS));
+  return Number.isFinite(candidate) && candidate > 0 ? candidate : DEFAULT_VERIFY_MAX_AGE_HOURS;
+}
 
 function fail(status, msg, extra = null) {
   const err = new Error(msg);
@@ -71,17 +81,21 @@ function listPgBackupFiles(dir = config.backupDir) {
   return { files, totalMB: Math.round((totalBytes / (1024 * 1024)) * 100) / 100 };
 }
 
-function buildPgBackupSummary(backupDir = config.backupDir) {
+function buildPgBackupSummary(backupDir = config.backupDir, opts = {}) {
   const bSum = backupStatus.summary(backupDir) || {};
   const list = listPgBackupFiles(backupDir);
   const newest = list.files[0] || null;
   const lastVerify = bSum.last_verify || null;
+  const nowMs = Number.isFinite(opts.nowMs) ? Number(opts.nowMs) : Date.now();
+  const verifyMaxAgeHours = resolveVerifyMaxAgeHours(opts);
+  const verifyMaxAgeMs = verifyMaxAgeHours * 60 * 60 * 1000;
+  const verifyAgeMs = lastVerify && lastVerify.at ? (nowMs - Date.parse(lastVerify.at)) : null;
   const verifiedRecently = Boolean(
-    lastVerify && lastVerify.ok && lastVerify.at &&
-    (Date.now() - Date.parse(lastVerify.at)) < 48 * 60 * 60 * 1000
+    lastVerify && lastVerify.ok &&
+    Number.isFinite(verifyAgeMs) && verifyAgeMs >= 0 && verifyAgeMs <= verifyMaxAgeMs
   );
   const snapshotFresh = Boolean(
-    newest && (Date.now() - newest.mtimeMs) < Math.max(24 * 60 * 60 * 1000, (config.backupIntervalMinutes || 60) * 60 * 1000 * 3)
+    newest && (nowMs - newest.mtimeMs) < Math.max(24 * 60 * 60 * 1000, (config.backupIntervalMinutes || 60) * 60 * 1000 * 3)
   );
   const ok = Boolean(newest && verifiedRecently && snapshotFresh);
 
@@ -96,6 +110,8 @@ function buildPgBackupSummary(backupDir = config.backupDir) {
     newest_snapshot_at: newest ? newest.mtime : null,
     total_mb: list.totalMB,
     snapshot_stale: !snapshotFresh,
+    verify_max_age_hours: verifyMaxAgeHours,
+    verify_age_hours: Number.isFinite(verifyAgeMs) ? Math.round((verifyAgeMs / 3600000) * 10) / 10 : null,
     verify_overdue: !verifiedRecently,
     ok,
   };
@@ -579,6 +595,8 @@ function prunePgBackups(backupDir = config.backupDir, keep = 10) {
 module.exports = {
   PRIVILEGED_ROLES,
   DEFAULT_SEED_USERNAMES,
+  DEFAULT_VERIFY_MAX_AGE_HOURS,
+  resolveVerifyMaxAgeHours,
   getSecurityPosturePg,
   setRolesMfaPolicyPg,
   bulkDeactivateUsersPg,

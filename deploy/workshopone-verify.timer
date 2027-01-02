@@ -1,7 +1,10 @@
-# Runs workshopone-verify.service every Sunday night. See that file for what it does and how to install.
+# Runs workshopone-verify.service every Sunday night (02:30 Asia/Colombo).
+# Aligned with BACKUP_VERIFY_MAX_AGE_HOURS=192 (8 days = 7-day cadence + 24h grace) in
+# src/lib/security_audit_pg.js and src/lib/backup_status.js. If you change OnCalendar to
+# daily, set BACKUP_VERIFY_MAX_AGE_HOURS=36 in /opt/workshopone-unified/app/.env.
 
 [Unit]
-Description=WorkshopOne — weekly restore check of the newest backup
+Description=WorkshopOne Unified — weekly restore check of the newest backup
 
 [Timer]
 OnCalendar=Sun *-*-* 02:30:00
