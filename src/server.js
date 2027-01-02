@@ -17,7 +17,7 @@ const { coreDb, workshopDb, runtimeDb } = require('./db/runtime');
 const authRepo = require('./db/repos/authRepo');
 const { liveSessionAsync } = require('./middleware/asyncAuth');
 const { authenticateAsync, enforcePasswordChange, enforceMfaSetup, requireAuth, hasCap, COOKIE } = require('./lib/auth');
-const { requireModule } = require('./lib/permissions');
+const { requireModule, requireView } = require('./lib/permissions');
 const { errorHandler, asyncHandler } = require('./lib/http');
 const { securityHeaders, originGuard, trustedOrigins, originAllowed, cspReport, CSP_REPORT_PATH } = require('./lib/security');
 const emitter = require('./lib/emitter');
@@ -406,6 +406,14 @@ app.use('/api/general-stock', requireModule('stores'), require('./routes/general
 const requireServicePlanModule = requireModule('service_plan');
 const requireServicesModule = requireModule('services');
 const requireFiltersModule = requireModule('filters');
+const requireServiceFormLookup = requireView('services', 'filters');
+const SERVICE_FORM_LOOKUP_PATHS = new Set([
+  '/reference',
+  '/stock-context',
+  '/stock-search',
+  '/prices/lookup',
+  '/outside-suggestions',
+]);
 const filtersGate = (req, res, next) => {
   if (req.path === '/service-plan' || req.path.startsWith('/service-plan/')) {
     return requireServicePlanModule(req, res, next);
@@ -417,6 +425,9 @@ const filtersGate = (req, res, next) => {
     req.path === '/resolve-site'
   ) {
     return requireServicesModule(req, res, next);
+  }
+  if ((req.method === 'GET' || req.method === 'HEAD') && SERVICE_FORM_LOOKUP_PATHS.has(req.path)) {
+    return requireServiceFormLookup(req, res, next);
   }
   return requireFiltersModule(req, res, next);
 };

@@ -2,6 +2,7 @@
 
 const { coreDb: rawCoreDb, workshopDb: rawWorkshopDb } = require('../runtime');
 const scope = require('../../lib/scope');
+const { normF } = require('../../lib/filter_no');
 const { rethrowIfPgSqlError } = require('./pgErrorGuard');
 const ServiceConsumptionService = require('../../services/inventory/ServiceConsumptionService');
 const CanonicalCostingService = require('../../services/costing/CanonicalCostingService');
@@ -56,9 +57,57 @@ const safeAll = async (db, sql, ...params) => { try { return (await db.all(sql, 
 const safeGet = async (db, sql, ...params) => { try { return (await db.get(sql, ...params)) || null; } catch (err) { rethrowIfPgSqlError(err); return null; } };
 
 const normKey = (v) => String(v || '').trim().toUpperCase().replace(/[^A-Z0-9]+/g, '');
+const filterNorm = (v) => normF(v) || normKey(v);
 const cleanTxt = (v) => (v == null ? null : String(v).trim() || null);
 const toNum = (v, fb = 0) => { const n = Number(v); return Number.isFinite(n) ? n : fb; };
 const r2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+
+function extractDisplayFilterNo(siName, fsPartNo, fpFilterNo, itemKey) {
+  const fromFs = cleanTxt(fsPartNo);
+  if (fromFs) return fromFs;
+  const fromFp = cleanTxt(fpFilterNo);
+  if (fromFp) return fromFp;
+  const rawName = cleanTxt(siName);
+  if (rawName) {
+    const parenMatch = rawName.match(/\(([^()]{2,36})\)\s*$/);
+    if (parenMatch && /\d/.test(parenMatch[1])) {
+      return parenMatch[1].trim();
+    }
+    return rawName;
+  }
+  return cleanTxt(itemKey) || '';
+}
+
+function extractDisplayCategory(fsFilterType, fpCategory, siName, icCategoryName) {
+  const fp = cleanTxt(fpCategory);
+  if (fp) return fp;
+  const fs = cleanTxt(fsFilterType);
+  if (fs) return fs;
+  const rawName = cleanTxt(siName);
+  if (rawName) {
+    const parenMatch = rawName.match(/^([^(]+?)\s*\(([^()]{2,36})\)\s*$/);
+    if (parenMatch && /\d/.test(parenMatch[2]) && parenMatch[1].trim()) {
+      return parenMatch[1].trim();
+    }
+  }
+  const ic = cleanTxt(icCategoryName);
+  return ic && ic.toLowerCase() !== 'filter' && ic.toLowerCase() !== 'filters' ? ic : null;
+}
+
+function categoryMatchScore(itemCategory, wantedCategory) {
+  const wanted = String(wantedCategory || '').trim().toLowerCase().replace(/hydrolic/g, 'hydraulic');
+  const actual = String(itemCategory || '').trim().toLowerCase().replace(/hydrolic/g, 'hydraulic');
+  if (!wanted || !actual) return 0;
+  if (actual === wanted) return 3;
+  if (actual.includes(wanted) || wanted.includes(actual)) return 2;
+  const stop = new Set(['filter', 'filters', 'element', 'elements', 'the', 'of', 'and', 'no', 'nos']);
+  const tok = (s) => s.split(/[^a-z0-9]+/).filter((w) => w.length >= 2 && !stop.has(w));
+  const wToks = tok(wanted);
+  const aToks = new Set(tok(actual));
+  if (wToks.some((w) => aToks.has(w))) return 2;
+  if (wToks.some((w) => [...aToks].some((a) => a.includes(w) || w.includes(a)))) return 1;
+  return 0;
+}
 
 const FILTERS_COST_SQL = `(SELECT COALESCE(SUM(COALESCE(NULLIF(f.price, 0), p.unit_price, 0) * COALESCE(f.qty, 1)), 0)
   FROM service_filters f LEFT JOIN core.filter_prices p ON p.filter_no_norm = f.filter_no_norm WHERE f.service_id = s.id)`;
@@ -157,9 +206,42 @@ async function listCategories(user) {
 
 async function lookupPrice(user, filterNo) {
   const db = await workshopDb(user);
-  const norm = normKey(filterNo);
-  if (!norm) return null;
-  return safeGet(db, 'SELECT * FROM filter_prices WHERE filter_no_norm = ? OR UPPER(filter_no) = UPPER(?) LIMIT 1', norm, String(filterNo).trim());
+  const raw = String(filterNo || '').trim();
+  const nF = filterNorm(raw);
+  const nK = normKey(raw);
+  if (!nF && !nK) return null;
+  const fp = await safeGet(
+    db,
+    'SELECT * FROM core.filter_prices WHERE filter_no_norm = ? OR filter_no_norm = ? OR UPPER(filter_no) = UPPER(?) ORDER BY (COALESCE(unit_price, 0) > 0) DESC, id ASC LIMIT 1',
+    nF || nK, nK || nF, raw
+  );
+  if (fp && Number(fp.unit_price) > 0) {
+    return { ...fp, unit_price: r2(fp.unit_price) };
+  }
+  const core = db.coreDb();
+  const storeLocationId = await ServiceConsumptionService.resolveServiceStoreLocationId(core, { user, schema: db.schema });
+  const fsRow = await ServiceConsumptionService.findFilterStockRow(db.raw, db.schema, raw, { forUpdate: false });
+  if (fsRow) {
+    let bestPrice = Number(fsRow.unit_cost || 0) > 0 ? r2(fsRow.unit_cost) : null;
+    if (fsRow.stock_item_id && storeLocationId) {
+      const sb = await safeGet(
+        db,
+        'SELECT wac_unit_cost::double precision AS wac_unit_cost FROM core.stock_item_balances WHERE store_id = ? AND stock_item_id = ?',
+        storeLocationId, Number(fsRow.stock_item_id)
+      );
+      if (sb && Number(sb.wac_unit_cost) > 0) bestPrice = r2(sb.wac_unit_cost);
+    }
+    if (bestPrice != null && bestPrice > 0) {
+      return {
+        ...(fp || {}),
+        filter_no: (fp && fp.filter_no) || fsRow.part_no || raw,
+        filter_no_norm: nF || nK,
+        category: (fp && fp.category) || fsRow.filter_type || null,
+        unit_price: bestPrice,
+      };
+    }
+  }
+  return fp ? { ...fp, unit_price: fp.unit_price != null ? r2(fp.unit_price) : null } : null;
 }
 
 async function searchFilters(user, query = {}) {
@@ -168,20 +250,55 @@ async function searchFilters(user, query = {}) {
   const limit = Math.min(Math.max(Number(query.limit) || 50, 1), 200);
   if (!q) return safeAll(db, 'SELECT * FROM filter_prices ORDER BY filter_no ASC LIMIT ?', limit);
   const like = `%${q}%`;
+  const qn = filterNorm(q);
   return safeAll(db, `
     SELECT * FROM core.filter_prices
      WHERE filter_no ILIKE ? OR filter_no_norm ILIKE ? OR notes ILIKE ? OR category ILIKE ?
      ORDER BY filter_no ASC
      LIMIT ?
-  `, like, `%${normKey(q)}%`, like, like, limit);
+  `, like, `%${qn}%`, like, like, limit);
 }
 
-async function stockContext(user) {
+async function stockContext(user, query = {}) {
   const db = await workshopDb(user);
-  const [stores, counts, oilProducts, oilBalances, oilTypes, oilList] = await Promise.all([
-    safeAll(db, 'SELECT id, code, name, store_type, workshop_id FROM store_locations WHERE COALESCE(active, TRUE) = TRUE ORDER BY is_default DESC, name ASC'),
-    safeGet(db, "SELECT COUNT(DISTINCT item_key) AS items, ROUND(COALESCE(SUM(CASE WHEN COALESCE(counts, 1) = 1 THEN CASE WHEN kind IN ('in','opening','adjust') THEN COALESCE(qty, 0) ELSE -COALESCE(qty, 0) END ELSE 0 END), 0)::numeric, 2) AS total_qty FROM stock_moves WHERE section = 'filter'"),
-    safeAll(db, "SELECT id, code, name, unit FROM core.products WHERE COALESCE(category, '') <> 'fuel'"),
+  const core = db.coreDb();
+  const serviceId = Number(query.service_id || 0);
+  const serviceRow = Number.isSafeInteger(serviceId) && serviceId > 0
+    ? await safeGet(db, 'SELECT * FROM service_jobs WHERE id = ?', serviceId)
+    : null;
+  const storeLocationId = await ServiceConsumptionService.resolveServiceStoreLocationId(core, {
+    service: serviceRow,
+    query,
+    user,
+    schema: db.schema,
+  });
+
+  const [stores, openingRows, canonicalFilterAgg, oilProducts, canonicalOilBals, legacyOilBals, oilTypes, oilList] = await Promise.all([
+    safeAll(db, 'SELECT id, code, name, store_type, workshop_id FROM core.store_locations WHERE COALESCE(active, TRUE) = TRUE ORDER BY is_default DESC, name ASC'),
+    safeAll(db, "SELECT section, mode, CAST(cutover AS TEXT) AS cutover FROM stock_opening WHERE section IN ('oil', 'filter')"),
+    storeLocationId
+      ? safeGet(
+        db,
+        `SELECT COUNT(*) FILTER (WHERE COALESCE(sb.on_hand_qty, 0) > 0)::int AS items,
+                ROUND(COALESCE(SUM(CASE WHEN sb.on_hand_qty > 0 THEN sb.on_hand_qty ELSE 0 END), 0)::numeric, 2)::double precision AS total_qty
+           FROM core.stock_item_balances sb
+           JOIN core.stock_items si ON si.id = sb.stock_item_id
+          WHERE sb.store_id = ?
+            AND si.active IS TRUE
+            AND (si.item_type = 'filter' OR LOWER(COALESCE(si.section, '')) IN ('filter', 'filters'))`,
+        storeLocationId
+      )
+      : Promise.resolve(null),
+    safeAll(db, "SELECT id, code, name, unit, stock_item_id, stock_qty::double precision AS stock_qty FROM core.products WHERE COALESCE(category, '') <> 'fuel'"),
+    storeLocationId
+      ? safeAll(
+        db,
+        `SELECT stock_item_id, COALESCE(on_hand_qty, 0)::double precision AS bal
+           FROM core.stock_item_balances
+          WHERE store_id = ?`,
+        storeLocationId
+      )
+      : Promise.resolve([]),
     safeAll(db, `
       SELECT DISTINCT ON (product_id) product_id, COALESCE(balance_after, 0)::double precision AS bal
         FROM stock_ledger
@@ -191,58 +308,591 @@ async function stockContext(user) {
     safeAll(db, 'SELECT code FROM core.oil_type_prices'),
     safeAll(db, 'SELECT name FROM core.oil_list'),
   ]);
-  const balByProd = new Map(oilBalances.map((b) => [Number(b.product_id), r2(b.bal)]));
+
+  let takenOilByItem = new Map();
+  if (serviceRow) {
+    const baseline = await ServiceConsumptionService.snapshotServiceConsumptionBaseline(
+      db.raw, core, db.schema, serviceRow, user, { query }
+    );
+    for (const [itemId, q] of baseline.prevCanonicalOilQty.entries()) {
+      takenOilByItem.set(itemId, r2((takenOilByItem.get(itemId) || 0) + q));
+    }
+    for (const [itemId, q] of baseline.legacyConsumedOilQty.entries()) {
+      takenOilByItem.set(itemId, r2((takenOilByItem.get(itemId) || 0) + q));
+    }
+  }
+
+  const canonBalByItem = new Map((canonicalOilBals || []).map((b) => [Number(b.stock_item_id), r2(b.bal)]));
+  const legBalByProd = new Map((legacyOilBals || []).map((b) => [Number(b.product_id), r2(b.bal)]));
   const matchProduct = (text) => {
     const q = String(text || '').trim().toLowerCase();
     if (!q) return null;
     const p = oilProducts.find((x) => String(x.name || '').toLowerCase().includes(q) || String(x.code || '').toLowerCase() === q);
     if (!p) return null;
-    return { id: Number(p.id), name: p.name, unit: p.unit || 'L', in_stock: balByProd.get(Number(p.id)) || 0 };
+    const siId = p.stock_item_id ? Number(p.stock_item_id) : null;
+    const baseBal = siId && canonBalByItem.has(siId)
+      ? canonBalByItem.get(siId)
+      : (legBalByProd.has(Number(p.id)) ? legBalByProd.get(Number(p.id)) : r2(p.stock_qty || 0));
+    const taken = siId ? (takenOilByItem.get(siId) || 0) : 0;
+    return { id: Number(p.id), name: p.name, unit: p.unit || 'L', in_stock: r2(baseBal + taken) };
   };
   const types = {};
   for (const t of oilTypes) if (t.code) types[t.code] = matchProduct(t.code);
   const names = {};
   for (const o of oilList) if (o.name) names[o.name] = matchProduct(o.name);
-  const primaryStore = stores[0] ? { id: Number(stores[0].id), name: stores[0].name, code: stores[0].code } : null;
+
+  const openingBySec = new Map((openingRows || []).map((r) => [String(r.section || '').toLowerCase(), r]));
+  const ruleOf = (sec) => {
+    const row = openingBySec.get(sec);
+    return row && row.mode === 'cutover' && row.cutover ? String(row.cutover).slice(0, 10) : null;
+  };
+  const matchedStore = (stores || []).find((s) => Number(s.id) === Number(storeLocationId)) || (stores && stores[0]) || null;
+  const primaryStore = matchedStore ? { id: Number(matchedStore.id), name: matchedStore.name, code: matchedStore.code } : null;
   return {
     store: primaryStore,
-    rule: { oil: null, filter: null },
+    rule: { oil: ruleOf('oil'), filter: ruleOf('filter') },
     types,
     names,
     stores,
-    filter_items: Number((counts && counts.items) || 0),
-    total_qty: Number((counts && counts.total_qty) || 0),
+    filter_items: Number((canonicalFilterAgg && canonicalFilterAgg.items) || 0),
+    total_qty: Number((canonicalFilterAgg && canonicalFilterAgg.total_qty) || 0),
   };
 }
 
 async function stockSearch(user, query = {}) {
   const db = await workshopDb(user);
-  const q = String(query.q || '').trim();
-  const limit = Math.min(Math.max(Number(query.limit) || 60, 1), 200);
-  const where = ["section = 'filter'"];
-  const params = [];
-  if (q) {
-    const like = `%${q}%`;
-    where.push('(item_key ILIKE ? OR item_name ILIKE ?)');
-    params.push(like, like);
+  const core = db.coreDb();
+  const qRaw = String(query.q || '').trim();
+  const qNorm = filterNorm(qRaw);
+  const qLower = qRaw.toLowerCase();
+  const rowCat = String(query.category || '').trim();
+  const limit = Math.min(Math.max(Number(query.limit) || 20, 1), 100);
+
+  const serviceId = Number(query.service_id || 0);
+  const serviceRow = Number.isSafeInteger(serviceId) && serviceId > 0
+    ? await safeGet(db, 'SELECT * FROM service_jobs WHERE id = ?', serviceId)
+    : null;
+
+  const storeLocationId = await ServiceConsumptionService.resolveServiceStoreLocationId(core, {
+    service: serviceRow,
+    query,
+    user,
+    schema: db.schema,
+  });
+
+  const [storeRow, openingRow, baseline] = await Promise.all([
+    storeLocationId
+      ? safeGet(db, 'SELECT id, code, name, store_type, workshop_id FROM core.store_locations WHERE id = ?', storeLocationId)
+      : Promise.resolve(null),
+    safeGet(db, "SELECT mode, CAST(cutover AS TEXT) AS cutover FROM stock_opening WHERE section = 'filter' LIMIT 1"),
+    serviceRow
+      ? ServiceConsumptionService.snapshotServiceConsumptionBaseline(db.raw, core, db.schema, serviceRow, user, { query })
+      : Promise.resolve(null),
+  ]);
+
+  const takenByItemId = new Map();
+  if (baseline) {
+    for (const [itemId, qty] of baseline.prevCanonicalFilterQty.entries()) {
+      takenByItemId.set(itemId, r2((takenByItemId.get(itemId) || 0) + qty));
+    }
+    for (const [itemId, qty] of baseline.legacyConsumedFilterQty.entries()) {
+      takenByItemId.set(itemId, r2((takenByItemId.get(itemId) || 0) + qty));
+    }
   }
-  return safeAll(db, `
-    SELECT item_key,
-           MAX(item_name) AS item_name,
-           ROUND(COALESCE(SUM(CASE WHEN COALESCE(counts, 1) = 1 THEN CASE WHEN kind IN ('in','opening','adjust') THEN COALESCE(qty, 0) ELSE -COALESCE(qty, 0) END ELSE 0 END), 0)::numeric, 2) AS balance,
-           ROUND(COALESCE(AVG(NULLIF(unit_price, 0)), 0)::numeric, 2) AS unit_price
-      FROM stock_moves
-     WHERE ${where.join(' AND ')}
-     GROUP BY item_key
-     ORDER BY MAX(item_name) ASC
-     LIMIT ?
-  `, ...params, limit);
+  const takenIds = [...takenByItemId.keys()].filter((n) => Number.isSafeInteger(n) && n > 0);
+  const filterRule = openingRow && openingRow.mode === 'cutover' && openingRow.cutover
+    ? String(openingRow.cutover).slice(0, 10)
+    : null;
+
+  // Build parallel queries against canonical stock_item_balances + stock_items, workshop filter_stock,
+  // and filter price book / catalogue / cross-references.
+  const qLike = `%${qRaw}%`;
+  const qNormLike = `%${qNorm}%`;
+
+  const canonConds = ['COALESCE(sb.on_hand_qty, 0) > 0'];
+  const canonParams = [storeLocationId || 0];
+  if (takenIds.length) {
+    canonConds.push(`si.id IN (${takenIds.map(() => '?').join(', ')})`);
+    canonParams.push(...takenIds);
+  }
+  if (qRaw) {
+    canonConds.push(`si.name ILIKE ? OR COALESCE(si.part_number, '') ILIKE ? OR COALESCE(si.item_key, '') ILIKE ?`);
+    canonParams.push(qLike, qLike, qLike);
+    if (qNorm) {
+      canonConds.push(`UPPER(REGEXP_REPLACE(REGEXP_REPLACE(COALESCE(si.name, ''), '\\([^)]*\\)', '', 'g'), '[^A-Za-z0-9]+', '', 'g')) LIKE ? OR UPPER(REGEXP_REPLACE(COALESCE(si.item_key, ''), '[^A-Za-z0-9]+', '', 'g')) LIKE ?`);
+      canonParams.push(qNormLike, qNormLike);
+    }
+  }
+
+  const priceQuery = qRaw
+    ? safeAll(
+      db,
+      `SELECT filter_no, filter_no_norm, category, unit_price::double precision AS unit_price, COALESCE(uses, 0)::int AS uses, notes
+         FROM core.filter_prices
+        WHERE filter_no ILIKE ? OR filter_no_norm LIKE ? OR COALESCE(category, '') ILIKE ? OR COALESCE(notes, '') ILIKE ?
+        ORDER BY COALESCE(uses, 0) DESC, filter_no ASC
+        LIMIT 120`,
+      qLike, qNorm ? qNormLike : qLike.toUpperCase(), qLike, qLike
+    )
+    : safeAll(
+      db,
+      `SELECT filter_no, filter_no_norm, category, unit_price::double precision AS unit_price, COALESCE(uses, 0)::int AS uses, notes
+         FROM core.filter_prices
+        ORDER BY (CASE WHEN ? <> '' AND LOWER(COALESCE(category, '')) = LOWER(?) THEN 0 ELSE 1 END),
+                 (CASE WHEN COALESCE(unit_price, 0) > 0 THEN 0 ELSE 1 END),
+                 COALESCE(uses, 0) DESC, filter_no ASC
+        LIMIT 80`,
+      rowCat, rowCat
+    );
+
+  const [canonicalRows, fsRows, matchedPriceRows, catRows, xrefRows] = await Promise.all([
+    storeLocationId
+      ? safeAll(
+        db,
+        `SELECT si.id AS stock_item_id,
+                si.code AS item_code,
+                si.part_number,
+                si.item_key,
+                si.name AS item_name,
+                COALESCE(si.unit_price, 0)::double precision AS item_unit_price,
+                COALESCE(si.default_wac_unit_cost, 0)::double precision AS default_wac,
+                si.source_table,
+                si.source_id,
+                COALESCE(sb.on_hand_qty, 0)::double precision AS on_hand_qty,
+                COALESCE(sb.wac_unit_cost, 0)::double precision AS wac_unit_cost,
+                (sb.stock_item_id IS NOT NULL) AS has_balance_row,
+                ic.name AS category_name
+           FROM core.stock_items si
+           LEFT JOIN core.stock_item_balances sb
+             ON sb.stock_item_id = si.id AND sb.store_id = ?
+           LEFT JOIN core.item_categories ic ON ic.id = si.category_id
+          WHERE si.active IS TRUE
+            AND (si.item_type = 'filter' OR LOWER(COALESCE(si.section, '')) IN ('filter', 'filters'))
+            AND (${canonConds.join(' OR ')})
+          LIMIT 2000`,
+        ...canonParams
+      )
+      : Promise.resolve([]),
+    safeAll(
+      db,
+      `SELECT fs.id AS filter_stock_id,
+              fs.filter_type,
+              fs.brand,
+              fs.part_no,
+              COALESCE(fs.qty_in_stock, 0)::double precision AS fs_qty_in_stock,
+              COALESCE(fs.unit_cost, 0)::double precision AS fs_unit_cost,
+              fs.stock_item_id,
+              COALESCE(sb.on_hand_qty, 0)::double precision AS sib_on_hand_qty,
+              COALESCE(sb.wac_unit_cost, 0)::double precision AS sib_wac_unit_cost,
+              (sb.stock_item_id IS NOT NULL) AS has_balance_row,
+              si.part_number AS si_part_number,
+              si.item_key AS si_item_key,
+              si.name AS si_name,
+              COALESCE(si.default_wac_unit_cost, 0)::double precision AS si_default_wac,
+              COALESCE(si.unit_price, 0)::double precision AS si_unit_price
+         FROM filter_stock fs
+         LEFT JOIN core.stock_items si ON si.id = fs.stock_item_id
+         LEFT JOIN core.stock_item_balances sb
+           ON sb.stock_item_id = fs.stock_item_id AND sb.store_id = ?
+        ORDER BY fs.id ASC
+        LIMIT 2000`,
+      storeLocationId || 0
+    ),
+    priceQuery,
+    qNorm
+      ? safeAll(
+        db,
+        `SELECT id, category, oem_pn, oem_pn_norm, hifi_pn, hifi_pn_norm, COALESCE(uses, 0)::int AS uses
+           FROM core.filter_catalogue
+          WHERE oem_pn_norm LIKE ? OR hifi_pn_norm LIKE ?
+          LIMIT 60`,
+        qNormLike, qNormLike
+      )
+      : Promise.resolve([]),
+    qNorm
+      ? safeAll(
+        db,
+        `SELECT x.catalogue_id, x.brand, x.part_number, x.part_number_norm, c.category
+           FROM core.filter_xrefs x
+           LEFT JOIN core.filter_catalogue c ON c.id = x.catalogue_id
+          WHERE x.part_number_norm LIKE ? OR x.part_number ILIKE ?
+          LIMIT 80`,
+        qNormLike, qLike
+      )
+      : Promise.resolve([]),
+  ]);
+
+  // Batch-load price-book records for all stocked filter numbers + catalogue/xref hits
+  const enrichNormSet = new Set();
+  for (const r of fsRows || []) {
+    const n = filterNorm(r.part_no || r.si_name || r.filter_type);
+    if (n) enrichNormSet.add(n);
+  }
+  for (const r of canonicalRows || []) {
+    const disp = extractDisplayFilterNo(r.item_name, null, null, r.item_key);
+    const n = filterNorm(disp);
+    if (n) enrichNormSet.add(n);
+    const nk = filterNorm(r.item_key);
+    if (nk) enrichNormSet.add(nk);
+  }
+  for (const r of catRows || []) {
+    if (r.oem_pn_norm) enrichNormSet.add(r.oem_pn_norm);
+    if (r.hifi_pn_norm) enrichNormSet.add(r.hifi_pn_norm);
+  }
+  for (const r of xrefRows || []) {
+    if (r.part_number_norm) enrichNormSet.add(r.part_number_norm);
+  }
+
+  const priceByNorm = new Map();
+  for (const p of matchedPriceRows || []) {
+    const n = p.filter_no_norm || filterNorm(p.filter_no);
+    if (n && !priceByNorm.has(n)) priceByNorm.set(n, p);
+  }
+  const missingPriceNorms = [...enrichNormSet].filter((n) => !priceByNorm.has(n));
+  if (missingPriceNorms.length) {
+    const extraPrices = await safeAll(
+      db,
+      `SELECT filter_no, filter_no_norm, category, unit_price::double precision AS unit_price, COALESCE(uses, 0)::int AS uses, notes
+         FROM core.filter_prices
+        WHERE filter_no_norm = ANY(?::text[])`,
+      missingPriceNorms
+    );
+    for (const p of extraPrices || []) {
+      const n = p.filter_no_norm || filterNorm(p.filter_no);
+      if (n && !priceByNorm.has(n)) priceByNorm.set(n, p);
+    }
+  }
+
+  const firstPositivePrice = (...vals) => {
+    for (const v of vals) {
+      const n = Number(v);
+      if (Number.isFinite(n) && n > 0) return r2(n);
+    }
+    return null;
+  };
+
+  // Build authoritative store stock map keyed by stock_item_id and by normalized filter number
+  const stockEntries = [];
+  const stockByItemId = new Map();
+  const stockByNorm = new Map();
+
+  const registerStockEntry = (entry) => {
+    if (entry.stock_item_id) {
+      const prev = stockByItemId.get(entry.stock_item_id);
+      if (prev) {
+        // Merge metadata from duplicate filter_stock / canonical rows sharing one stock_item_id
+        if (!prev.filter_stock_id && entry.filter_stock_id) prev.filter_stock_id = entry.filter_stock_id;
+        if (!prev.brand && entry.brand) prev.brand = entry.brand;
+        if (!prev.category && entry.category) prev.category = entry.category;
+        if (prev.unit_price == null && entry.unit_price != null) prev.unit_price = entry.unit_price;
+        if (entry.uses > prev.uses) prev.uses = entry.uses;
+        for (const sn of entry.searchNorms) prev.searchNorms.add(sn);
+        prev.searchText += ' ' + entry.searchText;
+        return prev;
+      }
+      stockByItemId.set(entry.stock_item_id, entry);
+    }
+    stockEntries.push(entry);
+    if (entry.norm) {
+      const cur = stockByNorm.get(entry.norm);
+      if (!cur || entry.in_stock > cur.in_stock || (entry.in_stock === cur.in_stock && entry.filter_stock_id && !cur.filter_stock_id)) {
+        stockByNorm.set(entry.norm, entry);
+      }
+    }
+    for (const sn of entry.searchNorms) {
+      if (!sn || sn === entry.norm) continue;
+      if (!stockByNorm.has(sn) || entry.in_stock > stockByNorm.get(sn).in_stock) {
+        stockByNorm.set(sn, entry);
+      }
+    }
+    return entry;
+  };
+
+  // 1. Workshop filter_stock rows (preferred display part_no, brand, filter_type; authoritative balance from canonical stock_item_balances when present)
+  const sortedFsRows = [...(fsRows || [])].sort((a, b) =>
+    (Number(b.fs_qty_in_stock || 0) - Number(a.fs_qty_in_stock || 0)) || (Number(a.filter_stock_id) - Number(b.filter_stock_id))
+  );
+  for (const r of sortedFsRows) {
+    const stockItemId = r.stock_item_id ? Number(r.stock_item_id) : null;
+    const rawDisp = extractDisplayFilterNo(r.si_name, r.part_no, null, r.si_item_key);
+    const n = filterNorm(rawDisp);
+    if (!rawDisp || !n) continue;
+    const fp = priceByNorm.get(n) || null;
+    const hasBal = Boolean(r.has_balance_row);
+    const baseBal = hasBal ? r2(r.sib_on_hand_qty) : r2(r.fs_qty_in_stock);
+    const taken = stockItemId ? (takenByItemId.get(stockItemId) || 0) : 0;
+    const inStock = r2(baseBal + taken);
+    const unitPrice = firstPositivePrice(r.sib_wac_unit_cost, fp && fp.unit_price, r.fs_unit_cost, r.si_default_wac, r.si_unit_price);
+    const category = extractDisplayCategory(r.filter_type, fp && fp.category, r.si_name, null);
+    const searchNorms = new Set([n, normKey(rawDisp), filterNorm(r.si_item_key), normKey(r.si_part_number)].filter(Boolean));
+    const searchText = [rawDisp, r.part_no, r.filter_type, r.brand, r.si_name, r.si_part_number, r.si_item_key, fp && fp.category, fp && fp.notes]
+      .filter(Boolean).join(' ').toLowerCase();
+    registerStockEntry({
+      filter_no: rawDisp,
+      norm: n,
+      category,
+      unit_price: unitPrice,
+      uses: Number((fp && fp.uses) || 0),
+      src: inStock > 0 ? (fp ? 'in stock · price book' : 'in stock') : (fp ? 'price book' : 'filter stock'),
+      in_stock: inStock,
+      stock_item_id: stockItemId,
+      filter_stock_id: Number(r.filter_stock_id),
+      brand: cleanTxt(r.brand),
+      store_name: storeRow ? storeRow.name : null,
+      searchNorms,
+      searchText,
+    });
+  }
+
+  // 2. Canonical stock_item_balances rows (captures store_items & filter_prices stocked items not in filter_stock)
+  for (const r of canonicalRows || []) {
+    const stockItemId = Number(r.stock_item_id);
+    const fpByKey = priceByNorm.get(filterNorm(r.item_key)) || null;
+    const rawDisp = extractDisplayFilterNo(r.item_name, null, fpByKey && fpByKey.filter_no, r.item_key);
+    const n = filterNorm(rawDisp) || filterNorm(r.item_key);
+    if (!rawDisp || !n) continue;
+    const fp = priceByNorm.get(n) || fpByKey || null;
+    const baseBal = r2(r.on_hand_qty);
+    const taken = takenByItemId.get(stockItemId) || 0;
+    const inStock = r2(baseBal + taken);
+    const unitPrice = firstPositivePrice(r.wac_unit_cost, fp && fp.unit_price, r.default_wac, r.item_unit_price);
+    const category = extractDisplayCategory(null, fp && fp.category, r.item_name, r.category_name);
+    const searchNorms = new Set([n, normKey(rawDisp), filterNorm(r.item_key), normKey(r.item_key), normKey(r.part_number)].filter(Boolean));
+    const searchText = [rawDisp, r.item_name, r.part_number, r.item_code, r.item_key, category, fp && fp.notes]
+      .filter(Boolean).join(' ').toLowerCase();
+    registerStockEntry({
+      filter_no: rawDisp,
+      norm: n,
+      category,
+      unit_price: unitPrice,
+      uses: Number((fp && fp.uses) || 0),
+      src: inStock > 0 ? (fp ? 'in stock · price book' : 'in stock') : (fp ? 'price book' : 'stock master'),
+      in_stock: inStock,
+      stock_item_id: stockItemId,
+      filter_stock_id: null,
+      brand: null,
+      store_name: storeRow ? storeRow.name : null,
+      searchNorms,
+      searchText,
+    });
+  }
+
+  const matchesQuery = (entry) => {
+    if (!qRaw) return true;
+    if (qNorm && (entry.norm.includes(qNorm) || [...entry.searchNorms].some((sn) => sn.includes(qNorm)))) return true;
+    return entry.searchText.includes(qLower);
+  };
+
+  // Deduplicate final candidates by norm (preserving best in-stock & price info)
+  const mergedByNorm = new Map();
+  const upsertCandidate = (cand) => {
+    if (!cand || !cand.norm) return;
+    const prev = mergedByNorm.get(cand.norm);
+    if (!prev) {
+      mergedByNorm.set(cand.norm, { ...cand });
+      return;
+    }
+    if ((cand.in_stock || 0) > (prev.in_stock || 0)) {
+      prev.in_stock = cand.in_stock;
+      if (cand.stock_item_id) prev.stock_item_id = cand.stock_item_id;
+      if (cand.filter_stock_id) prev.filter_stock_id = cand.filter_stock_id;
+      if (cand.src && cand.in_stock > 0) prev.src = cand.src;
+    }
+    if (prev.unit_price == null && cand.unit_price != null) prev.unit_price = cand.unit_price;
+    if (!prev.category && cand.category) prev.category = cand.category;
+    if (!prev.brand && cand.brand) prev.brand = cand.brand;
+    if ((cand.uses || 0) > (prev.uses || 0)) prev.uses = cand.uses;
+    if (!prev.stock_item_id && cand.stock_item_id) prev.stock_item_id = cand.stock_item_id;
+    if (!prev.filter_stock_id && cand.filter_stock_id) prev.filter_stock_id = cand.filter_stock_id;
+  };
+
+  // Add matching stocked items (when q is empty, include in-stock items first so 0-stock rows never flood focus list)
+  for (const entry of stockEntries) {
+    if (!qRaw && !(entry.in_stock > 0)) continue;
+    if (!matchesQuery(entry)) continue;
+    upsertCandidate({
+      filter_no: entry.filter_no,
+      norm: entry.norm,
+      category: entry.category,
+      unit_price: entry.unit_price,
+      uses: entry.uses,
+      src: entry.src,
+      in_stock: entry.in_stock,
+      stock_item_id: entry.stock_item_id,
+      filter_stock_id: entry.filter_stock_id,
+      brand: entry.brand,
+      store_name: entry.store_name,
+    });
+  }
+
+  // Add matching price-book entries
+  for (const p of matchedPriceRows || []) {
+    const n = p.filter_no_norm || filterNorm(p.filter_no);
+    if (!n) continue;
+    const st = stockByNorm.get(n) || null;
+    const inStock = st ? st.in_stock : 0;
+    upsertCandidate({
+      filter_no: cleanTxt(p.filter_no) || (st && st.filter_no) || n,
+      norm: n,
+      category: cleanTxt(p.category) || (st && st.category) || null,
+      unit_price: firstPositivePrice(p.unit_price, st && st.unit_price),
+      uses: Number(p.uses || 0),
+      src: inStock > 0 ? 'in stock · price book' : 'price book',
+      in_stock: inStock,
+      stock_item_id: st ? st.stock_item_id : null,
+      filter_stock_id: st ? st.filter_stock_id : null,
+      brand: st ? st.brand : null,
+      store_name: storeRow ? storeRow.name : null,
+    });
+  }
+
+  // Add matching catalogue OEM / HIFI & cross-ref entries when user typed a query
+  for (const c of catRows || []) {
+    for (const [pn, pnNorm, srcLabel] of [
+      [c.oem_pn, c.oem_pn_norm, 'catalogue (OEM)'],
+      [c.hifi_pn, c.hifi_pn_norm, 'catalogue (HIFI)'],
+    ]) {
+      if (!pn || !pnNorm || (qNorm && !pnNorm.includes(qNorm))) continue;
+      const st = stockByNorm.get(pnNorm) || null;
+      const fp = priceByNorm.get(pnNorm) || null;
+      const inStock = st ? st.in_stock : 0;
+      upsertCandidate({
+        filter_no: cleanTxt(pn),
+        norm: pnNorm,
+        category: cleanTxt(c.category) || (fp && cleanTxt(fp.category)) || (st && st.category) || null,
+        unit_price: firstPositivePrice(fp && fp.unit_price, st && st.unit_price),
+        uses: Number((fp && fp.uses) || c.uses || 0),
+        src: inStock > 0 ? `in stock · ${srcLabel}` : srcLabel,
+        in_stock: inStock,
+        stock_item_id: st ? st.stock_item_id : null,
+        filter_stock_id: st ? st.filter_stock_id : null,
+        brand: st ? st.brand : null,
+        store_name: storeRow ? storeRow.name : null,
+      });
+    }
+  }
+  for (const x of xrefRows || []) {
+    const n = x.part_number_norm || filterNorm(x.part_number);
+    if (!n || !x.part_number) continue;
+    const st = stockByNorm.get(n) || null;
+    const fp = priceByNorm.get(n) || null;
+    const inStock = st ? st.in_stock : 0;
+    const srcLabel = x.brand ? `cross-ref ${x.brand}` : 'cross-ref';
+    upsertCandidate({
+      filter_no: cleanTxt(x.part_number),
+      norm: n,
+      category: cleanTxt(x.category) || (fp && cleanTxt(fp.category)) || (st && st.category) || null,
+      unit_price: firstPositivePrice(fp && fp.unit_price, st && st.unit_price),
+      uses: Number((fp && fp.uses) || 0),
+      src: inStock > 0 ? `in stock · ${srcLabel}` : srcLabel,
+      in_stock: inStock,
+      stock_item_id: st ? st.stock_item_id : null,
+      filter_stock_id: st ? st.filter_stock_id : null,
+      brand: cleanTxt(x.brand) || (st ? st.brand : null),
+      store_name: storeRow ? storeRow.name : null,
+    });
+  }
+
+  const rankedItems = [...mergedByNorm.values()]
+    .sort((a, b) => {
+      // 1. In-stock items always surface ahead of 0-stock entries
+      const stockDiff = (b.in_stock > 0 ? 1 : 0) - (a.in_stock > 0 ? 1 : 0);
+      if (stockDiff !== 0) return stockDiff;
+      // 2. Exact / prefix match on normalized query when typing
+      if (qNorm) {
+        const exactDiff = (b.norm === qNorm ? 1 : 0) - (a.norm === qNorm ? 1 : 0);
+        if (exactDiff !== 0) return exactDiff;
+        const preDiff = (b.norm.startsWith(qNorm) ? 1 : 0) - (a.norm.startsWith(qNorm) ? 1 : 0);
+        if (preDiff !== 0) return preDiff;
+      }
+      // 3. Row category affinity (e.g. Fuel Sedimentary -> Fuel Filter / Primary Fuel Filter)
+      if (rowCat) {
+        const catDiff = categoryMatchScore(b.category, rowCat) - categoryMatchScore(a.category, rowCat);
+        if (catDiff !== 0) return catDiff;
+      }
+      // 4. Higher available qty, priced items, higher usage, shorter/alphabetical code
+      const qtyDiff = Number(b.in_stock || 0) - Number(a.in_stock || 0);
+      if (qtyDiff !== 0) return qtyDiff;
+      const pricedDiff = (b.unit_price != null && b.unit_price > 0 ? 1 : 0) - (a.unit_price != null && a.unit_price > 0 ? 1 : 0);
+      if (pricedDiff !== 0) return pricedDiff;
+      const usesDiff = Number(b.uses || 0) - Number(a.uses || 0);
+      if (usesDiff !== 0) return usesDiff;
+      const lenDiff = String(a.norm || '').length - String(b.norm || '').length;
+      if (lenDiff !== 0) return lenDiff;
+      return String(a.filter_no || '').localeCompare(String(b.filter_no || ''));
+    })
+    .slice(0, limit);
+
+  // Compute in-stock cross-reference equivalents when queried filter is not in stock
+  let equivalents = [];
+  const exactItem = qNorm ? rankedItems.find((it) => it.norm === qNorm) : null;
+  if (qNorm && !(exactItem && exactItem.in_stock > 0)) {
+    const [xCats, cCats] = await Promise.all([
+      safeAll(db, 'SELECT DISTINCT catalogue_id FROM core.filter_xrefs WHERE part_number_norm = ? AND catalogue_id IS NOT NULL', qNorm),
+      safeAll(db, 'SELECT id AS catalogue_id FROM core.filter_catalogue WHERE oem_pn_norm = ? OR hifi_pn_norm = ?', qNorm, qNorm),
+    ]);
+    const catIds = [...new Set([...(xCats || []), ...(cCats || [])].map((r) => Number(r.catalogue_id)).filter((n) => n > 0))];
+    if (catIds.length) {
+      const [sibXrefs, sibCats] = await Promise.all([
+        safeAll(
+          db,
+          `SELECT x.part_number, x.part_number_norm, x.brand, c.category
+             FROM core.filter_xrefs x
+             LEFT JOIN core.filter_catalogue c ON c.id = x.catalogue_id
+            WHERE x.catalogue_id = ANY(?::bigint[])`,
+          catIds
+        ),
+        safeAll(
+          db,
+          `SELECT id, category, oem_pn, oem_pn_norm, hifi_pn, hifi_pn_norm
+             FROM core.filter_catalogue
+            WHERE id = ANY(?::bigint[])`,
+          catIds
+        ),
+      ]);
+      const eqByNorm = new Map();
+      const tryAddEq = (partNo, partNorm, category, brand) => {
+        if (!partNorm || partNorm === qNorm || eqByNorm.has(partNorm)) return;
+        const st = stockByNorm.get(partNorm);
+        if (!st || !(st.in_stock > 0)) return;
+        const fp = priceByNorm.get(partNorm) || null;
+        eqByNorm.set(partNorm, {
+          filter_no: st.filter_no || cleanTxt(partNo),
+          norm: partNorm,
+          category: st.category || cleanTxt(category) || (fp && cleanTxt(fp.category)) || null,
+          unit_price: firstPositivePrice(st.unit_price, fp && fp.unit_price),
+          uses: Number((fp && fp.uses) || st.uses || 0),
+          src: brand ? `equivalent · ${brand}` : 'equivalent',
+          in_stock: st.in_stock,
+          stock_item_id: st.stock_item_id,
+          filter_stock_id: st.filter_stock_id,
+          brand: cleanTxt(brand) || st.brand || null,
+          store_name: storeRow ? storeRow.name : null,
+        });
+      };
+      for (const sx of sibXrefs || []) {
+        tryAddEq(sx.part_number, sx.part_number_norm || filterNorm(sx.part_number), sx.category, sx.brand);
+      }
+      for (const sc of sibCats || []) {
+        if (sc.oem_pn_norm) tryAddEq(sc.oem_pn, sc.oem_pn_norm, sc.category, 'OEM');
+        if (sc.hifi_pn_norm) tryAddEq(sc.hifi_pn, sc.hifi_pn_norm, sc.category, 'HIFI');
+      }
+      equivalents = [...eqByNorm.values()].sort((a, b) => Number(b.in_stock || 0) - Number(a.in_stock || 0));
+    }
+  }
+
+  return {
+    store: storeRow ? { id: Number(storeRow.id), code: storeRow.code, name: storeRow.name } : null,
+    rule: filterRule,
+    items: rankedItems,
+    equivalents,
+  };
 }
 
 async function savePrice(user, body = {}) {
   const db = await workshopDb(user);
   const filterNo = String(body.filter_no || '').trim();
-  const norm = normKey(filterNo);
+  const norm = filterNorm(filterNo);
   if (!filterNo || !norm) throw Object.assign(new Error('filter_no is required'), { status: 400 });
   const existing = await safeGet(db, 'SELECT id FROM core.filter_prices WHERE filter_no_norm = ?', norm);
   if (existing) {
@@ -910,20 +1560,20 @@ async function writeServiceChildLinesPg(tx, sid, p) {
   const insertedOils = [];
   for (const f of p.filters) {
     const fn = cleanTxt(f.filter_no);
-    const norm = normKey(fn);
+    const norm = filterNorm(fn);
     let price = f.price === '' || f.price == null ? null : toNum(f.price, 0);
     if ((price == null || price === 0) && norm) {
       const bp = await tx.get('SELECT unit_price FROM core.filter_prices WHERE filter_no_norm = ? LIMIT 1', norm);
       if (bp && Number(bp.unit_price) > 0) price = Number(bp.unit_price);
     }
-    const reqNo = cleanTxt(f.required_no) && normKey(f.required_no) !== norm ? cleanTxt(f.required_no) : null;
+    const reqNo = cleanTxt(f.required_no) && filterNorm(f.required_no) !== norm ? cleanTxt(f.required_no) : null;
     const actionType = cleanTxt(f.xe) || cleanTxt(f.action_type);
     const qty = toNum(f.qty, 1);
     const fRow = await tx.get(
       `INSERT INTO service_filters (service_id, filter_no, filter_no_norm, category, action_type, qty, price, required_no, required_no_norm)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
        RETURNING id`,
-      sid, fn, norm, cleanTxt(f.category), actionType, qty, price || 0, reqNo, reqNo ? normKey(reqNo) : null
+      sid, fn, norm, cleanTxt(f.category), actionType, qty, price || 0, reqNo, reqNo ? filterNorm(reqNo) : null
     );
     insertedFilters.push({
       id: Number(fRow.id),
@@ -1010,7 +1660,11 @@ async function createService(user, body = {}) {
       }
     }
     const jobNo = p.jobNo || `SVC-${Date.now()}`;
-    const physStoreId = body.physical_store_id ? Number(body.physical_store_id) : (body.store_location_id ? Number(body.store_location_id) : null);
+    const physStoreId = await ServiceConsumptionService.resolveServiceStoreLocationId(tx.coreDb(), {
+      body,
+      user,
+      schema: tx.schema,
+    });
     const row = await tx.get(`
       INSERT INTO service_jobs (
         vehicle_label, asset_id, project_id, service_date, job_no, invoice_no, reg_id, model_no,
@@ -1075,7 +1729,12 @@ async function updateService(user, id, body = {}) {
       if (p.performedByType === 'EXTERNAL_VENDOR' && !p.vendorName && !existing.vendor_name) {
         throw Object.assign(new Error('Vendor name is required when Performed By is External Vendor'), { status: 400 });
       }
-      // Reverse previous stock deductions before replacing lines
+      // CRITICAL: Snapshot BOTH persisted line quantities AND active canonical ISSUE_OUT posted
+      // quantities per stock_item_id BEFORE calling reverseServiceConsumption() or deleting lines.
+      const baseline = await ServiceConsumptionService.snapshotServiceConsumptionBaseline(
+        tx.raw, tx.coreDb(), tx.schema, existing, user, { body }
+      );
+      // Reverse previous canonical stock deductions before replacing lines
       await ServiceConsumptionService.reverseServiceConsumption(
         tx.raw, tx.coreDb(), tx.schema, sid, user, `Service #${sid} edited`
       );
@@ -1128,7 +1787,7 @@ async function updateService(user, id, body = {}) {
       await tx.run('DELETE FROM service_parts WHERE service_id = ?', sid);
       const insertedLines = await writeServiceChildLinesPg(tx, sid, p);
       await ServiceConsumptionService.applyServiceConsumption(
-        tx.raw, tx.coreDb(), tx.schema, savedRow, insertedLines, user, { body }
+        tx.raw, tx.coreDb(), tx.schema, savedRow, insertedLines, user, { body, baseline }
       );
       await refreshServiceCostingPg(
         tx.raw,

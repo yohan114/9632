@@ -48,7 +48,7 @@ router.get('/search', asyncHandler(async (req, res) => {
 }));
 
 router.get('/stock-context', asyncHandler(async (req, res) => {
-  res.json(await filtersPg.stockContext(req.user));
+  res.json(await filtersPg.stockContext(req.user, req.query || {}));
 }));
 
 router.get('/stock-search', asyncHandler(async (req, res) => {

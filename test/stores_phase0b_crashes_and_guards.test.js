@@ -609,20 +609,47 @@ test('PR 0B live PostgreSQL 16 verification: crashes, guards, workflows & reject
   // Case 6: filtersPostgres signed balances + breakdown_start/end
   // -------------------------------------------------------------------------
   await t.test('6. filtersPostgres returns signed stock balances and breakdown_start/breakdown_end', async () => {
-    const userObj = { id: manager.id, username: manager.username, roles: [mgrRole], workshop_id: wsId, activeWorkshopId: wsId };
+    const ItemMasterService = require('../src/services/inventory/ItemMasterService');
+    const StockLedgerService = require('../src/services/inventory/StockLedgerService');
+    const userObj = { id: manager.id, username: manager.username, roles: [mgrRole], workshop_id: wsId, activeWorkshopId: wsId, activeStoreId: storeId, isAllSitesMode: false };
     const ctxBefore = await filtersPg.stockContext(userObj);
+    const targetStoreId = (ctxBefore.store && Number(ctxBefore.store.id)) || storeId;
     const fKey = `FLTPR0B${marker.toUpperCase()}`;
-    const srcBase = Math.floor(Date.now() % 1000000000);
-    await db.run(
-      `INSERT INTO cw.stock_moves (section, kind, item_key, item_name, qty, unit_price, txn_date, source_table, source_id, counts, store_id, physical_store_id)
-       VALUES
-         ('filter', 'in', ?, ?, 10, 2500, '2026-12-01', 'grn', ?, 1, ?, ?),
-         ('filter', 'out', ?, ?, 3, 2500, '2026-12-02', 'issues', ?, 1, ?, ?)`,
-      [fKey, `Oil Filter ${marker}`, srcBase + 1, wsId, storeId, fKey, `Oil Filter ${marker}`, srcBase + 2, wsId, storeId]
-    );
+    const coreTx = db.withSchema('core');
+    const createdFlt = await ItemMasterService.createItem(coreTx, {
+      name: `Oil Filter (${fKey})`,
+      item_type: 'filter',
+      part_number: fKey,
+      unit: 'nos',
+      default_wac_unit_cost: 2500,
+      source_table: 'store_items',
+    }, userObj);
+    await StockLedgerService.postMovement(coreTx, {
+      storeLocationId: targetStoreId,
+      stockItemId: createdFlt.id,
+      txnType: 'GRN_IN',
+      qtyDelta: 10,
+      unitCost: 2500,
+      refType: 'grn',
+      refNo: `GRN-PR0B-${marker}`,
+      idempotencyKey: `pr0b_flt_in:${marker}`,
+      actor: userObj,
+    });
+    await StockLedgerService.postMovement(coreTx, {
+      storeLocationId: targetStoreId,
+      stockItemId: createdFlt.id,
+      txnType: 'ISSUE_OUT',
+      qtyDelta: -3,
+      unitCost: 2500,
+      refType: 'issue',
+      refNo: `ISS-PR0B-${marker}`,
+      idempotencyKey: `pr0b_flt_out:${marker}`,
+      actor: userObj,
+    });
     const srch = await filtersPg.stockSearch(userObj, { q: fKey });
-    assert.equal(srch.length, 1);
-    assert.equal(Number(srch[0].balance), 7, 'Signed balance must be 10 - 3 = 7 (not unsigned 13)');
+    assert.ok(srch && Array.isArray(srch.items), 'stockSearch must return { store, rule, items, equivalents }');
+    assert.equal(srch.items.length, 1);
+    assert.equal(Number(srch.items[0].in_stock), 7, 'Signed balance must be 10 - 3 = 7 (not unsigned 13)');
 
     const ctxAfter = await filtersPg.stockContext(userObj);
     assert.equal(
